@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "events"
 version = "0.1.0"
 edition = "2021"
@@ -11,7 +12,7 @@ json-patch = "1.4"
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqlx = { version = "0.8", features = [
+sqlx = { version = "=0.8.6", features = [
     "runtime-tokio-rustls",
     "sqlite",
     "sqlite-preupdate-hook",
@@ -33,3 +34,7 @@ db = { path = "../db" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

@@ -167,7 +167,8 @@ impl DBService {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 Error::Io(std::io::Error::other(format!(
-                    "Failed to create database directory: {e}"
+                    "Failed to create database directory: {}",
+                    e
                 )))
             })?;
         }
@@ -205,6 +206,14 @@ impl DBService {
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(pool)
     }
+}
+
+/// Starts a transaction that writes. It takes the write lock at its start, so
+/// a concurrent writer waits for it (the busy timeout) instead of committing
+/// in between: under WAL that would fail this transaction's first write after
+/// a read at once with `SQLITE_BUSY_SNAPSHOT`, which no timeout retries.
+pub async fn begin_write(pool: &Pool<Sqlite>) -> Result<sqlx::Transaction<'static, Sqlite>, Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
 }
 
 /// Move logs written by pre-JSONL versions out of SQLite before the schema
@@ -330,6 +339,73 @@ async fn migrate_legacy_task_run_logs(pool: &Pool<Sqlite>, db_path: &Path) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write transaction that reads before it writes, while another
+    /// connection commits a write in between, still commits: it holds the
+    /// write lock from its start, so the other writer waits for it instead of
+    /// invalidating its snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_transaction_that_reads_first_survives_a_concurrent_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DBService::new_with_path(dir.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        let pool = db.pool().clone();
+        sqlx::query("CREATE TABLE counter (value INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO counter (value) VALUES (0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut tx = begin_write(&pool).await.unwrap();
+        let read: i64 = sqlx::query_scalar("SELECT value FROM counter")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let other = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE counter SET value = value + 10")
+                    .execute(&pool)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sqlx::query("UPDATE counter SET value = ?")
+            .bind(read + 1)
+            .execute(&mut *tx)
+            .await
+            .expect("the write after the read commits");
+        tx.commit().await.unwrap();
+        other
+            .await
+            .unwrap()
+            .expect("the other writer waits, then commits");
+
+        let value: i64 = sqlx::query_scalar("SELECT value FROM counter")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(value, 11, "the other writer ran after the transaction");
+    }
+
+    #[test]
+    fn embedded_migrations_include_shared_schema_versions() {
+        let migrator = sqlx::migrate!("./migrations");
+        let versions: Vec<_> = migrator.iter().map(|migration| migration.version).collect();
+        for version in [
+            20260917000001,
+            20260923000001,
+            20261025000001,
+            20261031000001,
+            20261031000002,
+        ] {
+            assert!(versions.contains(&version), "missing migration {version}");
+        }
+    }
 
     async fn create_legacy_log_db(db_path: &Path, run_id: Uuid, chunks: &[&str]) {
         let options = SqliteConnectOptions::new()

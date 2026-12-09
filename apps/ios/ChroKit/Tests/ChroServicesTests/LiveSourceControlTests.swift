@@ -83,7 +83,7 @@ struct LiveSourceControlTests {
 
     @Test func branchStatusAndTheIntegrationVerbs() async throws {
         desktop.reply("GET /rpc/task-runs/run-1/branch-status", [
-            "commits_ahead": 1, "commits_behind": 2, "target_branch": "main", "is_rebase_in_progress": true,
+            "commits_ahead": 1, "commits_behind": 2, "has_changes_to_merge": false, "target_branch": "main", "is_rebase_in_progress": true,
             "merges": [["id": "m-1"]], "conflicted_files": ["README.md"], "conflict_op": "rebase",
         ])
         desktop.reply("POST /rpc/task-runs/run-1/rebase", ["status": "ok"])
@@ -91,7 +91,7 @@ struct LiveSourceControlTests {
         desktop.edit { $0.replies["POST /rpc/task-runs/run-1/conflicts/abort"] = .empty(status: 204) }
         let git = try await service()
         #expect(try await git.branchStatus(sessionID: Self.session)
-            == BranchStatus(commitsAhead: 1, commitsBehind: 2, targetBranch: "main", isRebaseInProgress: true, conflictedFiles: ["README.md"], mergeCount: 1))
+            == BranchStatus(commitsAhead: 1, commitsBehind: 2, hasChangesToMerge: false, targetBranch: "main", isRebaseInProgress: true, conflictedFiles: ["README.md"], mergeCount: 1))
         try await git.rebase(sessionID: Self.session, onto: "main")
         try await git.merge(sessionID: Self.session)
         try await git.abortConflicts(sessionID: Self.session)

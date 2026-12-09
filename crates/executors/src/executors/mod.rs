@@ -2,8 +2,14 @@
 //!
 //! This module provides the `CodingAgent` enum and `StandardCodingAgentExecutor` trait.
 
+pub mod acp;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod gemini;
+pub mod grok;
+pub mod hermes;
+pub mod hermes_api;
 pub mod pi;
 
 use std::{path::Path, sync::Arc};
@@ -24,7 +30,10 @@ use crate::{
     approvals::ExecutorApprovalService,
     command::CommandBuildError,
     env::ExecutionEnv,
-    executors::{claude::ClaudeCode, codex::Codex, pi::Pi},
+    executors::{
+        antigravity::Antigravity, claude::ClaudeCode, codex::Codex, gemini::Gemini, grok::Grok,
+        hermes::Hermes, pi::Pi,
+    },
     process::ExecutionProcess,
     profile::ExecutorConfig,
 };
@@ -107,6 +116,19 @@ pub enum CodingAgent {
     ClaudeCode(ClaudeCode),
     Codex(Codex),
     Pi(Pi),
+    Gemini(Gemini),
+    Grok(Grok),
+    Antigravity(Antigravity),
+    Hermes(Hermes),
+}
+
+impl BaseCodingAgent {
+    /// Whether a cloud machine can run this agent: its image carries the
+    /// Claude Code, Codex and pi CLIs. Hermes needs the person's own gateway
+    /// and Antigravity a desktop install, so both run only on this computer.
+    pub fn runs_in_cloud(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::Codex | Self::Pi)
+    }
 }
 
 impl Default for CodingAgent {
@@ -127,7 +149,13 @@ impl CodingAgent {
                 BaseAgentCapability::SessionFork,
                 BaseAgentCapability::SetupHelper,
             ],
-            Self::Pi(_) => vec![BaseAgentCapability::SessionFork],
+            Self::Pi(_) | Self::Hermes(_) => vec![BaseAgentCapability::SessionFork],
+            // Gemini has no fork primitive: a follow-up always appends to the
+            // resumed session, so branching is not advertised.
+            Self::Gemini(_) => vec![],
+            Self::Grok(_) => vec![BaseAgentCapability::SessionFork],
+            // The CLI cannot branch a conversation.
+            Self::Antigravity(_) => Vec::new(),
         }
     }
 
@@ -169,6 +197,11 @@ pub struct SpawnedChild {
     pub child: ExecutionProcess,
     pub exit_signal: Option<ExecutorExitSignal>,
     pub cancel: Option<CancellationToken>,
+    /// How long a stopped run waits for `exit_signal` after `cancel` before
+    /// the process is terminated. `None` terminates at once. An agent whose
+    /// turn outlives its process (Hermes' gateway runs it) needs the time to
+    /// cancel the turn itself.
+    pub stop_grace: Option<std::time::Duration>,
 }
 
 impl From<AsyncGroupChild> for SpawnedChild {
@@ -177,10 +210,15 @@ impl From<AsyncGroupChild> for SpawnedChild {
             child: child.into(),
             exit_signal: None,
             cancel: None,
+            stop_grace: None,
         }
     }
 }
 
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait generates must_use on an already must-use boxed future"
+)]
 #[async_trait]
 #[enum_dispatch(CodingAgent)]
 pub trait StandardCodingAgentExecutor {
@@ -291,3 +329,32 @@ impl AppendPrompt {
 }
 
 pub type CodingAgentKind = BaseCodingAgent;
+
+#[cfg(test)]
+mod cloud_support_tests {
+    use super::BaseCodingAgent;
+
+    #[test]
+    fn only_the_agents_in_the_cloud_image_run_in_cloud() {
+        let in_cloud: Vec<_> = [
+            BaseCodingAgent::ClaudeCode,
+            BaseCodingAgent::Codex,
+            BaseCodingAgent::Pi,
+            BaseCodingAgent::Antigravity,
+            BaseCodingAgent::Hermes,
+            BaseCodingAgent::Gemini,
+            BaseCodingAgent::Grok,
+        ]
+        .into_iter()
+        .filter(|agent| agent.runs_in_cloud())
+        .collect();
+        assert_eq!(
+            in_cloud,
+            [
+                BaseCodingAgent::ClaudeCode,
+                BaseCodingAgent::Codex,
+                BaseCodingAgent::Pi
+            ]
+        );
+    }
+}

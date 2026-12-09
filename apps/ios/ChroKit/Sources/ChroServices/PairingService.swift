@@ -25,6 +25,9 @@ public enum HostConnection: Equatable, Sendable {
     case authFailed
     /// The desktop's chro speaks another `apiGeneration`.
     case incompatible
+
+    /// The host answered and will not talk to this phone until something changes.
+    public var isRefused: Bool { self == .authFailed || self == .incompatible }
 }
 
 public struct PairingState: Equatable, Sendable {

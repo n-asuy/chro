@@ -5,11 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+process = { path = "../process" }
 chrono = { version = "0.4", features = ["serde"] }
-git2 = { version = "0.18", features = ["vendored-libgit2", "vendored-openssl"] }
+git2 = { version = "0.20.4", default-features = false, features = ["vendored-libgit2"] }
 document = { path = "../document" }
 ignore = "0.4"
-
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
@@ -19,3 +19,4 @@ unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

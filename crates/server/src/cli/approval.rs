@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, process::ExitCode};
 
 use clap::Subcommand;
-use server_contract::{
+use server_contract::operator::{
     api::{Decision, Respond},
     routes::{self, NoBody},
     ErrorBody, ErrorCode,

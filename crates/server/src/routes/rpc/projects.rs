@@ -13,6 +13,7 @@ use filesystem::{
 };
 use runtime::{ProjectFileService, Runtime};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -20,11 +21,11 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::asset_response::{stream_asset_response, AssetQuery};
-use super::path_link::{PathProbeBatchResponse, PathProbeRequest};
+use super::asset_response::{read_asset, AssetQuery};
 use super::path_resolve::{
     read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
 };
+use crate::asset_roots::AssetRoot;
 use crate::{format_system_time, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
@@ -90,7 +91,7 @@ async fn set_project_badge_color(
 ) -> Result<Json<ProjectEnvelope>, ApiError> {
     let project = ProjectRecord::get_by_identifier(state.pool(), &identifier)
         .await
-        .map_err(|err| match err {
+        .map_err(|error| match error {
             sqlx::Error::RowNotFound => ApiError::NotFound,
             other => ApiError::Sqlx(other),
         })?;
@@ -105,25 +106,26 @@ async fn set_project_badge_color(
 
     let updated =
         ProjectRecord::set_badge_color(state.pool(), project.id, normalized.as_deref()).await?;
-    Ok(Json(ProjectEnvelope::new(updated)))
+    Ok(Json(ProjectEnvelope::resolve(&state, updated).await?))
 }
 
 #[derive(Debug, Serialize)]
 struct ProjectEnvelope {
     project: ProjectRecord,
-    /// True when this is the hidden "General" project that backs scratch chats
-    /// (keyed on the chats root). The frontend uses it to hide git affordances
-    /// and surface the "Choose project" picker for general chats.
+    /// True when this is a hidden "General" project that backs scratch chats.
+    /// The frontend uses it to hide git affordances and surface the "Choose
+    /// project" picker for general chats.
     is_general: bool,
 }
 
 impl ProjectEnvelope {
-    fn new(project: ProjectRecord) -> Self {
-        let is_general = project.git_repo_path == config::chats_dir().to_string_lossy();
-        Self {
+    /// Wrap a project, resolving `is_general` from the persisted registry.
+    async fn resolve(state: &AppState, project: ProjectRecord) -> Result<Self, ApiError> {
+        let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
+        Ok(Self {
+            is_general: general_ids.contains(&project.id),
             project,
-            is_general,
-        }
+        })
     }
 }
 
@@ -145,17 +147,13 @@ struct ProjectsEnvelope {
 /// List every known project. Used by the cross-project inbox to resolve task
 /// `project_id`s to names without each project being open in the sidebar.
 async fn list_projects(State(state): State<AppState>) -> Result<Json<ProjectsEnvelope>, ApiError> {
-    let chats_dir = config::chats_dir();
-    let chats_dir = chats_dir.to_string_lossy();
+    let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
     let projects = ProjectRecord::list_all(state.pool())
         .await?
         .into_iter()
-        .map(|project| {
-            let is_general = project.git_repo_path == chats_dir;
-            ProjectListItem {
-                project,
-                is_general,
-            }
+        .map(|project| ProjectListItem {
+            is_general: general_ids.contains(&project.id),
+            project,
         })
         .collect();
     Ok(Json(ProjectsEnvelope { projects }))
@@ -184,24 +182,38 @@ async fn ensure_project(
     .await?;
 
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope::new(project)))
+    Ok(Json(ProjectEnvelope::resolve(&state, project).await?))
 }
 
-/// Ensure the single hidden "General" project that backs general-purpose
-/// ("scratch") chats, keyed on the persistent chats root. Idempotent: repeated
-/// calls return the same project. The frontend calls this to obtain the slug it
-/// navigates to when opening a new chat, without ever adding it to the projects
-/// tree.
+/// Ensure the hidden "General" project that backs general-purpose ("scratch")
+/// chats, keyed on the persistent chats root next to the database, and record
+/// it in the general-project registry. Idempotent: repeated calls return the
+/// same project. The frontend calls this to obtain the slug it navigates to
+/// when opening a new chat, without ever adding it to the projects tree.
 async fn ensure_general_project(
     State(state): State<AppState>,
 ) -> Result<Json<ProjectEnvelope>, ApiError> {
-    let chats_dir = config::chats_dir();
-    let chats_dir = chats_dir.to_string_lossy();
-    let project =
-        ProjectRecord::ensure_with_name_hint(state.pool(), chats_dir.as_ref(), Some("General"))
-            .await?;
+    let chats_root = state.runtime.chats_root();
+    tokio::fs::create_dir_all(&chats_root)
+        .await
+        .map_err(|error| {
+            ApiError::Internal(format!(
+                "failed to create chats root {}: {error}",
+                chats_root.display()
+            ))
+        })?;
+    let project = ProjectRecord::ensure_with_name_hint(
+        state.pool(),
+        chats_root.to_string_lossy().as_ref(),
+        Some("General"),
+    )
+    .await?;
+    ProjectRecord::register_general_project(state.pool(), project.id).await?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope::new(project)))
+    Ok(Json(ProjectEnvelope {
+        project,
+        is_general: true,
+    }))
 }
 
 async fn get_project(
@@ -215,7 +227,7 @@ async fn get_project(
             other => ApiError::Sqlx(other),
         })?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope::new(project)))
+    Ok(Json(ProjectEnvelope::resolve(&state, project).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +291,11 @@ struct ProjectFileResponse {
     size: u64,
     truncated: bool,
     modified_at: Option<String>,
+    revision: Option<String>,
+}
+
+pub(super) fn content_revision(content: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(content.as_bytes()))
 }
 
 impl From<WorkspaceEntry> for ProjectEntryResponse {
@@ -305,12 +322,14 @@ impl From<WorkspaceEntry> for ProjectEntryResponse {
 
 impl From<WorkspaceFile> for ProjectFileResponse {
     fn from(file: WorkspaceFile) -> Self {
+        let revision = content_revision(&file.content);
         Self {
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
             truncated: file.truncated,
             modified_at: format_system_time(file.modified),
+            revision: Some(revision),
         }
     }
 }
@@ -373,7 +392,7 @@ impl MediaEnvelope {
     }
 }
 
-async fn resolve_project_path(
+pub(super) async fn resolve_project_path(
     state: &AppState,
     identifier: &str,
 ) -> Result<(Uuid, PathBuf), ApiError> {
@@ -453,16 +472,14 @@ async fn read_project_asset(
     Query(asset_query): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if relative_path.trim().is_empty() {
-        return Err(ApiError::BadRequest("asset path is required".into()));
-    }
-    let (_, project_path) = resolve_project_path(&state, &project_id).await?;
-    let project_root = project_path.to_string_lossy().to_string();
-    let service = ProjectFileService::new(state.runtime(), project_path);
-    let binary_file =
-        read_binary_resolving(&service, &relative_path, &[project_root.as_str()]).await?;
-
-    stream_asset_response(binary_file, &asset_query, &headers).await
+    read_asset(
+        &state,
+        &AssetRoot::Project(project_id),
+        &relative_path,
+        &asset_query,
+        &headers,
+    )
+    .await
 }
 
 async fn read_project_binary_file(
@@ -552,6 +569,8 @@ async fn write_project_binary_file(
 struct WriteProjectFileRequest {
     relative_path: String,
     content: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 async fn write_project_file(
@@ -565,8 +584,13 @@ async fn write_project_file(
     let (_, project_path) = resolve_project_path(&state, &project_id).await?;
     let project_root = project_path.to_string_lossy().to_string();
     let resolved = require_internal(&payload.relative_path, &project_root)?;
-    let file = ProjectFileService::new(state.runtime(), project_path)
-        .write_file(&resolved, &payload.content)
+    let service = ProjectFileService::new(state.runtime(), project_path);
+    let file = service
+        .write_file_with_revision(
+            &resolved,
+            &payload.content,
+            payload.expected_revision.as_deref(),
+        )
         .await?;
 
     Ok(Json(ProjectFileEnvelope {
@@ -696,7 +720,9 @@ struct ProjectSearchQuery {
     q: String,
     #[serde(default)]
     mode: Option<String>,
-    /// "name" (default) searches file names/paths; "content" runs full-text search.
+    /// "name" (default) searches file names/paths; "folder" searches the same
+    /// index for folders only (an empty `q` lists every folder); "content"
+    /// runs full-text search.
     #[serde(default)]
     kind: Option<String>,
     /// "sensitive" / "insensitive" overrides content-search smart-case; absent = smart.
@@ -706,9 +732,6 @@ struct ProjectSearchQuery {
     /// "modified-asc", "name-asc", "name-desc", "path-asc", "path-desc".
     #[serde(default)]
     sort: Option<String>,
-    /// Drop directory results from a name search. Callers that insert a file
-    /// reference (the composer's `@` picker) need this applied before `limit`,
-    /// or directories consume slots the caller then discards.
     #[serde(default)]
     files_only: Option<bool>,
     limit: Option<usize>,
@@ -755,10 +778,9 @@ async fn search_project_files(
     Path(project_id): Path<String>,
     Query(query): Query<ProjectSearchQuery>,
 ) -> Result<Json<ProjectSearchResponse>, ApiError> {
-    use file_search_cache::{SearchMatchType, SearchMode, SearchOptions, SearchSort};
+    use file_search_cache::{EntryFilter, SearchMatchType, SearchMode, SearchOptions, SearchSort};
 
     let needle = query.q.trim();
-
     let (_, project_path) = resolve_project_path(&state, &project_id).await?;
     let limit = query.limit.unwrap_or(10).clamp(1, 100);
 
@@ -839,17 +861,17 @@ async fn search_project_files(
     }
 
     // Name/path search (default): resolves a known filename without scanning
-    // file contents. An empty query matches every entry, so the git-history
-    // ranking surfaces the repository's most recently touched files — the
-    // default suggestion list for pickers opened without input.
+    // file contents.
     let mode = match query.mode.as_deref() {
         Some("settings") => SearchMode::Settings,
         _ => SearchMode::TaskForm,
     };
-
-    let options = SearchOptions::new(limit)
-        .with_mode(mode)
-        .files_only(query.files_only.unwrap_or(false));
+    let entries = match (query.kind.as_deref(), query.files_only) {
+        (Some("folder"), _) => EntryFilter::Folders,
+        (_, Some(true)) => EntryFilter::Files,
+        _ => EntryFilter::All,
+    };
+    let options = SearchOptions::new(limit).with_mode(mode).entries(entries);
 
     state.runtime().ensure_search_cache_watch(&project_path);
     let search_results = state
@@ -885,24 +907,15 @@ async fn search_project_files(
 
 #[derive(Debug, Deserialize)]
 struct ResolveFileQuery {
-    /// A file reference from a link or chat: a bare name (`note.md`), an
-    /// extensionless wikilink target (`note`), or a path suffix
-    /// (`docs/note.md`).
     name: String,
 }
 
 #[derive(Debug, Serialize)]
 struct ResolveFileResponse {
-    /// Workspace root the file was found under, or `None` when unresolved.
     root: Option<String>,
-    /// Path relative to `root`, or `None` when unresolved.
     relative_path: Option<String>,
 }
 
-/// Resolve a file reference against the project's name index (Obsidian-style:
-/// NFC/case-insensitive match, `.md` appended to extensionless references,
-/// shortest path wins among duplicate basenames). Falls back to a filesystem
-/// walk when no warm index exists.
 async fn resolve_project_file(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -914,10 +927,8 @@ async fn resolve_project_file(
             "query parameter 'name' is required".into(),
         ));
     }
-
     let (_, project_path) = resolve_project_path(&state, &project_id).await?;
     let resolved = resolve_in_root(&state, &project_path, &name).await;
-
     Ok(Json(ResolveFileResponse {
         root: resolved
             .is_some()
@@ -926,16 +937,13 @@ async fn resolve_project_file(
     }))
 }
 
-/// Probe a path-like reference against the project checkout. See `path_link`
-/// for why link rendering resolves up front.
 async fn probe_project_paths(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    Json(request): Json<PathProbeRequest>,
-) -> Result<Json<PathProbeBatchResponse>, ApiError> {
+    Json(request): Json<server_contract::PathProbeRequest>,
+) -> Result<Json<server_contract::PathProbeBatchResponse>, ApiError> {
     let (_, project_path) = resolve_project_path(&state, &project_id).await?;
     let candidates = vec![project_path.to_string_lossy().into_owned()];
-
     Ok(Json(
         super::path_link::probe_paths(&state, request, &candidates).await?,
     ))
@@ -988,4 +996,17 @@ async fn reveal_in_finder(
     .map_err(ApiError::Filesystem)?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_revision;
+
+    #[test]
+    fn content_revisions_are_stable_and_content_sensitive() {
+        let first = content_revision("before");
+        assert_eq!(first, content_revision("before"));
+        assert_ne!(first, content_revision("after"));
+        assert!(first.starts_with("sha256:"));
+    }
 }

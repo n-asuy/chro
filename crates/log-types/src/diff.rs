@@ -16,13 +16,16 @@ pub struct Diff {
     pub deletions: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_binary: bool,
+    /// Identity of the new side's bytes when they are not carried inline
+    /// (binary files): the blob id of a committed file, the size and
+    /// modification time of a working-tree file. Absent for text and deletions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_signature: Option<String>,
 }
 
 impl Diff {
     pub fn path_key(&self) -> Option<&str> {
-        self.new_path
-            .as_deref()
-            .or_else(|| self.old_path.as_deref())
+        self.new_path.as_deref().or(self.old_path.as_deref())
     }
 }
 
@@ -89,7 +92,7 @@ pub fn compute_line_change_counts(old: &str, new: &str) -> (usize, usize) {
 }
 
 fn ensure_newline(line: &str) -> Cow<'_, str> {
-    if line.ends_with('\n') {
+    if line.is_empty() || line.ends_with('\n') {
         Cow::Borrowed(line)
     } else {
         let mut owned = line.to_owned();
@@ -106,6 +109,18 @@ mod tests {
     fn unified_diff_contains_hunk() {
         let hunk = create_unified_diff_hunk("hello", "hello world");
         assert!(hunk.starts_with("@@"));
+    }
+
+    #[test]
+    fn empty_snapshots_have_no_phantom_lines() {
+        assert_eq!(compute_line_change_counts("", "new file\n"), (1, 0));
+        assert_eq!(compute_line_change_counts("removed\n", ""), (0, 1));
+        assert_eq!(compute_line_change_counts("", ""), (0, 0));
+        assert_eq!(compute_line_change_counts("", "\n"), (1, 0));
+        assert_eq!(
+            create_unified_diff_hunk("", "new file"),
+            "@@ -1,0 +1,1 @@\n+new file\n"
+        );
     }
 
     #[test]

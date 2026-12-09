@@ -1,7 +1,7 @@
 import ChroServices
 import SwiftUI
 
-/// Where the Files, Search and Agent panels lead: a pushed file, the
+/// Where the Files and Search panels lead: a pushed file, the
 /// gallery, a session, or back to the dock after one of their sheets.
 @MainActor
 struct FilesNavigator {

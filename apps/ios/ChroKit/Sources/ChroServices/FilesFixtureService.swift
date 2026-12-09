@@ -1,9 +1,7 @@
 import ChroDomain
 import Foundation
 
-/// FilesService over the mock's checkouts. The ledger comes from the
-/// captured sessions; every session is addressed to the project root, as in
-/// the captures (none was started from a directory).
+/// FilesService over the mock's checkouts.
 final class FilesFixtureService: FilesService, @unchecked Sendable {
     private let checkouts: DockFixtureCheckouts
     private let now: @Sendable () -> Date
@@ -179,24 +177,6 @@ final class FilesFixtureService: FilesService, @unchecked Sendable {
             guard checkout.nodes[path] != nil else { throw ServiceError.notFound(path) }
             checkout.nodes = checkout.nodes.filter { $0.key != path && !$0.key.hasPrefix(path + "/") }
         }
-    }
-
-    // MARK: - Agent
-
-    func directoryAgent(projectID: String, path: String) async throws -> DirectoryAgentInfo {
-        let checkout = try require(.project(id: projectID))
-        let directory = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let files = Set(checkout.nodes.filter { !$0.value.isDirectory }.keys)
-        let ledger: [DirectoryAgentInfo.Entry] = directory.isEmpty
-            ? sessions.filter { $0.projectID == projectID }
-                .sorted { $0.updatedAt > $1.updatedAt }
-                .compactMap { session in
-                    guard !session.isRunning, let outcome = LedgerOutcome(status: session.status, merged: false) else { return nil }
-                    return .init(sessionID: session.id, title: session.displayTitle, summary: session.summary, outcome: outcome, updatedAt: session.updatedAt)
-                }
-            : []
-        return DirectoryAgentInfo(path: directory, brief: DirectoryBrief.find(in: directory, files: files),
-                                  inheritedBrief: DirectoryBrief.inherited(by: directory, files: files), ledger: ledger)
     }
 
     // MARK: - Helpers

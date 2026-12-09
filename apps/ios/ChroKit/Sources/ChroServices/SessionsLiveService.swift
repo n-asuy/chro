@@ -96,18 +96,36 @@ extension LiveWorkspace: SessionsService {
         return ArchivedPage(sessions: result.sessions.compactMap(TaskRow.init).map(entry), total: result.total)
     }
 
-    /// archiveTask of use-archived-sessions.ts: cancel a live run (best effort), then set `cancelled`.
-    public func archive(sessionID: String) async throws {
-        let task = try await self.task(sessionID)
-        if task.activeSessionId != nil {
-            _ = try? await send(RawRequest(method: .post, path: RawRequest.path("rpc", "tasks", sessionID, "cancel")))
+    /// archiveTask of use-archived-sessions.ts: stop the run, then set `cancelled`.
+    /// A run that is already gone (404) counts as stopped.
+    public func archive(sessionID: String, stoppingRun: Bool) async throws {
+        if stoppingRun {
+            let response = try await send(RawRequest(method: .post, path: RawRequest.path("rpc", "tasks", sessionID, "cancel")))
+            if response.status != 404 { _ = try Self.successBody(response) }
         }
         try await setStatus(sessionID, TaskRow.archivedStatus)
     }
 
-    /// Restoring returns the task to its initial status.
-    public func restore(sessionID: String) async throws {
-        try await setStatus(sessionID, "pending")
+    public func restore(sessionID: String, to status: String) async throws {
+        try await setStatus(sessionID, status)
+    }
+
+    public func deletePlan(sessionID: String) async throws -> SessionDeletePlan {
+        try await json(SessionDeletePlan.self, RawRequest(path: RawRequest.path("rpc", "tasks", sessionID, "delete-plan")))
+    }
+
+    public func delete(sessionID: String) async throws {
+        _ = try Self.successBody(try await send(RawRequest(method: .delete, path: RawRequest.path("rpc", "tasks", sessionID))))
+    }
+
+    /// `GET /v1/sessions/:session` answers for live and archived sessions alike, on every host.
+    public func status(of sessionID: String) async throws -> String? {
+        do {
+            return try await link().call(Routes.session(session: sessionID)).status
+        } catch let error as APIError {
+            if error.code == .notFound { return nil }
+            throw ServiceError.unavailable(error.message)
+        }
     }
 
     private struct StatusUpdate: Encodable { let status: String }
@@ -143,6 +161,7 @@ extension LiveWorkspace: SessionsService {
             executorProfileId: try await executorProfile(request.runtime),
             imageIds: images.isEmpty ? nil : images.map(\.id),
             useWorktree: request.useWorktree,
+            executionLocation: request.executionLocation.rawValue,
             targetBranch: request.baseBranch,
             selectedSkillIds: skills.map(\.id),
             contextRefs: request.references.compactMap(ContextRef.init)
@@ -287,16 +306,20 @@ struct TaskMessage: Encodable {
     let executorProfileId: ExecutorProfile
     let imageIds: [String]?
     let useWorktree: Bool
+    /// Where a new session runs; absent once it has started (it cannot change).
+    let executionLocation: String?
     let targetBranch: String?
     let selectedSkillIds: [String]
     let contextRefs: [ContextRef]
 
-    init(prompt: String, executorProfileId: ExecutorProfile, imageIds: [String]?, useWorktree: Bool, targetBranch: String?,
+    init(prompt: String, executorProfileId: ExecutorProfile, imageIds: [String]?, useWorktree: Bool,
+         executionLocation: String? = nil, targetBranch: String?,
          selectedSkillIds: [String], contextRefs: [ContextRef]) {
         self.prompt = prompt
         self.executorProfileId = executorProfileId
         self.imageIds = imageIds
         self.useWorktree = useWorktree
+        self.executionLocation = executionLocation
         self.targetBranch = targetBranch
         self.selectedSkillIds = selectedSkillIds
         self.contextRefs = contextRefs

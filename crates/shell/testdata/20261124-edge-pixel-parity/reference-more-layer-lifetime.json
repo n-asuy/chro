@@ -1,0 +1,149 @@
+{
+  "scope": "Read-only actual same-cohort LayerTree metadata at all5unchanged-primary light More-expansion poses. Exact original wholeRGBA equality for every pose is required; not inferred from CSS property presence alone.",
+  "rows": [
+    {
+      "percent": 0,
+      "parts": [
+        {
+          "class_name": "edge-more-dots",
+          "layer_id": "37",
+          "width": 68,
+          "height": 68,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        },
+        {
+          "class_name": "edge-more-items",
+          "layer_id": "38",
+          "width": 68,
+          "height": 272,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "percent": 25,
+      "parts": [
+        {
+          "class_name": "edge-more-dots",
+          "layer_id": "37",
+          "width": 68,
+          "height": 224,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        },
+        {
+          "class_name": "edge-more-items",
+          "layer_id": "38",
+          "width": 68,
+          "height": 272,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "percent": 50,
+      "parts": [
+        {
+          "class_name": "edge-more-dots",
+          "layer_id": "37",
+          "width": 68,
+          "height": 264,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        },
+        {
+          "class_name": "edge-more-items",
+          "layer_id": "38",
+          "width": 68,
+          "height": 272,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "percent": 75,
+      "parts": [
+        {
+          "class_name": "edge-more-dots",
+          "layer_id": "37",
+          "width": 68,
+          "height": 271,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        },
+        {
+          "class_name": "edge-more-items",
+          "layer_id": "38",
+          "width": 68,
+          "height": 272,
+          "draws_content": true,
+          "reasons": {
+            "compositingReasons": [
+              "Has an active accelerated opacity animation or transition."
+            ],
+            "compositingReasonIds": [
+              "ActiveOpacityAnimation"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "percent": 100,
+      "parts": []
+    }
+  ]
+}

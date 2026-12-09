@@ -14,9 +14,16 @@
 //!   refuse it as malformed (400, 415, 422). Writes aimed at a missing id
 //!   must reach the id lookup (404), which runs after the body is parsed.
 //!
-//! After an intended change: if it breaks phones, raise
-//! `dispatch::API_GENERATION`; then rewrite the lock with
-//! `CHRO_UPDATE_SCHEMA_LOCK=1`.
+//! The lock file records the API generation its shapes belong to. Shapes of
+//! one generation only grow: phones of that generation are in people's hands
+//! and decode what it promised them.
+//!
+//! After an intended change, rewrite the lock with
+//! `CHRO_UPDATE_SCHEMA_LOCK=1`. The rewrite adds new endpoints and keys. It
+//! refuses to drop a key or an endpoint, or to change a type, while
+//! `dispatch::API_GENERATION` is the one in the lock: either keep answering
+//! what the lock holds, or raise the generation, which turns phones of the
+//! old one away with `incompatible_api` until they update.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -30,11 +37,15 @@ use axum::{
 };
 use db::models::{TaskContextRef, TaskContextRefInput, TaskRun};
 use runtime::Runtime;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{allowlist::ALLOWLIST, dispatch::device_router};
+use super::{
+    allowlist::ALLOWLIST,
+    dispatch::{device_router, API_GENERATION},
+};
 use crate::{operator::DeviceAdmission, routes::stream_sources::StreamSource, test_support};
 
 const LOCK_FILE: &str = "src/mobile/testdata/rpc-schema-lock.json";
@@ -53,12 +64,12 @@ const LOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/projects/:project_id/resolve-file", "name=README.md"),
     ("/rpc/projects/:project_id/tree", ""),
     ("/rpc/projects/:project_id/media", ""),
-    ("/rpc/projects/:project_id/directory-agent", ""),
     ("/rpc/projects/:project_id/git/status", ""),
     ("/rpc/projects/:project_id/git/decorated-tree", ""),
     ("/rpc/projects/:project_id/git/branches", ""),
     ("/rpc/projects/:project_id/git/branch", ""),
     ("/rpc/projects/:project_id/git/diff", ""),
+    ("/rpc/tasks/:id/delete-plan", ""),
     ("/rpc/tasks/:id/last-message", ""),
     ("/rpc/tasks/:id/exchanges", ""),
     ("/rpc/tasks/:id/pending-question", ""),
@@ -86,6 +97,11 @@ const LOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/ui-state", ""),
     ("/rpc/mcp-config", "executor=CLAUDE_CODE"),
     ("/rpc/executor/profile", ""),
+    ("/rpc/executor/question-tool", ""),
+    ("/rpc/cloud/status", ""),
+    ("/rpc/cloud/sessions/:task_id/waiting-result", ""),
+    ("/rpc/automations", ""),
+    ("/rpc/automations/:id", ""),
     ("/rpc/flags/registry", ""),
 ];
 
@@ -99,12 +115,12 @@ const UNLOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/task-runs/:id/binary-file", "raw bytes"),
     ("/rpc/task-runs/:id/asset/*relative_path", "raw bytes"),
     ("/rpc/images/:id/file", "raw bytes"),
+    ("/rpc/tasks/:id/reply-image", "raw bytes"),
     ("/rpc/images/metadata", "reads a host path's image metadata"),
     (
         "/rpc/cli-status",
         "depends on the agent CLIs installed on the host",
     ),
-    ("/rpc/agent-usage", "asks the agent vendor's usage endpoint"),
     (
         "/rpc/executor/install-status",
         "depends on the host's installs",
@@ -112,6 +128,10 @@ const UNLOCKED_READS: &[(&str, &str)] = &[
     (
         "/rpc/executor/pi/models",
         "depends on the host's agent credentials",
+    ),
+    (
+        "/rpc/executor/antigravity/models",
+        "depends on the host's agent sign-in",
     ),
     ("/rpc/executor/mcp-status", "runs the agent CLI on the host"),
     ("/rpc/filesystem/directory", "lists a folder on the host"),
@@ -179,7 +199,12 @@ enum Expect {
     Missing,
     /// Applied to the fixture's settings.
     Applied,
+    /// Reached its handler, which answered this about the fixture's state.
+    Refused(&'static str),
 }
+
+/// Answer of the cloud sign-in writes in the fixture.
+const CLOUD_NOT_CONFIGURED: Expect = Expect::Refused("bad request: Cloud is not configured");
 
 /// Writes and the bodies phones send.
 fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
@@ -275,6 +300,9 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
                 "image_ids": [Uuid::nil()],
                 "selected_skill_ids": [],
                 "context_refs": [],
+                "execution_location": "cloud",
+                "use_worktree": true,
+                "target_branch": "main",
             })),
             Missing,
         ),
@@ -309,6 +337,7 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
             Missing,
         ),
         (Method::POST, "/rpc/tasks/:id/cancel", None, Missing),
+        (Method::DELETE, "/rpc/tasks/:id", None, Missing),
         (
             Method::POST,
             "/rpc/tasks/:id/merge",
@@ -491,6 +520,39 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
         ),
         (
             Method::PUT,
+            "/rpc/executor/question-tool",
+            Some(json!({"executor": "CLAUDE_CODE", "enabled": false})),
+            Applied,
+        ),
+        (Method::POST, "/rpc/cloud/login", None, CLOUD_NOT_CONFIGURED),
+        (
+            Method::POST,
+            "/rpc/cloud/sessions/:task_id/waiting-result/resolution",
+            Some(json!({"task_run_id": Uuid::nil(), "choice": "keep"})),
+            Refused("bad request: The cloud result was already dealt with"),
+        ),
+        (
+            Method::PATCH,
+            "/rpc/automations/:id",
+            Some(json!({"enabled": false})),
+            Missing,
+        ),
+        (Method::POST, "/rpc/automations/:id/run", None, Missing),
+        (Method::POST, "/rpc/automations/:id/read", None, Missing),
+        (
+            Method::POST,
+            "/rpc/cloud/cancel",
+            None,
+            CLOUD_NOT_CONFIGURED,
+        ),
+        (
+            Method::POST,
+            "/rpc/cloud/logout",
+            None,
+            CLOUD_NOT_CONFIGURED,
+        ),
+        (
+            Method::PUT,
             "/rpc/preferences/appearance",
             Some(json!({"accent": "#7c3aed"})),
             Applied,
@@ -544,6 +606,7 @@ fn fill(template: &str, ids: &BTreeMap<&str, String>) -> String {
                 let key = match (name, segments.last().map(String::as_str)) {
                     ("id", Some("tasks")) => "task",
                     ("id", Some("task-runs")) => "run",
+                    ("id", Some("automations")) => "automation",
                     ("id", _) => "other",
                     (name, _) => name,
                 };
@@ -603,9 +666,44 @@ fn shape(value: &Value) -> Value {
     }
 }
 
+fn is_union(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.get("anyOf").is_some_and(Value::is_array))
+}
+
+/// Union alternatives are a set. Normalize legacy duplicate alternatives too;
+/// filesystem enumeration order must not change the locked wire contract.
+fn canonical_shape(value: &Value) -> Value {
+    match value {
+        Value::Object(map) if is_union(value) => {
+            let mut options = Vec::new();
+            for option in map["anyOf"].as_array().unwrap() {
+                let option = canonical_shape(option);
+                if is_union(&option) {
+                    options.extend(option["anyOf"].as_array().unwrap().iter().cloned());
+                } else {
+                    options.push(option);
+                }
+            }
+            options.sort_by_cached_key(Value::to_string);
+            options.dedup();
+            json!({"anyOf": options})
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), canonical_shape(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(canonical_shape).collect()),
+        other => other.clone(),
+    }
+}
+
 fn merge(a: Value, b: Value) -> Value {
     match (a, b) {
         (a, b) if a == b => a,
+        (a, b) if is_union(&a) || is_union(&b) => canonical_shape(&json!({"anyOf": [a, b]})),
         (Value::Object(mut a), Value::Object(b)) => {
             for (key, value) in b {
                 let merged = match a.remove(&key) {
@@ -619,19 +717,7 @@ fn merge(a: Value, b: Value) -> Value {
         (Value::Array(a), Value::Array(b)) => {
             json!([merge(a[0].clone(), b[0].clone())])
         }
-        (a, b) => {
-            let mut options: Vec<Value> = Vec::new();
-            for value in [a, b] {
-                match value {
-                    Value::Object(map) if map.contains_key("anyOf") => {
-                        options.extend(map["anyOf"].as_array().unwrap().iter().cloned())
-                    }
-                    other => options.push(other),
-                }
-            }
-            options.dedup();
-            json!({ "anyOf": options })
-        }
+        (a, b) => canonical_shape(&json!({"anyOf": [a, b]})),
     }
 }
 
@@ -658,9 +744,139 @@ fn breaks(locked: &Value, actual: &Value, at: &str, out: &mut Vec<String>) {
             }
         }
         (locked, actual) if locked == actual => {}
+        (locked, actual) if canonical_shape(locked) == canonical_shape(actual) => {}
         // The fixture had no value here; the lock only holds the key.
         (Value::String(locked), _) if locked == "null" => {}
         (locked, actual) => out.push(format!("{at} changed from {locked} to {actual}")),
+    }
+}
+
+/// `actual` with the element shapes only `locked` knows: an array the fixture
+/// leaves empty must not erase what is locked about its elements.
+fn keep_elements(locked: &Value, actual: Value) -> Value {
+    match (locked, actual) {
+        (locked, actual) if *locked == actual => actual,
+        (Value::Object(locked), Value::Object(actual)) => Value::Object(
+            actual
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = match locked.get(&key) {
+                        Some(locked) => keep_elements(locked, value),
+                        None => value,
+                    };
+                    (key, value)
+                })
+                .collect(),
+        ),
+        (Value::Array(locked), Value::Array(actual)) if actual[0] == json!("unknown") => {
+            Value::Array(locked.clone())
+        }
+        (Value::Array(locked), Value::Array(mut actual)) => {
+            json!([keep_elements(&locked[0], actual.remove(0))])
+        }
+        (_, actual) => actual,
+    }
+}
+
+/// The locked shapes and the API generation they were promised to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SchemaLock {
+    api_generation: u64,
+    endpoints: Map<String, Value>,
+}
+
+impl SchemaLock {
+    fn path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(LOCK_FILE)
+    }
+
+    /// The lock in the repository. Without one there is nothing to hold a
+    /// rewrite to, so a lost lock is restored rather than written anew.
+    fn load() -> Self {
+        let path = Self::path();
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}; restore it from git", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("{}: {err}; restore it from git", path.display()))
+    }
+
+    fn save(&self) {
+        let text = serde_json::to_string_pretty(self).unwrap();
+        std::fs::write(Self::path(), text + "\n").unwrap();
+    }
+
+    /// Where `actual` breaks the locked shapes.
+    fn broken_by(&self, actual: &Map<String, Value>) -> Vec<String> {
+        let mut broken = Vec::new();
+        for (endpoint, locked) in &self.endpoints {
+            match actual.get(endpoint) {
+                Some(actual) => breaks(locked, actual, endpoint, &mut broken),
+                None => broken.push(format!("{endpoint} is no longer locked")),
+            }
+        }
+        broken
+    }
+
+    /// Whether a server answering `actual` at API `generation` keeps the lock,
+    /// and is fully covered by it.
+    fn check(&self, actual: &Map<String, Value>, generation: u64) -> Result<(), String> {
+        if generation != self.api_generation {
+            return Err(format!(
+                "API_GENERATION is {generation} but the lock holds generation {}; rewrite it with {UPDATE_ENV}=1",
+                self.api_generation
+            ));
+        }
+        let broken = self.broken_by(actual);
+        if !broken.is_empty() {
+            return Err(format!(
+                "phone-visible /rpc responses changed incompatibly:\n{}\n\nKeep answering what the lock holds. If phones are meant to break, raise API_GENERATION and rewrite the lock with {UPDATE_ENV}=1.",
+                broken.join("\n")
+            ));
+        }
+        match actual.keys().find(|key| !self.endpoints.contains_key(*key)) {
+            Some(endpoint) => Err(format!(
+                "{endpoint} is not in the lock yet; run with {UPDATE_ENV}=1"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The lock to replace this one, holding `actual` at API `generation`.
+    /// Refused when it would take back what this generation promised.
+    fn rewritten(&self, actual: Map<String, Value>, generation: u64) -> Result<Self, String> {
+        if generation < self.api_generation {
+            return Err(format!(
+                "API_GENERATION went back from {} to {generation}",
+                self.api_generation
+            ));
+        }
+        if generation > self.api_generation {
+            return Ok(Self {
+                api_generation: generation,
+                endpoints: actual,
+            });
+        }
+        let broken = self.broken_by(&actual);
+        if !broken.is_empty() {
+            return Err(format!(
+                "the lock was not rewritten: generation {generation} phones would lose\n{}\n\nKeep answering what the lock holds, or raise API_GENERATION if phones are meant to break.",
+                broken.join("\n")
+            ));
+        }
+        let endpoints = actual
+            .into_iter()
+            .map(|(endpoint, shape)| {
+                let shape = match self.endpoints.get(&endpoint) {
+                    Some(locked) => keep_elements(locked, shape),
+                    None => shape,
+                };
+                (endpoint, shape)
+            })
+            .collect();
+        Ok(Self {
+            api_generation: generation,
+            endpoints,
+        })
     }
 }
 
@@ -700,6 +916,7 @@ async fn every_listed_rpc_endpoint_is_locked_or_explained() {
 #[tokio::test]
 async fn listed_rpc_responses_keep_their_locked_shapes() {
     let _agent_config = test_support::agent_config_lock().await;
+    let _cloud = test_support::cloud_sign_in().await;
     let app = test_support::app().await;
     let project = app.project("repo").await;
     let task = app.task(&project, "Locked session").await;
@@ -733,11 +950,58 @@ async fn listed_rpc_responses_keep_their_locked_shapes() {
     run.branch_name = Some("main".into());
     run.target_branch = Some("main".into());
     run.insert(app.pool()).await.unwrap();
+    app.state
+        .runtime()
+        .update_config(|config| {
+            config
+                .question_tool_disabled
+                .insert(executors::BaseCodingAgent::ClaudeCode);
+        })
+        .await
+        .unwrap();
+    // A cloud result waiting for a choice, and an automation that reported
+    // into the session, so both answers lock their element shapes.
+    db::models::CloudTurn::start(app.pool(), run.id, task.id, "[]")
+        .await
+        .unwrap();
+    db::models::CloudTurn::finish(
+        app.pool(),
+        run.id,
+        Some("[]"),
+        db::models::CloudTurnOutcome::Diverged,
+    )
+    .await
+    .unwrap();
+    let automation = runtime::automations::AutomationService::new(app.state.runtime())
+        .create(
+            serde_json::from_value(json!({
+                "project_id": project.id,
+                "prompt": "Check the build",
+                "schedule": {"kind": "daily", "time": "09:00"},
+                "timezone": "UTC",
+                "session_id": task.id,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut report = db::models::AutomationRun::new(
+        automation.id,
+        chrono::Utc::now(),
+        db::models::AutomationTrigger::Schedule,
+        db::models::AutomationOutcome::Reported,
+    );
+    report.started_at = Some(chrono::Utc::now());
+    report.session_id = Some(task.id);
+    report.task_run_id = Some(run.id);
+    report.detail = Some("Built".into());
+    report.insert(app.pool()).await.unwrap();
     let ids = BTreeMap::from([
         ("project_id", project.id.to_string()),
         ("task_id", task.id.to_string()),
         ("task", task.id.to_string()),
         ("run", run.id.to_string()),
+        ("automation", automation.id.to_string()),
     ]);
     let router = device_router(app.state.clone());
 
@@ -770,41 +1034,22 @@ async fn listed_rpc_responses_keep_their_locked_shapes() {
         session_list_shape(&app.state).await,
     );
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(LOCK_FILE);
-    if std::env::var_os(UPDATE_ENV).is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let text = serde_json::to_string_pretty(&Value::Object(actual)).unwrap();
-        std::fs::write(&path, text + "\n").unwrap();
-        return;
+    let lock = SchemaLock::load();
+    let kept = if std::env::var_os(UPDATE_ENV).is_some() {
+        lock.rewritten(actual, API_GENERATION)
+            .map(|rewritten| rewritten.save())
+    } else {
+        lock.check(&actual, API_GENERATION)
+    };
+    if let Err(reason) = kept {
+        panic!("{reason}");
     }
-    let locked: Map<String, Value> = serde_json::from_str(
-        &std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| panic!("{} is missing; run with {UPDATE_ENV}=1", path.display())),
-    )
-    .unwrap();
-    let mut broken = Vec::new();
-    for (endpoint, locked_shape) in &locked {
-        match actual.get(endpoint) {
-            Some(actual_shape) => breaks(locked_shape, actual_shape, endpoint, &mut broken),
-            None => broken.push(format!("{endpoint} is no longer locked")),
-        }
-    }
-    for endpoint in actual.keys() {
-        assert!(
-            locked.contains_key(endpoint),
-            "{endpoint} is not in the lock yet; run with {UPDATE_ENV}=1"
-        );
-    }
-    assert!(
-        broken.is_empty(),
-        "phone-visible /rpc responses changed incompatibly:\n{}\n\nIf this is intended, raise API_GENERATION and rewrite the lock with {UPDATE_ENV}=1.",
-        broken.join("\n")
-    );
 }
 
 #[tokio::test]
 async fn listed_rpc_writes_accept_the_bodies_phones_send() {
     let _agent_config = test_support::agent_config_lock().await;
+    let _cloud = test_support::cloud_sign_in().await;
     let app = test_support::app().await;
     let router = device_router(app.state.clone());
     let missing = Uuid::new_v4().to_string();
@@ -814,6 +1059,7 @@ async fn listed_rpc_writes_accept_the_bodies_phones_send() {
         ("task", missing.clone()),
         ("run", missing.clone()),
         ("item_id", Uuid::new_v4().to_string()),
+        ("automation", missing.clone()),
         ("other", missing.clone()),
     ]);
     let mut failures = Vec::new();
@@ -826,6 +1072,9 @@ async fn listed_rpc_writes_accept_the_bodies_phones_send() {
         let ok = match expect {
             Expect::Missing => status == StatusCode::NOT_FOUND,
             Expect::Applied => status.is_success(),
+            Expect::Refused(answer) => {
+                status == StatusCode::BAD_REQUEST && bytes == answer.as_bytes()
+            }
         };
         if !ok {
             failures.push(format!(
@@ -835,6 +1084,27 @@ async fn listed_rpc_writes_accept_the_bodies_phones_send() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn union_shapes_are_order_independent_and_preserve_every_type() {
+    let first = shape(&json!([null, "text", null]));
+    let reordered = shape(&json!(["text", null, "other"]));
+    assert_eq!(first, reordered);
+    let legacy = json!([{"anyOf": ["null", "string", "null"]}]);
+    let mut failures = Vec::new();
+    breaks(&legacy, &reordered, "GET /x", &mut failures);
+    assert!(failures.is_empty(), "equivalent unions: {failures:?}");
+    breaks(&legacy, &shape(&json!([null, 1])), "GET /x", &mut failures);
+    assert_eq!(failures.len(), 1, "a changed type must still fail");
+    let combined = merge(
+        shape(&json!([null, "text"]))[0].clone(),
+        shape(&json!([1, false]))[0].clone(),
+    );
+    assert_eq!(
+        combined,
+        json!({"anyOf": ["boolean", "null", "number", "string"]})
+    );
 }
 
 #[test]
@@ -860,4 +1130,107 @@ fn shapes_merge_elements_and_flag_only_breaking_changes() {
             "GET /x.list[].x was removed".to_string(),
         ]
     );
+}
+
+#[test]
+fn optional_type_unions_ignore_order_and_repeated_nulls_but_keep_type_checks() {
+    let locked = json!({"anyOf": ["null", "string", "null"]});
+    let actual = json!({"anyOf": ["string", "null"]});
+    let mut out = Vec::new();
+    breaks(&locked, &actual, "GET /x.value", &mut out);
+    assert!(out.is_empty());
+    assert_eq!(
+        merge(merge(json!("null"), json!("string")), json!("null")),
+        json!({"anyOf": ["null", "string"]})
+    );
+    for changed in [json!({"anyOf": ["null", "number"]}), json!("string")] {
+        let mut out = Vec::new();
+        breaks(&locked, &changed, "GET /x.value", &mut out);
+        assert_eq!(out.len(), 1, "a changed or missing branch must still fail");
+    }
+}
+
+fn lock_of(api_generation: u64, answer: Value) -> SchemaLock {
+    SchemaLock {
+        api_generation,
+        endpoints: answers(answer),
+    }
+}
+
+fn answers(answer: Value) -> Map<String, Value> {
+    Map::from_iter([("GET /x".to_string(), shape(&answer))])
+}
+
+/// The change that shipped unnoticed: a key phones decode was removed, and
+/// the lock rewritten to match at the same generation.
+#[test]
+fn a_rewrite_within_a_generation_takes_nothing_back() {
+    let lock = lock_of(
+        1,
+        json!({"preferences": {"language": "en", "analytics_enabled": true}}),
+    );
+    for (answer, lost) in [
+        (
+            json!({"preferences": {"language": "en"}}),
+            "GET /x.preferences.analytics_enabled was removed",
+        ),
+        (
+            json!({"preferences": {"language": "en", "analytics_enabled": "yes"}}),
+            "GET /x.preferences.analytics_enabled changed from \"boolean\" to \"string\"",
+        ),
+        (
+            json!({"preferences": {"language": null, "analytics_enabled": true}}),
+            "GET /x.preferences.language changed from \"string\" to \"null\"",
+        ),
+    ] {
+        let refused = lock.rewritten(answers(answer), 1).unwrap_err();
+        assert!(refused.contains(lost), "{refused}");
+    }
+    let refused = lock.rewritten(Map::new(), 1).unwrap_err();
+    assert!(refused.contains("GET /x is no longer locked"), "{refused}");
+}
+
+#[test]
+fn a_rewrite_within_a_generation_adds_to_the_lock() {
+    let lock = lock_of(
+        1,
+        json!({"a": 1, "later": null, "list": [{"x": "s"}], "mixed": [1, "s"]}),
+    );
+    let grown = answers(
+        json!({"a": 2, "b": true, "later": "s", "list": [{"x": "s", "y": 1}], "mixed": [1, "s"]}),
+    );
+    let rewritten = lock.rewritten(grown.clone(), 1).unwrap();
+    assert_eq!(
+        rewritten,
+        SchemaLock {
+            api_generation: 1,
+            endpoints: grown
+        }
+    );
+
+    // An array that came out empty keeps its locked elements.
+    let empty = answers(json!({"a": 2, "later": null, "list": [], "mixed": [1, "s"]}));
+    let rewritten = lock.rewritten(empty, 1).unwrap();
+    assert_eq!(rewritten, lock);
+}
+
+#[test]
+fn a_raised_generation_starts_a_new_lock() {
+    let lock = lock_of(1, json!({"a": 1, "b": true}));
+    let without_b = answers(json!({"a": 1}));
+    assert!(lock.rewritten(without_b.clone(), 1).is_err());
+    let next = lock.rewritten(without_b.clone(), 2).unwrap();
+    assert_eq!(next, lock_of(2, json!({"a": 1})));
+    assert!(next.rewritten(without_b, 1).is_err());
+}
+
+#[test]
+fn a_lock_covers_one_generation_completely() {
+    let lock = lock_of(1, json!({"a": 1}));
+    assert_eq!(lock.check(&answers(json!({"a": 2, "b": 3})), 1), Ok(()));
+    assert!(lock.check(&answers(json!({})), 1).is_err());
+    assert!(lock.check(&answers(json!({"a": 1})), 2).is_err());
+    let mut unlocked = answers(json!({"a": 1}));
+    unlocked.insert("GET /y".into(), json!("string"));
+    assert!(lock.check(&unlocked, 1).is_err());
 }

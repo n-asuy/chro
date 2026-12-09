@@ -28,6 +28,17 @@ public struct BranchOption: Equatable, Sendable, Identifiable, Hashable {
     }
 }
 
+/// The branches a project offers as "From", and whether its folder is a Git repository at all.
+public struct ProjectBranches: Sendable, Hashable {
+    public var isRepository: Bool
+    public var branches: [BranchOption]
+
+    public init(isRepository: Bool = true, branches: [BranchOption]) {
+        self.isRepository = isRepository
+        self.branches = branches
+    }
+}
+
 /// What the composer needs besides the sessions themselves: the model
 /// catalogue, the default runtime, branches for "From", and the context
 /// sources of the + sheet. The conversation screen reuses the same service
@@ -36,7 +47,7 @@ public protocol ComposerService: Sendable {
     func models() async throws -> [ModelOption]
     /// The runtime a new session starts with (Settings → default agent).
     func defaultRuntime() async throws -> RuntimeChoice
-    func branches(projectID: String) async throws -> [BranchOption]
+    func branches(projectID: String) async throws -> ProjectBranches
     func skills(projectID: String) async throws -> [SkillSummary]
     /// Workspace-relative file paths matching `query` (all files, capped by the caller, when empty).
     func files(projectID: String, query: String) async throws -> [String]

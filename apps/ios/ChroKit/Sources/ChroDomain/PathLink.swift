@@ -90,12 +90,18 @@ public struct PathProbeResult: Equatable, Sendable {
     /// the home folder): the phone can open only the checkouts it browses.
     public func relative(toAnyOf roots: [String]) -> Relative? {
         guard exists, let absolutePath else { return nil }
+        let path = Self.canonical(absolutePath)
         for (index, root) in roots.enumerated() {
-            let base = root.hasSuffix("/") ? String(root.dropLast()) : root
+            let base = Self.canonical(root.hasSuffix("/") ? String(root.dropLast()) : root)
             guard !base.isEmpty else { continue }
-            if absolutePath == base { return Relative(rootIndex: index, path: "") }
-            if absolutePath.hasPrefix(base + "/") { return Relative(rootIndex: index, path: String(absolutePath.dropFirst(base.count + 1))) }
+            if path == base { return Relative(rootIndex: index, path: "") }
+            if path.hasPrefix(base + "/") { return Relative(rootIndex: index, path: String(path.dropFirst(base.count + 1))) }
         }
         return nil
+    }
+
+    /// macOS links `/tmp` and `/var` to `/private`: both spellings name one folder.
+    private static func canonical(_ path: String) -> String {
+        ["/private/tmp/", "/private/var/"].contains(where: path.hasPrefix) ? String(path.dropFirst("/private".count)) : path
     }
 }

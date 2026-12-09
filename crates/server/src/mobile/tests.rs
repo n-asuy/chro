@@ -14,6 +14,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use db::models::TaskRun;
 use futures::{SinkExt, StreamExt};
+use runtime::Runtime;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -344,7 +345,33 @@ async fn endpoints_off_the_allowlist_are_forbidden_and_never_run() {
         ("PUT", "/rpc/filesystem/workspace-file"),
         ("GET", "/rpc/executor/pi/credentials"),
         ("PUT", "/rpc/executor/pi/api-key"),
+        ("GET", "/rpc/executor/launch-settings"),
         ("PUT", "/rpc/executor/launch-settings"),
+        (
+            "POST",
+            "/rpc/cloud/repositories/00000000-0000-0000-0000-000000000000/start",
+        ),
+        (
+            "GET",
+            "/rpc/cloud/runs/00000000-0000-0000-0000-000000000000/snapshot",
+        ),
+        (
+            "POST",
+            "/rpc/cloud/runs/00000000-0000-0000-0000-000000000000/result",
+        ),
+        (
+            "GET",
+            "/rpc/cloud/runs/00000000-0000-0000-0000-000000000000/diff",
+        ),
+        (
+            "POST",
+            "/rpc/cloud/sessions/00000000-0000-0000-0000-000000000000/location",
+        ),
+        (
+            "PUT",
+            "/rpc/cloud/sessions/00000000-0000-0000-0000-000000000000/agent-session",
+        ),
+        ("GET", "/git/00000000-0000-0000-0000-000000000000/info/refs"),
     ] {
         let reply = device
             .call("request", json!({"method": method, "path": path}))
@@ -602,6 +629,310 @@ async fn shared_settings_folders_and_file_operations_answer_devices() {
         )
         .await);
     assert!(!repo.join("notes/moved.md").exists());
+}
+
+/// A session on its own branch and worktree, with one uncommitted file there.
+async fn session_in_own_worktree(
+    app: &TestApp,
+    project: &db::models::ProjectRecord,
+    branch: &str,
+) -> (db::models::TaskRecord, std::path::PathBuf) {
+    let worktree = std::path::PathBuf::from(std::env::var("CHRO_WORKTREE_DIR").unwrap())
+        .join(Uuid::new_v4().to_string());
+    let path = worktree.to_string_lossy().into_owned();
+    test_support::git(
+        std::path::Path::new(&project.git_repo_path),
+        &["worktree", "add", "-q", "-b", branch, &path],
+    );
+    std::fs::write(worktree.join("notes.md"), "not committed").unwrap();
+    let mut task = db::models::TaskRecord::new(project.id, branch, None);
+    task.branch = Some(branch.into());
+    task.worktree_path = Some(path.clone());
+    task.insert(app.pool()).await.unwrap();
+    let mut run = TaskRun::new_local(task.id, None);
+    run.status = db::types::RunStatus::Completed;
+    run.branch_name = Some(branch.into());
+    run.workspace_path = Some(path);
+    run.insert(app.pool()).await.unwrap();
+    (task, worktree)
+}
+
+/// A phone's delete plans, removes and keeps exactly what the desktop's does.
+#[tokio::test]
+async fn deleting_a_session_from_a_phone_is_the_desktops_delete() {
+    let mut device = declared_device().await;
+    let project = device.app.project("repo").await;
+    let repo = std::path::PathBuf::from(&project.git_repo_path);
+    let (theirs, desktop_worktree) =
+        session_in_own_worktree(&device.app, &project, "ch/desktop").await;
+    let (ours, phone_worktree) = session_in_own_worktree(&device.app, &project, "ch/phone").await;
+    let (neighbour, neighbour_worktree) =
+        session_in_own_worktree(&device.app, &project, "ch/neighbour").await;
+    let mut shared = TaskRun::new_local(ours.id, None);
+    shared.status = db::types::RunStatus::Completed;
+    shared.workspace_path = neighbour.worktree_path.clone();
+    shared.insert(device.app.pool()).await.unwrap();
+
+    let (status, desktop_plan) = rpc(
+        &device.app,
+        Method::GET,
+        &format!("/rpc/tasks/{}/delete-plan", theirs.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        desktop_plan,
+        json!({"branch": "ch/desktop", "worktrees": [desktop_worktree], "uncommitted_files": 1})
+    );
+    let phone_plan = device
+        .request(
+            "GET",
+            &format!("/rpc/tasks/{}/delete-plan", ours.id),
+            json!({}),
+        )
+        .await;
+    assert_eq!(phone_plan["status"], 200, "{phone_plan}");
+    assert_eq!(
+        phone_plan["body"],
+        json!({"branch": "ch/phone", "worktrees": [phone_worktree], "uncommitted_files": 1})
+    );
+
+    let path = format!("/rpc/tasks/{}", theirs.id);
+    let (status, _) = rpc(&device.app, Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let path = format!("/rpc/tasks/{}", ours.id);
+    let deleted = device.request("DELETE", &path, json!({})).await;
+    assert_eq!(deleted, json!({"status": 204, "body": null}));
+
+    for (task, worktree, branch) in [
+        (&theirs, &desktop_worktree, "ch/desktop"),
+        (&ours, &phone_worktree, "ch/phone"),
+    ] {
+        assert!(
+            db::models::TaskRecord::find_by_id(device.app.pool(), task.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!worktree.exists(), "{branch}'s worktree goes with it");
+        test_support::git(&repo, &["rev-parse", "--verify", branch]);
+    }
+    assert!(
+        neighbour_worktree.join("notes.md").exists(),
+        "a worktree another session works in stays"
+    );
+    assert!(
+        db::models::TaskRecord::find_by_id(device.app.pool(), neighbour.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let again = device.request("DELETE", &path, json!({})).await;
+    assert_eq!(again["status"], 404, "{again}");
+}
+
+/// A phone sees and changes whether agents may ask questions, and nothing of
+/// the launch arguments stored beside that.
+#[tokio::test]
+async fn the_question_tool_reaches_devices_without_launch_arguments() {
+    const ARGS: &str = "--append-system-prompt launch-argument-77";
+    let mut device = declared_device().await;
+    let (status, _) = rpc(
+        &device.app,
+        Method::PUT,
+        "/rpc/executor/launch-settings",
+        Some(json!({"executor": "CLAUDE_CODE", "args": ARGS})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let path = "/rpc/executor/question-tool";
+    let read = device.request("GET", path, json!({})).await;
+    assert_eq!(
+        read,
+        json!({"status": 200, "body": {
+            "question_tool_agents": ["CLAUDE_CODE"],
+            "question_tool_disabled": [],
+        }})
+    );
+    let off = device
+        .request(
+            "PUT",
+            path,
+            json!({"body": {"executor": "CLAUDE_CODE", "enabled": false, "args": "--verbose"}}),
+        )
+        .await;
+    assert_eq!(
+        off,
+        json!({"status": 200, "body": {
+            "question_tool_agents": ["CLAUDE_CODE"],
+            "question_tool_disabled": ["CLAUDE_CODE"],
+        }})
+    );
+    let refused = device
+        .request(
+            "PUT",
+            path,
+            json!({"body": {"executor": "CODEX", "enabled": false}}),
+        )
+        .await;
+    assert_eq!(refused["status"], 400, "{refused}");
+    assert_eq!(
+        refused["body"]["error"]["code"],
+        "question_tool_unsupported"
+    );
+    assert!(refused["body"]["error"]["message"].is_string());
+
+    let (_, desktop) = rpc(
+        &device.app,
+        Method::GET,
+        "/rpc/executor/launch-settings",
+        None,
+    )
+    .await;
+    assert_eq!(
+        desktop,
+        json!({
+            "launch_args": {"CLAUDE_CODE": ARGS},
+            "question_tool_agents": ["CLAUDE_CODE"],
+            "question_tool_disabled": ["CLAUDE_CODE"],
+        })
+    );
+}
+
+/// A phone starts, follows, cancels and ends the host's cloud sign-in, and
+/// gets the desktop's answers except the link, which only works on the host.
+#[tokio::test]
+async fn the_cloud_sign_in_reaches_devices_without_its_link() {
+    let cloud = test_support::cloud_sign_in().await;
+    let mut device = declared_device().await;
+    for path in ["/rpc/cloud/login", "/rpc/cloud/cancel", "/rpc/cloud/logout"] {
+        let (status, text) = rpc_text(&device.app, Method::POST, path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(text, "bad request: Cloud is not configured");
+        let phone = device.request("POST", path, json!({})).await;
+        assert_eq!(phone["status"], 400, "{phone}");
+        assert_eq!(phone["text"], text);
+    }
+
+    // The relay takes the connection and never answers, so the attempt waits.
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cloud.configure(&format!("http://{}", relay.local_addr().unwrap()));
+    local_runtime::cloud::start_sign_in().await.unwrap();
+    let (_, mut desktop) = rpc(&device.app, Method::GET, "/rpc/cloud/status", None).await;
+    let phone = device.request("GET", "/rpc/cloud/status", json!({})).await;
+    local_runtime::cloud::cancel_sign_in().await;
+
+    assert_eq!(desktop["busy"], true, "{desktop}");
+    let link = desktop["sign_in_url"].as_str().unwrap();
+    assert!(link.contains("token="), "{link}");
+    assert!(!phone.to_string().contains("token="), "{phone}");
+    desktop["sign_in_url"] = Value::Null;
+    assert_eq!(phone, json!({"status": 200, "body": desktop}));
+}
+
+/// The error a cloud run left in its log once it ended.
+async fn cloud_failure(app: &TestApp, run_id: Uuid) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let run = loop {
+        let run = TaskRun::get(app.pool(), run_id).await.unwrap();
+        if !matches!(
+            run.status,
+            db::types::RunStatus::Pending | db::types::RunStatus::Running
+        ) {
+            break run;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the run never ends");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(run.status, db::types::RunStatus::Failed);
+    let log = app.dir.path().join(format!("logs/runs/{run_id}.jsonl"));
+    let log = std::fs::read_to_string(log).unwrap();
+    let start = log.find("Cloud execution: ").expect("a cloud failure");
+    let rest = &log[start..];
+    rest[..rest.find('"').unwrap()].to_string()
+}
+
+/// A phone asks for a cloud session on the route its composer uses. The run
+/// goes to the host's configured cloud and to nothing the phone names, and
+/// without a sign-in it fails as the desktop's does.
+#[tokio::test]
+async fn a_cloud_session_from_a_phone_fails_without_sign_in_as_the_desktops_does() {
+    let cloud = test_support::cloud_sign_in().await;
+    let mut device = declared_device().await;
+    let project = device.app.project("repo").await;
+    let configured = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let named_by_phone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cloud.configure(&format!("http://{}", configured.local_addr().unwrap()));
+    let elsewhere = format!("http://{}", named_by_phone.local_addr().unwrap());
+
+    let (status, desktop) = rpc(
+        &device.app,
+        Method::POST,
+        "/rpc/executions/claude",
+        Some(json!({
+            "prompt": "Restock the shelf",
+            "workspace_path": project.git_repo_path,
+            "use_worktree": true,
+            "target_branch": "main",
+            "execution_location": "cloud",
+            "executor_profile_id": {"executor": "CLAUDE_CODE"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{desktop}");
+
+    let created = device
+        .request(
+            "POST",
+            "/v1/sessions",
+            json!({"body": {"project": project.id, "prompt": "Restock the shelf", "start": false}}),
+        )
+        .await;
+    assert_eq!(created["status"], 200, "{created}");
+    let session = created["body"]["result"]["session"]["id"].as_str().unwrap();
+    let message = format!("/rpc/tasks/{session}/messages");
+    let mut body = json!({
+        "prompt": "Restock the shelf",
+        "mode": "auto",
+        "use_worktree": true,
+        "target_branch": "main",
+        "execution_location": "elsewhere",
+        "executor_profile_id": {"executor": "CLAUDE_CODE"},
+        "endpoint": elsewhere,
+        "instance_id": "named-by-the-phone",
+        "control_plane_url": elsewhere,
+    });
+    let invalid = device
+        .request("POST", &message, json!({"body": body.clone()}))
+        .await;
+    assert_eq!(invalid["status"], 400, "{invalid}");
+    body["execution_location"] = json!("cloud");
+    let started = device
+        .request("POST", &message, json!({"body": body}))
+        .await;
+    assert_eq!(started["status"], 200, "{started}");
+
+    let run_id = |body: &Value| Uuid::parse_str(body["task_run_id"].as_str().unwrap()).unwrap();
+    let on_desktop = cloud_failure(&device.app, run_id(&desktop)).await;
+    let on_phone = cloud_failure(&device.app, run_id(&started["body"])).await;
+    assert_eq!(on_phone, "Cloud execution: Sign in to Cloud first");
+    assert_eq!(on_phone, on_desktop);
+
+    let stored: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT location, instance_id, endpoint FROM session_execution_locations WHERE task_id = ?",
+    )
+    .bind(Uuid::parse_str(session).unwrap())
+    .fetch_one(device.app.pool())
+    .await
+    .unwrap();
+    assert_eq!(stored, ("cloud".into(), None, None));
+    for listener in [configured, named_by_phone] {
+        let contacted = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(contacted.is_err(), "nothing is contacted before a sign-in");
+    }
 }
 
 #[tokio::test]
@@ -931,11 +1262,34 @@ async fn a_task_snapshot_is_identical_over_websocket_and_subscribe() {
 /// text and characters JSON escapes, so parts must split on character boundaries.
 async fn oversized_task_snapshot(app: &TestApp) -> db::models::ProjectRecord {
     let project = app.project("repo").await;
+    let mut published = app.state.runtime().events().msg_store().subscribe();
     let line = "説明 \"quoted\" \\ tab\t newline\n ".repeat(20_000);
     for index in 0..8 {
         let task =
             db::models::TaskRecord::new(project.id, format!("Big {index}"), Some(line.clone()));
         task.insert(app.pool()).await.unwrap();
+        // A committed insert only queues its event. Wait for the dispatcher's
+        // acknowledgement before opening the snapshot streams, otherwise an
+        // old fixture patch can arrive where the test expects "Small one".
+        // WAIT bounds a broken dispatcher; elapsed time never signals readiness.
+        tokio::time::timeout(WAIT, async {
+            let path = format!("/tasks/{}", task.id);
+            loop {
+                let entry = published
+                    .recv()
+                    .await
+                    .expect("fixture event stream is open");
+                if let log_types::LogEntry::JsonPatch(patch) = entry {
+                    if patch[0]["path"] == path {
+                        assert_eq!(patch[0]["op"], "add");
+                        assert_eq!(patch[0]["value"]["title"], task.title);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("fixture insert is published before the snapshot");
     }
     project
 }
@@ -1283,7 +1637,7 @@ async fn listening_with(config: HubConfig) -> Listening {
     let link = FakeLink::default();
     let device_id = link.pair(TOKEN, false);
     let hub = MobileHub::new(app.state.clone(), Arc::new(link.clone()), config);
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = super::listener::bind_loopback(&[0]).await.unwrap();
     let port = hub.open(socket).await.unwrap();
     app.state.install_mobile(Arc::clone(&hub));
     Listening {
@@ -1460,6 +1814,24 @@ async fn messages_over_one_mebibyte_close_with_1009() {
         .socket
         .send(Message::Text("A".repeat(1024 * 1024 + 16)))
         .await;
+    assert_eq!(close_code(&mut phone.socket).await, Some(1009));
+}
+
+#[tokio::test]
+async fn an_oversized_frame_header_is_refused_before_its_payload_arrives() {
+    use tokio::io::AsyncWriteExt;
+
+    let server = listening(Caps::default(), Timing::default()).await;
+    let mut phone = connect_phone(server.port, TOKEN).await.unwrap();
+    let MaybeTlsStream::Plain(stream) = phone.socket.get_mut() else {
+        panic!("loopback fixture must use plain TCP");
+    };
+    // A final, masked text frame declaring a payload above the cap. Deliberately
+    // withhold the body: rejecting its header must not wait for that body.
+    let mut header = vec![0x81, 0xff];
+    header.extend_from_slice(&(1024_u64 * 1024 + 16).to_be_bytes());
+    header.extend_from_slice(&[1, 2, 3, 4]);
+    stream.write_all(&header).await.unwrap();
     assert_eq!(close_code(&mut phone.socket).await, Some(1009));
 }
 
@@ -2060,6 +2432,16 @@ pub(super) async fn rpc(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    let (status, text) = rpc_text(app, method, path, body).await;
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+async fn rpc_text(
+    app: &TestApp,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
     let mut request = Request::builder().method(method).uri(path);
     let body = match body {
         Some(body) => {
@@ -2076,10 +2458,7 @@ pub(super) async fn rpc(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 #[tokio::test]
@@ -2093,6 +2472,66 @@ async fn the_pane_api_is_unavailable_without_a_listener() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["code"], "mobile_unavailable");
     }
+}
+
+/// The server starts the phone listener after it begins serving. A pairing
+/// request in that window waits for the listener instead of reporting that
+/// pairing is unavailable.
+#[tokio::test]
+async fn the_pane_api_waits_for_a_listener_that_is_still_starting() {
+    let app = test_support::app().await;
+    let startup = app.state.begin_mobile_startup();
+    let pending = tokio::spawn({
+        let state = app.state.clone();
+        async move {
+            let response = routes::api_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/rpc/mobile/devices")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.status()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !pending.is_finished(),
+        "answered before the listener settled"
+    );
+    let hub = MobileHub::start(
+        app.state.clone(),
+        Arc::new(FakeLink::default()),
+        &app.dir.path().join("mobile"),
+        PortChoice::Planned,
+    )
+    .await
+    .unwrap();
+    drop(startup);
+    assert_eq!(pending.await.unwrap(), StatusCode::OK);
+    assert!(Arc::ptr_eq(&app.state.mobile().unwrap(), &hub));
+}
+
+/// A listener that never starts, through an error or a panic in its task,
+/// still releases waiting requests as unavailable.
+#[tokio::test]
+async fn an_abandoned_listener_startup_reports_pairing_unavailable() {
+    let app = test_support::app().await;
+    let startup = app.state.begin_mobile_startup();
+    let pending = tokio::spawn({
+        let app_state = app.state.clone();
+        async move { app_state.mobile_when_started().await.is_none() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!pending.is_finished());
+    drop(startup);
+    assert!(pending.await.unwrap());
+    let (status, body) = rpc(&app, Method::GET, "/rpc/mobile/devices", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "mobile_unavailable");
 }
 
 #[tokio::test]
@@ -2118,6 +2557,12 @@ async fn a_loopback_offer_keeps_the_listener_on_loopback() {
 #[tokio::test]
 async fn a_network_offer_opens_the_same_port_to_the_network() {
     let server = listening(Caps::default(), Timing::default()).await;
+    assert!(
+        TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, server.port))
+            .await
+            .is_err(),
+        "the chosen port must already be reserved for network promotion"
+    );
     let (status, body) = rpc(
         &server.app,
         Method::POST,
@@ -2132,6 +2577,14 @@ async fn a_network_offer_opens_the_same_port_to_the_network() {
     );
     assert_eq!(server.hub.scope(), Some(BindScope::Network));
     assert!(server.link.offers()[0].1, "rotate passes through");
+    // The wildcard socket alone does not reserve loopback on macOS. A second
+    // listener could otherwise take this address and steal the next connection.
+    assert!(
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, server.port))
+            .await
+            .is_err(),
+        "network promotion must keep loopback reserved"
+    );
     // Loopback still reaches the rebound port.
     connect_phone(server.port, TOKEN)
         .await
@@ -2146,6 +2599,17 @@ async fn a_network_offer_opens_the_same_port_to_the_network() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "invalid_address");
+}
+
+#[tokio::test]
+async fn simultaneous_network_offers_keep_the_existing_connection() {
+    let server = listening(Caps::default(), Timing::default()).await;
+    let mut phone = connect_phone(server.port, TOKEN).await.unwrap();
+    let (first, second) = tokio::join!(server.hub.expose(), server.hub.expose());
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(server.hub.scope(), Some(BindScope::Network));
+    assert_eq!(phone.call("status.get", json!({})).await["ok"], true);
 }
 
 fn interfaces_of(list: &[(&str, [u8; 4])]) -> HubConfig {
@@ -2338,7 +2802,7 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_on_start() {
     let link = FakeLink::default();
     link.pair_from(TOKEN, SourceClass::Tailnet);
     let hub = MobileHub::new(app.state.clone(), Arc::new(link), quiet_config());
-    hub.open(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    hub.open(super::listener::bind_loopback(&[0]).await.unwrap())
         .await
         .unwrap();
     assert_eq!(hub.scope(), Some(BindScope::Network));
@@ -2346,7 +2810,7 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_on_start() {
     let local_only = FakeLink::default();
     local_only.pair_from(TOKEN, SourceClass::Loopback);
     let hub = MobileHub::new(app.state.clone(), Arc::new(local_only), quiet_config());
-    hub.open(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    hub.open(super::listener::bind_loopback(&[0]).await.unwrap())
         .await
         .unwrap();
     assert_eq!(hub.scope(), Some(BindScope::Loopback));

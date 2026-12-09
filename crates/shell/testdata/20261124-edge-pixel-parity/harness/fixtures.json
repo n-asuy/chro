@@ -1,0 +1,88 @@
+{
+  "project_name": "Edge parity",
+  "tasks": [
+    {
+      "title": "Needs your answer",
+      "icon": "chat",
+      "status": "waiting"
+    },
+    {
+      "title": "Working on changes",
+      "icon": "code",
+      "status": "running"
+    },
+    {
+      "title": "Finished changes",
+      "icon": "branch",
+      "status": "done"
+    },
+    {
+      "title": "Read conversation",
+      "icon": "book",
+      "status": "idle"
+    }
+  ],
+  "exchange": {
+    "user": "Please review the toolbar.",
+    "assistant": "The changes are ready for your review."
+  },
+  "pending_question": null,
+  "notice_text": "Waiting for your approval",
+  "talk_text": "Please check these changes",
+  "interaction_states": {
+    "list-running": {
+      "first_task_status": "running"
+    },
+    "list-done": {
+      "first_task_status": "done"
+    },
+    "list-idle": {
+      "first_task_status": "idle"
+    },
+    "settings-look-sound": {
+      "play_sounds": true
+    },
+    "list-flash": {
+      "first_task_status": "done"
+    }
+  },
+  "dictation_status": {
+    "supported": true,
+    "model": {
+      "state": "absent"
+    },
+    "totalBytes": 2520744608,
+    "languages": [
+      "ar",
+      "cs",
+      "da",
+      "de",
+      "el",
+      "en",
+      "es",
+      "fa",
+      "fi",
+      "fil",
+      "fr",
+      "hi",
+      "hu",
+      "id",
+      "it",
+      "ja",
+      "ko",
+      "mk",
+      "ms",
+      "nl",
+      "pl",
+      "pt",
+      "ro",
+      "ru",
+      "sv",
+      "th",
+      "tr",
+      "vi",
+      "yue",
+      "zh"
+    ]
+  }
+}

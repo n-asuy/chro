@@ -24,9 +24,9 @@ use indexmap::IndexMap;
 use serde_json::Value as JsonValue;
 
 use crate::error::CbaseError;
-use document::frontmatter::read_file_properties;
 use crate::glob::DatasetMatcher;
 use crate::types::{CbaseDataset, CbaseRow};
+use document::frontmatter::read_file_properties;
 
 /// A file's parsed frontmatter plus the mtime it was parsed at.
 #[derive(Clone)]
@@ -167,8 +167,6 @@ impl CbaseIndexCache {
         Some(entry)
     }
 }
-
-
 
 fn to_relative_string(relative: &Path) -> String {
     relative

@@ -5,28 +5,38 @@
 //! contract revision; the token decides who the caller is (the machine's user
 //! or the agent of one chro turn), never anything the request says.
 
+mod agents;
 mod approvals;
+mod automations;
+mod cloud_results;
+#[cfg(test)]
+mod coverage;
+mod devices;
 mod entries;
+mod hosts;
 mod idempotency;
+mod images;
 mod projects;
 mod selectors;
 mod sessions;
+mod settings;
 mod status;
 mod views;
 mod wait;
+mod worktrees;
 
 use std::sync::OnceLock;
 
 use axum::{
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use local_runtime::session_tokens::SessionGrant;
-use server_contract::{
+use server_contract::operator::{
     routes::{self, HEADER_CONTRACT_REV},
     Envelope, ErrorBody, ErrorCode, Meta, CONTRACT_REV,
 };
@@ -71,6 +81,10 @@ impl Caller {
 pub(crate) struct DeviceAdmission {
     pub device_id: Uuid,
 }
+
+/// Extracts a paired device's admission in handlers whose answer hides
+/// something from phones; `None` for every other caller.
+pub(crate) type DeviceCaller = Option<Extension<DeviceAdmission>>;
 
 /// Decide the caller from the `Authorization` header alone.
 pub(crate) fn resolve_caller(
@@ -159,7 +173,18 @@ pub(crate) fn router(state: AppState) -> Router<AppState> {
         .route(SESSION_REFS.template, get(sessions::refs))
         .route(SESSION_DIFF.template, get(sessions::diff))
         .route(APPROVALS.template, get(approvals::list))
-        .route(APPROVAL.template, get(approvals::show));
+        .route(APPROVAL.template, get(approvals::show))
+        .route(AUTOMATIONS.template, get(automations::list))
+        .route(AUTOMATION.template, get(automations::show))
+        .route(SESSION_DELETE_PLAN.template, get(sessions::delete_plan))
+        .route(SESSION_CLOUD_RESULT.template, get(cloud_results::show))
+        .route(AGENTS.template, get(agents::list))
+        .route(AGENT_MCP.template, get(agents::mcp))
+        .route(SETTINGS.template, get(settings::list))
+        .route(SETTING.template, get(settings::show))
+        .route(WORKTREES.template, get(worktrees::list))
+        .route(HOSTS.template, get(hosts::list))
+        .route(DEVICES.template, get(devices::list));
 
     let writes = Router::new()
         .route(PROJECT_ENSURE.template, post(projects::ensure))
@@ -173,6 +198,24 @@ pub(crate) fn router(state: AppState) -> Router<AppState> {
         .route(SESSION_MERGE.template, post(sessions::merge))
         .route(SESSION_REBASE.template, post(sessions::rebase))
         .route(APPROVAL_RESPOND.template, post(approvals::respond))
+        .route(AUTOMATION_CREATE.template, post(automations::create))
+        .route(AUTOMATION_UPDATE.template, patch(automations::update))
+        .route(AUTOMATION_REMOVE.template, delete(automations::remove))
+        .route(AUTOMATION_RUN.template, post(automations::run))
+        .route(
+            IMAGE_UPLOAD.template,
+            post(images::upload).layer(DefaultBodyLimit::max(images::BODY_LIMIT)),
+        )
+        .route(SESSION_DELETE.template, delete(sessions::delete))
+        .route(SESSION_REBASE_ABORT.template, post(sessions::rebase_abort))
+        .route(SESSION_CLOUD_RESOLVE.template, post(cloud_results::resolve))
+        .route(SETTING_UPDATE.template, patch(settings::update))
+        .route(WORKTREES_CLEAN.template, post(worktrees::clean))
+        .route(HOST_ADD.template, post(hosts::add))
+        .route(HOST_UPDATE.template, patch(hosts::update))
+        .route(HOST_REMOVE.template, delete(hosts::remove))
+        .route(HOST_CHECK.template, post(hosts::check))
+        .route(DEVICE_REVOKE.template, delete(devices::revoke))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             idempotency::deduplicate,
@@ -212,15 +255,15 @@ pub(crate) type V1Result<T> = Result<V1<T>, V1Error>;
 
 /// A failed operator API call, answered as an `ok: false` envelope.
 #[derive(Debug)]
-pub(crate) struct V1Error(pub ErrorBody);
+pub(crate) struct V1Error(pub Box<ErrorBody>);
 
 impl V1Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self(ErrorBody::new(code, message))
+        Self(Box::new(ErrorBody::new(code, message)))
     }
 
     pub fn with_next(self, command: impl Into<String>) -> Self {
-        Self(self.0.with_next(command))
+        Self(Box::new((*self.0).with_next(command)))
     }
 
     pub fn not_found(what: impl std::fmt::Display) -> Self {
@@ -232,6 +275,12 @@ impl V1Error {
     }
 }
 
+impl From<ErrorBody> for V1Error {
+    fn from(body: ErrorBody) -> Self {
+        Self(Box::new(body))
+    }
+}
+
 impl IntoResponse for V1Error {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0.code.http_status())
@@ -239,7 +288,7 @@ impl IntoResponse for V1Error {
         if self.0.code == ErrorCode::Internal {
             tracing::error!(message = %self.0.message, "operator api internal error");
         }
-        (status, Json(Envelope::<()>::failure(self.0, meta()))).into_response()
+        (status, Json(Envelope::<()>::failure(*self.0, meta()))).into_response()
     }
 }
 
@@ -256,6 +305,7 @@ impl From<ApiError> for V1Error {
             ApiError::Runtime(err) => match err {
                 RuntimeError::SessionBusy => V1Error::new(ErrorCode::SessionBusy, err.to_string()),
                 RuntimeError::BadRequest(_)
+                | RuntimeError::Invalid(_)
                 | RuntimeError::Unsupported(_)
                 | RuntimeError::Skills(_) => V1Error::invalid(err.to_string()),
                 RuntimeError::NotFound(_) | RuntimeError::TaskRunNotFound(_) => {
@@ -267,6 +317,7 @@ impl From<ApiError> for V1Error {
                 RuntimeError::Git(ref git_err) => {
                     use git::GitServiceError;
                     match git_err {
+                        GitServiceError::UnbornHead => V1Error::invalid(err.to_string()),
                         GitServiceError::NothingToMerge(_)
                         | GitServiceError::BranchesDiverged(_)
                         | GitServiceError::WorktreeDirty(_, _)
@@ -275,6 +326,15 @@ impl From<ApiError> for V1Error {
                         }
                         _ => V1Error::new(ErrorCode::Internal, err.to_string()),
                     }
+                }
+                other => V1Error::new(ErrorCode::Internal, other.to_string()),
+            },
+            ApiError::Image(err) => match err {
+                chro_image::ImageError::NotFound => {
+                    V1Error::new(ErrorCode::NotFound, err.to_string())
+                }
+                chro_image::ImageError::InvalidFormat | chro_image::ImageError::TooLarge { .. } => {
+                    V1Error::invalid(err.to_string())
                 }
                 other => V1Error::new(ErrorCode::Internal, other.to_string()),
             },

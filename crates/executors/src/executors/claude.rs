@@ -10,6 +10,7 @@
 mod control;
 mod processor;
 mod session_transcript;
+pub(crate) use session_transcript::{project_dir_name, projects_dir, transcript_path_in};
 pub mod types;
 
 pub use processor::{ClaudeLogProcessor, HistoryStrategy};
@@ -21,7 +22,6 @@ pub use types::{
 use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use command_group::AsyncCommandGroup;
 use derivative::Derivative;
 use events::MsgStore;
 use log_types::LogEntry;
@@ -46,8 +46,8 @@ use crate::{
 };
 
 /// Output speed for the underlying model. `Fast` maps to Claude Code's fast
-/// mode (Anthropic `speed: "fast"`), currently available on Opus; `Standard`
-/// is the default and needs no CLI opt-in.
+/// mode (Anthropic `speed: "fast"`), gated by the installed CLI/model;
+/// `Standard` is the default and needs no CLI opt-in.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, TS, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpeedMode {
@@ -154,8 +154,9 @@ impl ClaudeCode {
         }
 
         // Fast mode has no dedicated flag; the CLI reads it from settings
-        // (`fastMode: true`) and applies it only to models that have a fast
-        // mode, falling back to standard speed otherwise. `--settings` merges with
+        // (`fastMode: true`), gated by the CLI to capable models (Fable 5.2
+        // and Opus). Older CLI/model versions retain standard speed.
+        // `--settings` merges with
         // the user's own settings rather than replacing them.
         if self.speed == Some(SpeedMode::Fast) {
             builder = builder.extend_params(["--settings", r#"{"fastMode":true}"#]);
@@ -201,7 +202,7 @@ impl ClaudeCode {
             "[ClaudeCode::spawn_internal] spawning headless claude --print"
         );
 
-        let mut process = tokio::process::Command::new(&program_path);
+        let mut process = process::tokio_command(&program_path);
         process
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
@@ -211,7 +212,7 @@ impl ClaudeCode {
             .args(&args);
         apply_environment(&mut process, env);
 
-        let mut child = process.group_spawn()?;
+        let mut child = process::group(&mut process).spawn()?;
 
         let child_stdin = child.inner().stdin.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("claude process missing stdin"))
@@ -236,6 +237,7 @@ impl ClaudeCode {
             child: child.into(),
             exit_signal: None,
             cancel: Some(cancel),
+            stop_grace: None,
         })
     }
 }
@@ -337,7 +339,7 @@ impl StandardCodingAgentExecutor for ClaudeCode {
             .into_resolved()
             .await?;
 
-        let mut process = tokio::process::Command::new(program);
+        let mut process = process::tokio_command(program);
         // A directory that belongs to no project, so the call reads nothing
         // of the workspace.
         process.current_dir(std::env::temp_dir()).args(&args);
@@ -438,9 +440,7 @@ fn apply_environment(process: &mut tokio::process::Command, env: &ExecutionEnv) 
     for (key, value) in headless_harness_env() {
         process.env(key, value);
     }
-    for (key, value) in &env.vars {
-        process.env(key, value);
-    }
+    env.apply_to_command(process);
     if let Some(path) = build_claude_path_env() {
         process.env("PATH", path);
     }
@@ -491,7 +491,7 @@ async fn check_claude_auth_status() -> Option<bool> {
     )
     .ok()?;
 
-    let mut cmd = tokio::process::Command::new(&invocation.program);
+    let mut cmd = process::tokio_command(&invocation.program);
     cmd.args(&invocation.args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -697,8 +697,10 @@ mod tests {
 
     #[test]
     fn command_includes_model_override() {
-        let mut claude = ClaudeCode::default();
-        claude.model = Some("claude-sonnet-4-20250514".to_string());
+        let claude = ClaudeCode {
+            model: Some("claude-sonnet-4-20250514".to_string()),
+            ..ClaudeCode::default()
+        };
         let params = claude
             .build_command_builder()
             .unwrap()

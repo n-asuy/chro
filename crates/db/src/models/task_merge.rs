@@ -4,7 +4,10 @@ use sqlx::{FromRow, Pool, Sqlite};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::types::{MergeStatus, MergeType};
+use crate::{
+    models::task::TaskRecord,
+    types::{MergeStatus, MergeType},
+};
 
 /// Task merge (PR/merge tracking)
 ///
@@ -39,20 +42,23 @@ impl TaskMerge {
         target_branch_name: impl Into<String>,
         merge_commit: impl Into<String>,
     ) -> Result<Self, sqlx::Error> {
-        let id = Uuid::new_v4();
-        sqlx::query_as::<_, Self>(
+        let mut tx = crate::begin_write(pool).await?;
+        let merge = sqlx::query_as::<_, Self>(
             "INSERT INTO task_merges (
                  id, task_id, merge_type, target_branch_name, merge_commit
              ) VALUES (?, ?, ?, ?, ?)
              RETURNING *",
         )
-        .bind(id)
+        .bind(Uuid::new_v4())
         .bind(task_id)
         .bind(MergeType::Direct)
         .bind(target_branch_name.into())
         .bind(merge_commit.into())
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+        TaskRecord::refresh_merge_state(&mut *tx, task_id).await?;
+        tx.commit().await?;
+        Ok(merge)
     }
 
     /// Create a pull request merge record when a PR is opened against the task branch.
@@ -63,21 +69,36 @@ impl TaskMerge {
         pr_number: i64,
         pr_url: impl Into<String>,
     ) -> Result<Self, sqlx::Error> {
-        let id = Uuid::new_v4();
-        sqlx::query_as::<_, Self>(
+        let mut tx = crate::begin_write(pool).await?;
+        let merge = sqlx::query_as::<_, Self>(
             "INSERT INTO task_merges (
                  id, task_id, merge_type, target_branch_name, pr_number, pr_url, pr_status
              ) VALUES (?, ?, ?, ?, ?, ?, ?)
              RETURNING *",
         )
-        .bind(id)
+        .bind(Uuid::new_v4())
         .bind(task_id)
         .bind(MergeType::Pr)
         .bind(target_branch_name.into())
         .bind(pr_number)
         .bind(pr_url.into())
         .bind(MergeStatus::Open)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
+        .await?;
+        TaskRecord::refresh_merge_state(&mut *tx, task_id).await?;
+        tx.commit().await?;
+        Ok(merge)
+    }
+
+    /// Pull requests chro still sees open, oldest first: what the pull
+    /// request poller checks.
+    pub async fn open_pull_requests(pool: &Pool<Sqlite>) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(
+            "SELECT * FROM task_merges
+             WHERE merge_type = 'pr' AND pr_status = 'open' AND pr_url IS NOT NULL
+             ORDER BY created_at ASC",
+        )
+        .fetch_all(pool)
         .await
     }
 
@@ -121,9 +142,16 @@ impl TaskMerge {
         merge_id: Uuid,
         status: MergeStatus,
         merge_commit_sha: Option<String>,
-    ) -> Result<Self, sqlx::Error> {
+    ) -> Result<PrStatusUpdate, sqlx::Error> {
+        let mut tx = crate::begin_write(pool).await?;
+        let previous = sqlx::query_scalar::<_, Option<MergeStatus>>(
+            "SELECT pr_status FROM task_merges WHERE id = ? AND merge_type = 'pr'",
+        )
+        .bind(merge_id)
+        .fetch_one(&mut *tx)
+        .await?;
         let should_stamp = matches!(status, MergeStatus::Merged);
-        sqlx::query_as::<_, Self>(
+        let merge = sqlx::query_as::<_, Self>(
             "UPDATE task_merges
              SET pr_status = ?,
                  pr_merge_commit_sha = ?,
@@ -135,28 +163,50 @@ impl TaskMerge {
         .bind(merge_commit_sha)
         .bind(if should_stamp { 1 } else { 0 })
         .bind(merge_id)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+        TaskRecord::refresh_merge_state(&mut *tx, merge.task_id).await?;
+        tx.commit().await?;
+        Ok(PrStatusUpdate { merge, previous })
     }
 
     /// Mark a direct merge as reverted (used when undoing a merge commit).
     pub async fn mark_reverted(pool: &Pool<Sqlite>, merge_id: Uuid) -> Result<Self, sqlx::Error> {
-        sqlx::query_as::<_, Self>(
+        let mut tx = crate::begin_write(pool).await?;
+        let merge = sqlx::query_as::<_, Self>(
             "UPDATE task_merges
              SET reverted_at = datetime('now','subsec')
              WHERE id = ? AND merge_type = 'direct' AND reverted_at IS NULL
              RETURNING *",
         )
         .bind(merge_id)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+        TaskRecord::refresh_merge_state(&mut *tx, merge.task_id).await?;
+        tx.commit().await?;
+        Ok(merge)
+    }
+}
+
+/// A pull request's new status and the one it replaced.
+#[derive(Debug, Clone)]
+pub struct PrStatusUpdate {
+    pub merge: TaskMerge,
+    pub previous: Option<MergeStatus>,
+}
+
+impl PrStatusUpdate {
+    /// The update is the moment the pull request merged, not a repeat of it.
+    pub fn became_merged(&self) -> bool {
+        self.merge.pr_status == Some(MergeStatus::Merged)
+            && self.previous != Some(MergeStatus::Merged)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{models::task::TaskRecord, types::TaskStatus, DBService};
+    use crate::{types::TaskStatus, DBService};
     use tempfile::tempdir;
 
     async fn setup_context() -> (tempfile::TempDir, Pool<Sqlite>, Uuid) {
@@ -223,6 +273,8 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(updated.became_merged());
+        let updated = updated.merge;
         assert_eq!(updated.pr_status, Some(MergeStatus::Merged));
         assert_eq!(updated.pr_merge_commit_sha.as_deref(), Some("deadbeef"));
         assert!(updated.pr_merged_at.is_some());
@@ -239,5 +291,54 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, sqlx::Error::RowNotFound));
+    }
+
+    async fn merge_state(pool: &Pool<Sqlite>, task_id: Uuid) -> Option<MergeStatus> {
+        TaskRecord::get(pool, task_id).await.unwrap().merge_state
+    }
+
+    #[tokio::test]
+    async fn the_session_carries_its_latest_merge_state() {
+        let (_dir, pool, task_id) = setup_context().await;
+        assert_eq!(merge_state(&pool, task_id).await, None);
+
+        let pr = TaskMerge::create_pr(&pool, task_id, "main", 7, "https://example.com/pr/7")
+            .await
+            .unwrap();
+        assert_eq!(merge_state(&pool, task_id).await, Some(MergeStatus::Open));
+        assert_eq!(TaskMerge::open_pull_requests(&pool).await.unwrap().len(), 1);
+
+        TaskMerge::update_pr_status(&pool, pr.id, MergeStatus::Closed, None)
+            .await
+            .unwrap();
+        assert_eq!(merge_state(&pool, task_id).await, None);
+        assert!(TaskMerge::open_pull_requests(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let direct = TaskMerge::create_direct(&pool, task_id, "main", "abc")
+            .await
+            .unwrap();
+        assert_eq!(merge_state(&pool, task_id).await, Some(MergeStatus::Merged));
+
+        TaskMerge::mark_reverted(&pool, direct.id).await.unwrap();
+        assert_eq!(merge_state(&pool, task_id).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_merged_status_is_not_a_new_merge() {
+        let (_dir, pool, task_id) = setup_context().await;
+        let pr = TaskMerge::create_pr(&pool, task_id, "main", 1, "url")
+            .await
+            .unwrap();
+        let first = TaskMerge::update_pr_status(&pool, pr.id, MergeStatus::Merged, None)
+            .await
+            .unwrap();
+        let again = TaskMerge::update_pr_status(&pool, pr.id, MergeStatus::Merged, None)
+            .await
+            .unwrap();
+        assert!(first.became_merged());
+        assert!(!again.became_merged());
     }
 }

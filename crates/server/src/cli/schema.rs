@@ -3,7 +3,7 @@
 
 use clap::{Arg, ArgAction, Command, CommandFactory};
 use serde::Serialize;
-use server_contract::{ErrorCode, CONTRACT_REV};
+use server_contract::operator::{ErrorCode, CONTRACT_REV};
 
 use super::output::Human;
 use crate::args::TerminalCli;

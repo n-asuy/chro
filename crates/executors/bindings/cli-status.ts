@@ -5,7 +5,7 @@
  */
 export type CliStatus = { 
 /**
- * Manifest name, e.g. `"claude"`, `"codex"`, `"pi"`.
+ * Manifest name, e.g. `"claude"`, `"codex"`, `"pi"`, `"gemini"`, `"grok"`.
  */
 name: string, 
 /**

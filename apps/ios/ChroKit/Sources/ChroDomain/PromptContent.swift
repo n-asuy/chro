@@ -1,5 +1,18 @@
 import Foundation
 
+/// One comment pinned on an element of a rendered page.
+public struct PageAnnotation: Equatable, Sendable, Hashable {
+    public var selector: String
+    public var element: String
+    public var comment: String
+
+    public init(selector: String, element: String, comment: String) {
+        self.selector = selector
+        self.element = element
+        self.comment = comment
+    }
+}
+
 /// A pill above a prompt's text: what the composer attached to it.
 public enum PromptAttachment: Equatable, Sendable, Hashable {
     case file(path: String, isDirectory: Bool)
@@ -7,16 +20,16 @@ public enum PromptAttachment: Equatable, Sendable, Hashable {
     case skill(name: String)
     case image(name: String, path: String)
     /// Page annotations on a document: the user message shows them as one card.
-    case annotations(path: String, noteCount: Int)
+    case annotations(path: String, notes: [PageAnnotation])
 
     /// The pill's text. A session pill shows the referenced session's title when the caller knows it.
     public var label: String {
         switch self {
         case .file(let path, _): return Self.basename(path)
         case .session(let taskID): return String(taskID.prefix(8))
-        case .skill(let name): return name
+        case .skill(let name): return "#\(name)"
         case .image(let name, _): return name
-        case .annotations(let path, let count): return "\(count) notes on \(Self.basename(path))"
+        case .annotations(let path, let notes): return "\(notes.count) notes on \(Self.basename(path))"
         }
     }
 
@@ -29,6 +42,37 @@ public enum PromptAttachment: Equatable, Sendable, Hashable {
 public struct PromptContent: Equatable, Sendable {
     public var attachments: [PromptAttachment]
     public var text: String
+
+    /// Every comment of one annotation pass, as the sent message shows it (page-annotations-card.tsx).
+    public struct AnnotationCard: Equatable, Sendable, Hashable {
+        public var path: String
+        public var notes: [PageAnnotation]
+
+        public init(path: String, notes: [PageAnnotation]) {
+            self.path = path
+            self.notes = notes
+        }
+
+        public var heading: String { PromptAttachment.annotations(path: path, notes: notes).label }
+    }
+
+    public init(attachments: [PromptAttachment], text: String) {
+        self.attachments = attachments
+        self.text = text
+    }
+
+    /// The attachments drawn as pills; annotations have their cards.
+    public var pills: [PromptAttachment] { attachments.filter { if case .annotations = $0 { return false } else { return true } } }
+
+    public var annotationCards: [AnnotationCard] {
+        attachments.compactMap { if case .annotations(let path, let notes) = $0 { return AnnotationCard(path: path, notes: notes) } else { return nil } }
+    }
+
+    /// What copying a prompt puts on the clipboard: its text without the markup (resolveUserCopyText).
+    public static func copyText(_ content: String) -> String {
+        let text = parse(content).text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? content : text
+    }
 
     /// A context reference to send with a prompt.
     public struct Reference: Equatable, Sendable {
@@ -59,10 +103,14 @@ public struct PromptContent: Equatable, Sendable {
     private static func regex(_ pattern: String) -> NSRegularExpression { try! NSRegularExpression(pattern: pattern) }
     private static let contextBlock = regex(#"^<context>\n([\s\S]*?)\n</context>"#)
     private static let skillsBlock = regex(#"^<skills_context>\n([\s\S]*?)\n</skills_context>"#)
+    /// A context block that ends the prompt after a blank line: the server puts a
+    /// scheduled run's instruction there when the prompt is a slash command.
+    private static let trailingContextBlock = regex(#"\n\n<context>\n((?:(?!</context>)[\s\S])*)\n</context>\s*$"#)
     private static let fileTag = regex(#"<(file|directory)\s+path="([^"]*?)"(?:\s+branch="([^"]*?)")?\s*/>"#)
     private static let sessionTag = regex(#"<past_session\s+task_id="([^"]*?)"(?:\s+branch="([^"]*?)")?\s*>([\s\S]*?)</past_session>"#)
     private static let annotationsTag = regex(#"<page_annotations\s+path="([^"]*?)"(?:\s+viewport="(\d+)x(\d+)")?\s*>([\s\S]*?)</page_annotations>"#)
     private static let annotationTag = regex(#"<annotation\s+n="\d+"\s+selector="([^"]*?)"\s+rect="(-?\d+),(-?\d+),(\d+),(\d+)"\s*>([\s\S]*?)</annotation>"#)
+    private static let elementTag = regex(#"<element>([\s\S]*?)</element>"#)
     private static let commentTag = regex(#"<comment>([\s\S]*?)</comment>"#)
     private static let skillTag = regex(#"<skill\s+id="([^"]*?)"\s+name="([^"]*?)"\s*/>"#)
     private static let imageMarkdown = regex(#"!\[([^\]]*)\]\(([^)]+)\)"#)
@@ -81,6 +129,11 @@ public struct PromptContent: Equatable, Sendable {
             } else {
                 break
             }
+        }
+        let whole = remaining as NSString
+        if let trailing = trailingContextBlock.firstMatch(in: remaining, range: NSRange(location: 0, length: whole.length)) {
+            context += contextEntries(whole.substring(with: trailing.range(at: 1)))
+            remaining = whole.substring(to: trailing.range.location)
         }
         var images: [PromptAttachment] = []
         let ns = remaining as NSString
@@ -114,10 +167,12 @@ public struct PromptContent: Equatable, Sendable {
             indexed.append((match.offset, .session(taskID: unescape(match.groups[1] ?? ""))))
         }
         for match in rawMatches(annotationsTag, in: inner) {
-            let notes = matches(annotationTag, in: match.groups[4] ?? "").filter { body in
-                commentTag.firstMatch(in: body[6] ?? "", range: NSRange(location: 0, length: ((body[6] ?? "") as NSString).length)) != nil
+            let notes = matches(annotationTag, in: match.groups[4] ?? "").compactMap { note -> PageAnnotation? in
+                guard let comment = matches(commentTag, in: note[6] ?? "").first?[1] else { return nil }
+                return PageAnnotation(selector: unescape(note[1] ?? ""), element: unescape(matches(elementTag, in: note[6] ?? "").first?[1] ?? ""),
+                                      comment: unescape(comment))
             }
-            indexed.append((match.offset, .annotations(path: unescape(match.groups[1] ?? ""), noteCount: notes.count)))
+            indexed.append((match.offset, .annotations(path: unescape(match.groups[1] ?? ""), notes: notes)))
         }
         return indexed.sorted { $0.0 < $1.0 }.map(\.1)
     }

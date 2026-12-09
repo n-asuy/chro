@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>host-web tests</title>
+  </head>
+  <body>
+    <!-- The test context writes its report here. -->
+    <pre id="output">Loading the test module...</pre>
+    <pre id="console_output"></pre>
+    <script>
+      // Console output belongs to the running test; the context reads it
+      // through these hooks and prints it with that test's result.
+      for (const method of ["debug", "log", "info", "warn", "error"]) {
+        const original = console[method];
+        console[method] = function (...args) {
+          document.getElementById("console_output")
+            .appendChild(document.createTextNode(args.map(String).join(" ") + "\n"));
+          const hook = window[`on_console_${method}`];
+          if (hook) hook(args);
+          original.apply(this, args);
+        };
+      }
+      window.__wbg_test_invoke = f => f();
+    </script>
+    <script type="module" src="runner.js"></script>
+  </body>
+</html>

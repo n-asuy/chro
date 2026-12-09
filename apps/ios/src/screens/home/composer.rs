@@ -1,0 +1,1413 @@
+//! The one composer of the app (SwiftUI app: Home/ComposerModel.swift,
+//! ComposerView.swift, ComposerTray.swift, ComposerTextField.swift, and the
+//! photo uploads of Session/SessionModel.swift): the draft, its context
+//! references and photos, what the session runs with, and its view, the card
+//! with the execution tray above it. Home and New session use it as it is; a
+//! session's conversation gives it its queue, its Refs button and its Send /
+//! Add to queue / Stop through [`ComposerParts`].
+use super::pickers::{
+    BranchSheet, CheckoutSheet, ContextLevel, ContextPicker, ContextSheet, ModelSheet,
+};
+use crate::api::ApiError;
+use crate::bridge::dictation::transcript::space_between;
+use crate::bridge::dictation::Dictation;
+use crate::bridge::photos::{ImageType, PickedPhoto};
+use crate::screens::sessions::store::{Workspace, WorkspaceServices};
+use crate::services::composer::{
+    resolve_base_branch, AgentKind, BranchOption, CheckoutMode, ComposedMessage, Effort,
+    ExecutorLocks, ModelOption, RuntimeChoice, SessionComposer, UploadedImage,
+};
+use crate::services::sessions::{
+    ComposerReference, ExecutionLocation, NewSessionRequest, ReferenceKind, SessionSummary,
+};
+use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::dictation::{self as dictation_ui, composer_target, DeliverWords};
+use crate::ui::menu::NATURAL_LINE_HEIGHT;
+use crate::ui::text_area::TextArea;
+use crate::ui::{glyphs, icon};
+use gpui::{
+    div, img, prelude::*, px, rgb, AnyElement, AnyView, App, BoxShadow, Context, ElementId, Entity,
+    Image, ImageFormat, IntoElement, ObjectFit, SharedString, Task, WeakEntity, Window,
+};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub const PLACEHOLDER: &str =
+    "Research, write, or ship from your notes... @ for files, / for skills";
+const COMPOSER_TEXT: TextStyle = TextStyle::new(15.).line_height(1.625);
+/// The field grows to five lines, then scrolls (`lineLimit(1...5)`).
+pub const MAX_LINES: usize = 5;
+
+/// What becomes of a picked photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoIntake {
+    /// A pill until the session starts, uploaded with it (Home, New session).
+    Pill,
+    /// Uploaded at once and shown as a tile with its state (a conversation).
+    Upload,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhotoState {
+    /// Waits for the session to start.
+    Attached,
+    Uploading,
+    Uploaded(UploadedImage),
+    Failed(String),
+}
+
+/// A picked photo and where its upload stands.
+#[derive(Clone)]
+pub struct ComposerPhoto {
+    pub id: u64,
+    /// `photo-1.png`, `photo-2.jpg`, ...
+    pub name: String,
+    pub image_type: ImageType,
+    pub image: Arc<Image>,
+    pub state: PhotoState,
+}
+
+impl ComposerPhoto {
+    fn new(id: u64, photo: PickedPhoto, state: PhotoState) -> Self {
+        let format = match photo.image_type {
+            ImageType::Png => ImageFormat::Png,
+            ImageType::Jpeg => ImageFormat::Jpeg,
+        };
+        Self {
+            id,
+            name: photo.name,
+            image_type: photo.image_type,
+            image: Arc::new(Image::from_bytes(format, photo.data)),
+            state,
+        }
+    }
+
+    pub fn uploaded(&self) -> Option<&UploadedImage> {
+        match &self.state {
+            PhotoState::Uploaded(image) => Some(image),
+            _ => None,
+        }
+    }
+}
+
+/// What a composer held when it was sent, to give back if the send is refused.
+pub struct Draft {
+    pub text: String,
+    pub references: Vec<ComposerReference>,
+    pub photos: Vec<ComposerPhoto>,
+}
+
+/// The state of one composer. Home and New session share it per project, so
+/// the draft survives leaving and reopening a project's launcher; a session
+/// keeps its own for as long as the app runs.
+pub struct ComposerModel {
+    pub project_id: String,
+    pub is_scratch: bool,
+    services: WorkspaceServices,
+    pub input: Entity<TextArea>,
+    /// The text as last seen, to tell a typed `@` or `/` from other edits.
+    last_text: String,
+    pub references: Vec<ComposerReference>,
+    pub photos: Vec<ComposerPhoto>,
+    pub photo_intake: PhotoIntake,
+    next_photo: u64,
+    pub runtime: RuntimeChoice,
+    /// What a session's composer may no longer change.
+    pub locks: ExecutorLocks,
+    /// A session's composer starts from that session's runtime, not the default,
+    /// and has no execution tray.
+    pub follows_session: bool,
+    /// "From": the branch a worktree starts from; None leaves it to the desktop.
+    pub base_branch: Option<String>,
+    pub branches: Vec<BranchOption>,
+    pub use_worktree: bool,
+    /// Until the desktop says otherwise, a project's folder is a Git repository.
+    pub is_repository: bool,
+    pub models: Vec<ModelOption>,
+    pub is_sending: bool,
+    /// The target the phone's dictation keeps this composer's recording under.
+    target: SharedString,
+    loading: Option<Task<()>>,
+    uploads: Vec<Task<()>>,
+}
+
+/// What the view acts on: a typed trigger opens a picker, a failed upload
+/// is told (as the desktop's warning toast does).
+pub enum ComposerEvent {
+    OpenPicker(ContextLevel),
+    UploadFailed(String),
+}
+
+impl gpui::EventEmitter<ComposerEvent> for ComposerModel {}
+
+impl ComposerModel {
+    /// A launcher's composer (Home, New session).
+    pub fn new(
+        project_id: String,
+        is_scratch: bool,
+        services: WorkspaceServices,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = TextArea::build(cx);
+        let this = cx.entity().downgrade();
+        input.update(cx, |input, cx| {
+            input.set_placeholder(PLACEHOLDER);
+            input.set_placeholder_color(cx.palette().t300);
+            input.set_max_lines(MAX_LINES);
+            input.set_on_change(move |text, _, cx| {
+                let text = text.to_owned();
+                this.update(cx, |this, cx| this.edited(text, cx)).ok();
+            });
+        });
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        Self {
+            project_id,
+            is_scratch,
+            services,
+            input,
+            last_text: String::new(),
+            references: Vec::new(),
+            photos: Vec::new(),
+            photo_intake: PhotoIntake::Pill,
+            next_photo: 0,
+            runtime: RuntimeChoice::new(AgentKind::claude_code()),
+            locks: ExecutorLocks::default(),
+            follows_session: false,
+            base_branch: None,
+            branches: Vec::new(),
+            use_worktree: true,
+            is_repository: true,
+            models: Vec::new(),
+            is_sending: false,
+            target: composer_target(cx.entity_id()),
+            loading: None,
+            uploads: Vec::new(),
+        }
+    }
+
+    /// A session's composer: photos upload at once, the runtime comes from
+    /// the session (`seed`), and there is no execution tray.
+    pub fn for_session(
+        project_id: String,
+        is_scratch: bool,
+        services: WorkspaceServices,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            photo_intake: PhotoIntake::Upload,
+            follows_session: true,
+            ..Self::new(project_id, is_scratch, services, cx)
+        }
+    }
+
+    pub fn services(&self) -> &WorkspaceServices {
+        &self.services
+    }
+
+    pub fn dictation_target(&self) -> SharedString {
+        self.target.clone()
+    }
+
+    pub fn text(&self, cx: &App) -> String {
+        self.input.read(cx).content().to_owned()
+    }
+
+    pub fn is_empty(&self, cx: &App) -> bool {
+        self.text(cx).trim().is_empty() && self.references.is_empty() && self.photos.is_empty()
+    }
+
+    /// A photo is still on its way to the desktop.
+    pub fn is_uploading(&self) -> bool {
+        self.photos.iter().any(|p| p.state == PhotoState::Uploading)
+    }
+
+    pub fn can_send(&self, cx: &App) -> bool {
+        !self.is_empty(cx) && !self.is_sending
+    }
+
+    pub fn efforts(&self) -> Vec<Effort> {
+        self.runtime.efforts(&self.models)
+    }
+
+    pub fn supports_fast_speed(&self) -> bool {
+        self.runtime.supports_fast_speed(&self.models)
+    }
+
+    /// The From chip's value until the branches are known.
+    pub fn base_branch_label(&self) -> String {
+        self.base_branch.clone().unwrap_or_else(|| "main".into())
+    }
+
+    fn edited(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(level) = typed_trigger(&self.last_text, &text) {
+            cx.emit(ComposerEvent::OpenPicker(level));
+        }
+        self.last_text = text;
+        cx.notify();
+    }
+
+    /// The catalogue; for a launcher also the default runtime of an untouched
+    /// draft and the branches.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let wants_models = self.models.is_empty();
+        let wants_runtime =
+            !self.follows_session && self.is_empty(cx) && self.runtime.model.is_none();
+        let project = (!self.is_scratch && !self.follows_session).then(|| self.project_id.clone());
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            if wants_models {
+                let models = services.composer.models().await;
+                this.update(cx, |this, cx| {
+                    this.models = models;
+                    cx.notify();
+                })
+                .ok();
+            }
+            if wants_runtime {
+                if let Ok(runtime) = services.composer.default_runtime().await {
+                    this.update(cx, |this, cx| {
+                        if this.is_empty(cx) && this.runtime.model.is_none() {
+                            this.runtime = runtime;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            }
+            if let Some(project) = project {
+                if let Ok(loaded) = services.composer.branches(&project).await {
+                    this.update(cx, |this, cx| this.apply_branches(loaded, cx))
+                        .ok();
+                }
+            }
+        }));
+    }
+
+    /// A session's composer starts from its project and the runtime of its
+    /// newest run (the default runtime before the first run).
+    pub fn seed(&mut self, seed: SessionComposer, is_running: bool, cx: &mut Context<Self>) {
+        self.project_id = seed.project_id;
+        if let Some(runtime) = seed.runtime {
+            self.runtime = runtime;
+        }
+        self.locks = ExecutorLocks::new(seed.has_run, is_running);
+        cx.notify();
+    }
+
+    /// A session's turn started or ended: whether its model can change.
+    pub fn set_running(&mut self, is_running: bool, cx: &mut Context<Self>) {
+        let locks = ExecutorLocks::new(self.locks.runtime_locked, is_running);
+        if locks != self.locks {
+            self.locks = locks;
+            cx.notify();
+        }
+    }
+
+    /// use-session-execution-options.ts: the base branch follows the
+    /// checked-out one until another is picked. A folder without Git has no
+    /// branches and no worktrees to choose.
+    pub fn apply_branches(
+        &mut self,
+        loaded: crate::services::composer::ProjectBranches,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_repository = loaded.is_repository;
+        self.branches = loaded.branches;
+        if !loaded.is_repository {
+            self.use_worktree = false;
+            self.base_branch = None;
+        } else {
+            self.base_branch = resolve_base_branch(self.base_branch.as_deref(), &self.branches);
+        }
+        cx.notify();
+    }
+
+    pub fn reload_branches(&mut self, cx: &mut Context<Self>) {
+        if self.is_scratch || self.follows_session {
+            return;
+        }
+        let composer = self.services.composer.clone();
+        let project = self.project_id.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(loaded) = composer.branches(&project).await {
+                this.update(cx, |this, cx| this.apply_branches(loaded, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_model(&mut self, option: &ModelOption, cx: &mut Context<Self>) {
+        self.runtime.pick(option);
+        cx.notify();
+    }
+
+    pub fn attach(&mut self, reference: ComposerReference, cx: &mut Context<Self>) {
+        if !self.references.iter().any(|r| r.key() == reference.key()) {
+            self.references.push(reference);
+        }
+        cx.notify();
+    }
+
+    pub fn detach_reference(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.references.retain(|r| r.key() != key);
+        cx.notify();
+    }
+
+    /// Picked photos: pills on a launcher, uploads in a conversation.
+    pub fn attach_photos(&mut self, photos: Vec<PickedPhoto>, cx: &mut Context<Self>) {
+        for photo in photos {
+            let id = self.next_photo;
+            self.next_photo += 1;
+            let state = match self.photo_intake {
+                PhotoIntake::Pill => PhotoState::Attached,
+                PhotoIntake::Upload => PhotoState::Uploading,
+            };
+            self.photos.push(ComposerPhoto::new(id, photo, state));
+            if self.photo_intake == PhotoIntake::Upload {
+                self.upload(id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_photo(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.photos.retain(|p| p.id != id);
+        cx.notify();
+    }
+
+    pub fn retry_photo(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(photo) = self.photos.iter_mut().find(|p| p.id == id) {
+            photo.state = PhotoState::Uploading;
+            self.upload(id, cx);
+            cx.notify();
+        }
+    }
+
+    /// Uploads a photo; a failure becomes the tile's state and an event.
+    fn upload(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(photo) = self.photos.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let composer = self.services.composer.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = composer
+                .upload_image(
+                    &photo.name,
+                    photo.image_type.mime(),
+                    photo.image.bytes().to_vec(),
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(image) => PhotoState::Uploaded(image),
+                    Err(error) => {
+                        cx.emit(ComposerEvent::UploadFailed(format!(
+                            "Failed to upload {}: {}",
+                            photo.name, error.message
+                        )));
+                        PhotoState::Failed(error.message)
+                    }
+                };
+                if let Some(photo) = this.photos.iter_mut().find(|p| p.id == id) {
+                    photo.state = state;
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.uploads.retain(|t| !t.is_ready());
+        self.uploads.push(task);
+    }
+
+    /// Dictated words at the caret, spaced like typed ones; the caret goes
+    /// after them.
+    pub fn insert_dictated(&mut self, words: &str, cx: &mut Context<Self>) {
+        let (draft, selection) = {
+            let input = self.input.read(cx);
+            (input.content().to_owned(), input.selected_range())
+        };
+        let (before, after) = (&draft[..selection.start], &draft[selection.end..]);
+        let lead = space_between(before, words);
+        let trail = space_between(words, after);
+        let text = format!("{before}{lead}{words}{trail}{after}");
+        let caret = before.len() + lead.len() + words.len();
+        self.last_text = text.clone();
+        self.input
+            .update(cx, |input, cx| input.set_content_and_caret(text, caret, cx));
+        cx.notify();
+    }
+
+    /// Before sending: the words being dictated into this composer go in
+    /// first. False when they could not be read (the send waits).
+    pub fn settle_dictation(this: &Entity<Self>, cx: &mut App) -> Task<bool> {
+        let target = this.read(cx).target.clone();
+        Dictation::shared(cx).update(cx, |d, cx| d.settle(&target, cx))
+    }
+
+    /// The `@`/`/` typed to open the picker is replaced by the pill.
+    pub fn consume_trigger(&mut self, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        if text.ends_with('@') || text.ends_with('/') {
+            let trimmed = text[..text.len() - 1].to_owned();
+            self.last_text = trimmed.clone();
+            self.input
+                .update(cx, |input, cx| input.set_content(trimmed, cx));
+        }
+    }
+
+    /// The message a session's next turn carries: the draft, the uploaded
+    /// photos, and the runtime picked.
+    pub fn message(
+        &self,
+        use_worktree: bool,
+        target_branch: Option<String>,
+        cx: &App,
+    ) -> ComposedMessage {
+        ComposedMessage {
+            text: self.text(cx),
+            references: self.references.clone(),
+            images: self
+                .photos
+                .iter()
+                .filter_map(|p| p.uploaded().cloned())
+                .collect(),
+            runtime: self.runtime.clone(),
+            use_worktree,
+            target_branch,
+            execution_location: None,
+        }
+    }
+
+    /// Takes the draft out of the composer (it was sent).
+    pub fn take_draft(&mut self, cx: &mut Context<Self>) -> Draft {
+        let draft = Draft {
+            text: self.text(cx),
+            references: std::mem::take(&mut self.references),
+            photos: std::mem::take(&mut self.photos),
+        };
+        self.last_text.clear();
+        self.input.update(cx, |input, cx| input.set_content("", cx));
+        cx.notify();
+        draft
+    }
+
+    /// Gives a refused send's draft back, before anything typed since.
+    pub fn restore_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
+        let typed = self.text(cx);
+        let text = match (draft.text.is_empty(), typed.is_empty()) {
+            (_, true) => draft.text,
+            (true, false) => typed,
+            (false, false) => format!("{}\n{typed}", draft.text),
+        };
+        self.last_text = text.clone();
+        self.input
+            .update(cx, |input, cx| input.set_content(text, cx));
+        let mut references = draft.references;
+        for reference in std::mem::take(&mut self.references) {
+            if !references.iter().any(|r| r.key() == reference.key()) {
+                references.push(reference);
+            }
+        }
+        self.references = references;
+        let mut photos = draft.photos;
+        photos.append(&mut self.photos);
+        self.photos = photos;
+        cx.notify();
+    }
+
+    /// Starts the session; on success the draft is cleared. Photos are
+    /// uploaded first.
+    pub fn send(&mut self, cx: &mut Context<Self>) -> Task<Result<SessionSummary, ApiError>> {
+        let prompt = self.text(cx).trim().to_owned();
+        let photos = self.photos.clone();
+        let mut request = NewSessionRequest {
+            project_id: self.project_id.clone(),
+            prompt,
+            runtime: self.runtime.clone(),
+            base_branch: if self.is_scratch {
+                None
+            } else {
+                self.base_branch.clone()
+            },
+            use_worktree: !self.is_scratch && self.use_worktree,
+            // Cloud is offered once Cloud access exists on the phone.
+            execution_location: ExecutionLocation::Computer,
+            references: self.references.clone(),
+            images: Vec::new(),
+        };
+        self.is_sending = true;
+        cx.notify();
+        let services = self.services.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                for photo in &photos {
+                    let image = services
+                        .composer
+                        .upload_image(
+                            &photo.name,
+                            photo.image_type.mime(),
+                            photo.image.bytes().to_vec(),
+                        )
+                        .await?;
+                    request.images.push(image);
+                }
+                services.sessions.start_session(request).await
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.is_sending = false;
+                if result.is_ok() {
+                    this.references.clear();
+                    this.photos.clear();
+                    this.last_text.clear();
+                    this.input.update(cx, |input, cx| input.set_content("", cx));
+                }
+                cx.notify();
+            })
+            .ok();
+            result
+        })
+    }
+}
+
+/// `@` at a word start opens the context picker, `/` opens Skills.
+pub fn typed_trigger(old: &str, new: &str) -> Option<ContextLevel> {
+    let typed = new.strip_prefix(old)?;
+    let level = match typed {
+        "@" => ContextLevel::Root,
+        "/" => ContextLevel::Skills,
+        _ => return None,
+    };
+    old.chars()
+        .last()
+        .is_none_or(char::is_whitespace)
+        .then_some(level)
+}
+
+/// What a session's conversation puts into the composer (ComposerView's
+/// `header`, `accessory` and `trailing`).
+#[derive(Default)]
+pub struct ComposerParts {
+    /// Inside the card above the editor: the cleaned-workspace notice and the queue.
+    pub header: Vec<AnyElement>,
+    /// After the model pill: the Refs button.
+    pub accessory: Option<AnyElement>,
+    /// In place of Send: Send, Add to queue, Stop.
+    pub trailing: Option<AnyElement>,
+}
+
+/// Builds the host's parts each time the composer is drawn.
+pub type ComposerHost = Box<dyn Fn(&mut Window, &mut App) -> ComposerParts>;
+
+/// What Send does once dictated words are in.
+type OnSend = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The composer card, and in a launcher's git project the execution tray above it.
+pub struct ComposerView {
+    model: Entity<ComposerModel>,
+    workspace: WeakEntity<Workspace>,
+    on_send: OnSend,
+    host: Option<ComposerHost>,
+    dictation: Entity<Dictation>,
+}
+
+impl ComposerView {
+    pub fn new(
+        model: Entity<ComposerModel>,
+        workspace: WeakEntity<Workspace>,
+        on_send: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &model,
+            window,
+            |this, _, event: &ComposerEvent, window, cx| match event {
+                ComposerEvent::OpenPicker(level) => {
+                    let view = ContextPicker::view(
+                        this.model.clone(),
+                        this.workspace.clone(),
+                        *level,
+                        window,
+                        cx,
+                    );
+                    this.present(view, true, cx);
+                }
+                ComposerEvent::UploadFailed(message) => {
+                    let message = message.clone();
+                    this.workspace
+                        .update(cx, |w, cx| w.toast(message, None, cx))
+                        .ok();
+                }
+            },
+        )
+        .detach();
+        // Registered for dictation while on screen; leaving ends its recording.
+        let dictation = Dictation::shared(cx);
+        cx.observe(&dictation, |_, _, cx| cx.notify()).detach();
+        // The microphone shows once the phone's languages are known.
+        dictation.update(cx, |d, cx| d.load(cx)).detach();
+        let target = model.read(cx).dictation_target();
+        dictation.update(cx, |d, _| d.composer_appeared(&target));
+        cx.on_release(move |this: &mut Self, cx| {
+            this.dictation
+                .update(cx, |d, cx| d.composer_left(&target, cx))
+                .detach();
+        })
+        .detach();
+        Self {
+            model,
+            workspace,
+            on_send: Rc::new(on_send),
+            host: None,
+            dictation,
+        }
+    }
+
+    /// A session's composer: the host's parts, no tray.
+    pub fn with_host(mut self, host: ComposerHost) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    fn present(&self, view: AnyView, tall: bool, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            let sheets = workspace.read(cx).shell.sheets.clone();
+            sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
+        }
+    }
+
+    /// Words being dictated into this composer can be sent before they are in the draft.
+    fn dictating_words(&self, cx: &App) -> bool {
+        let target = self.model.read(cx).dictation_target();
+        let dictation = self.dictation.read(cx);
+        dictation.phase().target() == Some(target.as_ref()) && !dictation.live_text().is_empty()
+    }
+
+    /// execution-options-controls.tsx `NewSessionExecutionControls`: the
+    /// chips on the tray, its lower edge tucked behind the card.
+    fn tray(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let branch = model.base_branch_label();
+        let checkout = CheckoutMode::from_worktree(model.use_worktree);
+        let mut fill = p.muted;
+        fill.a = 0.6;
+        div()
+            .mx(px(12.))
+            .px(px(10.))
+            .pb(px(16.))
+            .rounded_t(px(20.))
+            .bg(fill)
+            .flex()
+            .flex_row()
+            .gap(px(12.))
+            .child(
+                tray_chip("tray-branch", "git-branch", Some(branch), cx).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let view =
+                            BranchSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                        this.present(view, false, cx);
+                    },
+                )),
+            )
+            .child(
+                tray_chip(
+                    "tray-checkout",
+                    checkout_icon(checkout),
+                    Some(checkout.label().into()),
+                    cx,
+                )
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let view = CheckoutSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                    this.present(view, false, cx);
+                })),
+            )
+    }
+
+    /// The reference pills, and on a launcher the photos waiting to be sent.
+    fn pills(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let model = self.model.read(cx);
+        let references: Vec<(String, String, bool)> = model
+            .references
+            .iter()
+            .map(|r| (r.key(), r.label.clone(), r.kind == ReferenceKind::Skill))
+            .collect();
+        let photos: Vec<(u64, String)> = match model.photo_intake {
+            PhotoIntake::Pill => model
+                .photos
+                .iter()
+                .map(|p| (p.id, p.name.clone()))
+                .collect(),
+            PhotoIntake::Upload => Vec::new(),
+        };
+        let mut pills: Vec<AnyElement> = references
+            .into_iter()
+            .enumerate()
+            .map(|(index, (key, label, skill))| {
+                pill(
+                    ElementId::Name(format!("pill-{index}").into()),
+                    label,
+                    skill,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let key = key.clone();
+                    this.model.update(cx, |m, cx| m.detach_reference(&key, cx));
+                }))
+                .into_any_element()
+            })
+            .collect();
+        pills.extend(photos.into_iter().map(|(id, name)| {
+            pill(
+                ElementId::Name(format!("photo-pill-{id}").into()),
+                name,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.model.update(cx, |m, cx| m.remove_photo(id, cx));
+            }))
+            .into_any_element()
+        }));
+        pills
+    }
+
+    /// `.ups` (image-upload-preview-list.tsx): picked photos with their upload state.
+    fn upload_tiles(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let model = self.model.read(cx);
+        if model.photo_intake != PhotoIntake::Upload || model.photos.is_empty() {
+            return None;
+        }
+        let photos = model.photos.clone();
+        let tiles: Vec<AnyElement> = photos
+            .into_iter()
+            .map(|photo| upload_tile(photo, cx))
+            .collect();
+        Some(
+            div()
+                .id("upload-tiles")
+                .mt(px(-2.))
+                .overflow_x_scroll()
+                .child(div().flex().flex_row().gap(px(8.)).children(tiles))
+                .into_any_element(),
+        )
+    }
+
+    /// Context, the model and the accessory; the recorder takes their place while dictating.
+    fn controls(&self, accessory: Option<AnyElement>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let target = model.dictation_target();
+        let runtime = model.runtime.clone();
+        let disabled = model.locks.picker_disabled();
+        if self.dictation.read(cx).phase().target() == Some(target.as_ref()) {
+            return vec![div()
+                .flex_1()
+                .child(dictation_ui::dictation_recorder(&self.dictation, cx))
+                .into_any_element()];
+        }
+        let weak = self.model.downgrade();
+        let deliver: DeliverWords = Rc::new(move |words, cx| {
+            weak.update(cx, |m, cx| m.insert_dictated(&words, cx)).ok();
+        });
+        // The row (spacing 2) holds these, the microphone and Send: a short row
+        // first drops the accessory's word, then truncates the model's name.
+        // The accessory is a row item so that it can take the row's free space
+        // (`ui::fits`); the spacer's 6 and the 6 before the microphone and Send
+        // keep the SwiftUI app's spacing of 8 around the spacer and between them.
+        let mut controls = vec![div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .min_w_0()
+            .child(
+                div()
+                    .id("composer-context")
+                    .flex_none()
+                    .size(px(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(20.))
+                    .active(|s| s.bg(p.pressed))
+                    .child(icon("plus", 19., p.t300))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let view =
+                            ContextSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                        this.present(view, false, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(4.))
+                    .w(px(1.))
+                    .h(px(18.))
+                    .bg(p.border),
+            )
+            .child(self.model_pill(&runtime, disabled, cx))
+            .into_any_element()];
+        controls.extend(accessory);
+        controls.push(div().flex_1().min_w(px(6.)).into_any_element());
+        // The microphone keeps the 44pt hit area of the SwiftUI app's button.
+        controls.extend(
+            dictation_ui::dictation_button(&self.dictation, target, deliver, cx).map(|button| {
+                div()
+                    .flex_none()
+                    .ml(px(6.))
+                    .size(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(button)
+                    .into_any_element()
+            }),
+        );
+        controls
+    }
+
+    fn send_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let sending = model.is_sending;
+        let can_send = model.can_send(cx) || (!sending && self.dictating_words(cx));
+        let foreground = if can_send {
+            p.primary_foreground
+        } else {
+            p.disabled_foreground
+        };
+        div()
+            .id("composer-send")
+            .size(px(44.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(36.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if can_send { p.primary } else { p.disabled_fill })
+                    .child(if sending {
+                        fluid_ui::spinner::spinner(p.primary_foreground, 17.).into_any_element()
+                    } else {
+                        icon("arrow-up-sw3", 18., foreground).into_any_element()
+                    }),
+            )
+            .when(can_send, |b| {
+                b.on_click(cx.listener(|this, _, window, cx| {
+                    let settle = ComposerModel::settle_dictation(&this.model, cx);
+                    let send = this.on_send.clone();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |_, cx| {
+                        if settle.await {
+                            handle.update(cx, |_, window, cx| send(window, cx)).ok();
+                        }
+                    })
+                    .detach();
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn card(
+        &self,
+        parts: ComposerParts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let input = model.input.clone();
+        let focus = input.read(cx).focus_handle();
+        let focused = focus.is_focused(window);
+        let target = model.dictation_target();
+        let pills = self.pills(cx);
+        let tiles = self.upload_tiles(cx);
+        let ComposerParts {
+            header,
+            accessory,
+            trailing,
+        } = parts;
+        let controls = self.controls(accessory, cx);
+        let trailing = trailing.unwrap_or_else(|| self.send_button(cx));
+        let shadows = if focused {
+            vec![shadow(0.10, 1., 1.), shadow(0.07, 4., 3.)]
+        } else {
+            vec![shadow(0.05, 1., 1.)]
+        };
+        div()
+            .id("composer-card")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(14.))
+            .rounded(px(16.))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .shadow(shadows)
+            .children(header)
+            .children(tiles)
+            .when(!pills.is_empty(), |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(pills),
+                )
+            })
+            .child(
+                div()
+                    .id("composer-editor")
+                    .min_h(px(24.))
+                    .text_style(COMPOSER_TEXT)
+                    .text_color(p.fg)
+                    .child(input)
+                    .on_click(move |_, window, cx| window.focus(&focus, cx)),
+            )
+            .children(dictation_ui::dictation_live_words(
+                &self.dictation,
+                &target,
+                cx,
+            ))
+            .children(dictation_ui::dictation_notice(&self.dictation, &target, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(controls)
+                    .child(div().flex_none().ml(px(6.)).child(trailing)),
+            )
+    }
+
+    fn model_pill(
+        &self,
+        runtime: &RuntimeChoice,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let mut faint = p.t300;
+        faint.a = 0.3;
+        let mut secondary_color = p.t300;
+        secondary_color.a = 0.7;
+        let mut disabled_fill = p.muted;
+        disabled_fill.a = 0.4;
+        div()
+            .id("composer-model")
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .h(px(40.))
+            .px(px(8.))
+            .rounded(px(4.))
+            .text_style(TextStyle::new(13.5).weight(500.))
+            .text_color(p.t300)
+            .child(
+                div()
+                    .flex_none()
+                    .child(glyphs::agent_logo(&runtime.agent, 16., p.t300)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(runtime.pill_label()),
+            )
+            .when_some(runtime.pill_secondary(), |pill, secondary| {
+                pill.child(div().flex_none().text_color(faint).child("·"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(secondary_color)
+                            .child(secondary),
+                    )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.6)
+                    .child(icon("chevron-down", 13., p.t300)),
+            )
+            .map(|pill| {
+                if disabled {
+                    pill.bg(disabled_fill).opacity(0.4)
+                } else {
+                    pill.active(|s| s.bg(p.pressed))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let view =
+                                ModelSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                            this.present(view, false, cx);
+                        }))
+                }
+            })
+    }
+}
+
+/// The launch options' draft went into the first composer shown.
+struct LaunchDraftApplied;
+
+impl gpui::Global for LaunchDraftApplied {}
+
+/// `-ChroDraft` and `-ChroAttach`: the first composer shown holds that text
+/// and those images, as if typed and picked (screenshot comparison).
+fn apply_launch_draft(model: &Entity<ComposerModel>, cx: &mut App) {
+    if cx.has_global::<LaunchDraftApplied>() {
+        return;
+    }
+    cx.set_global(LaunchDraftApplied);
+    let options = crate::launch::LaunchOptions::current();
+    let photos: Vec<PickedPhoto> = options
+        .attach
+        .iter()
+        .filter_map(|path| std::fs::read(path).ok())
+        .enumerate()
+        .filter_map(|(index, data)| crate::bridge::photos::prepared(index, data, None, |_| None))
+        .collect();
+    model.update(cx, |model, cx| {
+        if let Some(draft) = options.draft {
+            let input = model.input.clone();
+            input.update(cx, |input, cx| input.set_content(draft, cx));
+        }
+        if !photos.is_empty() {
+            model.attach_photos(photos, cx);
+        }
+    });
+}
+
+impl Render for ComposerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        apply_launch_draft(&self.model, cx);
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let shows_tray = self.host.is_none() && !model.is_scratch && model.is_repository;
+        let parts = match &self.host {
+            Some(host) => host(window, cx),
+            None => ComposerParts::default(),
+        };
+        let mut backdrop = p.bg;
+        backdrop.a = 0.8;
+        div()
+            .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(8.))
+            .bg(backdrop)
+            .when(shows_tray, |column| column.child(self.tray(cx)))
+            .child(
+                div()
+                    .when(shows_tray, |card| card.mt(px(-16.)))
+                    .child(self.card(parts, window, cx)),
+            )
+    }
+}
+
+/// A removable pill: blue for context and photos, green for skills.
+fn pill(id: ElementId, label: String, skill: bool) -> gpui::Stateful<gpui::Div> {
+    let (fg, bg) = if skill {
+        (0x047857, 0xECFDF5)
+    } else {
+        (0x2563EB, 0xEFF6FF)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .text_style(TextStyle::new(13.5))
+        .text_color(rgb(fg))
+        .child(div().whitespace_nowrap().child(label))
+        .child(icon("x", 12., rgb(fg).into()))
+}
+
+/// One picked photo: its picture, its name, and how its upload went.
+fn upload_tile(photo: ComposerPhoto, cx: &mut Context<ComposerView>) -> AnyElement {
+    let p = cx.palette().clone();
+    let id = photo.id;
+    let mut veil = p.bg;
+    veil.a = 0.5;
+    let mut chip = p.bg;
+    chip.a = 0.7;
+    let mut edge = p.border;
+    edge.a = 0.5;
+    let status: Option<AnyElement> = match &photo.state {
+        PhotoState::Uploading => Some(
+            div()
+                .text_style(TextStyle::new(11.))
+                .text_color(p.t300)
+                .child("Uploading...")
+                .into_any_element(),
+        ),
+        PhotoState::Failed(message) => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .text_style(TextStyle::new(11.))
+                        .text_color(p.destructive)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(icon("circle-alert", 12., p.destructive))
+                                .child("Upload failed"),
+                        )
+                        .child(div().line_clamp(2).child(message.clone())),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("upload-retry-{id}").into()))
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .min_h(px(30.))
+                                .flex()
+                                .items_center()
+                                .bg(p.muted)
+                                .text_style(TextStyle::new(11.))
+                                .text_color(p.t200)
+                                .child("Retry"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.retry_photo(id, cx));
+                        })),
+                )
+                .into_any_element(),
+        ),
+        PhotoState::Attached | PhotoState::Uploaded(_) => None,
+    };
+    div()
+        .id(ElementId::Name(format!("upload-{id}").into()))
+        .w(px(112.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        .rounded(px(4.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(edge)
+        .child(
+            div()
+                .relative()
+                .w(px(112.))
+                .h(px(80.))
+                .overflow_hidden()
+                .bg(p.bg80)
+                .child(
+                    img(photo.image.clone())
+                        .w(px(112.))
+                        .h(px(80.))
+                        .object_fit(ObjectFit::Cover),
+                )
+                .when(photo.state == PhotoState::Uploading, |picture| {
+                    picture.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(veil)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(fluid_ui::spinner::spinner(p.primary, 16.)),
+                    )
+                })
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("upload-remove-{id}").into()))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .size(px(44.))
+                        .flex()
+                        .justify_end()
+                        .p(px(4.))
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(chip)
+                                .child(icon("x", 12., p.t300)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.remove_photo(id, cx));
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .px(px(8.))
+                .pt(px(4.))
+                .pb(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_style(TextStyle::new(10.5).weight(500.))
+                        .text_color(p.fg)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(photo.name.clone()),
+                )
+                .children(status),
+        )
+        .into_any_element()
+}
+
+fn shadow(opacity: f32, radius: f32, y: f32) -> BoxShadow {
+    BoxShadow {
+        color: gpui::hsla(0., 0., 0., opacity),
+        offset: gpui::point(px(0.), px(y)),
+        blur_radius: px(radius),
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+
+pub fn checkout_icon(mode: CheckoutMode) -> &'static str {
+    match mode {
+        CheckoutMode::Worktree => "git-fork",
+        CheckoutMode::CurrentCheckout => "folder",
+    }
+}
+
+/// A chip's glyph and value directly on the tray: no outline, no chevron.
+fn tray_chip(
+    id: &'static str,
+    name: &'static str,
+    text: Option<String>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let p = cx.palette();
+    div()
+        .id(id)
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .min_w(px(44.))
+        .min_h(px(44.))
+        .px(px(12.))
+        .rounded(px(22.))
+        .text_color(p.fg)
+        .active(|s| s.bg(p.pressed))
+        .child(icon(name, 16., p.fg))
+        .when_some(text, |chip, text| {
+            chip.child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_style(TextStyle::new(14.))
+                    .child(text),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::Client;
+    use gpui::TestAppContext;
+    use mobile_link::client::testing::FakeDesk;
+
+    #[gpui::test]
+    fn dictated_words_go_in_at_the_caret_and_a_refused_draft_comes_back_first(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let desk = FakeDesk::new();
+        let client = Client::new(
+            desk.link(&desk.offer().device_token),
+            runtime.handle().clone(),
+        );
+        let services = WorkspaceServices::new(client);
+        let model = cx.new(|cx| ComposerModel::for_session("p1".into(), false, services, cx));
+        model.update(cx, |model, cx| {
+            assert_eq!(model.photo_intake, PhotoIntake::Upload);
+            let input = model.input.clone();
+            input.update(cx, |input, cx| {
+                input.set_content_and_caret("Fix  please", 4, cx)
+            });
+            model.insert_dictated("the build", cx);
+            assert_eq!(model.text(cx), "Fix the build please");
+            assert_eq!(model.input.read(cx).selected_range(), 13..13);
+            model.insert_dictated("now", cx);
+            assert_eq!(model.text(cx), "Fix the build now please");
+
+            model.attach(
+                ComposerReference {
+                    kind: ReferenceKind::File,
+                    label: "@a.rs".into(),
+                    target: "src/a.rs".into(),
+                },
+                cx,
+            );
+            let draft = model.take_draft(cx);
+            assert!(model.is_empty(cx));
+            let input = model.input.clone();
+            input.update(cx, |input, cx| input.set_content("and the docs", cx));
+            model.restore_draft(draft, cx);
+            assert_eq!(model.text(cx), "Fix the build now please\nand the docs");
+            assert_eq!(model.references.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_typed_trigger_at_a_word_start_opens_its_picker() {
+        assert!(matches!(typed_trigger("", "@"), Some(ContextLevel::Root)));
+        assert!(matches!(
+            typed_trigger("fix ", "fix /"),
+            Some(ContextLevel::Skills)
+        ));
+        assert!(typed_trigger("a@b", "a@b@").is_none());
+        assert!(typed_trigger("mail", "mail@").is_none());
+        assert!(typed_trigger("", "@@").is_none());
+        assert!(typed_trigger("abc", "ab").is_none());
+    }
+}

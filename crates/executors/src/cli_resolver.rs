@@ -47,6 +47,14 @@ pub enum ResolutionSource {
 
 /// Resolve a CLI binary using the manifest's layered discovery sequence.
 pub async fn resolve_cli(manifest: &'static CliManifest) -> Option<ResolvedBinary> {
+    resolve_cli_with_refresh(manifest, crate::shell::refresh_login_shell_path()).await
+}
+
+/// Resolve with a caller-owned PATH refresh, shared by an install-status pass.
+pub(crate) async fn resolve_cli_with_refresh(
+    manifest: &'static CliManifest,
+    refresh: impl std::future::Future<Output = bool>,
+) -> Option<ResolvedBinary> {
     if let Some(found) = resolve_from_env(manifest) {
         return Some(found);
     }
@@ -55,7 +63,7 @@ pub async fn resolve_cli(manifest: &'static CliManifest) -> Option<ResolvedBinar
         return Some(found);
     }
 
-    if crate::shell::refresh_login_shell_path().await
+    if refresh.await
         && let Some(found) = walk_candidates(manifest).await
     {
         return Some(found);

@@ -379,7 +379,7 @@ impl EventService {
                             return;
                         }
 
-                        let Some(collection) = collection_for_table(preupdate.table) else {
+                        let Some((table, collection)) = streamed_table(preupdate.table) else {
                             return;
                         };
 
@@ -392,9 +392,11 @@ impl EventService {
 
                         let Some(id) = id else { return };
 
-                        pending_for_preupdate
-                            .lock()
-                            .push(PendingChange::Delete { collection, id });
+                        pending_for_preupdate.lock().push(PendingChange::Delete {
+                            table,
+                            collection,
+                            id,
+                        });
                     },
                 );
 
@@ -442,31 +444,25 @@ enum PendingChange {
         rowid: i64,
     },
     Delete {
+        table: &'static str,
         collection: &'static str,
         id: Uuid,
     },
 }
 
-/// The patch collection a table's rows are published under, or `None` for tables
-/// that are not part of the streamed state.
-fn collection_for_table(table: &str) -> Option<&'static str> {
-    match table {
-        "task_records" => Some("tasks"),
-        "task_runs" => Some("task_runs"),
-        "task_sessions" => Some("task_sessions"),
-        "task_drafts" => Some("task_drafts"),
-        "session_queue" => Some("session_queue"),
-        _ => None,
-    }
-}
+/// Tables whose rows are part of the streamed state, and the patch collection
+/// each is published under.
+const STREAMED_TABLES: [(&str, &str); 5] = [
+    ("task_records", "tasks"),
+    ("task_runs", "task_runs"),
+    ("task_sessions", "task_sessions"),
+    ("task_drafts", "task_drafts"),
+    ("session_queue", "session_queue"),
+];
 
-/// How long to keep re-reading a row that still looks unchanged before giving up
-/// and publishing whatever is there. The commit being waited on is already
-/// in-flight on another thread, so this is microseconds in practice; the budget
-/// only bounds the pathological case (a write that genuinely changed nothing).
-const READ_BACK_YIELDS: usize = 8;
-const READ_BACK_SLEEPS: usize = 20;
-const READ_BACK_SLEEP: std::time::Duration = std::time::Duration::from_millis(1);
+fn streamed_table(table: &str) -> Option<(&'static str, &'static str)> {
+    STREAMED_TABLES.into_iter().find(|(name, _)| *name == table)
+}
 
 /// Read back and publish committed rows, one batch at a time in commit order.
 ///
@@ -479,17 +475,29 @@ async fn dispatch_committed_changes(
     entry_counter: Arc<AsyncRwLock<usize>>,
     mut receiver: mpsc::UnboundedReceiver<Vec<PendingChange>>,
 ) {
-    // Fingerprint of the last value published per row. A read-back that returns
-    // exactly what was published last has not observed the change it is
-    // reporting, which is how a pre-commit read is recognised without needing to
-    // know what the new value should be.
-    let mut published: HashMap<(&'static str, Uuid), u64> = HashMap::new();
-
     while let Some(batch) = receiver.recv().await {
+        // SQLite invokes its commit hook before releasing the writer lock.
+        // Acquire that lock on the reader connection before reading the batch:
+        // this is a commit boundary even for a row first seen after hydration.
+        let barrier = match db.pool().begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                error!(%error, "event commit barrier failed");
+                continue;
+            }
+        };
+        if let Err(error) = barrier.rollback().await {
+            error!(%error, "event commit barrier release failed");
+            continue;
+        }
         for change in batch {
             match change {
-                PendingChange::Delete { collection, id } => {
-                    published.remove(&(collection, id));
+                PendingChange::Delete {
+                    table,
+                    collection,
+                    id,
+                } => {
+                    wait_until_deleted(&db, table, id).await;
                     msg_store.broadcast(LogEntry::from(remove_patch(collection, id)));
                 }
                 PendingChange::Upsert {
@@ -497,7 +505,7 @@ async fn dispatch_committed_changes(
                     operation,
                     rowid,
                 } => {
-                    if collection_for_table(&table).is_none() {
+                    if streamed_table(&table).is_none() {
                         let mut guard = entry_counter.write().await;
                         *guard += 1;
                         let path = format!("/entries/{}", *guard);
@@ -514,54 +522,24 @@ async fn dispatch_committed_changes(
                         continue;
                     }
 
-                    publish_changed_row(
-                        &db,
-                        &msg_store,
-                        &indexes,
-                        &mut published,
-                        &table,
-                        operation,
-                        rowid,
-                    )
-                    .await;
+                    publish_changed_row(&db, &msg_store, &indexes, &table, operation, rowid).await;
                 }
             }
         }
     }
 }
 
-/// Publish a changed row once the read-back actually reflects the change.
+/// Read and publish a row after its writer crossed the commit barrier.
 async fn publish_changed_row(
     db: &DBService,
     msg_store: &Arc<MsgStore>,
     indexes: &EventIndexes,
-    published: &mut HashMap<(&'static str, Uuid), u64>,
     table: &str,
     operation: SqliteOperation,
     rowid: i64,
 ) {
-    let attempts = READ_BACK_YIELDS + READ_BACK_SLEEPS;
-    for attempt in 0..=attempts {
-        let snapshot = match read_changed_row(db, indexes, table, rowid).await {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                error!("event hook error: {err}");
-                return;
-            }
-        };
-
-        let last_attempt = attempt == attempts;
-        if let Some(snapshot) = snapshot {
-            let key = (snapshot.collection, snapshot.id);
-            let fingerprint = fingerprint(&snapshot.value);
-            if !last_attempt && published.get(&key) == Some(&fingerprint) {
-                // Still the value already on the wire: the change is not
-                // visible on this connection yet.
-                back_off(attempt).await;
-                continue;
-            }
-
-            published.insert(key, fingerprint);
+    match read_changed_row(db, indexes, table, rowid).await {
+        Ok(Some(snapshot)) => {
             let path = format!(
                 "/{}/{}",
                 snapshot.collection,
@@ -572,29 +550,11 @@ async fn publish_changed_row(
                 SqliteOperation::Insert => PatchOperation::Add(AddOperation { path, value }),
                 _ => PatchOperation::Replace(ReplaceOperation { path, value }),
             }])));
-            return;
         }
-
-        // An insert whose row is not there yet is the same race seen from the
-        // other side; dropping it silently is what left rows missing from the UI.
-        if last_attempt {
-            error!(
-                table,
-                rowid,
-                op = format_sqlite_op(operation),
-                "row was never visible after its commit; change not published"
-            );
-            return;
-        }
-        back_off(attempt).await;
-    }
-}
-
-async fn back_off(attempt: usize) {
-    if attempt < READ_BACK_YIELDS {
-        tokio::task::yield_now().await;
-    } else {
-        tokio::time::sleep(READ_BACK_SLEEP).await;
+        // A later committed delete can remove a row before this batch is read.
+        // Its own queued remove patch remains authoritative.
+        Ok(None) => {}
+        Err(error) => error!(%error, "event row read failed"),
     }
 }
 
@@ -684,13 +644,6 @@ async fn read_changed_row(
         _ => None,
     };
     Ok(snapshot)
-}
-
-fn fingerprint(value: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.to_string().hash(&mut hasher);
-    hasher.finish()
 }
 
 async fn resolve_project_id(
@@ -788,6 +741,69 @@ fn parse_collection_patch(entry: &LogEntry, collection: &str) -> Option<(PatchOp
     Some((op.clone(), id))
 }
 
+/// The longest text a session carries in the sidebar stream. Every text the
+/// sidebar shows is a line or two; a longer one is cut, so one session can
+/// never outgrow a stream message.
+const SIDEBAR_TEXT_BYTES: usize = 4 * 1024;
+
+/// A session as the sidebar stream carries it: without its description,
+/// which no sidebar reads and which holds a pasted prompt of any size, and
+/// with every text cut to [`SIDEBAR_TEXT_BYTES`].
+fn sidebar_value(mut value: Value) -> Value {
+    if let Some(task) = value.as_object_mut() {
+        task.insert("description".into(), Value::Null);
+        for field in task.values_mut() {
+            if let Value::String(text) = field {
+                if text.len() > SIDEBAR_TEXT_BYTES {
+                    let mut end = SIDEBAR_TEXT_BYTES;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                }
+            }
+        }
+    }
+    value
+}
+
+/// A hub entry as the sidebar stream sends it: a change to a session carries
+/// its [`sidebar_value`], archived or not. An archive therefore arrives as the
+/// archived session with its `archive_reason`, which tells it apart from a
+/// deletion (a removal); clients drop archived sessions from their list.
+/// Every other entry passes unchanged.
+fn sidebar_change(entry: LogEntry) -> LogEntry {
+    let Some((operation, id)) = parse_collection_patch(&entry, "tasks") else {
+        return entry;
+    };
+    let value = match operation {
+        PatchOperation::Add(AddOperation { value, .. })
+        | PatchOperation::Replace(ReplaceOperation { value, .. }) => value,
+        _ => return entry,
+    };
+    LogEntry::from(Patch(vec![PatchOperation::Replace(ReplaceOperation {
+        path: format!("/tasks/{}", escape_segment(&id.to_string())),
+        value: sidebar_value(value),
+    })]))
+}
+
+/// What a resnapshot yields: one entry, or a snapshot sent in parts.
+trait SnapshotEntries: Send {
+    fn into_entries(self) -> Vec<LogEntry>;
+}
+
+impl SnapshotEntries for LogEntry {
+    fn into_entries(self) -> Vec<LogEntry> {
+        vec![self]
+    }
+}
+
+impl SnapshotEntries for Vec<LogEntry> {
+    fn into_entries(self) -> Vec<LogEntry> {
+        self
+    }
+}
+
 /// Live tail of the shared event hub for one snapshot+patch stream.
 ///
 /// Two correctness guarantees the naive `BroadcastStream + filter_map` chain
@@ -800,7 +816,7 @@ fn parse_collection_patch(entry: &LogEntry, collection: &str) -> Option<(PatchOp
 ///   client on this socket until reconnect. Instead, drop the stale backlog
 ///   (`resubscribe` points at the tail) and emit a fresh full snapshot, which
 ///   supersedes whatever was lost.
-fn live_stream_with_resync<F, S, Fut>(
+fn live_stream_with_resync<F, S, Fut, E>(
     rx: tokio::sync::broadcast::Receiver<LogEntry>,
     filter: F,
     resnapshot: S,
@@ -808,7 +824,8 @@ fn live_stream_with_resync<F, S, Fut>(
 where
     F: Fn(&LogEntry) -> bool + Send + 'static,
     S: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<LogEntry, EventError>> + Send,
+    Fut: std::future::Future<Output = Result<E, EventError>> + Send,
+    E: SnapshotEntries,
 {
     use futures::StreamExt;
     use tokio::sync::broadcast::error::RecvError;
@@ -820,20 +837,27 @@ where
                 match rx.recv().await {
                     Ok(entry) => {
                         if filter(&entry) {
-                            return Some((Ok(entry), (rx, filter, resnapshot)));
+                            return Some((
+                                futures::stream::iter(vec![Ok(entry)]),
+                                (rx, filter, resnapshot),
+                            ));
                         }
                     }
                     Err(RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "event stream lagged; resyncing from snapshot");
                         rx = rx.resubscribe();
-                        let snapshot = resnapshot().await.map_err(std::io::Error::other);
-                        return Some((snapshot, (rx, filter, resnapshot)));
+                        let snapshot = match resnapshot().await {
+                            Ok(entries) => entries.into_entries().into_iter().map(Ok).collect(),
+                            Err(error) => vec![Err(std::io::Error::other(error))],
+                        };
+                        return Some((futures::stream::iter(snapshot), (rx, filter, resnapshot)));
                     }
                     Err(RecvError::Closed) => return None,
                 }
             }
         },
     )
+    .flatten()
     .boxed()
 }
 
@@ -885,12 +909,18 @@ impl EventService {
             .boxed())
     }
 
-    /// Stream tasks across all projects with initial snapshot + live updates.
+    /// Stream every unarchived session across all projects: a snapshot, then
+    /// live updates.
     ///
-    /// Unlike [`EventService::stream_tasks_raw`], no project filter is applied:
-    /// every task patch (add/replace/remove) is forwarded. Each task value
-    /// already carries its `project_id`, so the cross-project inbox can render
-    /// and route without a per-project subscription.
+    /// Unlike [`EventService::stream_tasks_raw`], no project filter is applied.
+    /// Each task value carries its `project_id`, so the cross-project sidebar
+    /// can render and route without a per-project subscription. The snapshot
+    /// omits archived sessions, so it is the size of the live work rather than
+    /// of the whole history; a session archived later arrives as the archived
+    /// session (see [`sidebar_change`]). No message outgrows a stream
+    /// message however much live work there is: each session is bounded by
+    /// [`sidebar_value`] and the snapshot is sent in bounded parts
+    /// ([`log_types::collection_snapshot`]).
     pub async fn stream_all_tasks_raw(
         &self,
     ) -> Result<futures::stream::BoxStream<'static, Result<LogEntry, std::io::Error>>, EventError>
@@ -901,23 +931,24 @@ impl EventService {
         let make_snapshot = move || {
             let pool = pool.clone();
             async move {
-                let tasks = TaskRecord::list_all(&pool).await?;
-                let mut tasks_map = serde_json::Map::new();
-                for task in &tasks {
-                    tasks_map.insert(task.id.to_string(), serde_json::to_value(task)?);
+                let mut members = Vec::new();
+                for task in TaskRecord::list_live(&pool).await? {
+                    members.push((
+                        task.id.to_string(),
+                        sidebar_value(serde_json::to_value(&task)?),
+                    ));
                 }
-                Ok(LogEntry::from(Patch(vec![PatchOperation::Replace(
-                    ReplaceOperation {
-                        path: "/tasks".to_string(),
-                        value: Value::Object(tasks_map),
-                    },
-                )])))
+                Ok::<_, EventError>(log_types::collection_snapshot(
+                    "tasks",
+                    members,
+                    log_types::SNAPSHOT_PART_BYTES,
+                ))
             }
         };
 
         // Subscribe before the snapshot read so nothing falls in between.
         let rx = self.resources.msg_store.subscribe();
-        let initial_msg = make_snapshot().await?;
+        let initial = make_snapshot().await?;
 
         let filter = |entry: &LogEntry| -> bool {
             match entry {
@@ -926,9 +957,11 @@ impl EventService {
             }
         };
 
-        let initial_stream = futures::stream::once(async move { Ok(initial_msg) });
-        Ok(initial_stream
-            .chain(live_stream_with_resync(rx, filter, make_snapshot))
+        Ok(futures::stream::iter(initial.into_iter().map(Ok))
+            .chain(
+                live_stream_with_resync(rx, filter, make_snapshot)
+                    .map(|entry| entry.map(sidebar_change)),
+            )
             .boxed())
     }
 
@@ -1157,5 +1190,34 @@ fn get_patch_path(op: &PatchOperation) -> &str {
         PatchOperation::Move(o) => &o.path,
         PatchOperation::Copy(o) => &o.path,
         PatchOperation::Test(o) => &o.path,
+    }
+}
+
+const READ_BACK_YIELDS: usize = 8;
+const READ_BACK_SLEEPS: usize = 8;
+const READ_BACK_SLEEP: std::time::Duration = std::time::Duration::from_millis(1);
+async fn wait_until_deleted(db: &DBService, table: &'static str, id: Uuid) {
+    let query = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?)");
+    for attempt in 0..READ_BACK_YIELDS + READ_BACK_SLEEPS {
+        match sqlx::query_scalar::<_, bool>(&query)
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+        {
+            Ok(true) => back_off(attempt).await,
+            Ok(false) => return,
+            Err(err) => {
+                error!(table, %id, "deleted row could not be read back: {err}");
+                return;
+            }
+        }
+    }
+}
+
+async fn back_off(attempt: usize) {
+    if attempt < READ_BACK_YIELDS {
+        tokio::task::yield_now().await;
+    } else {
+        tokio::time::sleep(READ_BACK_SLEEP).await;
     }
 }

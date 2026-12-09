@@ -5,12 +5,15 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+process = { path = "../process" }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+command-group = { version = "5", features = ["with-tokio"] }
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqlx = { version = "0.8", features = [
+sqlx = { version = "=0.8.6", features = [
     "runtime-tokio-rustls",
     "sqlite",
     "macros",
@@ -37,6 +40,7 @@ approvals = { path = "../approvals" }
 file-search-cache = { path = "../file-search-cache" }
 diff-stream = { path = "../diff-stream" }
 executors = { path = "../executors" }
+server-contract = { path = "../server-contract" }
 skills = { path = "../skills" }
 
 [dev-dependencies]

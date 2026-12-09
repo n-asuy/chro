@@ -37,6 +37,8 @@ pub struct SessionListItem {
     pub note: Option<String>,
     pub forked_from_title: Option<String>,
     pub delegated_from_id: Option<Uuid>,
+    /// The session's icon name (`TaskRecord::icon`), drawn at the row's start.
+    pub icon: Option<String>,
 }
 
 impl From<TaskRecord> for SessionListItem {
@@ -56,6 +58,7 @@ impl From<TaskRecord> for SessionListItem {
             note: task.note,
             forked_from_title: task.forked_from_title,
             delegated_from_id: task.delegated_from_id,
+            icon: task.icon,
         }
     }
 }
@@ -74,7 +77,7 @@ impl SessionListItem {
 /// `SELECT_TASKS_WITH_FORK` does for full records.
 const SELECT_ITEMS: &str = "SELECT t.id, t.project_id, t.title, t.status, t.branch, \
      t.worktree_deleted, t.active_session_id, t.awaiting_input, t.updated_at, \
-     t.last_executor, t.last_summary, t.note, \
+     t.last_executor, t.last_summary, t.note, t.icon, \
      f.label AS forked_from_title, d.target_task_id AS delegated_from_id \
      FROM task_records t \
      LEFT JOIN task_context_refs f ON f.task_id = t.id AND f.kind = 'fork' \
@@ -398,6 +401,7 @@ mod tests {
             note: None,
             forked_from_title: None,
             delegated_from_id: None,
+            icon: None,
         }
     }
 
@@ -632,6 +636,7 @@ mod tests {
                 "branch",
                 "delegated_from_id",
                 "forked_from_title",
+                "icon",
                 "id",
                 "last_executor",
                 "last_summary",

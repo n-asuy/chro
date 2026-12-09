@@ -1,0 +1,8 @@
+# The web client's toolchain: GPUI's web platform needs nightly for its
+# shared-memory threads (build-std, atomics). Dated so every build of this
+# workspace, and the shell's wasm checks, use the same compiler.
+[toolchain]
+channel = "nightly-2026-12-03"
+components = ["rust-src", "clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

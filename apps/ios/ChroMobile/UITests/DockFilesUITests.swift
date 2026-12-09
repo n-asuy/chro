@@ -1,6 +1,6 @@
 import XCTest
 
-/// The right dock's Files and Agent panels on the fixture services.
+/// The right dock's Files panel on the fixture services.
 @MainActor
 final class DockFilesUITests: XCTestCase {
     private var app: XCUIApplication!
@@ -92,22 +92,5 @@ final class DockFilesUITests: XCTestCase {
         app.typeText("\n")
 
         XCTAssertTrue(row("New file.md").waitForExistence(timeout: 3))
-    }
-
-    func testAgentPanelFollowsTheFolderPickedInFiles() {
-        openProjectFiles()
-        button("Agent").tap()
-        XCTAssertTrue(text("Select a directory in Files").waitForExistence(timeout: 2))
-        button("Files").tap()
-        row("docs").tap()
-        button("Agent").tap()
-        XCTAssertTrue(text("inventory-service / docs").waitForExistence(timeout: 3))
-        XCTAssertTrue(text("No instructions file").exists)
-        XCTAssertTrue(text("No history yet").exists)
-        button("Files").tap()
-        row("inventory-service").tap()
-        button("Agent").tap()
-        XCTAssertTrue(text("Summarize stock module").waitForExistence(timeout: 3))
-        XCTAssertTrue(button("New session here").exists)
     }
 }

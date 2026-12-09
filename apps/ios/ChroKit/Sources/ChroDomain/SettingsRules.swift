@@ -78,10 +78,11 @@ public enum AgentCliText {
         version ?? (found ? "version n/a" : "not found")
     }
 
-    /// The Agents pane's version text.
-    public static func paneVersion(found: Bool, version: String?) -> String {
-        version ?? (found ? "Version unavailable" : "Not found")
-    }
+    /// The Agents pane's version of a detected executable.
+    public static func executableVersion(_ version: String?) -> String { version ?? "Version unavailable" }
+
+    /// The Agents pane's count beside "Installed".
+    public static func detected(_ count: Int) -> String { "\(count) detected" }
 
     /// The display label of a `/rpc/cli-status` manifest name.
     public static func label(forManifestName name: String) -> String {
@@ -89,6 +90,10 @@ public enum AgentCliText {
         case "claude": return "Claude Code"
         case "codex": return "Codex"
         case "pi": return "pi"
+        case "antigravity": return "Antigravity"
+        case "hermes": return "Hermes"
+        case "gemini": return "Gemini"
+        case "grok": return "Grok"
         default: return name
         }
     }
@@ -99,6 +104,10 @@ public enum AgentCliText {
         case "claude": return .claudeCode
         case "codex": return .codex
         case "pi": return .pi
+        case "antigravity": return .antigravity
+        case "hermes": return .hermes
+        case "gemini": return .gemini
+        case "grok": return .grok
         default: return nil
         }
     }

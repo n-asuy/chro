@@ -1,5 +1,6 @@
 //! Process-group handle shared by coding-agent executors.
 
+#[cfg(unix)]
 use std::time::Duration;
 
 use command_group::AsyncGroupChild;

@@ -266,7 +266,10 @@ mod tests {
         assert_eq!(definition.name, "Query Cbase");
         // The embedded query's `FROM "notes"` narrows the dataset the same way
         // it does for a bare query-language file.
-        assert_eq!(definition.dataset.include, vec!["notes/**/*.md".to_string()]);
+        assert_eq!(
+            definition.dataset.include,
+            vec!["notes/**/*.md".to_string()]
+        );
         assert_eq!(definition.views[0].default, Some(true));
     }
 
@@ -300,7 +303,10 @@ mod tests {
         // that can match are exactly those under `tasks/`.
         let query = "TABLE title\nFROM \"tasks\"\n";
         let definition = parse_cbase(query, Some("notes/my-table.cbase")).unwrap();
-        assert_eq!(definition.dataset.include, vec!["tasks/**/*.md".to_string()]);
+        assert_eq!(
+            definition.dataset.include,
+            vec!["tasks/**/*.md".to_string()]
+        );
         // The equivalent filter is still emitted, so results are unchanged.
         assert!(definition.filters.is_some());
     }
@@ -340,7 +346,10 @@ mod tests {
         // An intersection is contained in the path side, so it may narrow.
         let intersect = "TABLE title\nFROM \"tasks\" AND #work\n";
         let definition = parse_cbase(intersect, None).unwrap();
-        assert_eq!(definition.dataset.include, vec!["tasks/**/*.md".to_string()]);
+        assert_eq!(
+            definition.dataset.include,
+            vec!["tasks/**/*.md".to_string()]
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Serialize};
-use server_contract::{
+use server_contract::operator::{
     routes::{Route, HEADER_CONTRACT_REV, HEADER_REQUEST_ID},
     Envelope, ErrorBody, ErrorCode, Meta, CONTRACT_REV,
 };
@@ -71,7 +71,20 @@ impl Client {
         query: &[(&str, String)],
         body: Option<&Req>,
     ) -> Result<Answer<Res>, Failure> {
-        self.call_with_timeout(route, params, query, body, CALL_TIMEOUT)
+        self.call_with_timeout(route, params, query, body, CALL_TIMEOUT, &self.request_id)
+    }
+
+    /// A mutating call that is one of several alike in one command (one
+    /// upload per attached file): its request id is the command's plus
+    /// `part`, so retrying the command repeats each part exactly once.
+    pub fn call_part<Req: Serialize, Res: DeserializeOwned>(
+        &self,
+        part: &str,
+        route: &Route<Req, Res>,
+        body: &Req,
+    ) -> Result<Answer<Res>, Failure> {
+        let request_id = format!("{}/{part}", self.request_id);
+        self.call_with_timeout(route, &[], &[], Some(body), CALL_TIMEOUT, &request_id)
     }
 
     /// For long waits: the server answers within `wait`, so allow that plus a
@@ -83,7 +96,14 @@ impl Client {
         query: &[(&str, String)],
         wait: Duration,
     ) -> Result<Answer<Res>, Failure> {
-        self.call_with_timeout(route, params, query, None, wait + WAIT_GRACE)
+        self.call_with_timeout(
+            route,
+            params,
+            query,
+            None,
+            wait + WAIT_GRACE,
+            &self.request_id,
+        )
     }
 
     fn call_with_timeout<Req: Serialize, Res: DeserializeOwned>(
@@ -93,6 +113,7 @@ impl Client {
         query: &[(&str, String)],
         body: Option<&Req>,
         timeout: Duration,
+        request_id: &str,
     ) -> Result<Answer<Res>, Failure> {
         let url = format!("{}{}", self.target.base_url(), route.path(params));
         let mut request = self
@@ -105,7 +126,7 @@ impl Client {
             request = request.query(key, value);
         }
         if route.is_mutating() {
-            request = request.set(HEADER_REQUEST_ID, &self.request_id);
+            request = request.set(HEADER_REQUEST_ID, request_id);
         }
 
         let response = match body {

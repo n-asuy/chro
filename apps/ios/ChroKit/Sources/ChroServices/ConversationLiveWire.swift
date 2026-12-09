@@ -90,7 +90,33 @@ enum ConversationWire {
         var entries: [Int: JSONValue] = [:]
         var approvals: [String: JSONValue] = [:]
         /// `{"finished":true}` arrived: the history is complete.
-        var finished = false
+        private(set) var finished = false
+        /// What an earlier subscription read and the current replay has not replaced yet.
+        private var staleEntries: Set<Int> = []
+        private var staleApprovals: Set<String> = []
+
+        init(entries: [Int: JSONValue] = [:], approvals: [String: JSONValue] = [:]) {
+            self.entries = entries
+            self.approvals = approvals
+        }
+
+        /// A new subscription replays the log from its beginning. What was read stays
+        /// in place until the replay replaces it, so a log that is shown never shrinks.
+        mutating func replayStarts() {
+            staleEntries = Set(entries.keys)
+            staleApprovals = Set(approvals.keys)
+            finished = false
+        }
+
+        /// The log ended. What the replay did not hold is not part of it, unless the
+        /// replay held nothing: that erases no turn (shouldReplaceLiveEntriesWithReplay).
+        mutating func finish() {
+            if staleEntries.count < entries.count { entries = entries.filter { !staleEntries.contains($0.key) } }
+            approvals = approvals.filter { !staleApprovals.contains($0.key) }
+            staleEntries = []
+            staleApprovals = []
+            finished = true
+        }
 
         /// Applies `{"JsonPatch": [ops]}`; the last op on a path wins.
         mutating func apply(_ operations: [JSONValue]) {
@@ -104,13 +130,17 @@ enum ConversationWire {
                 switch (head, tokens.count) {
                 case ("entries", 1):
                     entries = [:]
+                    staleEntries = []
                     if op != "remove", let items = value?.arrayValue { for (index, item) in items.enumerated() { entries[index] = item } }
                 case ("entries", 2):
                     guard let index = Int(tokens[1]) else { continue }
+                    staleEntries.remove(index)
                     if op == "remove" { entries[index] = nil } else if let value { entries[index] = value }
                 case ("approvals", 1):
+                    staleApprovals = []
                     approvals = op == "remove" ? [:] : (value?.objectValue ?? [:])
                 case ("approvals", 2):
+                    staleApprovals.remove(tokens[1])
                     if op == "remove" { approvals[tokens[1]] = nil } else if let value { approvals[tokens[1]] = value }
                 default:
                     continue
@@ -121,6 +151,7 @@ enum ConversationWire {
 
     /// A message of `/streams/task-runs/:id/logs`.
     enum LogMessage: Equatable {
+        /// The replay is being built: a sign of life before its first patch.
         case replayStarted
         case patch([JSONValue])
         case finished
@@ -150,9 +181,11 @@ enum ConversationWire {
         case "assistant_message": kind = .assistantMessage(text)
         case "thinking": kind = .thinking(text)
         case "loading": kind = .loading(text)
-        case "system_message", "user_feedback": kind = .systemMessage(text)
+        case "system_message": kind = .systemMessage(CloudMessages.localize(text))
+        case "user_feedback": kind = .systemMessage(text)
         case "error_message":
-            kind = .errorMessage(text, type["error_type"]?["type"]?.stringValue.flatMap(ConversationErrorKind.init(rawValue:)) ?? .other)
+            let error = type["error_type"]?["type"]?.stringValue.flatMap(ConversationErrorKind.init(rawValue:)) ?? .other
+            kind = .errorMessage(error == .other ? CloudMessages.localize(text) : text, error)
         case "tool_use":
             guard let tool = toolUse(type, content: text) else { return nil }
             kind = .toolUse(tool)
@@ -180,7 +213,7 @@ enum ConversationWire {
                 }()
                 return CommandResult(exitStatus: exit, output: result["output"]?.stringValue)
             }
-            toolAction = .commandRun(command: action["command"]?.stringValue ?? "", result: result)
+            toolAction = .commandRun(command: action["command"]?.stringValue ?? "", result: result, description: action["description"]?.stringValue)
         case "file_read": toolAction = .fileRead(path: action["path"]?.stringValue ?? "")
         case "file_edit":
             let changes = (action["changes"]?.arrayValue ?? []).compactMap { change -> ToolFileChange? in
@@ -224,10 +257,11 @@ enum ConversationWire {
     /// A run with a session prompt hides the log's own user messages.
     /// The run's turn: its task session's prompt, its log, and while the run is live the
     /// working sentinel the desktop appends (`createLoadingEntry`); the server never sends one.
-    static func entries(run: String, log: RunLog?, prompt: TaskSession?, isLive: Bool = false) -> [ConversationEntry] {
+    /// The prompt is timed by its run's start (conversation-history.ts).
+    static func entries(run: String, startedAt: Date? = nil, log: RunLog?, prompt: TaskSession?, isLive: Bool = false) -> [ConversationEntry] {
         var result: [ConversationEntry] = []
         if let prompt, let text = prompt.prompt, !text.isEmpty {
-            result.append(ConversationEntry(id: "\(run):synthetic-user-\(prompt.id)", runID: run, kind: .userMessage(text)))
+            result.append(ConversationEntry(id: "\(run):synthetic-user-\(prompt.id)", runID: run, timestamp: startedAt, kind: .userMessage(text)))
         }
         for index in (log?.entries.keys.sorted() ?? []) {
             guard let value = log?.entries[index], let entry = entry(value, runID: run, index: index) else { continue }
@@ -250,23 +284,24 @@ enum ConversationWire {
 
     // MARK: Approvals
 
-    /// The pending AskUserQuestion or MCP approval of `runID`.
+    /// The pending AskUserQuestion, MCP approval or command approval of `runID`, in that order.
     static func pendingApproval(_ log: RunLog?, runID: String) -> PendingApproval? {
-        for (id, approval) in (log?.approvals ?? [:]).sorted(by: { $0.key < $1.key }) {
-            guard approval["task_run_id"]?.stringValue.map({ $0 == runID }) ?? true,
-                  approval["status"]?["status"]?.stringValue == "pending" else { continue }
-            let input = approval["tool_input"]
-            switch approval["tool_name"]?.stringValue {
-            case QuestionPrompt.toolName?:
-                let questions = QuestionPrompt.questions(from: input)
-                if !questions.isEmpty { return .question(approvalID: approval["id"]?.stringValue ?? id, questions: questions) }
-            case McpApprovalPrompt.toolName?:
-                if let prompt = McpApprovalPrompt.parse(input) { return .mcp(approvalID: approval["id"]?.stringValue ?? id, prompt: prompt) }
-            default:
-                continue
-            }
+        let pending = (log?.approvals ?? [:]).sorted { $0.key < $1.key }.filter { _, approval in
+            (approval["task_run_id"]?.stringValue.map { $0 == runID } ?? true) && approval["status"]?["status"]?.stringValue == "pending"
         }
-        return nil
+        func first(_ match: (String, JSONValue, String) -> PendingApproval?) -> PendingApproval? {
+            pending.compactMap { key, approval in match(approval["id"]?.stringValue ?? key, approval, approval["tool_name"]?.stringValue ?? "") }.first
+        }
+        return first { id, approval, tool in
+            guard tool == QuestionPrompt.toolName else { return nil }
+            let questions = QuestionPrompt.questions(from: approval["tool_input"])
+            return questions.isEmpty ? nil : .question(approvalID: id, questions: questions)
+        } ?? first { id, approval, tool in
+            tool == McpApprovalPrompt.toolName ? McpApprovalPrompt.parse(approval["tool_input"]).map { .mcp(approvalID: id, prompt: $0) } : nil
+        } ?? first { id, approval, tool in
+            guard !tool.isEmpty, tool != QuestionPrompt.toolName, tool != McpApprovalPrompt.toolName else { return nil }
+            return .mcp(approvalID: id, prompt: .tool(tool, input: approval["tool_input"]))
+        }
     }
 
     /// `POST /rpc/approvals/:id/respond` (single-agent-session.tsx, mcp-approval-mapping.ts).

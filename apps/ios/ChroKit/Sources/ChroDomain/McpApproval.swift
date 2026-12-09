@@ -83,6 +83,20 @@ public struct McpApprovalPrompt: Equatable, Sendable {
                                  riskLevel: input?["risk_level"]?.stringValue, params: params, options: options)
     }
 
+    /// A command or file approval, asked on the same card (findPendingToolApproval).
+    public static func tool(_ name: String, input: JSONValue?) -> McpApprovalPrompt {
+        let params = (input?.objectValue ?? [:]).sorted { $0.key < $1.key }.map { label, value in
+            Param(label: label, value: value.stringValue ?? compactJSON(value))
+        }
+        return McpApprovalPrompt(server: name, title: nil, message: "Allow \(name)?", riskLevel: nil, params: params, options: [.allow, .deny])
+    }
+
+    private static func compactJSON(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+
     /// `{title} · {server}`, or the server alone.
     public var headerLabel: String { title.map { "\($0) · \(server)" } ?? server }
 

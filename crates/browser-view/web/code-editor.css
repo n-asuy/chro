@@ -1,0 +1,84 @@
+/* Code editor surface. Markdown is rendered by the native editor. */
+
+.cm-editor-container {
+  font-family: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
+}
+
+.cm-editor-container .cm-editor {
+  height: 100%;
+  width: 100%;
+  outline: none !important;
+}
+
+.cm-editor-container .cm-scroller {
+  overflow: auto;
+  font-family: inherit;
+}
+
+.cm-editor-container .cm-content {
+  color: rgb(var(--color-text-100));
+  padding: 0;
+}
+
+/* Remove default line padding so text aligns with the centered title column */
+.cm-editor-container .cm-line {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* Cursor */
+.cm-editor-container .cm-cursor {
+  border-left: 2px solid hsl(var(--primary)) !important;
+  border-radius: 1px;
+}
+
+/* Selection */
+.cm-editor-container .cm-selectionBackground {
+  background-color: hsl(var(--primary) / 0.2) !important;
+}
+
+/* Ensure selection stays visible over codeblock backgrounds */
+.cm-editor-container .cm-editor .cm-content {
+  position: relative;
+  z-index: 0;
+}
+
+.cm-editor-container .cm-editor .cm-selectionLayer {
+  z-index: 3 !important;
+}
+
+.cm-editor-container .cm-editor .cm-cursorLayer {
+  z-index: 4 !important;
+}
+
+/* Use native selection highlight */
+.cm-editor-container .cm-editor.cm-focused .cm-line::selection,
+.cm-editor-container .cm-editor.cm-focused .cm-line > span::selection,
+.cm-editor-container .cm-editor.cm-focused .cm-content ::selection {
+  background-color: hsl(var(--primary) / 0.2) !important;
+}
+
+/* Focused editor */
+.cm-editor-container .cm-focused {
+  outline: none !important;
+}
+
+/* Placeholder */
+.cm-editor-container .cm-placeholder {
+  color: rgb(var(--color-text-400));
+  font-style: italic;
+}
+
+/* Active line highlight (disabled for cleaner look) */
+.cm-editor-container .cm-activeLine {
+  background: transparent;
+}
+
+.cm-editor-container.cm-code-mode .cm-gutters {
+  display: flex;
+  background: transparent;
+  border-right: 1px solid rgb(var(--color-border-200, 229 231 235));
+  color: rgb(var(--color-text-400, 156 163 175));
+}
+
+.cm-read-only .cm-activeLine { background: rgba(70, 145, 226, .16); }

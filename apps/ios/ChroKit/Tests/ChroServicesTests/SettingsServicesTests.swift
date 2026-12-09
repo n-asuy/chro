@@ -52,6 +52,55 @@ import Testing
     }
 }
 
+/// Settings > Agents (agent-list.tsx).
+@Suite struct AgentSettingsTests {
+    private func agent(_ name: String, found: Bool) -> CliStatus.Agent {
+        CliStatus.Agent(name: name, found: found, path: found ? "/bin/\(name)" : nil, source: nil, version: nil, installHint: "")
+    }
+
+    @Test func agentsAreListedInTheDesktopsOrderAndMissingOnesApart() {
+        let status = CliStatus(agents: [agent("pi", found: false), agent("codex", found: true), agent("later", found: true), agent("claude", found: true)],
+                               serverVersion: "", latestRelease: nil, updateAvailable: false)
+        #expect(status.installedAgents.map(\.kind) == [.claudeCode, .codex])
+        #expect(status.installedAgents.map(\.status.name) == ["claude", "codex"])
+        #expect(status.missingAgents.map(\.kind) == [.pi])
+    }
+
+    @Test func anAgentMissingFromTheReportIsInNeitherList() {
+        let status = CliStatus(agents: [agent("claude", found: true)], serverVersion: "", latestRelease: nil, updateAvailable: false)
+        #expect(status.installedAgents.map(\.kind) == [.claudeCode])
+        #expect(status.missingAgents.isEmpty)
+    }
+
+    @Test func theQuestionToolIsOnUnlessDisabledAndAbsentForOtherAgents() {
+        let settings = QuestionToolSettings(agents: [.claudeCode], disabled: [])
+        #expect(settings.isOn(.claudeCode) == true)
+        #expect(settings.isOn(.pi) == nil)
+        #expect(settings.setting(.claudeCode, on: false).isOn(.claudeCode) == false)
+        #expect(settings.setting(.claudeCode, on: false).setting(.claudeCode, on: true) == settings)
+    }
+
+    @Test func aLostAnswerKeepsTheSavedQuestionTool() async throws {
+        let settings = PanelServices.fixture(options: PanelFixtureOptions(losingAnswers: true)).settings
+        await #expect(throws: ServiceError.outcomeUnknown("The desktop did not answer in time.")) {
+            _ = try await settings.setQuestionTool(false, for: .claudeCode)
+        }
+        #expect(try await settings.questionTool()?.isOn(.claudeCode) == false)
+    }
+
+    @Test func fixtureAgentsReachThePanesOtherStates() async throws {
+        func services(_ agents: AgentsFixture) -> PanelServices { .fixture(options: PanelFixtureOptions(agents: agents)) }
+        #expect(try await services(.captured).system.cliStatus().missingAgents.isEmpty)
+        #expect(try await services(.missing).system.cliStatus().missingAgents.map(\.kind) == [.pi])
+        #expect(try await services(.olderHost).settings.questionTool() == nil)
+        await #expect(throws: ServiceError.self) { try await services(.unreadable).system.cliStatus() }
+        await #expect(throws: ServiceError.self) { try await services(.unreadable).settings.defaultAgent() }
+        await #expect(throws: ServiceError.self) { try await services(.unreadable).settings.questionTool() }
+        await #expect(throws: QuestionToolRejected.managedByArguments) { try await services(.refusing).settings.setQuestionTool(false, for: .claudeCode) }
+        await #expect(throws: ServiceError.self) { try await services(.refusing).settings.setDefaultAgent(.codex) }
+    }
+}
+
 /// Answers every request with a canned response and records the last one.
 final class StubProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var status = 200

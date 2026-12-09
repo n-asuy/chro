@@ -1,0 +1,38 @@
+{
+  "reference": "e3b820b7",
+  "device_scale": 2,
+  "source_width_device": 20,
+  "source_height_device": 20,
+  "cdp_layer_id": 295,
+  "backend_node_id": 103,
+  "source_node": {
+    "nodeId": 0,
+    "backendNodeId": 103,
+    "nodeType": 1,
+    "nodeName": "svg",
+    "localName": "svg",
+    "nodeValue": "",
+    "childNodeCount": 1,
+    "attributes": [
+      "viewBox",
+      "0 0 10 10"
+    ],
+    "isSVG": true
+  },
+  "compositing_reasons": [
+    "Has an active accelerated rotate animation or transition."
+  ],
+  "original_layer_record": {
+    "path": "/tmp/edge-parity/evidence/reference-full-history-rest-source-v3/reference-light-list.png.layers.json",
+    "sha256": "cc30ce1a7d7814122ca2dc15702e8a5e288d671ac701ca584f5ece7c8e9547ba"
+  },
+  "original_cc_record": {
+    "path": "/tmp/edge-parity/evidence/reference-full-history-rest-source-v3/reference-light-list.png.snapshots.json",
+    "sha256": "3c52dfae9c8080ce9e7e20f8cf4f1fb6f17c906f8daf162d771b16e849ebe1d9"
+  },
+  "canonical_identity": {
+    "path": "/tmp/edge-parity/evidence/reference-full-history-rest-source-v3/identity/reference-light-list.png.json",
+    "sha256": "5b5a0566915a027d23d06d41b17b603a01d6ede67e38bc9b2175943fa1a52863"
+  },
+  "scope": "OriginalsamecohortcanonicalwholeRGBAexact. Width/height are authoredSVGsource viewport, not conservative strokeink bounds. Normalacceleratedsource remains promoted at identityangle; no specialcapture path."
+}

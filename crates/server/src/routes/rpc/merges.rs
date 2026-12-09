@@ -9,6 +9,7 @@ use db::{
     models::{TaskMerge, TaskRecord},
     types::{MergeStatus, TaskStatus},
 };
+use runtime::{Runtime, RuntimeError, TaskService};
 use serde::{Deserialize, Serialize};
 use sqlx::Error as SqlxError;
 use uuid::Uuid;
@@ -92,6 +93,7 @@ async fn create_merge_record(
             )
             .await?;
             TaskRecord::update_status(state.pool(), task.id, TaskStatus::Completed).await?;
+            state.runtime().session_merged(task.id);
             record
         }
         CreateMergeRequest::Pr {
@@ -107,14 +109,16 @@ async fn create_merge_record(
                 return Err(ApiError::BadRequest("pr_url is required".into()));
             }
             let task = TaskRecord::get(state.pool(), task_id).await?;
-            TaskMerge::create_pr(
+            let record = TaskMerge::create_pr(
                 state.pool(),
                 task.id,
                 target_branch.trim().to_string(),
                 pr_number,
                 pr_url.trim().to_string(),
             )
-            .await?
+            .await?;
+            state.runtime().merge_auto_archive().wake_poller();
+            record
         }
     };
 
@@ -126,24 +130,17 @@ async fn update_merge_status(
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateMergeStatusRequest>,
 ) -> Result<Json<MergeEnvelope>, ApiError> {
-    let merge = match TaskMerge::update_pr_status(
-        state.pool(),
-        id,
-        payload.status,
-        payload.merge_commit_sha,
-    )
-    .await
+    let update = match TaskService::new(state.runtime())
+        .record_pr_status(id, payload.status, payload.merge_commit_sha)
+        .await
     {
-        Ok(merge) => merge,
-        Err(SqlxError::RowNotFound) => return Err(ApiError::NotFound),
-        Err(err) => return Err(ApiError::Sqlx(err)),
+        Ok(update) => update,
+        Err(RuntimeError::Sqlx(SqlxError::RowNotFound)) => return Err(ApiError::NotFound),
+        Err(err) => return Err(err.into()),
     };
-
-    if matches!(payload.status, MergeStatus::Merged) {
-        TaskRecord::update_status(state.pool(), merge.task_id, TaskStatus::Completed).await?;
-    }
-
-    Ok(Json(MergeEnvelope { merge }))
+    Ok(Json(MergeEnvelope {
+        merge: update.merge,
+    }))
 }
 
 async fn revert_merge_record(
@@ -162,4 +159,103 @@ async fn revert_merge_record(
     }
 
     Ok(Json(MergeEnvelope { merge }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use db::types::ArchiveReason;
+
+    use super::*;
+    use crate::test_support;
+
+    async fn archived(app: &test_support::TestApp, task_id: Uuid) -> TaskRecord {
+        for _ in 0..200 {
+            let task = TaskRecord::get(app.pool(), task_id).await.unwrap();
+            if task.archived_at.is_some() {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the session was never archived");
+    }
+
+    async fn set_status(app: &test_support::TestApp, merge_id: Uuid, status: MergeStatus) {
+        let _ = update_merge_status(
+            State(app.state.clone()),
+            Path(merge_id),
+            Json(UpdateMergeStatusRequest {
+                status,
+                merge_commit_sha: None,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_request_marked_merged_archives_the_session_once() {
+        let app = test_support::app().await;
+        app.state
+            .runtime()
+            .update_config(|config| config.auto_archive_after_merge = true)
+            .await
+            .unwrap();
+        let project = app.project("repo").await;
+        let task = app.task(&project, "pr work").await;
+        let Json(created) = create_merge_record(
+            State(app.state.clone()),
+            Json(CreateMergeRequest::Pr {
+                task_id: task.id,
+                target_branch: "main".into(),
+                pr_number: 5,
+                pr_url: "https://github.com/o/r/pull/5".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            TaskRecord::get(app.pool(), task.id)
+                .await
+                .unwrap()
+                .merge_state,
+            Some(MergeStatus::Open)
+        );
+
+        set_status(&app, created.merge.id, MergeStatus::Merged).await;
+        let task_now = archived(&app, task.id).await;
+        assert_eq!(task_now.archive_reason, Some(ArchiveReason::Merged));
+        assert_eq!(task_now.merge_state, Some(MergeStatus::Merged));
+
+        // Restored by hand, a repeated "merged" must not archive it again.
+        TaskService::new(app.state.runtime())
+            .update_task_status(task.id, TaskStatus::Completed)
+            .await
+            .unwrap();
+        set_status(&app, created.merge.id, MergeStatus::Merged).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            TaskRecord::get(app.pool(), task.id)
+                .await
+                .unwrap()
+                .archived_at,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_merge_record_is_not_found() {
+        let app = test_support::app().await;
+        let result = update_merge_status(
+            State(app.state.clone()),
+            Path(Uuid::new_v4()),
+            Json(UpdateMergeStatusRequest {
+                status: MergeStatus::Merged,
+                merge_commit_sha: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::NotFound)));
+    }
 }

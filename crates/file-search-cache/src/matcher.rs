@@ -382,7 +382,10 @@ mod tests {
         assert_eq!(tier("docs/note.md", "note"), MatchTier::NameExact);
         assert_eq!(tier("docs/note.md", "not"), MatchTier::NamePrefix);
         assert_eq!(tier("docs/my-note.md", "note"), MatchTier::NameSubstring);
-        assert_eq!(tier("docs/readme.md", "docs"), MatchTier::DirectorySubstring);
+        assert_eq!(
+            tier("docs/readme.md", "docs"),
+            MatchTier::DirectorySubstring
+        );
         // Spans the boundary between two components, so it is neither a
         // directory-name nor a file-name match.
         assert_eq!(tier("docs/readme.md", "cs/re"), MatchTier::PathSubstring);
@@ -444,7 +447,10 @@ mod tests {
     #[test]
     fn fuzzy_matches_a_skipping_query_and_prefers_word_starts() {
         let acronym = match_fuzzy(&normalize_key("file-search-cache.rs"), "fsc");
-        assert!(acronym.is_some(), "acronym query should align on word starts");
+        assert!(
+            acronym.is_some(),
+            "acronym query should align on word starts"
+        );
 
         let scattered = match_fuzzy(&normalize_key("affixes/silly/cat.md"), "fsc").unwrap();
         assert!(
@@ -485,7 +491,10 @@ mod tests {
     fn reference_keys_add_the_markdown_form_only_when_extensionless() {
         assert_eq!(reference_keys("note"), vec!["note", "note.md"]);
         assert_eq!(reference_keys("note.md"), vec!["note.md"]);
-        assert_eq!(reference_keys("  /docs/note  "), vec!["docs/note", "docs/note.md"]);
+        assert_eq!(
+            reference_keys("  /docs/note  "),
+            vec!["docs/note", "docs/note.md"]
+        );
         assert!(reference_keys("   ").is_empty());
     }
 }

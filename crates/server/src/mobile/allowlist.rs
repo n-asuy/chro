@@ -13,8 +13,12 @@
 //! interactive browser (`/streams/browser`), host filesystem browsing
 //! (`/rpc/filesystem/*`, absolute paths, reveal-in-Finder), secrets
 //! (`/rpc/executor/pi/api-key`), agent launch arguments (arbitrary CLI flags
-//! for processes on the host: `/rpc/executor/launch-settings`), and the pairing
-//! API itself (`/rpc/mobile/*`).
+//! for processes on the host: `/rpc/executor/launch-settings`; their question
+//! tool half is `/rpc/executor/question-tool`), the cloud session transport
+//! (`/rpc/cloud/repositories/*`, `/rpc/cloud/runs/*`, `/git/*`; the sign-in
+//! and the choice about a session's waiting cloud result are listed), creating
+//! and deleting automations (the phone runs, pauses and resumes them), and the
+//! pairing API itself (`/rpc/mobile/*`).
 //!
 //! Adding an entry is compatible and does not change the API generation;
 //! removing one or changing a listed endpoint's types is a breaking change
@@ -41,8 +45,8 @@ pub(crate) enum Surface {
     Editor,
     /// Images and media of a project or run.
     Gallery,
-    /// The Agent dock (directory agent) and skills.
-    Agent,
+    /// Scheduled automations: their runs in a conversation, Run now, pause.
+    Automations,
     /// Shared settings.
     Settings,
     /// Agent CLI status, usage meter and feature flags.
@@ -112,6 +116,8 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(PATCH, "/rpc/tasks/:id/status", Sessions),
     allow(PATCH, "/rpc/tasks/:id/title", Sessions),
     allow(POST, "/rpc/tasks/:id/fork", Sessions),
+    allow(GET, "/rpc/tasks/:id/delete-plan", Sessions),
+    allow(DELETE, "/rpc/tasks/:id", Sessions),
     allow(GET, "/rpc/tasks/:id/last-message", Sessions),
     // Shared UI state: pins, read marks, order, collapsed groups, open
     // project tabs, recent folders, onboarding completion.
@@ -151,9 +157,27 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/images/:id/file", Composer),
     allow(DELETE, "/rpc/images/:id", Composer),
     allow(GET, "/rpc/tasks/:id/images", Composer),
+    // An image a reply of the session names by an absolute path outside every
+    // checkout (`/tmp`, a tool's screenshot folder). Only image files the
+    // session's own run logs name are served (`routes::rpc::reply_images`).
+    allow(GET, "/rpc/tasks/:id/reply-image", Conversation),
     allow(GET, "/rpc/skills", Composer),
     allow(GET, "/rpc/executor/profile", Composer),
     allow(GET, "/rpc/executor/pi/models", Composer),
+    allow(GET, "/rpc/executor/antigravity/models", Composer),
+    // A cloud result kept aside because the session's files changed while
+    // its turn ran: the session takes no new turn until one of the three
+    // choices is made, and every choice keeps both sides under a ref.
+    allow(
+        GET,
+        "/rpc/cloud/sessions/:task_id/waiting-result",
+        Conversation,
+    ),
+    allow(
+        POST,
+        "/rpc/cloud/sessions/:task_id/waiting-result/resolution",
+        Conversation,
+    ),
     // Approvals and questions.
     allow(GET, "/rpc/approvals", Approvals),
     allow(GET, "/rpc/approvals/:id", Approvals),
@@ -230,8 +254,6 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(POST, "/rpc/tasks/:id/merge", SourceControl),
     allow(POST, "/rpc/tasks/:id/rebase", SourceControl),
     allow(GET, "/rpc/tasks/:task_id/merges", SourceControl),
-    // Agent dock.
-    allow(GET, "/rpc/projects/:project_id/directory-agent", Agent),
     // Shared settings. Theme, editor font size and notifications are kept
     // per device, on the phone.
     allow(GET, "/rpc/preferences", Settings),
@@ -246,9 +268,23 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/mcp-config", Settings),
     allow(PUT, "/rpc/mcp-config", Settings),
     allow(GET, "/rpc/executor/mcp-status", Settings),
+    allow(GET, "/rpc/executor/question-tool", Settings),
+    allow(PUT, "/rpc/executor/question-tool", Settings),
+    // The host's cloud sign-in. Its page opens on the host and the link to it
+    // stays there (`routes::rpc::cloud`).
+    allow(GET, "/rpc/cloud/status", Settings),
+    allow(POST, "/rpc/cloud/login", Settings),
+    allow(POST, "/rpc/cloud/cancel", Settings),
+    allow(POST, "/rpc/cloud/logout", Settings),
+    // Automations. Creating and deleting one stay on the desktop; the phone
+    // sends `PATCH` with `enabled` only, to pause and resume.
+    allow(GET, "/rpc/automations", Automations),
+    allow(GET, "/rpc/automations/:id", Automations),
+    allow(PATCH, "/rpc/automations/:id", Automations),
+    allow(POST, "/rpc/automations/:id/run", Automations),
+    allow(POST, "/rpc/automations/:id/read", Automations),
     // System.
     allow(GET, "/rpc/cli-status", System),
-    allow(GET, "/rpc/agent-usage", System),
     allow(GET, "/rpc/executor/install-status", System),
     allow(GET, "/rpc/flags/registry", System),
 ];
@@ -277,6 +313,9 @@ mod tests {
         "/rpc/executor/pi/api-key",
         "/rpc/executor/pi/credentials",
         "/rpc/executor/launch-settings",
+        "/rpc/cloud/repositories",
+        "/rpc/cloud/runs",
+        "/git/",
         "/streams/browser",
     ];
 
@@ -298,6 +337,31 @@ mod tests {
         );
     }
 
+    /// A phone signs the host in to cloud and out of it, and makes the choice
+    /// a waiting cloud result asks for (every choice keeps both sides under a
+    /// ref, and the session can take no turn until it is made). The session
+    /// transport between two servers (state pushes, remote runs, results) is
+    /// not a phone's, and neither is a session's move.
+    #[test]
+    fn only_the_sign_in_and_the_result_choice_are_listed_under_cloud() {
+        let listed: Vec<String> = ALLOWLIST
+            .iter()
+            .filter(|entry| entry.template.starts_with("/rpc/cloud"))
+            .map(|entry| format!("{} {}", entry.method, entry.template))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "GET /rpc/cloud/sessions/:task_id/waiting-result",
+                "POST /rpc/cloud/sessions/:task_id/waiting-result/resolution",
+                "GET /rpc/cloud/status",
+                "POST /rpc/cloud/login",
+                "POST /rpc/cloud/cancel",
+                "POST /rpc/cloud/logout",
+            ]
+        );
+    }
+
     #[test]
     fn pi_credentials_and_other_host_paths_are_refused() {
         for (method, template) in [
@@ -306,12 +370,24 @@ mod tests {
             (Method::DELETE, "/rpc/executor/pi/api-key"),
             (Method::GET, "/rpc/executor/launch-settings"),
             (Method::PUT, "/rpc/executor/launch-settings"),
+            (Method::POST, "/rpc/cloud/repositories/:id/start"),
+            (Method::GET, "/rpc/cloud/runs/:id/snapshot"),
+            (Method::POST, "/rpc/cloud/runs/:id/result"),
+            (Method::GET, "/rpc/cloud/runs/:id/diff"),
+            (Method::POST, "/rpc/cloud/sessions/:task_id/location"),
+            (Method::GET, "/rpc/cloud/sessions/:task_id/agent-session"),
+            (Method::PUT, "/rpc/cloud/sessions/:task_id/agent-session"),
+            (Method::GET, "/git/:session/info/refs"),
+            (Method::POST, "/git/:session/git-receive-pack"),
+            (Method::PUT, "/git/:session/lfs/:oid"),
             (Method::GET, "/rpc/filesystem/cwd"),
             (Method::GET, "/rpc/filesystem/workspace-entries"),
             (Method::GET, "/rpc/filesystem/workspace-file"),
             (Method::PUT, "/rpc/filesystem/workspace-file"),
             (Method::GET, "/rpc/filesystem/workspace-binary-file"),
             (Method::POST, "/rpc/projects/:project_id/reveal-in-finder"),
+            (Method::POST, "/rpc/automations"),
+            (Method::DELETE, "/rpc/automations/:id"),
         ] {
             assert!(!permits(&method, template), "{method} {template}");
         }
@@ -358,7 +434,7 @@ mod tests {
     #[test]
     fn the_operator_api_is_listed_except_project_registration() {
         use axum::http::Method;
-        use server_contract::routes::{
+        use server_contract::operator::routes::{
             APPROVAL, APPROVALS, APPROVAL_RESPOND, PROJECT, PROJECTS, PROJECT_ENSURE, SESSION,
             SESSIONS, SESSION_CANCEL, SESSION_CREATE, SESSION_DELEGATE, SESSION_DIFF,
             SESSION_ENTRIES, SESSION_FORK, SESSION_MERGE, SESSION_REBASE, SESSION_REFS,
@@ -419,6 +495,8 @@ mod tests {
         ("PATCH", "/rpc/tasks/:id/status", "tasks/task-api.ts"),
         ("PATCH", "/rpc/tasks/:id/title", "tasks/task-api.ts"),
         ("POST", "/rpc/tasks/:id/cancel", "tasks/task-api.ts"),
+        ("GET", "/rpc/tasks/:id/delete-plan", "tasks/task-api.ts"),
+        ("DELETE", "/rpc/tasks/:id", "tasks/task-api.ts"),
         ("GET", "/rpc/tasks/:id/last-message", "tasks/task-api.ts"),
         ("GET", "/rpc/tasks/:id/exchanges", "tasks/task-api.ts"),
         (
@@ -508,6 +586,7 @@ mod tests {
         ("GET", "/rpc/skills", "composer / skills"),
         ("GET", "/rpc/executor/profile", "settings/executor profile"),
         ("GET", "/rpc/executor/pi/models", "runtime picker"),
+        ("GET", "/rpc/executor/antigravity/models", "runtime picker"),
         // lib/project-client.ts: Files, Search, editor, gallery
         (
             "GET",
@@ -545,11 +624,6 @@ mod tests {
             "lib/project-client.ts",
         ),
         ("GET", "/rpc/projects/:project_id/tree", "directory map"),
-        (
-            "GET",
-            "/rpc/projects/:project_id/directory-agent",
-            "directory-agent-panel.tsx",
-        ),
         ("GET", "/rpc/task-runs/:id/entries", "lib/project-client.ts"),
         ("GET", "/rpc/task-runs/:id/file", "lib/project-client.ts"),
         ("PUT", "/rpc/task-runs/:id/file", "lib/project-client.ts"),
@@ -637,6 +711,13 @@ mod tests {
         ("GET", "/rpc/mcp-config", "lib/mcp-config-client.ts"),
         ("PUT", "/rpc/mcp-config", "lib/mcp-config-client.ts"),
         ("GET", "/rpc/executor/mcp-status", "lib/executor-client.ts"),
+        ("GET", "/rpc/cloud/status", "lib/cloud-access-store.ts"),
+        ("POST", "/rpc/cloud/login", "lib/cloud-access-store.ts"),
+        ("POST", "/rpc/cloud/cancel", "lib/cloud-access-store.ts"),
+        ("POST", "/rpc/cloud/logout", "lib/cloud-access-store.ts"),
+        // Phone-only: the question tool half of the desktop's launch settings.
+        ("GET", "/rpc/executor/question-tool", "settings/agents"),
+        ("PUT", "/rpc/executor/question-tool", "settings/agents"),
         // shared UI state: pins, read marks, order, open tabs, recent folders
         ("GET", "/rpc/ui-state", "lib/ui-state-client.ts"),
         ("PUT", "/rpc/ui-state", "lib/ui-state-client.ts"),
@@ -670,7 +751,6 @@ mod tests {
         ),
         // system
         ("GET", "/rpc/cli-status", "cli status dropdown"),
-        ("GET", "/rpc/agent-usage", "usage meter"),
         ("GET", "/rpc/flags/registry", "feature flags"),
     ];
 
@@ -741,7 +821,6 @@ mod tests {
             SourceControl,
             Editor,
             Gallery,
-            Agent,
             Settings,
             System,
         ] {

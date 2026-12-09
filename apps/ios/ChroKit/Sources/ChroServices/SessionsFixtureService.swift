@@ -10,6 +10,12 @@ public final class FixtureWorkspace: @unchecked Sendable {
     /// Set, a sent turn is answered one step per interval and then ends
     /// (`-ChroReplyPace`); nil, it stays at work as the captured running sessions do.
     let replyPace: Duration?
+    /// How long a delete takes on the desktop.
+    let deleteDelay: Duration
+    /// Set, the desktop refuses every delete with this message (`-ChroRefuseDeletes`).
+    let deleteRefusal: String?
+    /// Set, no delete plan can be read (`-ChroUnreadablePlans`).
+    let planRefusal: String?
     let sessionList: ServiceBroadcast<[SessionSummary]>
     let preferenceState: ServiceBroadcast<SessionListPreferences>
     let projectState: ServiceBroadcast<ProjectsState>
@@ -22,26 +28,41 @@ public final class FixtureWorkspace: @unchecked Sendable {
     var onboardingComplete: Bool
     var usedPairingCodes: Set<String> = []
     /// The conversations of the sessions (ConversationFixtureService.swift).
-    let conversationState = FixtureConversations()
+    let conversationState: FixtureConversations
+    /// How they load (`-ChroHistory`).
+    let conversationHistory: FixtureHistoryState
+    /// The automations and their runs (AutomationsFixtureService.swift).
+    let automationState: FixtureAutomations
 
     public init(scenario: FixtureScenario = .standard, now: @escaping @Sendable () -> Date = { Date() }, titleDelay: Duration = .milliseconds(1500),
-                replyPace: Duration? = nil) {
+                replyPace: Duration? = nil, deleteDelay: Duration = .zero, deleteRefusal: String? = nil, planRefusal: String? = nil,
+                history: FixtureHistory? = nil) {
         let start = now()
         self.now = now
         self.titleDelay = titleDelay
         self.replyPace = replyPace
-        let populated = scenario == .standard || scenario == .unpaired
-        let sessions = populated ? MockCapture.sessions(now: start) : []
+        self.deleteDelay = deleteDelay
+        self.deleteRefusal = deleteRefusal
+        self.planRefusal = planRefusal
+        let populated = [.standard, .replies, .diagrams, .automations, .unpaired, .offlineHost].contains(scenario)
+        conversationState = FixtureConversations(scenario: scenario, now: start)
+        conversationHistory = FixtureHistoryState(history)
+        automationState = FixtureAutomations(scenario: scenario, now: start)
+        let scheduled = scenario == .automations ? AutomationCapture.sessions(now: start) : []
+        // Most recent first, as the list streams; the scheduled sessions last ran a day ago.
+        let sessions = populated ? MockCapture.sessions(now: start) + scheduled : []
         sessionList = ServiceBroadcast(sessions)
         var viewed: [String: Date] = [:]
         for session in sessions where MockCapture.viewedIDs.contains(session.id) { viewed[session.id] = session.updatedAt.addingTimeInterval(1) }
         var pins: [String: Date] = [:]
         for id in MockCapture.pinnedIDs where sessions.contains(where: { $0.id == id }) { pins[id] = start.addingTimeInterval(-3_600) }
+        for session in scheduled { pins[session.id] = start.addingTimeInterval(-1_800) }
         preferenceState = ServiceBroadcast(SessionListPreferences(pins: pins, viewedAt: viewed))
         projectState = ServiceBroadcast(ProjectsState(
             openProjects: populated ? [MockCapture.inventory] : [],
             recents: populated ? [MockCapture.inventory] : [],
-            scratchProjectIDs: [MockCapture.general.id]
+            scratchProjectIDs: [MockCapture.general.id],
+            isLoaded: scenario != .offlineHost
         ))
         knownProjects = [MockCapture.general, MockCapture.inventory, MockCapture.pricing]
         installStatus = scenario == .bareHost ? MockCapture.bareHostInstall : MockCapture.mainHostInstall
@@ -50,7 +71,7 @@ public final class FixtureWorkspace: @unchecked Sendable {
         pairingState = ServiceBroadcast(PairingState(
             hosts: scenario == .unpaired ? [] : [MockCapture.host],
             activeHostID: scenario == .unpaired ? nil : MockCapture.host.id,
-            connection: scenario == .unpaired ? .connecting : .connected
+            connection: scenario == .unpaired || scenario == .offlineHost ? .connecting : .connected
         ))
     }
 
@@ -103,26 +124,57 @@ extension FixtureWorkspace: SessionsService {
         return ArchivedPage(sessions: Array(matching.dropFirst(offset).prefix(ArchivedPage.size)), total: matching.count)
     }
 
-    public func archive(sessionID: String) async throws {
+    public func archive(sessionID: String, stoppingRun: Bool) async throws {
         guard var session = sessionList.value.first(where: { $0.id == sessionID }) else { throw ServiceError.notFound("Session") }
         session.isRunning = false
         session.awaitingInput = false
+        session.status = TaskRow.archivedStatus
         let entry = ArchivedSession(session: session, archivedAt: now())
         locked { archived.insert(entry, at: 0) }
         sessionList.update { $0.removeAll { $0.id == sessionID } }
     }
 
-    public func restore(sessionID: String) async throws {
-        let entry: ArchivedSession? = locked {
-            guard let index = archived.firstIndex(where: { $0.id == sessionID }) else { return nil }
-            return archived.remove(at: index)
-        }
-        guard let entry else { throw ServiceError.notFound("Archived session") }
+    public func restore(sessionID: String, to status: String) async throws {
+        guard var session = takeArchived(sessionID) else { throw ServiceError.notFound("Archived session") }
+        session.status = status
         sessionList.update { list in
-            list.append(entry.session)
+            list.append(session)
             list.sort { $0.updatedAt > $1.updatedAt }
         }
     }
+
+    private func takeArchived(_ sessionID: String) -> SessionSummary? {
+        locked { archived.firstIndex { $0.id == sessionID }.map { archived.remove(at: $0).session } }
+    }
+
+    private func known(_ sessionID: String) -> SessionSummary? {
+        sessionList.value.first { $0.id == sessionID } ?? locked { archived.first { $0.id == sessionID }?.session }
+    }
+
+    /// A session's worktree goes with it unless another session works there too.
+    public func deletePlan(sessionID: String) async throws -> SessionDeletePlan {
+        if let planRefusal { throw ServiceError.unavailable(planRefusal) }
+        guard let session = known(sessionID) else { throw ServiceError.notFound("Session") }
+        let others = sessionList.value + locked { archived.map(\.session) }
+        let shared = others.contains { $0.id != sessionID && $0.branch == session.branch }
+        let worktrees = session.branch.map { shared || !$0.hasPrefix("ch/") ? [] : ["\(MockCapture.worktreesRoot)/\($0)"] } ?? []
+        return SessionDeletePlan(branch: session.branch, worktrees: worktrees,
+                                 uncommittedFiles: worktrees.isEmpty ? 0 : MockCapture.uncommittedFiles[sessionID] ?? 0)
+    }
+
+    public func delete(sessionID: String) async throws {
+        guard known(sessionID) != nil else { throw ServiceError.notFound("Session") }
+        try await Task.sleep(for: deleteDelay)
+        if let deleteRefusal { throw ServiceError.unavailable(deleteRefusal) }
+        if takeArchived(sessionID) == nil {
+            sessionList.update { $0.removeAll { $0.id == sessionID } }
+        } else {
+            // The counts follow the list: publish it again.
+            sessionList.update { _ in }
+        }
+    }
+
+    public func status(of sessionID: String) async throws -> String? { known(sessionID)?.status }
 
     public func startSession(_ request: NewSessionRequest) async throws -> SessionSummary {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,12 +277,12 @@ extension FixtureWorkspace: ComposerService {
 
     public func defaultRuntime() async throws -> RuntimeChoice { RuntimeChoice(agent: locked { defaultAgent }) }
 
-    public func branches(projectID: String) async throws -> [BranchOption] {
+    public func branches(projectID: String) async throws -> ProjectBranches {
         var names = ["main"]
         for session in sessionList.value where session.projectID == projectID {
             if let branch = session.branch, !names.contains(branch) { names.append(branch) }
         }
-        return names.map { BranchOption(name: $0, isCurrent: $0 == "main") }
+        return ProjectBranches(branches: names.map { BranchOption(name: $0, isCurrent: $0 == "main") })
     }
 
     public func skills(projectID: String) async throws -> [SkillSummary] { MockCapture.skills }

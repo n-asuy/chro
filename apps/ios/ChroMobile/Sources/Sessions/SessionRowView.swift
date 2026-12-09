@@ -17,6 +17,8 @@ struct SessionRowView: View {
     /// Left padding before nesting: 20 in a project group, 10 in Pinned and Chats.
     let basePadding: CGFloat
     let marker: StatusMarker?
+    /// The automation's clock, the session's icon, or the status mark.
+    let leading: LeadingMarker
     let subline: Subline?
     let isFocused: Bool
     let isRelated: Bool
@@ -29,7 +31,7 @@ struct SessionRowView: View {
     var body: some View {
         RowButton(action: onOpen) { pressed in
             HStack(spacing: 8) {
-                StatusMarkerGlyph(marker: marker)
+                LeadingMarkerGlyph(marker: leading)
                     .frame(width: 18)
                     .anchorPreference(key: MarkerAnchorKey.self, value: .bounds) { isRelated ? [session.id: $0] : [:] }
                 VStack(alignment: .leading, spacing: 2) {
@@ -60,6 +62,16 @@ struct SessionRowView: View {
         .accessibilityAction { onOpen() }
         .accessibilityLabel(session.displayTitle)
         .accessibilityValue(accessibilityValue)
+        .accessibilityIdentifier(markerIdentifier)
+    }
+
+    /// What leads the row, for UI tests: the combined row hides its glyph's own identifier.
+    private var markerIdentifier: String {
+        switch leading {
+        case .clock(let badge): "session-row-clock\(badge.map { "-\($0)" } ?? "")"
+        case .icon(let name, let badge): "session-row-icon-\(name)\(badge.map { "-\($0)" } ?? "")"
+        case .status: "session-row-status"
+        }
     }
 
     /// Status, subline and time, as a screen reader reads the row after its title.
@@ -68,7 +80,8 @@ struct SessionRowView: View {
             ? (session.awaitingInput ? "Waiting for your answer" : "In progress...")
             : row.hiddenNeedsInput ? "A delegated session needs your input" : marker?.label
         let time = session.isRunning ? nil : RelativeTime.format(session.updatedAt, now: now)
-        return [status, subline?.text, time].compactMap { $0 }.joined(separator: ", ")
+        let scheduled: String? = if case .clock = leading { "Automation" } else { nil }
+        return [scheduled, status, subline?.text, time].compactMap { $0 }.joined(separator: ", ")
     }
 
     @ViewBuilder private var trailing: some View {

@@ -105,17 +105,27 @@ final class LiveConversationFeed: @unchecked Sendable {
     /// `runsDocument`'s runs, oldest first, derived once per change of the document.
     private var runList: [ConversationWire.Run] = []
     private var runsReady = false
+    private var sessionsReady = false
+    /// Why the runs or their prompts cannot be read now, by stream.
+    private var documentErrors: [String: String] = [:]
     /// The host's default runtime was asked for (it seeds a session without runs).
     private var fallbackSettled = false
     private var sessionsDocument = JSONValue.object([:])
     private var queueDocument = JSONValue.object([:])
     private var logs: [String: ConversationWire.RunLog] = [:]
+    /// How the logs being read now are read.
+    private var reading: [String: LogReading] = [:]
+    /// Runs whose history could not be loaded.
+    private var failedRuns: Set<String> = []
+    /// The first load has settled: every shown run was loaded or failed.
+    private var historySettled = false
     /// The run streaming live: its turn ends in the working sentinel (`ConversationWire.liveRun`).
     private var liveRunID: String?
     private var branchValue: JSONValue?
     private var diffFiles: [String: (Int, Int)] = [:]
     private var outgoing: [ConversationWire.ContextRef] = []
     private var incoming: [ConversationWire.ContextRef] = []
+    private var referencesState = ReferencesState.loading
     private var refsRunCount = -1
     private var continuation: ContinuationOrigin?
     private var originLoaded = false
@@ -129,7 +139,16 @@ final class LiveConversationFeed: @unchecked Sendable {
     init(sessionID: String, workspace: LiveWorkspace) {
         self.sessionID = sessionID
         self.workspace = workspace
-        broadcast = ServiceBroadcast(SessionConversation(sessionID: sessionID, isLoaded: false, runtime: RuntimeChoice(agent: .claudeCode), hasRun: false))
+        broadcast = ServiceBroadcast(SessionConversation(sessionID: sessionID, isLoaded: false, history: .loading, runtime: RuntimeChoice(agent: .claudeCode), hasRun: false))
+    }
+
+    private enum LogReading {
+        /// Streamed while its run is active.
+        case live
+        /// Replayed because its run came to be shown.
+        case shown
+        /// Replayed because the reader asked for it.
+        case requested
     }
 
     // MARK: Lifecycle (driven by `LiveConversations`)
@@ -137,8 +156,8 @@ final class LiveConversationFeed: @unchecked Sendable {
     func start() {
         lock.withLock { running = true }
         let spawned = [
-            follow(stream: "/streams/tasks/:task_id/runs", params: ["task_id": sessionID]) { feed, message in feed.applyRuns(message) },
-            follow(stream: "/streams/tasks/:task_id/sessions", params: ["task_id": sessionID]) { feed, message in feed.applySessions(message) },
+            followDocument(Self.runsStream) { feed, operations in feed.applyRuns(operations) },
+            followDocument(Self.sessionsStream) { feed, operations in feed.applySessions(operations) },
             follow(stream: "/streams/tasks/:task_id/queue", params: ["task_id": sessionID]) { feed, message in feed.applyQueue(message) },
             Task { [weak self] in await self?.loadFallbackRuntime() },
         ]
@@ -154,9 +173,14 @@ final class LiveConversationFeed: @unchecked Sendable {
                 tasks = []
                 runFeeds = [:]
                 branchFeed = nil
+                reading = [:]
+                failedRuns = []
+                historySettled = false
+                documentErrors = [:]
+                liveRunID = nil
                 refsRunCount = -1
                 historyLimit = ConversationWire.historyPage
-                let kept = Set(shownRuns(runList, limit: historyLimit).shown.map(\.id))
+                let kept = historyWindow(runList)
                 logs = logs.filter { kept.contains($0.key) }
             }
             return (tasks, Array(runFeeds.values), branchFeed?.tasks ?? [])
@@ -184,33 +208,128 @@ final class LiveConversationFeed: @unchecked Sendable {
 
     /// Keeps `stream` subscribed on the current link: a reconnection starts it
     /// over from the server's snapshot; an ended stream is subscribed again.
-    private func follow(stream: String, params: [String: String], resubscribe: @escaping @Sendable (LiveConversationFeed) -> Bool = { _ in true },
-                        onStart: (@Sendable (LiveConversationFeed) -> Void)? = nil,
+    private func follow(stream: String, params: [String: String], onStart: (@Sendable (LiveConversationFeed) -> Void)? = nil,
                         onMessage: @escaping @Sendable (LiveConversationFeed, Data) -> Void) -> Task<Void, Never> {
-        Task { [weak self] in
-            let encoded = (try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let owner = WeakFeed(self)
+        return Task {
             while !Task.isCancelled {
-                guard let workspace = self?.workspace, let link = try? await workspace.link() else {
-                    guard (try? await Task.sleep(for: LiveWorkspace.resubscribeDelay)) != nil else { return }
-                    continue
+                switch await Self.read(stream, params, of: owner, onStart: onStart, onMessage: { feed, data in
+                    onMessage(feed, data)
+                    return true
+                }) {
+                case .gone, .done: return
+                case .ended, .failed: break
                 }
-                do {
-                    for try await event in await link.subscribe(stream: stream, params: encoded) {
-                        guard let self else { return }
-                        switch event {
-                        case .started: onStart?(self)
-                        case .message(let data): onMessage(self, data)
-                        }
-                    }
-                } catch let error as LinkError where error == .stopped || error == .authFailed || error == .incompatibleAPI {
-                    return
-                } catch {
-                    Diagnostics.streams.error("\(stream, privacy: .public) ended: \(String(describing: error), privacy: .public)")
-                }
-                guard let self, resubscribe(self) else { return }
                 guard (try? await Task.sleep(for: LiveWorkspace.resubscribeDelay)) != nil else { return }
             }
         }
+    }
+
+    /// A reading does not keep its feed.
+    private struct WeakFeed: @unchecked Sendable {
+        private(set) weak var feed: LiveConversationFeed?
+        init(_ feed: LiveConversationFeed) { self.feed = feed }
+    }
+
+    /// How one subscription ended.
+    private enum StreamEnd {
+        /// `onMessage` had all it wanted.
+        case done
+        /// The server ended the stream.
+        case ended
+        /// The stream broke off, or there is no desktop to read it from.
+        case failed
+        /// The feed is gone, or the link ended for good.
+        case gone
+    }
+
+    /// Reads one subscription to its end; a reconnection of the link is not its end.
+    private static func read(_ stream: String, _ params: [String: String], of owner: WeakFeed,
+                             onStart: (@Sendable (LiveConversationFeed) -> Void)?,
+                             onMessage: @Sendable (LiveConversationFeed, Data) -> Bool) async -> StreamEnd {
+        guard let workspace = owner.feed?.workspace, let link = try? await workspace.link() else { return .failed }
+        let encoded = (try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys])) ?? Data("{}".utf8)
+        do {
+            for try await event in await link.subscribe(stream: stream, params: encoded) {
+                guard let feed = owner.feed else { return .gone }
+                switch event {
+                case .started: onStart?(feed)
+                case .message(let data): if !onMessage(feed, data) { return .done }
+                }
+            }
+            return Task.isCancelled ? .gone : .ended
+        } catch let error as LinkError where error == .stopped || error == .authFailed || error == .incompatibleAPI {
+            return .gone
+        } catch {
+            Diagnostics.streams.error("\(stream, privacy: .public) ended: \(String(describing: error), privacy: .public)")
+            return .failed
+        }
+    }
+
+    // MARK: The runs and their prompts (json-patch-stream-registry.ts)
+
+    static let runsStream = "/streams/tasks/:task_id/runs"
+    static let sessionsStream = "/streams/tasks/:task_id/sessions"
+    /// How long a snapshot may take (CONNECT_TIMEOUT_MS, FIRST_MESSAGE_TIMEOUT_MS).
+    static let firstMessageLimit: Duration = .seconds(15)
+
+    /// Follows one of the documents the history is made from. A failure is said until
+    /// data flows again; a stream that never answers is one, and is subscribed again.
+    private func followDocument(_ stream: String, apply: @escaping @Sendable (LiveConversationFeed, [JSONValue]) -> Void) -> Task<Void, Never> {
+        let owner = WeakFeed(self)
+        return Task { [sessionID] in
+            while !Task.isCancelled {
+                guard let clock = owner.feed?.workspace?.historyClock else { return }
+                let started = Flag()
+                let end = await SilenceDeadline.reading(within: Self.firstMessageLimit, clock: clock) { silence in
+                    await Self.read(stream, ["task_id": sessionID], of: owner, onStart: { _ in
+                        started.set()
+                        silence.heard()
+                    }, onMessage: { feed, data in
+                        silence.disarm()
+                        if let operations = feed.document(stream, message: data) { apply(feed, operations) }
+                        return true
+                    })
+                }
+                guard let feed = owner.feed, !Task.isCancelled else { return }
+                switch end {
+                case .gone?, .done?: return
+                case .ended?: break
+                case .failed?: feed.say("Connection failed", of: stream)
+                case nil: feed.say(started.isSet ? "Stream stalled: no data received" : "Stream connect timed out", of: stream)
+                }
+                guard (try? await Task.sleep(for: LiveWorkspace.resubscribeDelay)) != nil else { return }
+            }
+        }
+    }
+
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.withLock { value = true } }
+        var isSet: Bool { lock.withLock { value } }
+    }
+
+    private func say(_ error: String, of stream: String) {
+        lock.withLock { documentErrors[stream] = error }
+        publish()
+    }
+
+    /// The patch `data` carries, if it carries one; an error is said instead.
+    private func document(_ stream: String, message data: Data) -> [JSONValue]? {
+        if let error = Self.error(data) {
+            say(error, of: stream)
+            return nil
+        }
+        guard let operations = Self.patch(data) else { return nil }
+        lock.withLock { documentErrors[stream] = nil }
+        return operations
+    }
+
+    /// `{"error": …}`: the server could not read the stream.
+    private static func error(_ data: Data) -> String? {
+        guard let value = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
+        return value["error"]?.stringValue
     }
 
     private static func patch(_ data: Data) -> [JSONValue]? {
@@ -234,10 +353,9 @@ final class LiveConversationFeed: @unchecked Sendable {
         }
     }
 
-    private func applyRuns(_ data: Data) {
-        guard let operations = Self.patch(data) else { return }
+    private func applyRuns(_ operations: [JSONValue]) {
         lock.withLock {
-            Self.apply(operations, to: &runsDocument, stream: "/streams/tasks/:task_id/runs")
+            Self.apply(operations, to: &runsDocument, stream: Self.runsStream)
             runList = ConversationWire.runs(runsDocument)
             runsReady = true
         }
@@ -245,9 +363,11 @@ final class LiveConversationFeed: @unchecked Sendable {
         publish()
     }
 
-    private func applySessions(_ data: Data) {
-        guard let operations = Self.patch(data) else { return }
-        lock.withLock { Self.apply(operations, to: &sessionsDocument, stream: "/streams/tasks/:task_id/sessions") }
+    private func applySessions(_ operations: [JSONValue]) {
+        lock.withLock {
+            Self.apply(operations, to: &sessionsDocument, stream: Self.sessionsStream)
+            sessionsReady = true
+        }
         publish()
     }
 
@@ -259,11 +379,17 @@ final class LiveConversationFeed: @unchecked Sendable {
 
     // MARK: Runs
 
-    /// The runs shown: the newest finished ones within the history limit, and every active one.
-    private func shownRuns(_ runs: [ConversationWire.Run], limit: Int) -> (shown: [ConversationWire.Run], hasEarlier: Bool) {
-        let finished = runs.filter { !$0.isActive }
-        let kept = Set(finished.suffix(limit).map(\.id))
-        return (runs.filter { $0.isActive || kept.contains($0.id) }, finished.count > limit)
+    /// The newest finished runs within the history limit, and every active one. Call with `lock` held.
+    private func historyWindow(_ runs: [ConversationWire.Run]) -> Set<String> {
+        Set(runs.filter(\.isActive).map(\.id) + runs.filter { !$0.isActive }.suffix(historyLimit).map(\.id))
+    }
+
+    /// The runs shown: the history window and every run loaded since the session was
+    /// opened, so a turn that ends never takes an older one from the reader. Call with
+    /// `lock` held.
+    private func shownRuns(_ runs: [ConversationWire.Run]) -> [ConversationWire.Run] {
+        let window = historyWindow(runs)
+        return runs.filter { window.contains($0.id) || logs[$0.id] != nil }
     }
 
     /// The selected run: the active one, else the newest (task-run-selection.ts).
@@ -271,16 +397,20 @@ final class LiveConversationFeed: @unchecked Sendable {
         runs.last { $0.status == "running" } ?? runs.last { $0.isActive } ?? runs.last
     }
 
-    /// Subscribes the logs of newly shown runs and releases those of runs that left
-    /// the history window (their logs too), and follows the selected run's branch.
+    /// Follows the logs of active runs and loads those of finished ones as they come to
+    /// be shown, releases those of runs that are no longer shown (their logs too),
+    /// and follows the selected run's branch.
     private func followRuns() {
-        let (runs, limit) = lock.withLock { (runList, historyLimit) }
-        let shown = shownRuns(runs, limit: limit).shown
+        let (runs, shown) = lock.withLock { (runList, shownRuns(runList)) }
         let shownIDs = Set(shown.map(\.id))
         let released = lock.withLock { () -> [Task<Void, Never>] in
             let gone = runFeeds.keys.filter { !shownIDs.contains($0) }
             defer {
-                for id in gone { runFeeds[id] = nil }
+                for id in gone {
+                    runFeeds[id] = nil
+                    reading[id] = nil
+                }
+                failedRuns.formIntersection(shownIDs)
                 logs = logs.filter { shownIDs.contains($0.key) }
             }
             return gone.compactMap { runFeeds[$0] }
@@ -290,12 +420,23 @@ final class LiveConversationFeed: @unchecked Sendable {
             let isNew = lock.withLock { () -> Bool in
                 guard running, runFeeds[run.id] == nil else { return false }
                 runFeeds[run.id] = Task {}
+                if run.isActive {
+                    // Shown from now on, and not taken back when the run ends before its log says anything.
+                    logs[run.id] = logs[run.id] ?? ConversationWire.RunLog()
+                    reading[run.id] = .live
+                } else {
+                    reading[run.id] = reading[run.id] ?? .shown
+                }
                 return true
             }
             guard isNew else { continue }
-            let task = follow(stream: "/streams/task-runs/:id/logs", params: ["id": run.id], resubscribe: { feed in !feed.lock.withLock { feed.logs[run.id]?.finished ?? false } },
-                              onStart: { feed in feed.lock.withLock { feed.logs[run.id] = ConversationWire.RunLog() } }) { feed, data in
-                feed.applyLog(run.id, data)
+            let owner = WeakFeed(self)
+            let task = Task {
+                if run.isActive {
+                    await Self.followLog(of: run.id, for: owner)
+                    guard owner.feed?.continuesAsHistory(run.id) ?? false else { return }
+                }
+                await owner.feed?.loadHistory(run.id)
             }
             let kept = lock.withLock { () -> Bool in
                 guard runFeeds[run.id] != nil else { return false }
@@ -312,22 +453,151 @@ final class LiveConversationFeed: @unchecked Sendable {
         if refresh { Task { [weak self] in await self?.loadReferences() } }
     }
 
-    private func applyLog(_ runID: String, _ data: Data) {
-        let applied = lock.withLock { () -> Bool in
-            // A message already in flight when the run left the window is dropped with its log.
-            guard runFeeds[runID] != nil else { return false }
+    // MARK: Logs
+
+    static let logStream = "/streams/task-runs/:id/logs"
+    /// Silence after which a replay is given up as incomplete (HISTORIC_LOAD_IDLE_TIMEOUT_MS).
+    static let replayIdleLimit: Duration = .seconds(30)
+    /// The waits before an incomplete replay is tried again (HISTORY_RETRY_BACKOFF_MS).
+    static let replayBackoff: [Duration] = [.seconds(1), .seconds(3)]
+    /// `conversationHistoryLoadFailed`.
+    static let loadFailed = "Couldn't load conversation history"
+
+    /// Streams a live run's log to its `finished` marker. A stream that ends without one
+    /// is subscribed again while the run is active; a run that has ended meanwhile is
+    /// left to be read as history.
+    private static func followLog(of runID: String, for owner: WeakFeed) async {
+        while !Task.isCancelled {
+            let end = await read(logStream, ["id": runID], of: owner, onStart: { feed in
+                feed.lock.withLock { feed.logs[runID, default: ConversationWire.RunLog()].replayStarts() }
+            }, onMessage: { feed, data in feed.applyLog(runID, data) })
+            switch end {
+            case .done, .gone: return
+            case .ended, .failed: break
+            }
+            guard let feed = owner.feed, feed.lock.withLock({ feed.runList.first { $0.id == runID }?.isActive ?? false }),
+                  (try? await Task.sleep(for: LiveWorkspace.resubscribeDelay)) != nil else { return }
+        }
+    }
+
+    /// Applies one message of a live log; false once the log ended.
+    private func applyLog(_ runID: String, _ data: Data) -> Bool {
+        let (applied, ended) = lock.withLock { () -> (Bool, Bool) in
+            // A message already in flight when the run stopped being shown is dropped with its log.
+            guard runFeeds[runID] != nil else { return (false, true) }
             switch ConversationWire.LogMessage(data) {
             case .patch(let operations): logs[runID, default: ConversationWire.RunLog()].apply(operations)
-            case .finished: logs[runID, default: ConversationWire.RunLog()].finished = true
-            case .replayStarted: logs[runID] = ConversationWire.RunLog()
+            case .finished:
+                logs[runID, default: ConversationWire.RunLog()].finish()
+                return (true, true)
             case .failure(let error):
                 Diagnostics.streams.error("log of run \(runID, privacy: .public) failed: \(error, privacy: .public)")
-                return false
-            case .ignored: return false
+                return (false, false)
+            case .replayStarted, .ignored: return (false, false)
             }
-            return true
+            return (true, false)
         }
         if applied { publish() }
+        return !ended
+    }
+
+    /// Loads a finished run's history, trying an incomplete replay again after each
+    /// backoff. What a replay brings is shown once it is complete, all at once: until
+    /// then, and when none completes, what is already loaded stays.
+    private func loadHistory(_ runID: String) async {
+        guard let clock = workspace?.historyClock else { return }
+        for wait in Self.replayBackoff.map(Optional.some) + [nil] {
+            let (log, isComplete) = await replay(runID)
+            guard !Task.isCancelled else { return }
+            if isComplete { return settle(runID, log) }
+            guard let wait else { break }
+            guard (try? await clock.sleep(for: wait)) != nil else { return }
+        }
+        settle(runID, nil)
+    }
+
+    /// The following of a live log ended: whether its run has ended too, with the log not read to its end.
+    private func continuesAsHistory(_ runID: String) -> Bool {
+        lock.withLock {
+            guard !Task.isCancelled, runFeeds[runID] != nil else { return false }
+            let continues = !(logs[runID]?.finished ?? false) && runList.contains { $0.id == runID && !$0.isActive }
+            reading[runID] = continues ? .shown : nil
+            return continues
+        }
+    }
+
+    /// A load ended: with the run's whole log, or with none.
+    private func settle(_ runID: String, _ log: ConversationWire.RunLog?) {
+        lock.withLock {
+            guard runFeeds[runID] != nil else { return }
+            reading[runID] = nil
+            if var log {
+                // An empty replay erases no turn (shouldReplaceLiveEntriesWithReplay).
+                if log.entries.isEmpty, let shown = logs[runID] { log = shown }
+                log.finish()
+                logs[runID] = log
+                failedRuns.remove(runID)
+            } else if !(logs[runID]?.finished ?? false) {
+                failedRuns.insert(runID)
+                // Its log ended without saying so: it is no longer at work.
+                if liveRunID == runID { liveRunID = nil }
+            }
+        }
+        publish()
+    }
+
+    /// A finished run's log and whether it is complete: the server ended it, by its
+    /// `finished` marker or by ending the stream. A replay that fell silent, broke off
+    /// or reported an error may be partial.
+    private func replay(_ runID: String) async -> (log: ConversationWire.RunLog, isComplete: Bool) {
+        guard let clock = workspace?.historyClock else { return (ConversationWire.RunLog(), false) }
+        let replayed = Replay()
+        let owner = WeakFeed(self)
+        let end = await SilenceDeadline.reading(within: Self.replayIdleLimit, clock: clock) { silence in
+            await Self.read(Self.logStream, ["id": runID], of: owner, onStart: { _ in
+                silence.heard()
+                replayed.restart()
+            }, onMessage: { _, data in
+                silence.heard()
+                return replayed.read(data)
+            })
+        }
+        return (replayed.log, (end == .done || end == .ended) && !replayed.failed)
+    }
+
+    /// The log a replay has read so far.
+    private final class Replay: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = ConversationWire.RunLog()
+        private var error = false
+
+        var log: ConversationWire.RunLog { lock.withLock { value } }
+        var failed: Bool { lock.withLock { error } }
+
+        func restart() {
+            lock.withLock {
+                value = ConversationWire.RunLog()
+                error = false
+            }
+        }
+
+        /// False once the replay ended.
+        func read(_ data: Data) -> Bool {
+            lock.withLock {
+                switch ConversationWire.LogMessage(data) {
+                case .patch(let operations): value.apply(operations)
+                case .finished:
+                    value.finish()
+                    return false
+                case .failure(let message):
+                    Diagnostics.streams.error("replay failed: \(message, privacy: .public)")
+                    error = true
+                    return false
+                case .replayStarted, .ignored: break
+                }
+                return true
+            }
+        }
     }
 
     // MARK: Branch
@@ -368,7 +638,7 @@ final class LiveConversationFeed: @unchecked Sendable {
 
     private struct RefList: Decodable { let refs: [JSONValue] }
 
-    private func loadReferences() async {
+    func loadReferences() async {
         guard let workspace else { return }
         async let out = try? workspace.json(RefList.self, RawRequest(path: RawRequest.path("rpc", "tasks", sessionID, "context-refs")))
         async let into = try? workspace.json(RefList.self, RawRequest(path: RawRequest.path("rpc", "tasks", sessionID, "referenced-by")))
@@ -376,6 +646,7 @@ final class LiveConversationFeed: @unchecked Sendable {
         lock.withLock {
             if let outgoingRefs { outgoing = outgoingRefs.refs.compactMap(ConversationWire.ContextRef.init) }
             if let incomingRefs { incoming = incomingRefs.refs.compactMap(ConversationWire.ContextRef.init) }
+            referencesState = outgoingRefs == nil || incomingRefs == nil ? .failed : .loaded
         }
         publish()
         await loadOrigin()
@@ -398,8 +669,8 @@ final class LiveConversationFeed: @unchecked Sendable {
             let inlined = ContinuationOrigin.inlinedRuns(ascending: runs.map(\.id), anchorRunID: edge.anchorRunID)
             var entries: [ConversationEntry] = []
             for runID in inlined {
-                let log = await replay(runID, workspace: workspace)
-                entries += ConversationWire.entries(run: runID, log: log, prompt: nil)
+                // Shown for reading only: a partial replay is better than a gap.
+                entries += ConversationWire.entries(run: runID, log: await replay(runID).log, prompt: nil)
             }
             history = .native(entries.map { var copy = $0; copy.isInherited = true; return copy })
         } else {
@@ -409,27 +680,6 @@ final class LiveConversationFeed: @unchecked Sendable {
         }
         lock.withLock { continuation = ContinuationOrigin(sourceSessionID: source, sourceTitle: edge.label, history: history) }
         publish()
-    }
-
-    /// A finished run's log, read to its end.
-    private func replay(_ runID: String, workspace: LiveWorkspace) async -> ConversationWire.RunLog {
-        var log = ConversationWire.RunLog()
-        guard let link = try? await workspace.link() else { return log }
-        let params = (try? JSONSerialization.data(withJSONObject: ["id": runID])) ?? Data("{}".utf8)
-        do {
-            for try await event in await link.subscribe(stream: "/streams/task-runs/:id/logs", params: params) {
-                guard case .message(let data) = event else {
-                    log = ConversationWire.RunLog()  // started (again): the history follows from the beginning
-                    continue
-                }
-                switch ConversationWire.LogMessage(data) {
-                case .patch(let operations): log.apply(operations)
-                case .finished: return log
-                default: continue
-                }
-            }
-        } catch {}
-        return log
     }
 
     private func loadFallbackRuntime() async {
@@ -446,10 +696,31 @@ final class LiveConversationFeed: @unchecked Sendable {
 
     // MARK: History paging
 
-    func loadEarlierHistory() {
-        lock.withLock { historyLimit += ConversationWire.historyPage }
+    /// Loads the newest page of finished runs that are not loaded: the ones that failed
+    /// and those before the window, which widens to hold them. Returns once each of them
+    /// arrived or failed.
+    func loadEarlierHistory() async {
+        let page = lock.withLock { () -> [String] in
+            let finished = runList.filter { !$0.isActive }
+            let page = finished.filter { isUnloaded($0) && reading[$0.id] == nil }.suffix(ConversationWire.historyPage)
+            guard let first = page.first, let index = finished.firstIndex(of: first) else { return [] }
+            historyLimit = max(historyLimit, finished.count - index)
+            for run in page {
+                reading[run.id] = .requested
+                runFeeds[run.id] = nil
+            }
+            return page.map(\.id)
+        }
         followRuns()
         publish()
+        for task in lock.withLock({ page.compactMap { runFeeds[$0] } }) { await task.value }
+    }
+
+    /// A finished run whose history the reader can ask for: not read to its end, nor
+    /// being read without being asked for. Call with `lock` held.
+    private func isUnloaded(_ run: ConversationWire.Run) -> Bool {
+        guard !run.isActive, !(logs[run.id]?.finished ?? false) else { return false }
+        return reading[run.id] == nil || reading[run.id] == .requested
     }
 
     // MARK: Current facts for actions
@@ -458,20 +729,30 @@ final class LiveConversationFeed: @unchecked Sendable {
 
     // MARK: Assembly
 
+    /// Call with `lock` held.
+    private var history: ConversationHistory {
+        if historySettled, !failedRuns.isEmpty { return .failed(Self.loadFailed) }
+        if let error = documentErrors[Self.runsStream] ?? documentErrors[Self.sessionsStream] { return .failed(error) }
+        return historySettled ? .loaded : .loading
+    }
+
     /// Derives the conversation under `lock` with a revision, so a slower publish
     /// of an earlier state never replaces a later one.
     func publish() {
         let (value, revision): (SessionConversation, UInt64) = lock.withLock {
             snapshotRevision += 1
             let runs = runList
-            let (shown, hasEarlier) = shownRuns(runs, limit: historyLimit)
+            let shown = shownRuns(runs)
             let sessions = ConversationWire.sessions(sessionsDocument)
             liveRunID = ConversationWire.liveRun(runs: runs, logs: logs, current: liveRunID)
             var entries: [ConversationEntry] = []
-            for run in shown {
+            // A finished run is shown with its history, prompt and all, once that is loaded.
+            for run in shown where run.isActive || logs[run.id] != nil {
                 let prompt = sessions.first { $0.runID == run.id && !($0.prompt ?? "").isEmpty }
-                entries += ConversationWire.entries(run: run.id, log: logs[run.id], prompt: prompt, isLive: run.id == liveRunID)
+                entries += ConversationWire.entries(run: run.id, startedAt: run.createdAt, log: logs[run.id], prompt: prompt, isLive: run.id == liveRunID)
             }
+            historySettled = historySettled || runsReady && sessionsReady
+                && shown.allSatisfy { $0.isActive || logs[$0.id] != nil || failedRuns.contains($0.id) }
             let selected = Self.selected(runs)
             let diff = diffFiles.values.reduce((additions: 0, deletions: 0)) { ($0.additions + $1.0, $0.deletions + $1.1) }
             let branch = branchValue.map { ConversationWire.branchStatus($0, runTarget: selected?.targetBranch, diff: diff) }
@@ -483,10 +764,12 @@ final class LiveConversationFeed: @unchecked Sendable {
                 continuation: continuation,
                 // A session without runs runs with the host's default: loaded once that is known.
                 isLoaded: runsReady && (!runs.isEmpty || fallbackSettled),
-                hasEarlierHistory: hasEarlier,
+                history: history,
+                hasEarlierHistory: runs.contains(where: isUnloaded),
                 pendingApproval: selected.flatMap { ConversationWire.pendingApproval(logs[$0.id], runID: $0.id) },
                 queue: ConversationWire.queue(queueDocument),
                 references: ConversationWire.references(outgoing: outgoing, incoming: incoming, sessionID: sessionID),
+                referencesState: referencesState,
                 branchStatus: branch,
                 usesWorktree: selected.map { $0.containerRef != nil } ?? true,
                 runtime: runtime,

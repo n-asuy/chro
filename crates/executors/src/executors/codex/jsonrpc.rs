@@ -246,6 +246,10 @@ where
     }
 }
 
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait generates must_use on an already must-use boxed future"
+)]
 #[async_trait]
 pub trait JsonRpcCallbacks: Send + Sync {
     async fn on_request(

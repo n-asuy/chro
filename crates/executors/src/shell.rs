@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{process::Command, task::spawn_blocking, time::timeout};
+use tokio::{task::spawn_blocking, time::timeout};
 
 const PATH_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,6 +19,14 @@ const PATH_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// binaries that own a manifest should go through [`crate::cli_resolver::resolve_cli`]
 /// instead so they pick up candidate-list + login-shell PATH refresh.
 pub async fn resolve_executable_path(executable: &str) -> Option<PathBuf> {
+    resolve_executable_path_with_refresh(executable, refresh_login_shell_path()).await
+}
+
+/// Resolve with a caller-owned PATH refresh, shared by an install-status pass.
+pub(crate) async fn resolve_executable_path_with_refresh(
+    executable: &str,
+    refresh: impl std::future::Future<Output = bool>,
+) -> Option<PathBuf> {
     if executable.trim().is_empty() {
         return None;
     }
@@ -32,7 +40,7 @@ pub async fn resolve_executable_path(executable: &str) -> Option<PathBuf> {
         return Some(found);
     }
 
-    if refresh_login_shell_path().await
+    if refresh.await
         && let Some(found) = which_executable(executable).await
     {
         return Some(found);
@@ -113,11 +121,11 @@ async fn read_path_from_shell(shell: &Path) -> Option<OsString> {
         return None;
     }
 
-    let mut cmd = Command::new(shell);
-    if let Some(name) = shell.file_name().and_then(|n| n.to_str()) {
-        if matches!(name, "zsh" | "bash") {
-            cmd.arg("-l");
-        }
+    let mut cmd = process::tokio_command(shell);
+    if let Some(name) = shell.file_name().and_then(|n| n.to_str())
+        && matches!(name, "zsh" | "bash")
+    {
+        cmd.arg("-l");
     }
 
     cmd.arg("-c")
@@ -224,7 +232,7 @@ async fn get_login_shell_path() -> Option<OsString> {
 
 #[cfg(windows)]
 async fn read_path_from_powershell(exe: &str) -> Option<OsString> {
-    let mut cmd = Command::new(exe);
+    let mut cmd = process::tokio_command(exe);
     cmd.arg("-NoLogo")
         .arg("-NoProfile")
         .arg("-NonInteractive")

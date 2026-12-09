@@ -96,6 +96,21 @@ final class ToolRowTests: XCTestCase {
         XCTAssertEqual(tool.detail, .todos([TodoItem(content: "Write tests", status: "done")]))
     }
 
+    /// PlanPresentationCard: the plan stands alone, tinted by how it was answered.
+    func testAPlanIsACardOfItsOwn() {
+        XCTAssertEqual(row(.planPresentation(plan: "# Plan"), name: "ExitPlanMode").plan, .init(markdown: "# Plan", tone: .proposed))
+        XCTAssertEqual(row(.planPresentation(plan: "p"), status: .denied(reason: "no")).plan?.tone, .denied)
+        XCTAssertEqual(row(.planPresentation(plan: "p"), status: .timedOut).plan?.tone, .timedOut)
+        XCTAssertNil(row(.commandRun(command: "ls", result: nil)).plan)
+    }
+
+    /// UnifiedDiffView
+    func testDiffLines() {
+        XCTAssertEqual(["+a", "-a", "+++ b/x", "--- a/x", "@@ -1 +1 @@", " a", ""].map(ToolDiffLine.kind),
+                       [.added, .removed, .context, .context, .hunk, .context, .context])
+        XCTAssertEqual(ToolDiffLine.lines("a\r\nb\n"), ["a", "b", ""])
+    }
+
     func testStatusNotes() {
         let pending = row(.tool(name: "x", arguments: nil, result: nil), name: "x",
                           status: .pendingApproval(approvalID: "a", timeoutAt: Date(timeIntervalSince1970: 0)))

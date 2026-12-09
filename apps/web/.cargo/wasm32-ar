@@ -1,0 +1,3 @@
+#!/bin/sh
+# Archiver for wasm32-unknown-unknown objects: the build image's zig.
+exec zig ar "$@"

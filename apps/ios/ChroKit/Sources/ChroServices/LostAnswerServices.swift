@@ -52,7 +52,27 @@ struct LostAnswerSettings: SettingsService {
     func setNestDelegations(_ on: Bool) async throws { try await LostAnswer.applied { try await base.setNestDelegations(on) } }
     func defaultAgent() async throws -> AgentKind { try await base.defaultAgent() }
     func setDefaultAgent(_ agent: AgentKind) async throws { try await LostAnswer.applied { try await base.setDefaultAgent(agent) } }
+    func questionTool() async throws -> QuestionToolSettings? { try await base.questionTool() }
+    func setQuestionTool(_ on: Bool, for agent: AgentKind) async throws -> QuestionToolSettings { try await LostAnswer.applied { try await base.setQuestionTool(on, for: agent) } }
     func mcpConfig(for agent: AgentKind) async throws -> McpConfigFile { try await base.mcpConfig(for: agent) }
     func saveMcpServers(_ servers: JSONValue, for agent: AgentKind) async throws -> McpConfigFile { try await LostAnswer.applied { try await base.saveMcpServers(servers, for: agent) } }
     func mcpStatus(for agent: AgentKind) async throws -> McpStatus { try await base.mcpStatus(for: agent) }
+}
+
+struct LostAnswerSessions: SessionsService {
+    let base: any SessionsService
+
+    func sessions() -> AsyncStream<[SessionSummary]> { base.sessions() }
+    func sessionCounts() -> AsyncStream<[String: SessionCounts]> { base.sessionCounts() }
+    func showMoreSessions(projectID: String) async throws { try await base.showMoreSessions(projectID: projectID) }
+    func searchSessions(matching query: String) async throws -> [SessionSummary] { try await base.searchSessions(matching: query) }
+    func holdSession(sessionID: String) async { await base.holdSession(sessionID: sessionID) }
+    func archivedSessions(projectID: String, matching query: String, offset: Int) async throws -> ArchivedPage { try await base.archivedSessions(projectID: projectID, matching: query, offset: offset) }
+    func archive(sessionID: String, stoppingRun: Bool) async throws { try await LostAnswer.applied { try await base.archive(sessionID: sessionID, stoppingRun: stoppingRun) } }
+    func restore(sessionID: String, to status: String) async throws { try await LostAnswer.applied { try await base.restore(sessionID: sessionID, to: status) } }
+    func deletePlan(sessionID: String) async throws -> SessionDeletePlan { try await base.deletePlan(sessionID: sessionID) }
+    func delete(sessionID: String) async throws { try await LostAnswer.applied { try await base.delete(sessionID: sessionID) } }
+    func status(of sessionID: String) async throws -> String? { try await base.status(of: sessionID) }
+    func startSession(_ request: NewSessionRequest) async throws -> SessionSummary { try await LostAnswer.applied { try await base.startSession(request) } }
+    func continueSession(sessionID: String, in checkout: ContinuationCheckout) async throws -> SessionSummary { try await LostAnswer.applied { try await base.continueSession(sessionID: sessionID, in: checkout) } }
 }

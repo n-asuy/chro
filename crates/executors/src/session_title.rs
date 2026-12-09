@@ -25,7 +25,7 @@ const TITLE_CHARS: usize = 80;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The icons a session can carry: names of line drawings the desktop app
-/// draws (`apps/desktop/src/edge-toolbar/domain/task-icons.ts`, which a test
+/// draws (`apps/desktop/src/session/domain/task-icons.ts`, which a test
 /// keeps identical to this list).
 pub const TASK_ICONS: [&str; 48] = [
     "agent", "search", "pencil", "shield", "flask", "book", "box", "chat", "eye", "bolt",
@@ -98,10 +98,10 @@ fn icon_in(line: &str) -> Option<String> {
 
 fn strip_icon_label(line: &str) -> &str {
     for label in ["icon", "アイコン"] {
-        if let Some(rest) = line.strip_prefix(label) {
-            if let Some(rest) = rest.trim_start().strip_prefix([':', '：']) {
-                return rest.trim_start();
-            }
+        if let Some(rest) = line.strip_prefix(label)
+            && let Some(rest) = rest.trim_start().strip_prefix([':', '：'])
+        {
+            return rest.trim_start();
         }
     }
     line
@@ -315,7 +315,11 @@ mod tests {
 
     #[test]
     fn parse_keeps_the_title_when_the_icon_is_missing_or_unknown() {
-        for reply in ["Deploy pipeline", "Deploy pipeline\nspaceship", "Deploy pipeline\nicon:"] {
+        for reply in [
+            "Deploy pipeline",
+            "Deploy pipeline\nspaceship",
+            "Deploy pipeline\nicon:",
+        ] {
             assert_eq!(
                 parse(reply),
                 Some(SessionName {
@@ -334,12 +338,16 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 48);
-        assert!(names.iter().all(|name| name.chars().all(|c| c.is_ascii_lowercase())));
+        assert!(
+            names
+                .iter()
+                .all(|name| name.chars().all(|c| c.is_ascii_lowercase()))
+        );
     }
 
     #[cfg(unix)]
     fn shell(script: &str) -> Command {
-        let mut command = Command::new("/bin/sh");
+        let mut command = process::tokio_command("/bin/sh");
         command.args(["-c", script]);
         command
     }

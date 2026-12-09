@@ -26,28 +26,46 @@ struct AgentSpec {
     servers_path: &'static [&'static str],
 }
 
-fn agent_spec(agent: BaseCodingAgent) -> AgentSpec {
+/// Where an agent keeps its MCP servers, for agents whose file chro edits.
+/// pi and Hermes keep theirs in their own settings, which chro does not write.
+fn agent_spec(agent: BaseCodingAgent) -> Result<AgentSpec, McpConfigError> {
     match agent {
-        BaseCodingAgent::ClaudeCode => AgentSpec {
+        BaseCodingAgent::ClaudeCode => Ok(AgentSpec {
             format: ConfigFormat::Json,
             env_var: Some("CLAUDE_CONFIG_PATH"),
             home_segments: &[".claude.json"],
             servers_path: &["mcpServers"],
-        },
-        BaseCodingAgent::Codex => AgentSpec {
+        }),
+        BaseCodingAgent::Codex => Ok(AgentSpec {
             format: ConfigFormat::Toml,
             env_var: Some("CODEX_CONFIG_PATH"),
             home_segments: &[".codex", "config.toml"],
             servers_path: &["mcp_servers"],
-        },
-        // pi has no chro-writable MCP server config; this spec is only reached
-        // if MCP writing is ever invoked for pi (gated by `supports_mcp`).
-        BaseCodingAgent::Pi => AgentSpec {
+        }),
+        BaseCodingAgent::Antigravity => Ok(AgentSpec {
             format: ConfigFormat::Json,
-            env_var: Some("PI_CODING_AGENT_DIR"),
-            home_segments: &[".pi", "agent", "settings.json"],
+            env_var: None,
+            home_segments: &[".gemini", "config", "mcp_config.json"],
             servers_path: &["mcpServers"],
-        },
+        }),
+        // Gemini reads `mcpServers` from its user settings file. The CLI's
+        // `GEMINI_CLI_HOME` relocates the parent home directory rather than
+        // the file, so no path override variable is modelled.
+        BaseCodingAgent::Gemini => Ok(AgentSpec {
+            format: ConfigFormat::Json,
+            env_var: None,
+            home_segments: &[".gemini", "settings.json"],
+            servers_path: &["mcpServers"],
+        }),
+        // Grok reads `[mcp_servers.<name>]` tables from its config file
+        // (verified: `grok mcp list` picks them up from `GROK_HOME`).
+        BaseCodingAgent::Grok => Ok(AgentSpec {
+            format: ConfigFormat::Toml,
+            env_var: None,
+            home_segments: &[".grok", "config.toml"],
+            servers_path: &["mcp_servers"],
+        }),
+        BaseCodingAgent::Pi | BaseCodingAgent::Hermes => Err(McpConfigError::Unsupported(agent)),
     }
 }
 
@@ -203,12 +221,12 @@ fn resolve_config_path(spec: &AgentSpec, override_path: Option<&Path>) -> PathBu
         return path.to_path_buf();
     }
 
-    if let Some(env_var) = spec.env_var {
-        if let Ok(env_path) = env::var(env_var) {
-            let trimmed = env_path.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
+    if let Some(env_var) = spec.env_var
+        && let Ok(env_path) = env::var(env_var)
+    {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
 
@@ -246,6 +264,8 @@ pub struct SavedMcpConfig {
 
 #[derive(Debug, Error)]
 pub enum McpConfigError {
+    #[error("{0} keeps its MCP servers in its own settings, which chro does not edit")]
+    Unsupported(BaseCodingAgent),
     #[error("failed to read MCP config {path}: {source}")]
     Read {
         path: PathBuf,
@@ -267,7 +287,7 @@ pub async fn load_mcp_config(
     agent: BaseCodingAgent,
     override_path: Option<&Path>,
 ) -> Result<LoadedMcpConfig, McpConfigError> {
-    let spec = agent_spec(agent);
+    let spec = agent_spec(agent)?;
     let path = resolve_config_path(&spec, override_path);
     let template = default_template_for_spec(&spec);
     let servers_path = servers_path_vec(&spec);
@@ -328,7 +348,7 @@ pub async fn save_mcp_config(
     servers_input: Value,
     override_path: Option<&Path>,
 ) -> Result<SavedMcpConfig, McpConfigError> {
-    let spec = agent_spec(agent);
+    let spec = agent_spec(agent)?;
     let path = resolve_config_path(&spec, override_path);
     let template = default_template_for_spec(&spec);
     let servers_path = servers_path_vec(&spec);

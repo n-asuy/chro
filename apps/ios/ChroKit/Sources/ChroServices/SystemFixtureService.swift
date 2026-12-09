@@ -8,22 +8,22 @@ final class SystemFixtureService: SystemService, @unchecked Sendable {
     private var sent: [(FeedbackCategory, String)] = []
     private var probes = 0
 
+    private let agents: AgentsFixture
+
     /// Every scenario shares the captured CLI status.
-    init(scenario: FixtureScenario) {}
+    init(scenario: FixtureScenario, agents: AgentsFixture = .captured) { self.agents = agents }
 
     /// The captured status; probes after the first find the next release published.
     func cliStatus() async throws -> CliStatus {
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: agents == .probing ? .seconds(3600) : .milliseconds(300))
+        if agents == .unreadable { throw AgentsFixture.unreadableError }
         let probe = lock.withLock { () -> Int in
             probes += 1
             return probes
         }
-        return probe == 1 ? Self.captured : Self.afterRelease
-    }
-
-    func agentUsage() async throws -> [AgentUsage] {
-        try await Task.sleep(for: .milliseconds(300))
-        return Self.usage
+        var status = probe == 1 ? Self.captured : Self.afterRelease
+        if agents == .missing { status.agents[2] = Self.missingPi }
+        return status
     }
 
     func submitFeedback(category: FeedbackCategory, message: String) async throws {
@@ -44,6 +44,12 @@ final class SystemFixtureService: SystemService, @unchecked Sendable {
         serverVersion: "0.1.57", latestRelease: "v0.1.57", updateAvailable: false
     )
 
+    /// pi as the server reports it on a machine without it (cli_manifest.rs).
+    static let missingPi = CliStatus.Agent(
+        name: "pi", found: false, path: nil, source: nil, version: nil,
+        installHint: "Install pi: `npm install -g @earendil-works/pi-coding-agent`, then run `pi` in a terminal and sign in with `/login`."
+    )
+
     /// The same desktop once v0.1.58 is out.
     static var afterRelease: CliStatus {
         var status = captured
@@ -51,16 +57,4 @@ final class SystemFixtureService: SystemService, @unchecked Sendable {
         status.updateAvailable = true
         return status
     }
-
-    /// GET /rpc/agent-usage: Claude Code used in the window, Codex without local
-    /// logs, pi with logs but unused (the last two show no meter).
-    static let usage = [
-        AgentUsage(provider: "claude", isAvailable: true, windowMinutes: 300,
-                   tokens: .init(input: 120_000, output: 45_000, cacheRead: 1_000_000, cacheCreation: 35_000, total: 1_200_000),
-                   costUSD: 1.234, sessionCount: 3),
-        AgentUsage(provider: "codex", isAvailable: false, windowMinutes: 300,
-                   tokens: .init(input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0), costUSD: nil, sessionCount: 0),
-        AgentUsage(provider: "pi", isAvailable: true, windowMinutes: 300,
-                   tokens: .init(input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0), costUSD: nil, sessionCount: 0),
-    ]
 }

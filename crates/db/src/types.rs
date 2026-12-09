@@ -188,49 +188,6 @@ impl<'r> Decode<'r, Sqlite> for DraftType {
     }
 }
 
-/// Recurrence status
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "recurrence-status.ts")]
-#[serde(rename_all = "snake_case")]
-pub enum RecurrenceStatus {
-    Active,
-    Paused,
-    Completed,
-}
-
-impl Type<Sqlite> for RecurrenceStatus {
-    fn type_info() -> SqliteTypeInfo {
-        <String as Type<Sqlite>>::type_info()
-    }
-}
-
-impl<'q> Encode<'q, Sqlite> for RecurrenceStatus {
-    fn encode_by_ref(
-        &self,
-        args: &mut Vec<SqliteArgumentValue<'q>>,
-    ) -> Result<IsNull, BoxDynError> {
-        let s = match self {
-            RecurrenceStatus::Active => "active",
-            RecurrenceStatus::Paused => "paused",
-            RecurrenceStatus::Completed => "completed",
-        };
-        args.push(SqliteArgumentValue::Text(s.into()));
-        Ok(IsNull::No)
-    }
-}
-
-impl<'r> Decode<'r, Sqlite> for RecurrenceStatus {
-    fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
-        let s = <&str as Decode<Sqlite>>::decode(value)?;
-        match s {
-            "active" => Ok(RecurrenceStatus::Active),
-            "paused" => Ok(RecurrenceStatus::Paused),
-            "completed" => Ok(RecurrenceStatus::Completed),
-            _ => Err(format!("Invalid recurrence status: {}", s).into()),
-        }
-    }
-}
-
 /// Merge record type (direct merge commit or pull request tracking)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "merge-type.ts")]
@@ -320,6 +277,54 @@ impl<'r> Decode<'r, Sqlite> for MergeStatus {
             "merged" => Ok(MergeStatus::Merged),
             "closed" => Ok(MergeStatus::Closed),
             other => Err(format!("invalid merge status: {other}").into()),
+        }
+    }
+}
+
+/// Why a session was archived. Every archived session carries one; a session
+/// that is not archived carries none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "archive-reason.ts")]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveReason {
+    /// A person archived it.
+    Manual,
+    /// Its work merged, locally or through its pull request.
+    Merged,
+}
+
+impl ArchiveReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ArchiveReason::Manual => "manual",
+            ArchiveReason::Merged => "merged",
+        }
+    }
+}
+
+impl Type<Sqlite> for ArchiveReason {
+    fn type_info() -> SqliteTypeInfo {
+        <String as Type<Sqlite>>::type_info()
+    }
+}
+
+impl<'q> Encode<'q, Sqlite> for ArchiveReason {
+    fn encode_by_ref(
+        &self,
+        args: &mut Vec<SqliteArgumentValue<'q>>,
+    ) -> Result<IsNull, BoxDynError> {
+        args.push(SqliteArgumentValue::Text(self.as_str().into()));
+        Ok(IsNull::No)
+    }
+}
+
+impl<'r> Decode<'r, Sqlite> for ArchiveReason {
+    fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+        let s = <&str as Decode<Sqlite>>::decode(value)?;
+        match s {
+            "manual" => Ok(ArchiveReason::Manual),
+            "merged" => Ok(ArchiveReason::Merged),
+            other => Err(format!("invalid archive reason: {other}").into()),
         }
     }
 }

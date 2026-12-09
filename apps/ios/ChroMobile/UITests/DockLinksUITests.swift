@@ -1,7 +1,6 @@
 import XCTest
 
-/// The shell's links into the right dock: a revealed path, New session here,
-/// no dock for chats outside a project, and path links in a conversation.
+/// The shell's links into the right dock: a revealed path, no dock for chats outside a project, and path links in a conversation.
 @MainActor
 final class DockLinksUITests: XCTestCase {
     private var app: XCUIApplication!
@@ -19,16 +18,11 @@ final class DockLinksUITests: XCTestCase {
     private func row(_ name: String) -> XCUIElement { app.descendants(matching: .any)["tree:\(name)"].firstMatch }
     private func button(_ label: String) -> XCUIElement { SettledElement.wait(app.buttons[label].firstMatch) }
 
-    func testRevealPathExpandsToTheFolderAndNewSessionHereMentionsIt() {
-        launch("agent-directory")
+    func testRevealPathExpandsToTheFolder() {
+        launch("dock-reveal")
         let skus = row("skus")
         XCTAssertTrue(skus.waitForExistence(timeout: 5), "docs is expanded down to skus")
         XCTAssertTrue(skus.isSelected)
-        skus.tap()
-        button("Agent").tap()
-        button("New session here").tap()
-        XCTAssertTrue(app.staticTexts["New session"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["Remove @skus"].waitForExistence(timeout: 3), "the composer starts with the folder mentioned")
     }
 
     func testAChatOutsideAProjectHasNoRightPanel() {

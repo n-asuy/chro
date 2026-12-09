@@ -1,0 +1,121 @@
+{
+  "source_revision": "65f9e85aced22714d4280657bd71c203458b229c",
+  "reference_spec_sha256": "eff352f16fff723464e040f082bb0329badc31402b3c3c11c28b678f7fd2aa1a",
+  "scope": "Frozen original transition DOM bounds and typed native CSS timing values. Correct original static slot is the transform container. No measurement or threshold modification.",
+  "rows": [
+    {
+      "case": "list-to-list-sort",
+      "frame": 1,
+      "bounds": [
+        704.5,
+        486.5,
+        172.0,
+        100.0
+      ],
+      "container_origin": [
+        704.5,
+        486.5
+      ],
+      "transform_origin": [
+        1.0,
+        0.0
+      ],
+      "scale": [
+        0.9929459415717685,
+        0.9929459415717685
+      ],
+      "translate": [
+        1.4108116856462836,
+        0.0
+      ],
+      "reference": {
+        "x": 707.1240844726562,
+        "y": 486.5,
+        "width": 170.7867431640625,
+        "height": 99.29461669921875
+      },
+      "previous_gpui": {
+        "x": 707.1240844726562,
+        "y": 486.5,
+        "width": 170.78668212890625,
+        "height": 99.29461669921875
+      }
+    },
+    {
+      "case": "list-to-list-sort",
+      "frame": 3,
+      "bounds": [
+        704.5,
+        486.5,
+        172.0,
+        100.0
+      ],
+      "container_origin": [
+        704.5,
+        486.5
+      ],
+      "transform_origin": [
+        1.0,
+        0.0
+      ],
+      "scale": [
+        0.9999068265197728,
+        0.9999068265197728
+      ],
+      "translate": [
+        0.01863469604544754,
+        0.0
+      ],
+      "reference": {
+        "x": 704.53466796875,
+        "y": 486.5,
+        "width": 171.98394775390625,
+        "height": 99.99066162109375
+      },
+      "previous_gpui": {
+        "x": 704.53466796875,
+        "y": 486.5,
+        "width": 171.9840087890625,
+        "height": 99.99066162109375
+      }
+    },
+    {
+      "case": "list-sort-to-list",
+      "frame": 2,
+      "bounds": [
+        704.5,
+        486.5,
+        172.0,
+        100.0
+      ],
+      "container_origin": [
+        704.5,
+        486.5
+      ],
+      "transform_origin": [
+        1.0,
+        0.0
+      ],
+      "scale": [
+        0.9711585235657866,
+        0.9711585235657866
+      ],
+      "translate": [
+        5.768295286842676,
+        0.0
+      ],
+      "reference": {
+        "x": 715.22900390625,
+        "y": 486.5,
+        "width": 167.039306640625,
+        "height": 97.1158447265625
+      },
+      "previous_gpui": {
+        "x": 715.22900390625,
+        "y": 486.5,
+        "width": 167.03924560546875,
+        "height": 97.1158447265625
+      }
+    }
+  ]
+}

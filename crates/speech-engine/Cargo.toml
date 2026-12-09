@@ -1,0 +1,15 @@
+[package]
+name = "speech-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "On-device speech inference, shipped as a signed native pack and loaded by the speech worker"
+
+[lib]
+# The application never links this crate; the speech worker maps the signed
+# library at run time. `rlib` keeps the ABI testable with `cargo test`.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["mtmd", "metal"] }

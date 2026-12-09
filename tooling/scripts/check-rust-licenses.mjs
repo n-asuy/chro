@@ -1,13 +1,8 @@
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { discoverAuditManifests } from "./rust-license-manifests.mjs";
 
 const rootDir = fileURLToPath(new URL("../..", import.meta.url));
 const reportDir = path.join(rootDir, "artifacts/licenses/rust");
@@ -22,39 +17,6 @@ const allowedLicenses = new Set(
 );
 
 mkdirSync(reportDir, { recursive: true });
-
-// Directories that never hold a first-party manifest we own but do hold many
-// nested Cargo.toml files (build artifacts, vendored deps). Skipping them keeps
-// the walk fast and the manifest set to crates we actually ship.
-const SKIP_DIRS = new Set(["target", "node_modules", ".git"]);
-
-// Discover Cargo manifests with a plain filesystem walk rather than shelling out
-// to ripgrep: the CI runner installs cargo-deny but not necessarily `rg`, and a
-// missing tool used to surface as an opaque write() crash further down.
-function findCargoManifests(searchDirs) {
-  const manifests = [];
-  const walk = (absDir) => {
-    let entries;
-    try {
-      entries = readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) {
-          walk(path.join(absDir, entry.name));
-        }
-      } else if (entry.isFile() && entry.name === "Cargo.toml") {
-        manifests.push(path.relative(rootDir, path.join(absDir, entry.name)));
-      }
-    }
-  };
-  for (const searchDir of searchDirs) {
-    walk(path.join(rootDir, searchDir));
-  }
-  return manifests;
-}
 
 // Run cargo-deny and fail loudly if the process never launched. spawnSync
 // returns null stdout/stderr when the binary is missing or the process is
@@ -81,23 +43,27 @@ function runCargoDeny(args, manifestPath) {
   return result;
 }
 
-const manifestPaths = findCargoManifests(["apps", "crates"])
-  .filter((manifestPath) =>
-    existsSync(path.join(rootDir, path.dirname(manifestPath), "Cargo.lock")),
-  )
-  .sort((left, right) => left.localeCompare(right));
+const manifestPaths = discoverAuditManifests(rootDir);
+if (process.argv.includes("--plan")) {
+  console.log(JSON.stringify(manifestPaths));
+  process.exit(0);
+}
 
 const summary = [];
 let failedChecks = 0;
 
 for (const manifestPath of manifestPaths) {
-  const manifestKey = path.dirname(manifestPath).replaceAll(path.sep, "__");
+  const manifestKey =
+    manifestPath === "Cargo.toml"
+      ? "workspace"
+      : path.dirname(manifestPath).replaceAll(path.sep, "__");
   const manifestReportDir = path.join(reportDir, manifestKey);
   mkdirSync(manifestReportDir, { recursive: true });
 
   const listResult = runCargoDeny(
     [
       "deny",
+      "--locked",
       "--manifest-path",
       manifestPath,
       "list",
@@ -120,6 +86,7 @@ for (const manifestPath of manifestPaths) {
   const checkResult = runCargoDeny(
     [
       "deny",
+      "--locked",
       "--manifest-path",
       manifestPath,
       "check",

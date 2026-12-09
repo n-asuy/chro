@@ -142,12 +142,13 @@ final class ConversationLayoutTests: XCTestCase {
         XCTAssertEqual(turn.anchorRunID, "r2")
     }
 
-    func testInheritedTurnsAreMarkedAndNeverCarryActions() {
+    func testInheritedTurnsAreMarkedAndOfferCopyButNoContinuation() {
         let prompt = entry(.userMessage("go"), inherited: true)
         let reply = entry(.assistantMessage("ok"), inherited: true)
         let turn = ConversationLayout.turns([prompt, reply])[0]
         XCTAssertTrue(turn.isInherited)
-        XCTAssertNil(turn.lastAssistantEntryID)
+        XCTAssertEqual(turn.lastAssistantEntryID, reply.id, "Copy, as in the source's own conversation (EntryList)")
+        XCTAssertNil(turn.anchorRunID, "a copy is no point of this session to continue from")
     }
 
     func testMessageActionsWaitForTheTurnToFinish() {

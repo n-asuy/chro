@@ -101,7 +101,9 @@ writeFileSync(
 console.log(
   `JS licenses: scanned ${summary.scannedPackages} packages, applied ${summary.overridesApplied} overrides.`,
 );
-console.log(`JS license reports written to ${path.relative(rootDir, reportDir)}`);
+console.log(
+  `JS license reports written to ${path.relative(rootDir, reportDir)}`,
+);
 
 if (blockedPackages.length === 0) {
   console.log("JS license check passed.");

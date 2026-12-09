@@ -19,7 +19,7 @@ use futures::StreamExt;
 use log_types::{LogEntry, NormalizedEntry, NormalizedEntryType};
 use runtime::Runtime;
 use serde_json::Value;
-use server_contract::api::{Entries, EntriesQuery, EntryKind, EntryView};
+use server_contract::operator::api::{Entries, EntriesQuery, EntryKind, EntryView};
 
 use super::{selectors, Caller, V1Error, V1Result, V1};
 use crate::AppState;
@@ -52,51 +52,6 @@ impl Cursor {
     fn render(self) -> String {
         format!("{}.{}", self.turn, self.position)
     }
-}
-
-/// Apply conversation patches to an empty `/entries` array, with JSON Patch
-/// array semantics (an add inserts, a remove shifts). Patches for anything
-/// else (approvals, diffs) are ignored.
-fn fold_patches<'a>(patches: impl IntoIterator<Item = &'a Value>) -> Vec<NormalizedEntry> {
-    let mut entries: Vec<NormalizedEntry> = Vec::new();
-    for patch in patches {
-        let Some(ops) = patch.as_array() else {
-            continue;
-        };
-        for op in ops {
-            let Some(index) = op
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(|path| path.strip_prefix("/entries/"))
-                .and_then(|index| index.parse::<usize>().ok())
-            else {
-                continue;
-            };
-            let entry = || {
-                let value = op.get("value")?;
-                (value.get("type")?.as_str()? == "NORMALIZED_ENTRY")
-                    .then(|| serde_json::from_value(value.get("content")?.clone()).ok())
-                    .flatten()
-            };
-            match op.get("op").and_then(Value::as_str) {
-                Some("add") => {
-                    if let Some(entry) = entry() {
-                        entries.insert(index.min(entries.len()), entry);
-                    }
-                }
-                Some("replace") => {
-                    if let (Some(entry), Some(slot)) = (entry(), entries.get_mut(index)) {
-                        *slot = entry;
-                    }
-                }
-                Some("remove") if index < entries.len() => {
-                    entries.remove(index);
-                }
-                _ => {}
-            }
-        }
-    }
-    entries
 }
 
 fn tag(value: impl serde::Serialize, key: &str) -> Option<String> {
@@ -235,7 +190,7 @@ async fn normalized(state: &AppState, run: &TaskRun) -> Result<Vec<NormalizedEnt
                 .await
         }
     };
-    Ok(fold_patches(&patches))
+    Ok(log_types::fold_conversation_patches(&patches))
 }
 
 pub(crate) async fn list(
@@ -323,7 +278,7 @@ mod tests {
             value(ConversationPatch::remove(1)),
             serde_json::json!([{ "op": "add", "path": "/approvals/x", "value": {} }]),
         ];
-        let folded = fold_patches(&patches);
+        let folded = log_types::fold_conversation_patches(&patches);
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0].content, "a2");
     }
@@ -336,9 +291,9 @@ mod tests {
             entry(
                 NormalizedEntryType::ToolUse {
                     tool_name: "Bash".into(),
-                    action_type: log_types::ActionType::Other {
+                    action_type: Box::new(log_types::ActionType::Other {
                         description: "ls".into(),
-                    },
+                    }),
                     status: log_types::ToolStatus::Success,
                 },
                 "ls",

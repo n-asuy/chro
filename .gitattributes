@@ -1,0 +1,3 @@
+# Not read by any build: kept off the Spark build tree (macos-cross build.sh).
+docs/** export-ignore
+.claude/** export-ignore

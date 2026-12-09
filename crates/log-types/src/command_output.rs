@@ -45,7 +45,11 @@ impl OutputTail {
     pub fn push_str(&mut self, chunk: &str) {
         self.text.push_str(chunk);
         if self.text.len() > 2 * COMMAND_OUTPUT_LIMIT {
-            let start = tail_start(&self.text, COMMAND_OUTPUT_LIMIT);
+            // Keep at least one byte beyond the result limit, even after
+            // aligning to a four-byte UTF-8 boundary. Otherwise a final chunk
+            // could leave an exactly-limit tail that bypasses the result
+            // constructor's truncation marker.
+            let start = tail_start(&self.text, COMMAND_OUTPUT_LIMIT + 4);
             self.text.drain(..start);
         }
     }
@@ -112,5 +116,20 @@ mod tests {
         assert!(tail.as_str().len() <= 2 * COMMAND_OUTPUT_LIMIT);
         assert!(tail.as_str().len() >= COMMAND_OUTPUT_LIMIT);
         assert!(tail.as_str().ends_with("line 99999\n"));
+    }
+
+    #[test]
+    fn a_final_chunk_that_trims_the_buffer_keeps_the_truncation_marker() {
+        for chunk in [
+            "x".repeat(2 * COMMAND_OUTPUT_LIMIT + 1),
+            "あ".repeat(COMMAND_OUTPUT_LIMIT),
+        ] {
+            let mut tail = OutputTail::default();
+            tail.push_str(&chunk);
+            let output = CommandRunResult::new(None, Some(tail.as_str().to_owned()))
+                .output
+                .unwrap();
+            assert_eq!(output, bound_command_output(chunk));
+        }
     }
 }

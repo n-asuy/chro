@@ -7,7 +7,6 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use filesystem::{
     DirectoryListResponse, FilesystemError, FilesystemService, WorkspaceEntry,
     WorkspaceEntryDetail, WorkspaceEntryType, WorkspaceFile,
@@ -16,11 +15,12 @@ use runtime::ProjectFileService;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use super::asset_response::{stream_asset_response, AssetQuery};
+use super::asset_response::{read_asset, AssetQuery};
 use super::path_resolve::{
     read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
 };
 use super::workspace::handle_file_events_ws;
+use crate::asset_roots::AssetRoot;
 use crate::{format_system_time, ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +96,7 @@ struct WorkspaceEntryResponse {
 
 #[derive(Debug, Serialize)]
 struct WorkspaceFileResponse {
+    revision: Option<String>,
     relative_path: String,
     content: String,
     size: u64,
@@ -127,7 +128,9 @@ impl From<WorkspaceEntry> for WorkspaceEntryResponse {
 
 impl From<WorkspaceFile> for WorkspaceFileResponse {
     fn from(file: WorkspaceFile) -> Self {
+        let revision = super::projects::content_revision(&file.content);
         Self {
+            revision: Some(revision),
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
@@ -227,6 +230,8 @@ struct WriteWorkspaceFileRequest {
     /// Path to the file relative to `abs_path`.
     relative_path: String,
     content: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 /// Write a text file under an absolute workspace root.
@@ -240,8 +245,13 @@ async fn write_workspace_file(
     let abs_path = resolve_workspace_root(&payload.abs_path)?;
     let root_str = abs_path.to_string_lossy().to_string();
     let resolved = require_internal(&payload.relative_path, &root_str)?;
-    let file = ProjectFileService::new(state.runtime(), abs_path)
-        .write_file(&resolved, &payload.content)
+    let service = ProjectFileService::new(state.runtime(), abs_path);
+    let file = service
+        .write_file_with_revision(
+            &resolved,
+            &payload.content,
+            payload.expected_revision.as_deref(),
+        )
         .await?;
 
     Ok(Json(WorkspaceFileEnvelope {
@@ -295,20 +305,14 @@ async fn read_workspace_asset(
     Query(asset_query): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if relative_path.trim().is_empty() {
-        return Err(ApiError::BadRequest("asset path is required".into()));
-    }
-    let abs_path_bytes = URL_SAFE_NO_PAD
-        .decode(encoded_root.as_bytes())
-        .map_err(|_| ApiError::BadRequest("invalid encoded workspace root".into()))?;
-    let abs_path_str = String::from_utf8(abs_path_bytes)
-        .map_err(|_| ApiError::BadRequest("invalid encoded workspace root".into()))?;
-    let abs_path = resolve_workspace_root(&abs_path_str)?;
-    let root_str = abs_path.to_string_lossy().to_string();
-    let service = ProjectFileService::new(state.runtime(), abs_path);
-    let binary_file = read_binary_resolving(&service, &relative_path, &[root_str.as_str()]).await?;
-
-    stream_asset_response(binary_file, &asset_query, &headers).await
+    read_asset(
+        &state,
+        &AssetRoot::Workspace(encoded_root),
+        &relative_path,
+        &asset_query,
+        &headers,
+    )
+    .await
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -332,4 +336,41 @@ pub(super) fn router() -> Router<AppState> {
             "/filesystem/workspace-asset/:encoded_root/*relative_path",
             get(read_workspace_asset),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_reads_include_a_stable_content_revision() {
+        let response = WorkspaceFileResponse::from(WorkspaceFile {
+            relative_path: "note.md".into(),
+            content: "before".into(),
+            size: 6,
+            modified: None,
+            truncated: false,
+        });
+        assert_eq!(
+            response.revision.as_deref(),
+            Some(super::super::projects::content_revision("before").as_str())
+        );
+        assert_ne!(
+            response.revision.as_deref(),
+            Some(super::super::projects::content_revision("after").as_str())
+        );
+    }
+
+    #[test]
+    fn workspace_write_requests_remain_compatible_and_retain_revision_guards() {
+        let legacy: WriteWorkspaceFileRequest = serde_json::from_value(serde_json::json!({
+            "abs_path": "/tmp/extra", "relative_path": "note.md", "content": "text"
+        }))
+        .unwrap();
+        assert!(legacy.expected_revision.is_none());
+        let guarded: WriteWorkspaceFileRequest = serde_json::from_value(serde_json::json!({
+            "abs_path": "/tmp/extra", "relative_path": "note.md", "content": "text", "expected_revision": "sha256:before"
+        })).unwrap();
+        assert_eq!(guarded.expected_revision.as_deref(), Some("sha256:before"));
+    }
 }

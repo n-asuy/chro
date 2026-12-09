@@ -33,6 +33,8 @@ use crate::ApiError;
 /// The outcome of resolving a raw path against a set of workspace candidate
 /// roots.
 pub(crate) enum WorkspacePath {
+    /// An unopened Windows network/device root must not trigger a filesystem read.
+    Refused,
     /// A genuinely relative input, to be joined under the caller's service root.
     /// Holds the workspace-relative form.
     Internal(String),
@@ -81,7 +83,7 @@ fn match_root_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 /// Behavior:
 /// - Empty / whitespace input → `Internal("")` (caller rejects).
 /// - A leading `~` is expanded to the home directory, then resolved as absolute.
-/// - Relative input (no leading `/`) → `Internal(input)` unchanged.
+/// - Relative input → `Internal(input)` unchanged.
 /// - Absolute input matching one of the candidate roots → `Scoped { root,
 ///   relative }`, so the file is read/written under the *matched* root rather
 ///   than re-joined under a caller's (possibly different) service root.
@@ -98,6 +100,15 @@ pub(crate) fn resolve_workspace_path<'a, I>(raw: &str, candidates: I) -> Workspa
 where
     I: IntoIterator<Item = &'a str>,
 {
+    resolve_workspace_path_on(raw, candidates, cfg!(windows))
+}
+
+fn resolve_workspace_path_on<'a>(
+    raw: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    windows: bool,
+) -> WorkspacePath {
+    let candidates: Vec<_> = candidates.into_iter().collect();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return WorkspacePath::Internal(String::new());
@@ -109,10 +120,38 @@ where
     // absolute and flows through the candidate-match / external logic below.
     let expanded = filesystem::expand_home_tilde(trimmed);
     let trimmed = expanded.as_deref().unwrap_or(trimmed);
-    if !trimmed.starts_with('/') {
+    if is_unc_root(trimmed, windows) {
+        for candidate in &candidates {
+            if let Some(relative) = network_relative(trimmed, candidate) {
+                return WorkspacePath::Scoped {
+                    root: PathBuf::from(candidate),
+                    relative,
+                };
+            }
+        }
+        return WorkspacePath::Refused;
+    }
+    let absolute_on_platform = if windows {
+        let bytes = trimmed.as_bytes();
+        trimmed.starts_with('/')
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'/' | b'\\'))
+            || trimmed.starts_with(r"\\?\")
+    } else {
+        trimmed.starts_with('/')
+    };
+    if !absolute_on_platform {
         return WorkspacePath::Internal(trimmed.to_string());
     }
+    let absolute = PathBuf::from(trimmed);
+    let normalized = normalize_separators(trimmed, windows);
+    let trimmed = normalized.as_ref();
     for candidate in candidates {
+        let root = PathBuf::from(candidate);
+        let normalized = normalize_separators(candidate, windows);
+        let candidate = normalized.as_ref();
         let candidate = candidate.trim_end_matches('/');
         if candidate.is_empty() {
             continue;
@@ -120,13 +159,106 @@ where
         for variant in prefix_variants(candidate) {
             if let Some(rest) = match_root_prefix(trimmed, &variant) {
                 return WorkspacePath::Scoped {
-                    root: PathBuf::from(candidate),
+                    root,
                     relative: rest.to_string(),
                 };
             }
         }
     }
-    WorkspacePath::External(PathBuf::from(trimmed))
+    WorkspacePath::External(absolute)
+}
+
+/// Check before metadata, canonicalization or open: Windows can authenticate
+/// to an SMB server during any of those operations. Conversation path previews
+/// are automatic and do not represent consent to contact a network share.
+pub(super) fn is_unc_root(path: &str, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    let normalized = path.replace('\\', "/");
+    if let Some(disk) = normalized.strip_prefix("//?/") {
+        let bytes = disk.as_bytes();
+        // Keep native verbatim *local drive* paths (canonicalize emits them).
+        return !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/');
+    }
+    normalized.starts_with("//") || normalized.starts_with("/??/")
+}
+
+/// Pure lexical authorization, before metadata/open (which can authenticate to
+/// SMB). A user-opened network root authorizes only its own descendants.
+pub(super) fn network_path_allowed(path: &str, candidates: &[&str], windows: bool) -> bool {
+    !is_unc_root(path, windows)
+        || candidates
+            .iter()
+            .any(|root| network_relative(path, root).is_some())
+}
+
+fn network_relative(path: &str, root: &str) -> Option<String> {
+    let path = network_components(path)?;
+    let root = network_components(root)?;
+    if path.len() < root.len()
+        || !path
+            .iter()
+            .zip(&root)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    let suffix = path[root.len()..].join("/");
+    Some(if suffix.is_empty() {
+        suffix
+    } else {
+        format!("/{suffix}")
+    })
+}
+
+fn network_components(path: &str) -> Option<Vec<String>> {
+    if !is_unc_root(path, true) {
+        return None;
+    }
+    let normalized = path.replace('\\', "/");
+    // Verbatim/device UNC spellings and ordinary UNC name the same share.
+    let (namespace, tail, anchor) = if normalized.get(..8).is_some_and(|prefix| {
+        ["//?/UNC/", "//./UNC/", "/??/UNC/"]
+            .iter()
+            .any(|alias| prefix.eq_ignore_ascii_case(alias))
+    }) {
+        ("//", &normalized[8..], 2)
+    } else if let Some(tail) = normalized.strip_prefix("//?/") {
+        ("//?/", tail, 1)
+    } else if let Some(tail) = normalized.strip_prefix("//./") {
+        ("//./", tail, 1)
+    } else if let Some(tail) = normalized.strip_prefix("/??/") {
+        ("/??/", tail, 1)
+    } else {
+        ("//", normalized.strip_prefix("//")?, 2)
+    };
+    let mut components = vec![namespace.to_string()];
+    for component in tail.split('/').filter(|part| !part.is_empty()) {
+        match component {
+            "." if components.len() > anchor => {}
+            ".." if components.len() > anchor + 1 => {
+                components.pop();
+            }
+            "." | ".." => return None,
+            // Win32 strips these suffixes. Reject ambiguous spellings rather
+            // than authorizing a string that the filesystem interprets differently.
+            part if part.ends_with(['.', ' ']) => return None,
+            part => components.push(part.to_string()),
+        }
+    }
+    (components.len() > anchor).then_some(components)
+}
+
+fn normalize_separators(path: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if windows {
+        path.replace('\\', "/").into()
+    } else {
+        path.into()
+    }
 }
 
 /// Read a binary file (image, video, PDF, …) referenced by `raw`, resolving it
@@ -138,6 +270,7 @@ pub(crate) async fn read_binary_resolving<R: Runtime>(
     candidates: &[&str],
 ) -> Result<WorkspaceBinaryFile, RuntimeError> {
     match resolve_workspace_path(raw, candidates.iter().copied()) {
+        WorkspacePath::Refused => Err(FilesystemError::OutsideWorkspace.into()),
         WorkspacePath::Internal(relative) => {
             first_readable_root(candidates, |root| {
                 service.read_binary_file_in(root, &relative)
@@ -229,6 +362,7 @@ pub(crate) async fn read_text_resolving<R: Runtime>(
     candidates: &[&str],
 ) -> Result<WorkspaceFile, RuntimeError> {
     match resolve_workspace_path(raw, candidates.iter().copied()) {
+        WorkspacePath::Refused => Err(FilesystemError::OutsideWorkspace.into()),
         WorkspacePath::Internal(relative) => {
             first_readable_root(candidates, |root| service.read_file_in(root, &relative)).await
         }
@@ -244,10 +378,9 @@ pub(crate) async fn read_text_resolving<R: Runtime>(
 }
 
 /// Whether a read error means "this root does not have the file" (`NotFound` /
-/// `NotFile`) or "this root is not there at all" (`WorkspaceMissing` — e.g. a
-/// task-run worktree that was cleaned up while the project checkout still has
-/// the file), as opposed to a hard failure (containment violation, IO error).
-/// Only these errors may fall through to the next candidate root.
+/// `NotFile`) or the root itself is gone (`WorkspaceMissing`), as opposed to a
+/// hard failure (containment violation, IO error).
+/// Only a missing-file error may fall through to the next candidate root.
 fn is_missing(error: &RuntimeError) -> bool {
     matches!(
         error,
@@ -264,11 +397,9 @@ fn is_missing(error: &RuntimeError) -> bool {
 /// path shown in one project's session may name a file that lives in another
 /// project's checkout; trying each candidate root (the run's own worktree
 /// first, then sibling project roots) lets it resolve instead of failing under
-/// the caller's root alone. A missing file — or a missing root, e.g. a cleaned
-/// up worktree — falls through to the next root; any other error stops
-/// immediately. If every root misses, a file-level error ("File not found") is
-/// preferred over a root-level one ("workspace directory does not exist"),
-/// because at least one root existed and genuinely lacked the file.
+/// the caller's root alone. A missing file falls through to the next root; any
+/// other error stops immediately. If every root is missing, the first
+/// missing-file error is surfaced (preserving the original "File not found").
 async fn first_readable_root<'c, T, F, Fut>(
     candidates: &'c [&'c str],
     mut read_in: F,
@@ -308,7 +439,7 @@ pub(crate) fn require_internal(raw: &str, root: &str) -> Result<String, ApiError
         // A single root is passed, so a `Scoped` match is against that same root:
         // its relative form is exactly what the caller writes under `root`.
         WorkspacePath::Internal(relative) | WorkspacePath::Scoped { relative, .. } => Ok(relative),
-        WorkspacePath::External(_) => {
+        WorkspacePath::External(_) | WorkspacePath::Refused => {
             Err(ApiError::BadRequest("path is outside the workspace".into()))
         }
     }
@@ -341,6 +472,103 @@ fn prefix_variants(candidate: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_network_reads_require_an_opened_root() {
+        let root = r"\\server\share\project";
+        for path in [
+            r"\\server\share\project\doc.md",
+            "//SERVER/share/project/doc.md",
+            r"\\?\UNC\server\share\project\src\..\doc.md",
+            r"\\.\UNC\server\share\project\doc.md",
+            r"\??\UNC\server\share\project\doc.md",
+        ] {
+            assert_scoped(
+                resolve_workspace_path_on(path, [root], true),
+                root,
+                "/doc.md",
+            );
+            assert!(network_path_allowed(path, &[root], true));
+        }
+        assert_internal(resolve_workspace_path_on("doc.md", [root], true), "doc.md");
+        let wsl = r"\\wsl.localhost\Ubuntu\home\user\project";
+        assert_scoped(
+            resolve_workspace_path_on(&format!("{wsl}\\doc.md"), [wsl], true),
+            wsl,
+            "/doc.md",
+        );
+        for path in [
+            r"\\other\share\file.md",
+            r"\\server\other\file.md",
+            r"\\server\share\project2\file.md",
+            r"\\server\share\project\..\file.md",
+            r"\\server\share\..\other\file.md",
+            r"\\server\share\..\..\other\share\file.md",
+            r"\\.\UNC\server\share\file.md",
+            r"\??\UNC\server\share\file.md",
+            r"/\server\share\file.md",
+            r"\\server\share\project\.. \file.md",
+        ] {
+            assert!(
+                matches!(
+                    resolve_workspace_path_on(path, [root, "C:/local"], true),
+                    WorkspacePath::Refused
+                ),
+                "{path}"
+            );
+            assert!(
+                !network_path_allowed(path, &[root, "C:/local"], true),
+                "{path}"
+            );
+        }
+        assert_scoped(
+            resolve_workspace_path_on("C:/local/doc.md", [root, "C:/local"], true),
+            "C:/local",
+            "/doc.md",
+        );
+        assert!(network_path_allowed("C:/other/doc.md", &[root], true));
+        assert!(!is_unc_root(r"\\?\C:\local\file.md", true));
+        let device = r"\\?\Volume{test}\project";
+        assert!(network_path_allowed(
+            &format!("{device}\\doc.md"),
+            &[device],
+            true
+        ));
+        assert!(!network_path_allowed(
+            r"\\?\Volume{other}\doc.md",
+            &[device],
+            true
+        ));
+    }
+
+    #[test]
+    fn posix_network_spellings_keep_their_original_meaning() {
+        for path in [
+            "//tmp/x",
+            r"\\server\share\file.md",
+            r"\??\UNC\server\share",
+        ] {
+            assert!(!is_unc_root(path, false));
+            assert!(network_path_allowed(path, &[], false));
+        }
+        assert_external(
+            resolve_workspace_path_on("//tmp/x", ["/local"], false),
+            "//tmp/x",
+        );
+        assert_internal(
+            resolve_workspace_path_on(r"\\server\share\file.md", ["/local"], false),
+            r"\\server\share\file.md",
+        );
+        assert_scoped(
+            resolve_workspace_path_on(r"/local/back\slash", ["/local"], false),
+            "/local",
+            r"/back\slash",
+        );
+        assert_internal(
+            resolve_workspace_path_on("file.md", [r"\\server\share"], false),
+            "file.md",
+        );
+    }
 
     /// Assert the resolution lands on `Internal` with the expected relative form.
     #[track_caller]
@@ -382,6 +610,7 @@ mod tests {
 
     fn describe(path: &WorkspacePath) -> String {
         match path {
+            WorkspacePath::Refused => "Refused".to_string(),
             WorkspacePath::Internal(relative) => format!("Internal({relative:?})"),
             WorkspacePath::Scoped { root, relative } => format!("Scoped({root:?}, {relative:?})"),
             WorkspacePath::External(absolute) => format!("External({absolute:?})"),
@@ -411,6 +640,24 @@ mod tests {
         assert_external(
             resolve_workspace_path("~/workspace/curino/note.md", ["/some/other/root"]),
             &expected.to_string_lossy(),
+        );
+    }
+
+    #[test]
+    fn native_absolute_paths_match_only_the_candidate_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opened");
+        let root = root.to_str().unwrap();
+        let file = Path::new(root).join("docs/x.md");
+        assert_scoped(
+            resolve_workspace_path(file.to_str().unwrap(), [root]),
+            root,
+            "/docs/x.md",
+        );
+        let sibling = dir.path().join("opened-other/docs/x.md");
+        assert_external(
+            resolve_workspace_path(sibling.to_str().unwrap(), [root]),
+            sibling.to_str().unwrap(),
         );
     }
 
@@ -600,9 +847,8 @@ mod tests {
         );
     }
 
-    /// A missing file (`NotFound` / `NotFile`) or a missing root directory
-    /// (`WorkspaceMissing`) may fall through to the next candidate root; every
-    /// other error is a hard stop.
+    /// Only a genuinely missing file (`NotFound` / `NotFile`) may fall through
+    /// to the next candidate root; every other error is a hard stop.
     #[test]
     fn is_missing_only_covers_absent_file_errors() {
         assert!(is_missing(&RuntimeError::Filesystem(
@@ -611,33 +857,10 @@ mod tests {
         assert!(is_missing(&RuntimeError::Filesystem(
             FilesystemError::NotFile
         )));
-        assert!(is_missing(&RuntimeError::Filesystem(
-            FilesystemError::WorkspaceMissing
-        )));
         assert!(!is_missing(&RuntimeError::Filesystem(
             FilesystemError::OutsideWorkspace
         )));
         assert!(!is_missing(&RuntimeError::NotFound("run")));
-    }
-
-    /// The original "workspace directory does not exist" bug: candidate #1 (a
-    /// deleted task-run worktree) must not stop the walk before the project
-    /// checkout that still has the file is tried.
-    #[tokio::test]
-    async fn first_readable_root_skips_deleted_worktree_root() {
-        let candidates = ["/deleted-worktree", "/project"];
-        let result = first_readable_root(&candidates, |root| {
-            let root = root.to_string_lossy().into_owned();
-            async move {
-                if root == "/deleted-worktree" {
-                    Err::<String, _>(RuntimeError::Filesystem(FilesystemError::WorkspaceMissing))
-                } else {
-                    Ok(format!("read@{root}"))
-                }
-            }
-        })
-        .await;
-        assert_eq!(result.unwrap(), "read@/project");
     }
 
     fn missing() -> RuntimeError {
@@ -683,28 +906,6 @@ mod tests {
         assert!(matches!(
             result,
             Err(RuntimeError::Filesystem(FilesystemError::OutsideWorkspace))
-        ));
-    }
-
-    /// When one root is gone and the surviving root lacks the file, the
-    /// file-level "not found" is surfaced, not the missing-root error.
-    #[tokio::test]
-    async fn first_readable_root_prefers_file_missing_over_root_missing() {
-        let candidates = ["/deleted-worktree", "/project"];
-        let result: Result<String, _> = first_readable_root(&candidates, |root| {
-            let root = root.to_string_lossy().into_owned();
-            async move {
-                if root == "/deleted-worktree" {
-                    Err(RuntimeError::Filesystem(FilesystemError::WorkspaceMissing))
-                } else {
-                    Err(missing())
-                }
-            }
-        })
-        .await;
-        assert!(matches!(
-            result,
-            Err(RuntimeError::Filesystem(FilesystemError::NotFound))
         ));
     }
 

@@ -1,0 +1,70 @@
+[package]
+name = "ios"
+version = "0.1.0"
+description = "Chro for iPhone: the phone companion of the desktop app, rendered with GPUI."
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "chro-ios"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+mobile-link = { path = "../../crates/mobile-link", features = ["client"] }
+server-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+base64 = "0.22"
+futures.workspace = true
+uuid.workspace = true
+fluid-ui.workspace = true
+editor-view.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "net"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+log-types = { path = "../../crates/log-types", default-features = false }
+pulldown-cmark = { version = "0.13.4", default-features = false }
+regex = "1"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+mobile-link = { path = "../../crates/mobile-link", features = ["client", "testing"] }
+tokio = { workspace = true, features = ["test-util", "macros"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+core-foundation = "0.10"
+objc2-foundation = { version = "0.3", features = ["NSUserDefaults", "NSData", "NSString"] }
+# UIKit bridges (src/bridge/): the camera, web views, photos, speech, notifications.
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+raw-window-handle.workspace = true
+objc2-ui-kit = "0.3"
+objc2-av-foundation = "0.3"
+objc2-avf-audio = "0.3"
+objc2-speech = "0.3"
+objc2-user-notifications = "0.3"
+objc2-web-kit = "0.3"
+# Media (src/bridge/media.rs): the first frame of a video is read at a CMTime.
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime"] }
+objc2-photos-ui = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-foundation = "0.3"
+gpui_ios = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634", features = ["runtime_shaders"] }
+
+# Feedback goes to the cloud API over the platform's own HTTPS stack.
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["block2", "NSData", "NSError", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSURLSession"] }

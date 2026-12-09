@@ -1,0 +1,15 @@
+{
+  "reference": "e3b820b7",
+  "source_files_sha256": {
+    "apps/desktop/src/edge-toolbar/components/edge-toolbar-app.tsx": "5686214f9fa20810f8a324bad63e60ff6eeadf4f4f139fb15305af6d60024f7b",
+    "apps/desktop/src/edge-toolbar/hooks/use-edge-voice.ts": "9d61fe830b8e490fb77b8599ca7edf3e79f6e2948b7bf03852b75df60e92d16d",
+    "apps/desktop/src/edge-toolbar/domain/talk.ts": "400626584774519cad07e666b10e93315a87aa6e3e49c45550286afb6523c00d"
+  },
+  "timers_ms": {
+    "hover_close": 600,
+    "idle_collapse": 600,
+    "sent_feedback": 2200,
+    "notice_feedback": 8000
+  },
+  "scope": "Source constants and normal state-machine trigger port; browser/native lifecycle event traces are not yet measured."
+}

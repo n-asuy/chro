@@ -1,0 +1,8 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "a console child of the GUI-subsystem app opens a visible console window on Windows", replacement = "process::std_command" },
+    { path = "tokio::process::Command::new", reason = "a console child of the GUI-subsystem app opens a visible console window on Windows", replacement = "process::tokio_command" },
+    { path = "command_group::AsyncCommandGroup::group", reason = "the group builder replaces the command's creation flags, dropping CREATE_NO_WINDOW", replacement = "process::group" },
+    { path = "command_group::AsyncCommandGroup::group_spawn", reason = "the group builder replaces the command's creation flags, dropping CREATE_NO_WINDOW", replacement = "process::group" },
+    { path = "command_group::CommandGroup::group", reason = "the group builder replaces the command's creation flags, dropping CREATE_NO_WINDOW" },
+    { path = "command_group::CommandGroup::group_spawn", reason = "the group builder replaces the command's creation flags, dropping CREATE_NO_WINDOW" },
+]

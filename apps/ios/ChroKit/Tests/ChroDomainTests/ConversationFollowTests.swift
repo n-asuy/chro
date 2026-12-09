@@ -79,4 +79,41 @@ struct ConversationFollowTests {
         follow.scrolled(to: at(1000), byReader: true)
         #expect(follow.isFollowing, "the jump is the baseline for the next direction")
     }
+
+    // MARK: Holding a place (reopening, earlier history)
+
+    @Test func aHeldPlaceDoesNotFollow() {
+        var follow = ConversationFollow()
+        follow.hold()
+        #expect(!follow.isFollowing)
+        #expect(follow.isHolding)
+    }
+
+    /// While the rows are still being laid out the offset passes the end of a short content.
+    @Test func aMoveTheReaderDidNotMakeKeepsTheHeldPlace() {
+        var follow = ConversationFollow()
+        follow.hold()
+        follow.scrolled(to: at(0, bottom: 0), byReader: false)
+        #expect(!follow.isFollowing)
+        #expect(follow.isHolding)
+    }
+
+    @Test func theReadersOwnMoveEndsTheHold() {
+        var follow = ConversationFollow()
+        follow.hold()
+        follow.scrolled(to: at(400), byReader: true)
+        #expect(!follow.isHolding)
+        follow.scrolled(to: at(1000), byReader: true)
+        #expect(follow.isFollowing)
+    }
+
+    @Test func aSubmitOrAJumpElsewhereEndsTheHold() {
+        var follow = ConversationFollow()
+        follow.hold()
+        follow.jumped(to: at(1000))
+        #expect(!follow.isHolding)
+        follow.hold()
+        follow.release()
+        #expect(!follow.isHolding)
+    }
 }

@@ -117,10 +117,7 @@ final class SettingsUITests: XCTestCase {
     /// Replaces the editor's whole text.
     private func replaceEditorText(_ editor: XCUIElement, with text: String) {
         editor.tap()
-        editor.press(forDuration: 1.0)
-        let selectAll = app.menuItems["Select All"].firstMatch
-        XCTAssertTrue(selectAll.waitForExistence(timeout: 3))
-        selectAll.tap()
+        editor.typeKey("a", modifierFlags: .command)
         editor.typeText(text)
     }
 
@@ -148,12 +145,159 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue((editor.value as? String)?.contains(#""APIFY_TOKEN": "__chro_hidden__""#) == true)
     }
 
-    func testAgentsListsCLIsWithoutPiCredentials() {
+    // MARK: - Agents
+
+    private func openAgents(_ arguments: [String] = []) {
+        app.terminate()
+        app.launchArguments += arguments
+        app.launch()
         openPane("Agents")
-        XCTAssertTrue(element("2.1.323 (Claude Code)").waitForExistence(timeout: 5))
-        XCTAssertEqual(button("Default Agent").value as? String, "Claude Code")
+    }
+
+    private func row(_ agent: String) -> XCUIElement { app.otherElements["agent:\(agent)"].firstMatch }
+
+    private func rowButton(_ agent: String, _ label: String) -> XCUIElement { SettledElement.wait(row(agent).buttons[label].firstMatch) }
+
+    private var questions: XCUIElement { row("CLAUDE_CODE").switches["Ask questions"].firstMatch }
+
+    /// Waits for `element` to report `value`.
+    private func expect(_ element: XCUIElement, value: String, _ message: String = "", line: UInt = #line) {
+        let matched = expectation(for: NSPredicate(format: "value == %@", value), evaluatedWith: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [matched], timeout: 5), .completed, message, line: line)
+    }
+
+    func testAgentsListsInstalledAgents() {
+        openPane("Agents")
+        XCTAssertTrue(row("CLAUDE_CODE").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("3 detected").exists)
+        XCTAssertTrue(row("CODEX").exists)
+        XCTAssertTrue(row("PI").exists)
+        XCTAssertFalse(element("Not detected").exists)
+        // The separate picker, the launch arguments and the pi credentials are not on the phone.
+        XCTAssertFalse(app.buttons["Default Agent"].exists)
+        rowButton("CODEX", "Show launch settings").tap()
+        XCTAssertTrue(element("Executable").waitForExistence(timeout: 3))
+        XCTAssertFalse(element("Arguments").exists)
+        XCTAssertFalse(row("CODEX").switches["Ask questions"].exists)
         app.swipeUp()
-        XCTAssertTrue(element("Shell command").exists)
+        XCTAssertTrue(element("Shell command").waitForExistence(timeout: 3))
         XCTAssertFalse(element("pi Credentials").exists)
+    }
+
+    func testAgentsDisclosureShowsTheExecutable() {
+        openPane("Agents")
+        XCTAssertFalse(element("Executable").exists)
+        rowButton("CLAUDE_CODE", "Show launch settings").tap()
+        XCTAssertTrue(element("/Users/me/.local/bin/claude").waitForExistence(timeout: 3))
+        XCTAssertTrue(element("2.1.323 (Claude Code)").exists)
+        XCTAssertTrue(element("Claude confirms with multiple-choice questions. The run waits until you answer.").exists)
+        rowButton("CLAUDE_CODE", "Hide launch settings").tap()
+        XCTAssertFalse(element("Executable").waitForExistence(timeout: 1))
+    }
+
+    func testAgentsDefaultIsSetOnItsRow() {
+        openPane("Agents")
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Default").waitForExistence(timeout: 5))
+        rowButton("CODEX", "Set default").tap()
+        XCTAssertTrue(rowButton("CODEX", "Default").waitForExistence(timeout: 3))
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Set default").exists)
+    }
+
+    func testAgentsRefusedDefaultKeepsTheOldOne() {
+        openAgents(["-ChroAgents", "refusing"])
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Default").waitForExistence(timeout: 5))
+        rowButton("CODEX", "Set default").tap()
+        XCTAssertTrue(element("Unable to load the agent profile.").waitForExistence(timeout: 3))
+        XCTAssertTrue(element("Failed to update the agent profile.").exists)
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Default").exists)
+        XCTAssertTrue(rowButton("CODEX", "Set default").isEnabled)
+    }
+
+    func testAgentsQuestionSwitchIsKeptAndOpensItsRow() {
+        openPane("Agents")
+        rowButton("CLAUDE_CODE", "Show launch settings").tap()
+        XCTAssertTrue(questions.waitForExistence(timeout: 3))
+        expect(questions, value: "1")
+        questions.tap()
+        expect(questions, value: "0")
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertEqual(questions.value as? String, "0")
+        // A row that differs from the defaults starts open.
+        button("Back").tap()
+        openPane("Agents")
+        XCTAssertTrue(questions.waitForExistence(timeout: 5))
+        expect(questions, value: "0")
+        // Turning it back on leaves the row open.
+        questions.tap()
+        expect(questions, value: "1")
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Hide launch settings").exists)
+    }
+
+    func testAgentsRefusedQuestionSwitchIsReverted() {
+        openAgents(["-ChroAgents", "refusing"])
+        rowButton("CLAUDE_CODE", "Show launch settings").tap()
+        XCTAssertTrue(questions.waitForExistence(timeout: 3))
+        questions.tap()
+        XCTAssertTrue(element("Turn questions on or off with the Ask questions switch above.").waitForExistence(timeout: 3))
+        expect(questions, value: "1")
+    }
+
+    func testAgentsLostAnswersShowWhatTheComputerSaved() {
+        openAgents(["-ChroLoseAnswers"])
+        XCTAssertTrue(rowButton("CLAUDE_CODE", "Default").waitForExistence(timeout: 5))
+        rowButton("CODEX", "Set default").tap()
+        XCTAssertTrue(rowButton("CODEX", "Default").waitForExistence(timeout: 3))
+        XCTAssertFalse(element("Unable to load the agent profile.").exists)
+        rowButton("CLAUDE_CODE", "Show launch settings").tap()
+        XCTAssertTrue(questions.waitForExistence(timeout: 3))
+        questions.tap()
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(questions.value as? String, "0")
+        XCTAssertFalse(element("Could not save the arguments.").exists)
+    }
+
+    func testAgentsOnAnOlderServerHaveNoQuestionSwitch() {
+        openAgents(["-ChroAgents", "older-host"])
+        rowButton("CLAUDE_CODE", "Show launch settings").tap()
+        XCTAssertTrue(element("Executable").waitForExistence(timeout: 3))
+        XCTAssertFalse(questions.exists)
+        rowButton("CODEX", "Set default").tap()
+        XCTAssertTrue(rowButton("CODEX", "Default").waitForExistence(timeout: 3))
+    }
+
+    func testAgentsNotDetectedAreListedApart() {
+        openAgents(["-ChroAgents", "missing"])
+        XCTAssertTrue(element("Not detected").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("2 detected").exists)
+        XCTAssertTrue(row("PI").buttons["Install guide"].exists)
+        XCTAssertFalse(row("PI").buttons["Set default"].exists)
+        XCTAssertFalse(row("PI").buttons["Show launch settings"].exists)
+        XCTAssertTrue(row("CODEX").buttons["Docs"].exists)
+    }
+
+    func testAgentsThatCannotBeReadSayWhy() {
+        openAgents(["-ChroAgents", "unreadable"])
+        XCTAssertTrue(element("Unable to read agent CLI status.").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("Unable to load the agent profile.").exists)
+        XCTAssertTrue(element("Could not load launch arguments. Saved values may be missing below.").exists)
+        XCTAssertTrue(button("Refresh").isEnabled)
+        XCTAssertTrue(element("Shell command").exists)
+    }
+
+    func testAgentsShowTheProbeRunning() {
+        openAgents(["-ChroAgents", "probing"])
+        XCTAssertTrue(element("Probing agent CLIs...").waitForExistence(timeout: 5))
+        XCTAssertFalse(button("Refresh").isEnabled)
+        XCTAssertFalse(element("0 detected").exists)
+    }
+
+    /// Every control of a row keeps a 44pt hit area.
+    func testAgentsControlsKeepTheirHitArea() {
+        openPane("Agents")
+        for label in ["Default", "Docs", "Show launch settings"] {
+            let frame = rowButton("CLAUDE_CODE", label).frame
+            XCTAssertGreaterThanOrEqual(frame.height, 44, label)
+            XCTAssertGreaterThanOrEqual(frame.width, 44, label)
+        }
     }
 }

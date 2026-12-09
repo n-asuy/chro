@@ -4,22 +4,205 @@ on:
     paths:
       - '**'
       - '!apps/lp/**'
+  pull_request:
+    paths:
+      - '**'
+      - '!apps/lp/**'
   workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  VORPAL_SSH_PRIVATE_KEY: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: Bun tooling
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
-      - name: Install dependencies
-        run: bun install
-      - name: 🔦 Run linter
-        run: bun run lint
-      - name: 🪐 Check TypeScript
-        run: bun run typecheck
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun test tooling/scripts/
+      - run: python3 -m unittest discover -s scripts/tests -v
+  rust-format:
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+      - run: cargo fmt --all -- --check
+      - run: bash scripts/check-source-sanitization.sh
+      - run: python3 scripts/check-product-source.py
+  # With a self-hosted Linux runner the gate runs there and also lints the macOS
+  # and Windows targets through cross toolchains; tests then run on Linux only,
+  # and the macOS and Windows test runs happen in the public repository.
+  rust-workspace:
+    name: ${{ vars.SELF_HOSTED_RUNNER && 'Rust workspace (Linux, macOS and Windows targets)' || 'Rust workspace (macOS)' }}
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'macos-15' }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Lint and test every workspace target
+        run: bash scripts/ci-rust-workspace.sh ${{ vars.SELF_HOSTED_RUNNER && 'aarch64-apple-darwin x86_64-pc-windows-msvc' || '' }}
+      - name: Check cloud consumers
+        run: cargo check --locked -p chro-server -p cli --features chro-server/cloud
+      - name: Check native packaging inventory
+        run: cargo run --locked -p parity-harness -- check
+  api-wasm:
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          workspaces: apps/api
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - name: Build isolated API wasm
+        working-directory: apps/api
+        run: cargo build --locked --release --target wasm32-unknown-unknown
+      - name: Build Worker distribution without deploying
+        working-directory: apps/api
+        run: bunx wrangler@4.45.0 deploy --dry-run
+
+  npx-launcher:
+    name: npx launcher (packed tarball)
+    strategy:
+      matrix:
+        runner: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(format('[{0}]', vars.SELF_HOSTED_RUNNER)) || fromJSON('["ubuntu-latest", "macos-15"]') }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the launcher from npm pack against a local release
+        working-directory: apps/cli/npx-cli
+        run: npm test
+
+  # A self-hosted runner lints the Windows target in rust-workspace; this run
+  # (MSVC build, tests and packaging scripts) then happens in the public repository.
+  windows:
+    name: Windows compatibility
+    if: ${{ !vars.SELF_HOSTED_RUNNER }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      # Cargo 1.99 supports warning denial without changing rustc argument hashes
+      # between Clippy and test builds. Preserve .cargo/config.toml's static CRT.
+      CARGO_BUILD_WARNINGS: deny
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS without a framework key
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+
+      - name: Identify compiler and runner image
+        id: compiler
+        shell: pwsh
+        run: |
+          $Compiler = (& rustc -vV) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Identity = "$Compiler`n$env:ImageOS`n$env:ImageVersion"
+          $Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Identity))).ToLowerInvariant()
+          "hash=$Hash" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Cargo artifacts
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ci
+          # Prefer an exact build-input snapshot, then reuse artifacts from the
+          # same compiler/runner image. Cargo fingerprints invalidate changed
+          # dependencies, profiles and flags before any artifact can be used.
+          key: windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/check.yml', 'scripts/ci-workspace.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/check.yml', 'scripts/ci-workspace.py') }}-
+            windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-
+
+      - name: Validate Windows packaging scripts
+        shell: pwsh
+        run: ./scripts/test-windows-packaging.ps1
+
+      - name: Compile workspace tests (includes type checking)
+        timeout-minutes: 80
+        run: python scripts/ci-workspace.py build
+
+      - name: Lint workspace
+        timeout-minutes: 30
+        run: python scripts/ci-workspace.py lint
+
+      - name: Test workspace
+        timeout-minutes: 15
+        run: python scripts/ci-workspace.py test
+
+      - name: Check cloud consumers
+        run: cargo check --locked -p chro-server -p cli --features chro-server/cloud
+      - name: Check native packaging inventory
+        run: cargo run --locked -p parity-harness -- check
+
+      - name: Save Cargo artifacts including on failure
+        if: always() && steps.compiler.outcome == 'success' && steps.cargo-cache.outcome == 'success'
+        timeout-minutes: 15
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ci
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Upload build timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-timings-${{ github.run_attempt }}
+          path: |
+            ci-timings.jsonl
+            target/cargo-timings/
+          if-no-files-found: error

@@ -55,7 +55,8 @@ mod tests {
 
     #[test]
     fn set_property_updates_value_preserving_order_and_body() {
-        let content = "---\ntitle: Alpha\nstatus: todo\ntags:\n  - work\n---\nBody line\n\n## Heading\n";
+        let content =
+            "---\ntitle: Alpha\nstatus: todo\ntags:\n  - work\n---\nBody line\n\n## Heading\n";
         let updated = set_property(content, "status", &json!("doing")).unwrap();
         assert!(updated.ends_with("---\nBody line\n\n## Heading\n"));
         let props = extract_properties(&updated);
@@ -83,8 +84,12 @@ mod tests {
 
     #[test]
     fn set_property_null_removes_key_and_empty_block() {
-        let updated =
-            set_property("---\ntitle: A\ndone: true\n---\nBody\n", "done", &json!(null)).unwrap();
+        let updated = set_property(
+            "---\ntitle: A\ndone: true\n---\nBody\n",
+            "done",
+            &json!(null),
+        )
+        .unwrap();
         let props = extract_properties(&updated);
         assert!(!props.contains_key("done"));
         assert_eq!(props.get("title"), Some(&json!("A")));

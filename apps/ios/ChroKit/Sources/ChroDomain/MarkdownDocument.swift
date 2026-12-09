@@ -1,36 +1,126 @@
 import Foundation
 
-/// An assistant message as blocks and inline runs: the subset of GFM the
-/// desktop's Markdown component renders, with remark-breaks (a single newline
-/// is a line break).
+/// An assistant message as blocks and inline runs, as the desktop's Markdown
+/// component renders it: GFM, with remark-breaks (a single newline is a line
+/// break), note links (`[[page]]`) and chapter lines read as headings. The
+/// grammar is Foundation's CommonMark parser; this type is the tree of what it found.
 public struct MarkdownDocument: Equatable, Sendable {
-    public indirect enum Inline: Equatable, Sendable, Hashable {
-        case text(String)
-        case strong([Inline])
-        case emphasis([Inline])
-        case code(String)
-        case link(text: [Inline], url: String)
-        case lineBreak
+    public struct Style: OptionSet, Sendable, Hashable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        public static let strong = Style(rawValue: 1)
+        public static let emphasis = Style(rawValue: 2)
+        public static let strikethrough = Style(rawValue: 4)
     }
 
-    public struct ListItem: Equatable, Sendable, Hashable {
-        public var content: [Inline]
-        /// A task list item: checked or not; nil for a plain item.
-        public var checked: Bool?
+    /// A stretch of one kind and style: one text node of the rendered message.
+    public struct Run: Equatable, Sendable, Hashable {
+        public enum Content: Equatable, Sendable, Hashable {
+            case text(String)
+            case code(String)
+            case lineBreak
+            /// An image and the source it was written with (`MarkdownImageSource` reads it).
+            case image(alt: String, source: String)
+            /// `[[path#subpath|label]]`; opening it goes to the note.
+            case wikilink(path: String, label: String)
+            /// A session named by its slug, shown by its label (`namingSessions`).
+            case session(slug: String, label: String)
+        }
 
-        public init(content: [Inline], checked: Bool? = nil) {
+        public var content: Content
+        public var style: Style
+        /// The destination as written (`LinkDestination` reads it).
+        public var link: String?
+
+        public init(_ content: Content, style: Style = [], link: String? = nil) {
             self.content = content
-            self.checked = checked
+            self.style = style
+            self.link = link
+        }
+
+        /// The text node a reader sees; nil where there is none.
+        public var node: String? {
+            switch content {
+            case .text(let text), .code(let text): return text
+            case .wikilink(_, let label), .session(_, let label): return label
+            case .lineBreak, .image: return nil
+            }
+        }
+
+        public var plain: String { content == .lineBreak ? "\n" : node ?? "" }
+
+        var isImage: Bool { if case .image = content { true } else { false } }
+
+        /// Nil for a run that is not blank space to trim; `.some(nil)` for one that is nothing else.
+        func trimmed(while trim: (String) -> Substring) -> Run?? {
+            switch content {
+            case .lineBreak: return .some(nil)
+            case .text(let text):
+                let kept = trim(text)
+                return kept.isEmpty ? .some(nil) : Run(.text(String(kept)), style: style, link: link)
+            default: return nil
+            }
         }
     }
 
-    public enum Block: Equatable, Sendable, Hashable {
-        case paragraph([Inline])
-        case heading(level: Int, [Inline])
+    /// A text of the document: its runs, numbered in render order.
+    public struct Text: Equatable, Sendable, Hashable {
+        public var index: Int
+        public var runs: [Run]
+
+        public var plain: String { runs.map(\.plain).joined() }
+        public var nodes: [String] { runs.compactMap(\.node) }
+
+        public enum Piece: Equatable, Sendable, Hashable {
+            case text([Run])
+            case image(alt: String, source: String)
+        }
+
+        /// The runs between images, and the images: an image stands on its own
+        /// line, without the spaces and breaks around it.
+        public var pieces: [Piece] {
+            var pieces: [Piece] = []
+            for part in runs.split(omittingEmptySubsequences: false, whereSeparator: \.isImage) {
+                if part.startIndex > runs.startIndex, case .image(let alt, let source) = runs[part.startIndex - 1].content {
+                    pieces.append(.image(alt: alt, source: source))
+                }
+                let text = Self.trimmed(Array(part), leading: part.startIndex > runs.startIndex, trailing: part.endIndex < runs.endIndex)
+                if !text.isEmpty { pieces.append(.text(text)) }
+            }
+            return pieces
+        }
+
+        private static func trimmed(_ runs: [Run], leading: Bool, trailing: Bool) -> [Run] {
+            var runs = runs
+            while leading, let first = runs.first, let kept = first.trimmed(while: { $0.drop(while: \.isWhitespace) }) {
+                if let kept { runs[0] = kept; break }
+                runs.removeFirst()
+            }
+            while trailing, let last = runs.last, let kept = last.trimmed(while: { text in
+                text[..<(text.lastIndex { !$0.isWhitespace }.map { text.index(after: $0) } ?? text.startIndex)]
+            }) {
+                if let kept { runs[runs.count - 1] = kept; break }
+                runs.removeLast()
+            }
+            return runs
+        }
+    }
+
+    public struct ListItem: Equatable, Sendable, Hashable {
+        /// A task list item: checked or not; nil for a plain item.
+        public var checked: Bool?
+        public var blocks: [Block]
+    }
+
+    public enum Alignment: Equatable, Sendable, Hashable { case leading, center, trailing }
+
+    public indirect enum Block: Equatable, Sendable, Hashable {
+        case paragraph(Text)
+        case heading(level: Int, Text)
         case list(ordered: Bool, start: Int, items: [ListItem])
-        case quote([Inline])
-        case code(language: String?, text: String)
-        case table(header: [[Inline]], rows: [[[Inline]]])
+        case quote([Block])
+        case code(language: String?, Text)
+        case table(alignments: [Alignment], header: [Text], rows: [[Text]])
         case rule
     }
 
@@ -38,238 +128,245 @@ public struct MarkdownDocument: Equatable, Sendable {
 
     public init(blocks: [Block]) { self.blocks = blocks }
 
-    // MARK: Blocks
+    // MARK: Parsing
+
+    private final class Parsed { let document: MarkdownDocument; init(_ document: MarkdownDocument) { self.document = document } }
+    nonisolated(unsafe) private static let cache: NSCache<NSString, Parsed> = {
+        let cache = NSCache<NSString, Parsed>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    /// `parse`, remembering recent messages: a message is drawn many times between changes.
+    public static func parsed(_ source: String) -> MarkdownDocument {
+        if let known = cache.object(forKey: source as NSString) { return known.document }
+        let document = parse(source)
+        cache.setObject(Parsed(document), forKey: source as NSString)
+        return document
+    }
 
     public static func parse(_ source: String) -> MarkdownDocument {
-        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var blocks: [Block] = []
-        var index = 0
-        var paragraph: [String] = []
-
-        func flushParagraph() {
-            guard !paragraph.isEmpty else { return }
-            blocks.append(.paragraph(inlineLines(paragraph)))
-            paragraph = []
+        var options = AttributedString.MarkdownParsingOptions()
+        options.interpretedSyntax = .full
+        options.failurePolicy = .returnPartiallyParsedIfPossible
+        guard let parsed = try? AttributedString(markdown: chapterHeadings(source), options: options) else {
+            return MarkdownDocument(blocks: source.isEmpty ? [] : [.paragraph(Text(index: 0, runs: [Run(.text(source))]))])
         }
+        var builder = Builder()
+        return MarkdownDocument(blocks: builder.blocks(parsed.runs.map { run in
+            Builder.Leaf(path: Array((run.presentationIntent?.components ?? []).reversed()), runs: inlineRuns(run, text: String(parsed[run.range].characters)))
+        }))
+    }
 
-        while index < lines.count {
-            let line = lines[index]
+    /// A line reading 第N章 is a heading (markdown.tsx `toChapterHeading`).
+    private static func chapterHeadings(_ source: String) -> String {
+        guard source.contains("第") else { return source }
+        return source.components(separatedBy: "\n").map { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                flushParagraph()
-                index += 1
-            } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                flushParagraph()
-                let fence = String(trimmed.prefix(3))
-                let language = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
-                var body: [String] = []
-                index += 1
-                while index < lines.count, !lines[index].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
-                    body.append(lines[index])
-                    index += 1
+            return trimmed.range(of: #"^第[0-9０-９]+章([^\S\r\n].*)?$"#, options: .regularExpression) != nil ? "### \(trimmed)" : line
+        }
+        .joined(separator: "\n")
+    }
+
+    private static func inlineRuns(_ run: AttributedString.Runs.Run, text: String) -> [Run] {
+        let intent = run.inlinePresentationIntent ?? []
+        var style: Style = []
+        if intent.contains(.stronglyEmphasized) { style.insert(.strong) }
+        if intent.contains(.emphasized) { style.insert(.emphasis) }
+        if intent.contains(.strikethrough) { style.insert(.strikethrough) }
+        let link = run.link?.absoluteString
+        if let image = run.imageURL {
+            // An image without a caption is the object replacement character.
+            return [Run(.image(alt: text == "\u{FFFC}" ? "" : text, source: image.absoluteString), style: style, link: link)]
+        }
+        if intent.contains(.softBreak) || intent.contains(.lineBreak) { return [Run(.lineBreak)] }
+        if intent.contains(.code) { return [Run(.code(text), style: style, link: link)] }
+        return link == nil ? wikilinks(text).map { Run($0, style: style) } : [Run(.text(text), style: style, link: link)]
+    }
+
+    private static let wikilinkPattern = try! NSRegularExpression(pattern: #"\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]"#)
+
+    /// remark-wikilink.ts
+    private static func wikilinks(_ text: String) -> [Run.Content] {
+        guard text.contains("[[") else { return [.text(text)] }
+        return split(text, by: wikilinkPattern, text: Run.Content.text) { match, ns in
+            func group(_ index: Int) -> String? {
+                let range = match.range(at: index)
+                return range.location == NSNotFound ? nil : ns.substring(with: range).trimmingCharacters(in: .whitespaces)
+            }
+            let path = group(1) ?? ""
+            return .wikilink(path: path, label: group(3) ?? group(2).map { "\(path)#\($0)" } ?? path)
+        }
+    }
+
+    /// `text` cut at every match of `pattern`.
+    static func split<Part>(_ text: String, by pattern: NSRegularExpression, text plain: (String) -> Part,
+                            match: (NSTextCheckingResult, NSString) -> Part) -> [Part] {
+        let ns = text as NSString
+        var parts: [Part] = []
+        var cursor = 0
+        for found in pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            if found.range.location > cursor { parts.append(plain(ns.substring(with: NSRange(location: cursor, length: found.range.location - cursor)))) }
+            parts.append(match(found, ns))
+            cursor = found.range.location + found.range.length
+        }
+        if cursor < ns.length { parts.append(plain(ns.substring(from: cursor))) }
+        return parts
+    }
+
+    /// Rebuilds the block tree from each run's nested presentation intents.
+    private struct Builder {
+        struct Leaf {
+            /// The blocks around the runs, outermost first.
+            var path: [PresentationIntent.IntentType]
+            var runs: [Run]
+        }
+
+        private var nextIndex = 0
+
+        private mutating func text(_ leaves: [Leaf]) -> Text {
+            defer { nextIndex += 1 }
+            var runs: [Run] = []
+            for run in leaves.flatMap(\.runs) {
+                // A caption with markup of its own arrives in parts.
+                if case .image(let alt, let source) = run.content, case .image(let previous, source)? = runs.last?.content {
+                    runs[runs.count - 1].content = .image(alt: previous + alt, source: source)
+                } else {
+                    runs.append(run)
                 }
-                index += 1
-                blocks.append(.code(language: language.isEmpty ? nil : language, text: body.joined(separator: "\n")))
-            } else if let heading = headingLevel(trimmed) {
-                flushParagraph()
-                blocks.append(.heading(level: heading, parseInline(String(trimmed.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces))))
-                index += 1
-            } else if isRule(trimmed) {
-                flushParagraph()
-                blocks.append(.rule)
-                index += 1
-            } else if trimmed.hasPrefix(">") {
-                flushParagraph()
-                var quoted: [String] = []
-                while index < lines.count, lines[index].trimmingCharacters(in: .whitespaces).hasPrefix(">") {
-                    quoted.append(String(lines[index].trimmingCharacters(in: .whitespaces).dropFirst()).trimmingCharacters(in: .whitespaces))
-                    index += 1
+            }
+            return Text(index: nextIndex, runs: runs)
+        }
+
+        mutating func blocks(_ leaves: [Leaf], depth: Int = 0) -> [Block] {
+            groups(leaves, depth: depth).compactMap { kind, leaves in block(kind, leaves, depth: depth) }
+        }
+
+        /// Consecutive leaves under one block at `depth`; raw HTML has no block of its own.
+        private func groups(_ leaves: [Leaf], depth: Int) -> [(PresentationIntent.Kind?, [Leaf])] {
+            var groups: [(identity: Int?, kind: PresentationIntent.Kind?, leaves: [Leaf])] = []
+            for leaf in leaves {
+                let intent = leaf.path.indices.contains(depth) ? leaf.path[depth] : nil
+                if let last = groups.last, last.identity == intent?.identity {
+                    groups[groups.count - 1].leaves.append(leaf)
+                } else {
+                    groups.append((intent?.identity, intent?.kind, [leaf]))
                 }
-                blocks.append(.quote(inlineLines(quoted)))
-            } else if let marker = listMarker(line) {
-                flushParagraph()
-                var items: [(ListItem, [String])] = []
-                let ordered = marker.ordered
-                while index < lines.count {
-                    let current = lines[index]
-                    if let next = listMarker(current), next.ordered == ordered, isTask(next.rest) == isTask(marker.rest) {
-                        items.append((ListItem(content: [], checked: taskState(next.rest)), [taskText(next.rest)]))
-                        index += 1
-                    } else if !current.trimmingCharacters(in: .whitespaces).isEmpty, current.hasPrefix(" ") || current.hasPrefix("\t"), !items.isEmpty,
-                              listMarker(current) == nil {
-                        items[items.count - 1].1.append(current.trimmingCharacters(in: .whitespaces))
-                        index += 1
-                    } else {
-                        break
-                    }
-                }
-                blocks.append(.list(ordered: ordered, start: marker.start, items: items.map { item, text in
-                    ListItem(content: inlineLines(text), checked: item.checked)
-                }))
-            } else if trimmed.hasPrefix("|"), index + 1 < lines.count, isTableDivider(lines[index + 1]) {
-                flushParagraph()
-                let header = tableCells(trimmed)
-                var rows: [[[Inline]]] = []
-                index += 2
-                while index < lines.count, lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("|") {
-                    rows.append(tableCells(lines[index].trimmingCharacters(in: .whitespaces)).map(parseInline))
-                    index += 1
-                }
-                blocks.append(.table(header: header.map(parseInline), rows: rows))
-            } else {
-                paragraph.append(trimmed)
-                index += 1
+            }
+            return groups.map { ($0.kind, $0.leaves) }
+        }
+
+        private mutating func block(_ kind: PresentationIntent.Kind?, _ leaves: [Leaf], depth: Int) -> Block? {
+            switch kind {
+            case .header(let level)?:
+                return .heading(level: level, text(leaves))
+            case .codeBlock(let hint)?:
+                var code = text(leaves)
+                var body = code.plain
+                if body.hasSuffix("\n") { body.removeLast() }
+                code.runs = [Run(.text(body))]
+                return .code(language: hint?.split(separator: " ").first.map(String.init), code)
+            case .thematicBreak?:
+                return .rule
+            case .blockQuote?:
+                return .quote(blocks(leaves, depth: depth + 1))
+            case .unorderedList?, .orderedList?:
+                let ordered = kind == .orderedList
+                let items = groups(leaves, depth: depth + 1)
+                guard case .listItem(let start)?? = items.first?.0 else { return nil }
+                return .list(ordered: ordered, start: start, items: items.map { item($0.1, depth: depth + 2) })
+            case .table(let columns)?:
+                return table(columns, leaves, depth: depth + 1)
+            case .paragraph?, nil:
+                var paragraph = text(leaves)
+                if kind == nil { paragraph.runs = Self.rawHTML(paragraph.plain) }
+                return .paragraph(paragraph)
+            default:
+                return .paragraph(text(leaves))
             }
         }
-        flushParagraph()
-        return MarkdownDocument(blocks: blocks)
-    }
 
-    private static func inlineLines(_ lines: [String]) -> [Inline] {
-        var result: [Inline] = []
-        for (offset, line) in lines.enumerated() {
-            if offset > 0 { result.append(.lineBreak) }
-            result += parseInline(line)
+        /// The renderer shows raw HTML as its source.
+        private static func rawHTML(_ source: String) -> [Run] {
+            let lines = source.trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+            return lines.enumerated().flatMap { offset, line in (offset > 0 ? [Run(.lineBreak)] : []) + [Run(.text(line))] }
         }
-        return result
-    }
 
-    private static func headingLevel(_ line: String) -> Int? {
-        let hashes = line.prefix { $0 == "#" }.count
-        guard (1...6).contains(hashes), line.count > hashes, line[line.index(line.startIndex, offsetBy: hashes)] == " " else { return nil }
-        return hashes
-    }
-
-    private static func isRule(_ line: String) -> Bool {
-        let compact = line.replacingOccurrences(of: " ", with: "")
-        guard compact.count >= 3, let first = compact.first, "-*_".contains(first) else { return false }
-        return compact.allSatisfy { $0 == first }
-    }
-
-    private struct ListMarker: Equatable {
-        var ordered: Bool
-        var start: Int
-        var rest: String
-    }
-
-    private static func listMarker(_ line: String) -> ListMarker? {
-        let trimmed = line.drop { $0 == " " }
-        guard line.count - trimmed.count < 2 else { return nil }
-        if let first = trimmed.first, "-*+".contains(first), trimmed.dropFirst().first == " " {
-            return ListMarker(ordered: false, start: 1, rest: String(trimmed.dropFirst(2)))
-        }
-        let digits = trimmed.prefix { $0.isNumber }
-        if !digits.isEmpty, digits.count <= 9 {
-            let after = trimmed.dropFirst(digits.count)
-            if let dot = after.first, dot == "." || dot == ")", after.dropFirst().first == " " {
-                return ListMarker(ordered: true, start: Int(digits) ?? 1, rest: String(after.dropFirst(2)))
+        private mutating func item(_ leaves: [Leaf], depth: Int) -> ListItem {
+            var content = blocks(leaves, depth: depth)
+            guard case .paragraph(var text)? = content.first, case .text(let first)? = text.runs.first?.content else { return ListItem(blocks: content) }
+            for (marker, checked) in [("[ ] ", false), ("[x] ", true), ("[X] ", true)] where first.hasPrefix(marker) {
+                text.runs[0].content = .text(String(first.dropFirst(marker.count)))
+                content[0] = .paragraph(text)
+                return ListItem(checked: checked, blocks: content)
             }
-        }
-        return nil
-    }
-
-    private static func isTask(_ text: String) -> Bool { taskState(text) != nil }
-
-    private static func taskState(_ text: String) -> Bool? {
-        if text.hasPrefix("[ ] ") { return false }
-        if text.lowercased().hasPrefix("[x] ") { return true }
-        return nil
-    }
-
-    private static func taskText(_ text: String) -> String { isTask(text) ? String(text.dropFirst(4)) : text }
-
-    private static func isTableDivider(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("|"), trimmed.contains("-") else { return false }
-        return trimmed.allSatisfy { "|-: ".contains($0) }
-    }
-
-    private static func tableCells(_ line: String) -> [String] {
-        var body = line
-        if body.hasPrefix("|") { body.removeFirst() }
-        if body.hasSuffix("|") { body.removeLast() }
-        return body.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-    }
-
-    // MARK: Inline
-
-    public static func parseInline(_ text: String) -> [Inline] {
-        var output: [Inline] = []
-        var buffer = ""
-        let chars = Array(text)
-        var i = 0
-
-        func flush() {
-            if !buffer.isEmpty { output.append(.text(buffer)); buffer = "" }
+            return ListItem(blocks: content)
         }
 
-        func find(_ marker: String, from start: Int) -> Int? {
-            let m = Array(marker)
-            var j = start
-            while j + m.count <= chars.count {
-                if chars[j] == "`" && marker != "`" {
-                    // Skip a code span; markers inside it are literal.
-                    if let close = (j + 1..<chars.count).first(where: { chars[$0] == "`" }) { j = close + 1; continue }
+        /// Empty cells have no runs, so cells are placed by their column.
+        private mutating func table(_ columns: [PresentationIntent.TableColumn], _ leaves: [Leaf], depth: Int) -> Block {
+            var header: [Text] = []
+            var rows: [[Text]] = []
+            for (kind, leaves) in groups(leaves, depth: depth) {
+                let cells = groups(leaves, depth: depth + 1)
+                let row = columns.indices.map { column in
+                    text(cells.first { if case .tableCell(column)? = $0.0 { return true } else { return false } }?.1 ?? [])
                 }
-                if Array(chars[j..<j + m.count]) == m { return j }
-                j += 1
+                if case .tableHeaderRow? = kind { header = row } else { rows.append(row) }
             }
-            return nil
+            return .table(alignments: columns.map { $0.alignment == .right ? .trailing : $0.alignment == .center ? .center : .leading },
+                          header: header, rows: rows)
         }
-
-        while i < chars.count {
-            let c = chars[i]
-            if c == "`", let close = find("`", from: i + 1), close > i + 1 {
-                flush()
-                output.append(.code(String(chars[i + 1..<close])))
-                i = close + 1
-            } else if c == "*" || c == "_", i + 1 < chars.count, chars[i + 1] == c, let close = find(String([c, c]), from: i + 2), close > i + 2 {
-                flush()
-                output.append(.strong(parseInline(String(chars[i + 2..<close]))))
-                i = close + 2
-            } else if (c == "*" || c == "_"), i + 1 < chars.count, !chars[i + 1].isWhitespace, chars[i + 1] != c,
-                      let close = find(String(c), from: i + 1), close > i + 1, !chars[close - 1].isWhitespace,
-                      c == "*" || i == 0 || !(chars[i - 1].isLetter || chars[i - 1].isNumber) {
-                flush()
-                output.append(.emphasis(parseInline(String(chars[i + 1..<close]))))
-                i = close + 1
-            } else if c == "[", let closeText = find("]", from: i + 1), closeText + 1 < chars.count, chars[closeText + 1] == "(",
-                      let closeURL = (closeText + 2..<chars.count).first(where: { chars[$0] == ")" }) {
-                flush()
-                output.append(.link(text: parseInline(String(chars[i + 1..<closeText])), url: String(chars[closeText + 2..<closeURL])))
-                i = closeURL + 1
-            } else {
-                buffer.append(c)
-                i += 1
-            }
-        }
-        flush()
-        return output
     }
 
-    // MARK: Plain text
+    // MARK: Texts
 
-    /// The text a reader sees, for find and copy-free comparisons.
-    public var plainText: String {
-        blocks.map { block -> String in
+    /// Every text of the document, in render order.
+    public var texts: [Text] { Self.texts(of: blocks) }
+
+    static func texts(of blocks: [Block]) -> [Text] {
+        blocks.flatMap { block -> [Text] in
             switch block {
-            case .paragraph(let inline), .heading(_, let inline), .quote(let inline): return Self.plain(inline)
-            case .list(_, _, let items): return items.map { Self.plain($0.content) }.joined(separator: "\n")
-            case .code(_, let text): return text
-            case .table(let header, let rows): return ([header] + rows).map { $0.map(Self.plain).joined(separator: " ") }.joined(separator: "\n")
-            case .rule: return ""
+            case .paragraph(let text), .heading(_, let text), .code(_, let text): return [text]
+            case .list(_, _, let items): return items.flatMap { texts(of: $0.blocks) }
+            case .quote(let blocks): return texts(of: blocks)
+            case .table(_, let header, let rows): return header + rows.flatMap { $0 }
+            case .rule: return []
             }
-        }.joined(separator: "\n\n")
+        }
     }
 
-    public static func plain(_ inline: [Inline]) -> String {
-        inline.map { run -> String in
-            switch run {
-            case .text(let text), .code(let text): return text
-            case .strong(let inner), .emphasis(let inner): return plain(inner)
-            case .link(let text, _): return plain(text)
-            case .lineBreak: return "\n"
+    /// The texts whose code spans and words may link somewhere: all but code blocks.
+    public var proseTexts: [Text] {
+        func prose(_ blocks: [Block]) -> [Text] {
+            blocks.flatMap { block -> [Text] in
+                switch block {
+                case .code, .rule: return []
+                case .list(_, _, let items): return items.flatMap { prose($0.blocks) }
+                case .quote(let blocks): return prose(blocks)
+                default: return Self.texts(of: [block])
+                }
             }
-        }.joined()
+        }
+        return prose(blocks)
+    }
+
+    /// The document with every prose text rewritten.
+    func mappingProse(_ transform: (Text) -> Text) -> MarkdownDocument {
+        func map(_ blocks: [Block]) -> [Block] {
+            blocks.map { block in
+                switch block {
+                case .paragraph(let text): return .paragraph(transform(text))
+                case .heading(let level, let text): return .heading(level: level, transform(text))
+                case .list(let ordered, let start, let items):
+                    return .list(ordered: ordered, start: start, items: items.map { ListItem(checked: $0.checked, blocks: map($0.blocks)) })
+                case .quote(let blocks): return .quote(map(blocks))
+                case .table(let alignments, let header, let rows):
+                    return .table(alignments: alignments, header: header.map(transform), rows: rows.map { $0.map(transform) })
+                case .code, .rule: return block
+                }
+            }
+        }
+        return MarkdownDocument(blocks: map(blocks))
     }
 }

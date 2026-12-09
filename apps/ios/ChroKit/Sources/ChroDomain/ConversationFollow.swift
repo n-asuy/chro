@@ -21,6 +21,9 @@ public struct ConversationFollow: Equatable, Sendable {
     }
 
     public private(set) var isFollowing = true
+    /// The view keeps the reader at a place of its own choosing (a reopened
+    /// conversation, earlier history arriving) until the reader moves.
+    public private(set) var isHolding = false
     private var lastOffset = 0.0
 
     public init() {}
@@ -32,6 +35,8 @@ public struct ConversationFollow: Equatable, Sendable {
     public mutating func scrolled(to geometry: Geometry, byReader: Bool) {
         let offset = geometry.clampedOffset
         defer { lastOffset = offset }
+        if byReader { isHolding = false }
+        guard !isHolding else { return }
         if byReader {
             isFollowing = offset >= lastOffset && geometry.isAtBottom
         } else if geometry.isAtBottom {
@@ -42,11 +47,20 @@ public struct ConversationFollow: Equatable, Sendable {
     /// The view put the end in view itself: opening, a submit, or following new content.
     public mutating func jumped(to geometry: Geometry) {
         isFollowing = true
+        isHolding = false
         lastOffset = geometry.clampedOffset
     }
 
     /// The view is about to move the reader away from the end on purpose (find, the message navigator, earlier history).
     public mutating func release() {
         isFollowing = false
+        isHolding = false
+    }
+
+    /// The view keeps the reader where they are: content that changes around
+    /// them neither follows the end nor moves them.
+    public mutating func hold() {
+        isFollowing = false
+        isHolding = true
     }
 }

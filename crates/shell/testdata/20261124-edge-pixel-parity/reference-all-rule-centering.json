@@ -1,0 +1,215 @@
+{
+  "reference_revision": "e3b820b7",
+  "scale": 2,
+  "source": {
+    "path": "/tmp/edge-parity/evidence/reference-identity-transition-layers-v1/reference.json",
+    "sha256": "cac4d5f0d822861ea3fd393c560485a0ee655e21abd8661d87bfac024f4541d1"
+  },
+  "css_rule": ".edge-toolbar[data-surface=\"expanded\"] .edge-all-rule; capsule align-items:center; no rule transition",
+  "samples": [
+    {
+      "key": "light/collapsed-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 938,
+        "y": 448,
+        "width": 12.5,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 937.25,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": -0.75
+    },
+    {
+      "key": "light/collapsed-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "light/list-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "light/list-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "light/session-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "light/session-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "dark/collapsed-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 938,
+        "y": 448,
+        "width": 12.5,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 937.25,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": -0.75
+    },
+    {
+      "key": "dark/collapsed-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "dark/list-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "dark/list-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "dark/session-to-tiles",
+      "frame": 0,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    },
+    {
+      "key": "dark/session-to-tiles",
+      "frame": 4,
+      "capsule_box": {
+        "x": 908,
+        "y": 448,
+        "width": 34,
+        "height": 187
+      },
+      "rule_box": {
+        "x": 918,
+        "y": 592,
+        "width": 14,
+        "height": 1
+      },
+      "relative_left": 10
+    }
+  ]
+}

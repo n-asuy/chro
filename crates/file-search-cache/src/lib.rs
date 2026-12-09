@@ -3,7 +3,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant as TokioInstant;
 use tracing::{debug, info, warn};
 use unicode_normalization::UnicodeNormalization;
 
@@ -32,15 +33,24 @@ pub enum SearchMode {
     Settings, // Include ignored files (for project config like .env)
 }
 
+/// Which kinds of index entries a name search returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntryFilter {
+    #[default]
+    All,
+    Files,
+    Folders,
+}
+
 /// What a name search should consider and how much of it to return.
 ///
-/// `files_only` is applied before `limit`, which matters: a caller that
+/// The entry filter is applied before `limit`, which matters: a caller that
 /// inserts a file reference and discards directories client-side would
 /// otherwise lose result slots to entries it can never use.
 #[derive(Debug, Clone, Copy)]
 pub struct SearchOptions {
     pub mode: SearchMode,
-    pub files_only: bool,
+    pub entries: EntryFilter,
     pub limit: usize,
 }
 
@@ -48,7 +58,7 @@ impl SearchOptions {
     pub fn new(limit: usize) -> Self {
         Self {
             mode: SearchMode::default(),
-            files_only: false,
+            entries: EntryFilter::All,
             limit,
         }
     }
@@ -58,17 +68,19 @@ impl SearchOptions {
         self
     }
 
-    pub fn files_only(mut self, files_only: bool) -> Self {
-        self.files_only = files_only;
+    pub fn entries(mut self, entries: EntryFilter) -> Self {
+        self.entries = entries;
         self
     }
 
     /// Whether an indexed entry is eligible under these options.
     fn includes(&self, file: &IndexedFile) -> bool {
-        if self.files_only && !file.is_file {
-            return false;
-        }
-        !(matches!(self.mode, SearchMode::TaskForm) && file.is_ignored)
+        let kind_matches = match self.entries {
+            EntryFilter::All => true,
+            EntryFilter::Files => file.is_file,
+            EntryFilter::Folders => !file.is_file,
+        };
+        kind_matches && !(matches!(self.mode, SearchMode::TaskForm) && file.is_ignored)
     }
 }
 
@@ -246,13 +258,23 @@ pub const MAX_INDEX_ENTRIES: usize = 250_000;
 /// Roots indexed at the same time. Cold multi-root probes ask for many
 /// indexes at once; this keeps them from saturating the blocking pool.
 const BUILD_CONCURRENCY: usize = 2;
+/// A git-history rebuild waits until HEAD has been still this long. Agents
+/// commit in bursts (commit, amend, rebase); the ranking only needs the
+/// settled result, and each rebuild diffs the last
+/// [`DEFAULT_COMMIT_LIMIT`] commits.
+const HISTORY_QUIET_PERIOD: Duration = Duration::from_secs(10);
+/// Upper bound on how long a history rebuild is deferred after the first
+/// request it serves, so a HEAD that never settles still refreshes the
+/// ranking: at most one history build per this period per root.
+const HISTORY_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// Which side of a [`RepoIndex`] a request wants rebuilt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebuild {
     /// Filesystem walk: files appeared, vanished, moved or changed aliases.
     Names,
-    /// Git revwalk: HEAD moved.
+    /// Git revwalk: HEAD moved. Deferred until HEAD settles; see
+    /// [`HISTORY_QUIET_PERIOD`].
     History,
     Full,
 }
@@ -270,6 +292,65 @@ impl Rebuild {
 struct BuildRequest {
     repo: PathBuf,
     scope: Rebuild,
+    /// When the request was made; history deferral counts from here, not from
+    /// when the worker got to it.
+    at: TokioInstant,
+}
+
+/// The history rebuilds waiting for their root's HEAD to settle.
+#[derive(Default)]
+struct HistoryDebounce {
+    pending: HashMap<PathBuf, DeferredHistory>,
+}
+
+#[derive(Clone, Copy)]
+struct DeferredHistory {
+    first: TokioInstant,
+    last: TokioInstant,
+}
+
+impl DeferredHistory {
+    fn due(&self) -> TokioInstant {
+        (self.last + HISTORY_QUIET_PERIOD).min(self.first + HISTORY_MAX_DELAY)
+    }
+}
+
+impl HistoryDebounce {
+    /// Record a history request for `repo` made at `at`.
+    fn note(&mut self, repo: PathBuf, at: TokioInstant) {
+        self.pending
+            .entry(repo)
+            .and_modify(|deferred| deferred.last = deferred.last.max(at))
+            .or_insert(DeferredHistory {
+                first: at,
+                last: at,
+            });
+    }
+
+    /// Drop `repo`'s deferred request: a build that refreshes history anyway
+    /// is about to run.
+    fn cancel(&mut self, repo: &Path) {
+        self.pending.remove(repo);
+    }
+
+    /// When the earliest deferred request falls due.
+    fn next_due(&self) -> Option<TokioInstant> {
+        self.pending.values().map(DeferredHistory::due).min()
+    }
+
+    /// Remove and return every root whose request is due at `now`.
+    fn take_due(&mut self, now: TokioInstant) -> Vec<PathBuf> {
+        let due: Vec<PathBuf> = self
+            .pending
+            .iter()
+            .filter(|(_, deferred)| deferred.due() <= now)
+            .map(|(repo, _)| repo.clone())
+            .collect();
+        for repo in &due {
+            self.pending.remove(repo);
+        }
+        due
+    }
 }
 
 type IndexMap = Arc<RwLock<HashMap<PathBuf, Arc<RepoIndex>>>>;
@@ -310,6 +391,10 @@ impl FileSearchCache {
         }
     }
 
+    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
+        self.built.subscribe()
+    }
+
     fn cached(&self, repo_path: &Path) -> Option<Arc<RepoIndex>> {
         self.indexes
             .read()
@@ -322,6 +407,7 @@ impl FileSearchCache {
         let request = BuildRequest {
             repo: repo_path.to_path_buf(),
             scope,
+            at: TokioInstant::now(),
         };
         match self.build_queue.try_send(request) {
             Ok(()) => {}
@@ -353,12 +439,6 @@ impl FileSearchCache {
                 return Arc::new(RepoIndex::new(Vec::new(), Arc::new(FileStats::new())));
             }
         }
-    }
-
-    /// Notify consumers after a rebuilt index is available. Subscribe before
-    /// reading the index, then compare its Arc to ignore other roots' builds.
-    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
-        self.built.subscribe()
     }
 
     /// Search files by name/path in a repository.
@@ -398,9 +478,16 @@ impl FileSearchCache {
         self.enqueue(repo_path, Rebuild::Full);
     }
 
-    /// HEAD moved: refresh the git history ranking. The files on disk are the
-    /// watcher's concern, so this never walks the tree.
+    /// HEAD moved: refresh the git history ranking once HEAD settles (see
+    /// [`HISTORY_QUIET_PERIOD`] and [`HISTORY_MAX_DELAY`]). The files on disk
+    /// are the watcher's concern, so this never walks the tree.
+    ///
+    /// A repository nobody has searched yet has no index to keep fresh (its
+    /// first build reads history anyway), so the request is dropped.
     pub fn invalidate_history(&self, repo_path: &Path) {
+        if self.cached(repo_path).is_none() {
+            return;
+        }
         self.enqueue(repo_path, Rebuild::History);
     }
 
@@ -426,16 +513,48 @@ impl FileSearchCache {
         built: watch::Sender<u64>,
     ) {
         let limiter = Arc::new(Semaphore::new(BUILD_CONCURRENCY));
-        while let Some(first) = requests.recv().await {
+        let mut deferred = HistoryDebounce::default();
+        loop {
+            let next_due = deferred.next_due();
+            let first = tokio::select! {
+                request = requests.recv() => match request {
+                    Some(request) => Some(request),
+                    None => break,
+                },
+                () = tokio::time::sleep_until(next_due.unwrap_or_else(TokioInstant::now)),
+                    if next_due.is_some() => None,
+            };
+
             // Coalesce everything already waiting: one build per root, with
-            // the union of the requested scopes.
+            // the union of the requested scopes. History requests wait in
+            // `deferred` until their root's HEAD settles.
             let mut pending: HashMap<PathBuf, Rebuild> = HashMap::new();
-            pending.insert(first.repo, first.scope);
-            while let Ok(request) = requests.try_recv() {
+            let mut add = |repo: PathBuf, scope: Rebuild| {
                 pending
-                    .entry(request.repo)
-                    .and_modify(|scope| *scope = scope.merge(request.scope))
-                    .or_insert(request.scope);
+                    .entry(repo)
+                    .and_modify(|current| *current = current.merge(scope))
+                    .or_insert(scope);
+            };
+            let waiting = first
+                .into_iter()
+                .chain(std::iter::from_fn(|| requests.try_recv().ok()));
+            for request in waiting {
+                match request.scope {
+                    Rebuild::History => deferred.note(request.repo, request.at),
+                    scope => add(request.repo, scope),
+                }
+            }
+            for repo in deferred.take_due(TokioInstant::now()) {
+                add(repo, Rebuild::History);
+            }
+            // A full build reads history too; it serves any deferred request.
+            for (repo, scope) in &pending {
+                if *scope == Rebuild::Full {
+                    deferred.cancel(repo);
+                }
+            }
+            if pending.is_empty() {
+                continue;
             }
 
             let mut builds = JoinSet::new();
@@ -548,23 +667,19 @@ fn collect_file_stats(repo_path: &Path) -> FileStats {
             continue;
         };
 
-        let _ = diff.foreach(
-            &mut |delta, _progress| {
-                if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) {
-                    let path_str = path.to_string_lossy().to_string();
-                    let stat = stats.entry(path_str).or_insert(FileStat {
-                        last_index: commit_index,
-                        commit_count: 0,
-                        last_time: commit_time,
-                    });
-                    stat.commit_count += 1;
-                }
-                true
-            },
-            None,
-            None,
-            None,
-        );
+        // git_diff_foreach generates patches before invoking even a file-only
+        // callback. History ranking needs paths, never blob bodies or hunks.
+        for delta in diff.deltas() {
+            if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) {
+                let path_str = path.to_string_lossy().to_string();
+                let stat = stats.entry(path_str).or_insert(FileStat {
+                    last_index: commit_index,
+                    commit_count: 0,
+                    last_time: commit_time,
+                });
+                stat.commit_count += 1;
+            }
+        }
     }
 
     stats
@@ -878,7 +993,7 @@ pub fn search_content_grouped(
         }
 
         let path = entry.path();
-        if !path.is_file() || is_likely_binary(path) {
+        if !path.is_file() {
             continue;
         }
 
@@ -899,8 +1014,21 @@ pub fn search_content_grouped(
             .unwrap_or(&relative_path)
             .to_lowercase();
 
-        // Name/path-only queries never touch file contents.
-        if !compiled.reads_content {
+        let content = if compiled.reads_content && !is_likely_binary(path) {
+            match read_text(path, metadata.as_ref()) {
+                TextRead::Text(content) => Some(content),
+                TextRead::TooLarge => {
+                    truncated = true;
+                    None
+                }
+                TextRead::Unreadable => None,
+            }
+        } else {
+            None
+        };
+        // Without readable text (a name/path-only query, or a binary,
+        // oversized or non-UTF-8 file) only the file's name can match.
+        let Some(content) = content else {
             if compiled.evaluate(&relative_path, &[]).is_some() {
                 collected.push(RankedHit {
                     name_match: true,
@@ -912,42 +1040,6 @@ pub fn search_content_grouped(
                 });
             }
             continue;
-        }
-
-        if metadata
-            .as_ref()
-            .is_some_and(|value| value.len() > CONTENT_MAX_FILE_BYTES)
-        {
-            truncated = true;
-            continue;
-        }
-
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(_) => continue,
-        };
-        let mut bytes = Vec::with_capacity(
-            metadata
-                .as_ref()
-                .map(|value| value.len().min(CONTENT_MAX_FILE_BYTES) as usize)
-                .unwrap_or(0),
-        );
-        if file
-            .take(CONTENT_MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        if bytes.len() > CONTENT_MAX_FILE_BYTES as usize {
-            // The file grew beyond the metadata size while this search was
-            // running. Preserve the same hard cap in that race.
-            truncated = true;
-            continue;
-        }
-        let content = match String::from_utf8(bytes) {
-            Ok(content) => content,
-            Err(_) => continue, // unreadable or non-UTF-8: treat as no match
         };
         let mut lines: Vec<&str> = content
             .lines()
@@ -1156,6 +1248,42 @@ fn build_snippet(line: &str, byte_ranges: &[(usize, usize)]) -> (String, Vec<[u3
 }
 
 /// Check if a file is likely binary based on extension
+/// A file's text for content search.
+enum TextRead {
+    Text(String),
+    /// Over [`CONTENT_MAX_FILE_BYTES`]: the search result is incomplete.
+    TooLarge,
+    /// Unopenable, or not UTF-8.
+    Unreadable,
+}
+
+fn read_text(path: &Path, metadata: Option<&std::fs::Metadata>) -> TextRead {
+    if metadata.is_some_and(|value| value.len() > CONTENT_MAX_FILE_BYTES) {
+        return TextRead::TooLarge;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return TextRead::Unreadable;
+    };
+    let mut bytes = Vec::with_capacity(
+        metadata
+            .map(|value| value.len().min(CONTENT_MAX_FILE_BYTES) as usize)
+            .unwrap_or(0),
+    );
+    if file
+        .take(CONTENT_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return TextRead::Unreadable;
+    }
+    if bytes.len() > CONTENT_MAX_FILE_BYTES as usize {
+        // The file grew beyond the metadata size while this search was
+        // running. Preserve the same hard cap in that race.
+        return TextRead::TooLarge;
+    }
+    String::from_utf8(bytes).map_or(TextRead::Unreadable, TextRead::Text)
+}
+
 fn is_likely_binary(path: &Path) -> bool {
     let binary_extensions = [
         "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "svg", "pdf", "zip", "tar", "gz", "rar",
@@ -1383,6 +1511,57 @@ mod tests {
         fs::write(path, contents).unwrap();
     }
 
+    #[test]
+    fn history_ranking_does_not_load_blob_contents() {
+        let dir = TempDir::new().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let mut parent = None;
+        let mut blobs = Vec::new();
+        // Added, modified, then deleted. Ranking needs only their tree deltas,
+        // including in partial clones whose file bodies are not present.
+        for (seconds, content) in [(1, Some("before\n")), (2, Some("after\n")), (3, None)] {
+            let mut builder = repo.treebuilder(None).unwrap();
+            if let Some(content) = content {
+                let blob = repo.blob(content.as_bytes()).unwrap();
+                blobs.push(blob);
+                builder.insert("note.md", blob, 0o100644).unwrap();
+            }
+            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let signature =
+                git2::Signature::new("Test", "test@example.invalid", &git2::Time::new(seconds, 0))
+                    .unwrap();
+            let parents: Vec<_> = parent
+                .iter()
+                .map(|id| repo.find_commit(*id).unwrap())
+                .collect();
+            let parents: Vec<_> = parents.iter().collect();
+            parent = Some(
+                repo.commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "change",
+                    &tree,
+                    &parents,
+                )
+                .unwrap(),
+            );
+        }
+        let git_dir = repo.path().to_path_buf();
+        drop(repo);
+        for blob in blobs {
+            let hex = blob.to_string();
+            fs::remove_file(git_dir.join("objects").join(&hex[..2]).join(&hex[2..])).unwrap();
+        }
+        let stats = collect_file_stats(dir.path());
+        let note = stats
+            .get("note.md")
+            .expect("metadata alone must preserve the file's ranking");
+        assert_eq!(note.commit_count, 3);
+        assert_eq!(note.last_index, 0);
+        assert_eq!(note.last_time.timestamp(), 3);
+    }
+
     /// Set a file's mtime so modified-time ordering is deterministic.
     fn set_mtime(dir: &TempDir, rel: &str, secs_since_epoch: u64) {
         let file = fs::File::options()
@@ -1566,6 +1745,54 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_term_finds_files_by_name_even_without_readable_text() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "notes/idea.md", "nothing related\n");
+        write(&dir, "assets/idea.png", "binary");
+        write(
+            &dir,
+            "logs/idea.log",
+            &"x".repeat(CONTENT_MAX_FILE_BYTES as usize + 1),
+        );
+        write(&dir, "other.md", "an idea in the text\n");
+
+        let out =
+            search_content_grouped(dir.path(), "idea", None, SearchSort::PathAsc, 10, 10).unwrap();
+        let hits = out
+            .hits
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.matches.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            hits,
+            [
+                ("assets/idea.png", 0),
+                ("logs/idea.log", 0),
+                ("notes/idea.md", 0),
+                ("other.md", 1)
+            ]
+        );
+
+        let content_only = search_content_grouped(
+            dir.path(),
+            "content:idea",
+            None,
+            SearchSort::PathAsc,
+            10,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            content_only
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["other.md"]
+        );
+    }
+
+    #[test]
     fn content_search_caps_generated_line_indexes() {
         let dir = TempDir::new().unwrap();
         write(
@@ -1741,31 +1968,45 @@ mod tests {
         assert_eq!(resolve_name_in_index(&index, "0.md"), None);
     }
 
-    #[test]
-    fn ignored_directories_are_listed_but_not_descended() {
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        write(&dir, ".gitignore", "venv/\n.env\n");
-        write(&dir, ".env", "KEY=1");
-        write(&dir, "src/main.py", "x");
-        for n in 0..8 {
-            write(&dir, &format!("venv/lib/{n}.py"), "x");
-        }
+    #[tokio::test]
+    async fn rebuild_subscription_observes_ready_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("first"), "one").unwrap();
+        let cache = FileSearchCache::new();
+        let first = cache.index(temp.path()).await;
+        let mut updates = cache.subscribe_updates();
+        std::fs::write(temp.path().join("second"), "two").unwrap();
+        cache.invalidate(temp.path());
+        tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let next = cache.index(temp.path()).await;
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(next.files().iter().any(|file| file.path == "second"));
+    }
 
-        // The ignored venv would exceed the cap on its own; it must not cost
-        // the project its index.
-        let walk = walk_index_with_limit(dir.path(), 6);
+    #[test]
+    fn ignored_directory_contents_do_not_overflow_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        process::std_command("git")
+            .args(["init", "-q"])
+            .current_dir(temp.path())
+            .status()
+            .unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir(temp.path().join("ignored")).unwrap();
+        for i in 0..20 {
+            std::fs::write(temp.path().join(format!("ignored/{i}")), "").unwrap();
+        }
+        std::fs::write(temp.path().join("visible"), "").unwrap();
+        let walk = walk_index_with_limit(temp.path(), 10);
         assert!(!walk.overflowed);
-        let entry = |path: &str| walk.files.iter().find(|file| file.path == path);
-        assert!(entry("src/main.py").is_some_and(|file| !file.is_ignored));
-        assert!(entry(".env").is_some_and(|file| file.is_ignored));
-        assert!(entry("venv").is_some_and(|file| file.is_ignored && !file.is_file));
-        assert!(
-            walk.files
-                .iter()
-                .all(|file| !file.path.starts_with("venv/")),
-            "contents of an ignored directory are not indexed"
-        );
+        assert!(walk.files.iter().any(|file| file.path == "visible"));
+        assert!(!walk
+            .files
+            .iter()
+            .any(|file| file.path.starts_with("ignored/")));
     }
 
     #[test]
@@ -1823,11 +2064,205 @@ mod tests {
         assert_eq!(served, Some("docs/note.md".to_string()));
 
         // And the rebuild lands.
-        let mut generation = cache.subscribe_updates();
+        let mut generation = cache.built.subscribe();
         generation.borrow_and_update();
         while cache.resolve(dir.path(), "other").await.is_none() {
             generation.changed().await.unwrap();
         }
+    }
+
+    fn secs(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n)
+    }
+
+    #[test]
+    fn deferred_history_waits_for_a_quiet_period() {
+        let start = tokio::time::Instant::now();
+        let repo = PathBuf::from("/repo");
+        let mut deferred = HistoryDebounce::default();
+
+        deferred.note(repo.clone(), start);
+        deferred.note(repo.clone(), start + secs(4));
+        assert_eq!(
+            deferred.next_due(),
+            Some(start + secs(4) + HISTORY_QUIET_PERIOD)
+        );
+        assert!(deferred.take_due(start + secs(13)).is_empty());
+        assert_eq!(deferred.take_due(start + secs(14)), vec![repo]);
+        assert_eq!(deferred.next_due(), None, "a taken request is served");
+    }
+
+    #[test]
+    fn deferred_history_is_capped_while_requests_keep_arriving() {
+        let start = tokio::time::Instant::now();
+        let repo = PathBuf::from("/repo");
+        let mut deferred = HistoryDebounce::default();
+
+        for second in (0..=55).step_by(5) {
+            deferred.note(repo.clone(), start + secs(second));
+        }
+        assert_eq!(
+            deferred.next_due(),
+            Some(start + HISTORY_MAX_DELAY),
+            "never later than the cap after the first request"
+        );
+    }
+
+    #[test]
+    fn deferred_history_tracks_repos_independently_and_can_be_cancelled() {
+        let start = tokio::time::Instant::now();
+        let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
+        let mut deferred = HistoryDebounce::default();
+
+        deferred.note(a.clone(), start);
+        deferred.note(b.clone(), start + secs(5));
+        assert_eq!(deferred.take_due(start + HISTORY_QUIET_PERIOD), vec![a]);
+        deferred.cancel(&b);
+        assert_eq!(deferred.next_due(), None);
+    }
+
+    /// Build an index for a fresh root and return the build generation.
+    async fn warmed(cache: &FileSearchCache, dir: &TempDir) -> u64 {
+        assert_eq!(
+            cache.resolve(dir.path(), "note").await,
+            Some("note.md".to_string())
+        );
+        *cache.subscribe_updates().borrow()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_invalidations_coalesce_until_head_settles() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "note.md", "x");
+        let cache = FileSearchCache::new();
+        let generation = warmed(&cache, &dir).await;
+        let mut updates = cache.subscribe_updates();
+        updates.borrow_and_update();
+
+        for _ in 0..5 {
+            cache.invalidate_history(dir.path());
+            tokio::time::sleep(secs(2)).await;
+        }
+        let last_request = tokio::time::Instant::now() - secs(2);
+        assert_eq!(*updates.borrow(), generation, "no build during the burst");
+
+        updates.changed().await.unwrap();
+        assert_eq!(*updates.borrow_and_update(), generation + 1, "one build");
+        let waited = tokio::time::Instant::now() - last_request;
+        assert!(
+            waited >= HISTORY_QUIET_PERIOD && waited < HISTORY_QUIET_PERIOD + secs(1),
+            "built {waited:?} after the last request"
+        );
+
+        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
+        assert_eq!(*updates.borrow(), generation + 1, "nothing left queued");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_history_invalidations_build_at_most_once_per_cap() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "note.md", "x");
+        let cache = Arc::new(FileSearchCache::new());
+        let generation = warmed(&cache, &dir).await;
+        let mut updates = cache.subscribe_updates();
+        updates.borrow_and_update();
+
+        let started = tokio::time::Instant::now();
+        let requester = tokio::spawn({
+            let cache = cache.clone();
+            let repo = dir.path().to_path_buf();
+            async move {
+                loop {
+                    cache.invalidate_history(&repo);
+                    tokio::time::sleep(secs(5)).await;
+                }
+            }
+        });
+
+        updates.changed().await.unwrap();
+        let first = tokio::time::Instant::now() - started;
+        assert!(
+            first >= HISTORY_MAX_DELAY && first < HISTORY_MAX_DELAY + secs(1),
+            "first build after {first:?}"
+        );
+        assert_eq!(*updates.borrow_and_update(), generation + 1);
+
+        tokio::time::sleep(HISTORY_MAX_DELAY - secs(6)).await;
+        assert_eq!(
+            *updates.borrow(),
+            generation + 1,
+            "no second build within the cap"
+        );
+        requester.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_rebuild_serves_a_deferred_history_request() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "note.md", "x");
+        let cache = FileSearchCache::new();
+        let generation = warmed(&cache, &dir).await;
+        let mut updates = cache.subscribe_updates();
+        updates.borrow_and_update();
+
+        cache.invalidate_history(dir.path());
+        tokio::time::sleep(secs(1)).await;
+        cache.invalidate(dir.path());
+        updates.changed().await.unwrap();
+        assert_eq!(*updates.borrow_and_update(), generation + 1);
+
+        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
+        assert_eq!(
+            *updates.borrow(),
+            generation + 1,
+            "the history request was absorbed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_rebuilds_run_immediately_while_history_is_deferred() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "note.md", "x");
+        let cache = FileSearchCache::new();
+        let generation = warmed(&cache, &dir).await;
+        let mut updates = cache.subscribe_updates();
+        updates.borrow_and_update();
+
+        cache.invalidate_history(dir.path());
+        let requested = tokio::time::Instant::now();
+        write(&dir, "other.md", "x");
+        cache.note_worktree_changes(
+            dir.path(),
+            &[change(WorktreeChangeKind::Created, "other.md")],
+        );
+        updates.changed().await.unwrap();
+        assert!(tokio::time::Instant::now() - requested < secs(1));
+        assert_eq!(
+            cache.resolve(dir.path(), "other").await,
+            Some("other.md".to_string())
+        );
+
+        updates.borrow_and_update();
+        updates.changed().await.unwrap();
+        assert_eq!(
+            *updates.borrow(),
+            generation + 2,
+            "the deferred history build still runs after its quiet period"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_invalidation_of_an_unsearched_repo_builds_nothing() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "note.md", "x");
+        let cache = FileSearchCache::new();
+        let updates = cache.subscribe_updates();
+
+        cache.invalidate_history(dir.path());
+        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
+
+        assert_eq!(*updates.borrow(), 0);
+        assert!(cache.cached(dir.path()).is_none());
     }
 
     #[test]
@@ -1975,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn files_only_drops_directories_before_the_limit_applies() {
+    fn entry_filter_drops_the_other_kind_before_the_limit_applies() {
         let cached = RepoIndex::new(
             vec![
                 entry("note", false, false, &[]),
@@ -1991,12 +2426,39 @@ mod tests {
             "the directory outranks the file on name-exactness, taking the only slot"
         );
 
-        let files_only =
-            search_names_in_index(&cached, "note", SearchOptions::new(1).files_only(true));
+        let files_only = search_names_in_index(
+            &cached,
+            "note",
+            SearchOptions::new(1).entries(EntryFilter::Files),
+        );
         assert_eq!(
             paths_of(&files_only),
             vec!["note.md"],
             "filtering must happen before the limit, not after"
+        );
+    }
+
+    #[test]
+    fn folder_search_returns_only_unignored_folders_and_lists_all_for_an_empty_query() {
+        let cached = RepoIndex::new(
+            vec![
+                entry("src", false, false, &[]),
+                entry("src/components", false, false, &[]),
+                entry("src/components/list.tsx", true, false, &[]),
+                entry("docs", false, false, &[]),
+                entry("node_modules", false, true, &[]),
+            ],
+            Arc::new(FileStats::new()),
+        );
+        let folders = SearchOptions::new(10).entries(EntryFilter::Folders);
+
+        assert_eq!(
+            paths_of(&search_names_in_index(&cached, "", folders)),
+            vec!["docs", "src", "src/components"]
+        );
+        assert_eq!(
+            paths_of(&search_names_in_index(&cached, "comp", folders)),
+            vec!["src/components"]
         );
     }
 

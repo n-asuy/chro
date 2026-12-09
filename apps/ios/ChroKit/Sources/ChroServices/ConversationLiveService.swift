@@ -10,7 +10,11 @@ extension LiveWorkspace: ConversationService {
     }
 
     public func loadEarlierHistory(sessionID: String) async {
-        conversations.existing(sessionID)?.loadEarlierHistory()
+        await conversations.existing(sessionID)?.loadEarlierHistory()
+    }
+
+    public func reloadReferences(sessionID: String) async {
+        await conversations.existing(sessionID)?.loadReferences()
     }
 
     // MARK: Runs
@@ -194,14 +198,20 @@ extension LiveWorkspace: ConversationService {
         return ChroServices.UploadedImage(id: image.id, name: image.originalName ?? fileName, path: image.filePath)
     }
 
-    private struct ImageMetadata: Decodable {
+    struct ImageMetadata: Decodable {
         let exists: Bool
         let proxyUrl: String?
+        let fileName: String?
+        let format: String?
+    }
+
+    func imageMetadata(_ path: String) async throws -> ImageMetadata {
+        try await json(ImageMetadata.self, RawRequest(path: "/rpc/images/metadata", query: ["path": path]))
     }
 
     /// A prompt's image: `GET /rpc/images/metadata?path=` gives its proxy route (markdown-image-source.ts).
     public func image(sessionID: String, path: String) async throws -> Data {
-        let metadata = try await json(ImageMetadata.self, RawRequest(path: "/rpc/images/metadata", query: ["path": path]))
+        let metadata = try await imageMetadata(path)
         guard metadata.exists, let proxy = metadata.proxyUrl else { throw ServiceError.notFound("Image") }
         guard case .binary(let status, _, let data) = try await send(RawRequest(path: proxy)), (200..<300).contains(status) else {
             throw ServiceError.notFound("Image")

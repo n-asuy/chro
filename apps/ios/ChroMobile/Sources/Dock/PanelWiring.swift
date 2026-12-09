@@ -8,8 +8,9 @@ enum PanelServiceFactory {
     static func make(_ options: LaunchOptions) -> PanelServices {
         guard ProcessInfo.processInfo.arguments.contains("-ChroFixture") else { return .live(AppServices.liveWorkspace) }
         return .fixture(options.fixture, options: PanelFixtureOptions(failingDiffLoad: options.screen == .errorPage,
-                                                                      losingAnswers: ProcessInfo.processInfo.arguments.contains("-ChroLoseAnswers"),
-                                                                      previewBridge: PreviewBridgeScripts.suffix))
+                                                                      losingAnswers: options.losingAnswers,
+                                                                      previewBridge: PreviewBridgeScripts.suffix,
+                                                                      agents: UserDefaults.standard.string(forKey: "ChroAgents").flatMap(AgentsFixture.init(rawValue:)) ?? .captured))
     }
 }
 
@@ -38,7 +39,7 @@ extension ExternalScreens {
         screens.agentStatus = { AnyView(AgentStatusSheet().environment(\.panelServices, services)) }
         screens.feedback = { AnyView(FeedbackSheet().environment(\.panelServices, services)) }
         screens.appVersion = AppVersion.chipLabel
-        screens.pathLinks = PathLinks(files: services.files)
+        screens.pathLinks = PathLinks(files: services.files, editor: services.editor)
         return screens
     }
 }

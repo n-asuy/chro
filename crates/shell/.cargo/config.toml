@@ -1,0 +1,14 @@
+# Applies to Cargo invoked from crates/shell: the shell's wasm checks.
+# Native targets are untouched; root builds never read this file.
+
+[target.wasm32-unknown-unknown]
+# The web client's threading model: shared memory and atomics.
+rustflags = ["-C", "target-feature=+atomics,+bulk-memory,+mutable-globals"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+# C sources compiled for wasm (syntax grammars) use the build image's zig.
+[env]
+CC_wasm32_unknown_unknown = { value = ".cargo/wasm32-cc", relative = true }
+AR_wasm32_unknown_unknown = { value = ".cargo/wasm32-ar", relative = true }

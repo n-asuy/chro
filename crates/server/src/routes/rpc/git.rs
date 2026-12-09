@@ -91,6 +91,7 @@ struct DecoratedTreeResponse {
 struct BranchListResponse {
     branches: Vec<BranchInfo>,
     is_repository: bool,
+    default_branch: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +163,18 @@ async fn get_project_path(state: &AppState, identifier: &str) -> Result<PathBuf,
 /// resolution the file-tree entry listing uses to root the run's tree.
 async fn get_run_path(state: &AppState, identifier: &str) -> Result<PathBuf, ApiError> {
     Ok(get_run_worktree(state, identifier).await?.0)
+}
+
+/// `get_run_path` for an operation that changes the checkout: refused while
+/// a cloud turn holds it.
+async fn get_run_path_for_write(state: &AppState, identifier: &str) -> Result<PathBuf, ApiError> {
+    let path = get_run_path(state, identifier).await?;
+    if runtime::Runtime::held_by_cloud_turn(state.runtime(), &path) {
+        return Err(ApiError::BadRequest(
+            "This session's files are with its cloud turn. Change them when the turn ends.".into(),
+        ));
+    }
+    Ok(path)
 }
 
 /// Like `get_run_path`, but also returns the run's branch name (needed to
@@ -259,10 +272,15 @@ fn branches_response(
     git_service: &GitService,
     path: &StdPath,
 ) -> Result<BranchListResponse, ApiError> {
-    if !git_service.is_repository(path) {
+    if !git_service.is_repository(path)
+        || git_service
+            .is_head_unborn(path)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?
+    {
         return Ok(BranchListResponse {
             branches: Vec::new(),
             is_repository: false,
+            default_branch: None,
         });
     }
     let branches = git_service
@@ -271,6 +289,7 @@ fn branches_response(
     Ok(BranchListResponse {
         branches,
         is_repository: true,
+        default_branch: git_service.get_default_branch(path).ok().flatten(),
     })
 }
 
@@ -596,7 +615,7 @@ async fn run_stage_files(
     Path(id): Path<String>,
     Json(payload): Json<StageRequest>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     let paths = payload.paths;
     Ok(Json(
         blocking_git(move |git| stage_response(&git, &path, &paths)).await?,
@@ -608,7 +627,7 @@ async fn run_unstage_files(
     Path(id): Path<String>,
     Json(payload): Json<UnstageRequest>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     let paths = payload.paths;
     Ok(Json(
         blocking_git(move |git| unstage_response(&git, &path, &paths)).await?,
@@ -620,7 +639,7 @@ async fn run_commit_changes(
     Path(id): Path<String>,
     Json(payload): Json<CommitRequest>,
 ) -> Result<Json<CommitResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     let message = payload.message;
     Ok(Json(
         blocking_git(move |git| commit_response(&git, &path, &message)).await?,
@@ -654,7 +673,7 @@ async fn run_pull_changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     Ok(Json(
         blocking_git(move |git| pull_response(&git, &path)).await?,
     ))
@@ -664,7 +683,7 @@ async fn run_discard_changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     Ok(Json(
         blocking_git(move |git| discard_response(&git, &path)).await?,
     ))
@@ -675,9 +694,73 @@ async fn run_discard_files(
     Path(id): Path<String>,
     Json(payload): Json<DiscardFilesRequest>,
 ) -> Result<Json<GitStatusResponse>, ApiError> {
-    let path = get_run_path(&state, &id).await?;
+    let path = get_run_path_for_write(&state, &id).await?;
     let paths = payload.paths;
     Ok(Json(
         blocking_git(move |git| discard_files_response(&git, &path, &paths)).await?,
     ))
+}
+
+#[cfg(test)]
+mod unborn_tests {
+    use super::*;
+    use crate::test_support;
+
+    #[tokio::test]
+    async fn unborn_head_is_not_a_usable_repository_for_the_composer_tray() {
+        let app = test_support::app().await;
+        let path = app.dir.path().join("unborn");
+        std::fs::create_dir(&path).unwrap();
+        test_support::git(&path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("untracked.txt"), "keep me\n").unwrap();
+        let git = GitService::new();
+        let response = branches_response(&git, &path).unwrap();
+        assert!(!response.is_repository);
+        assert!(response.branches.is_empty());
+        assert!(response.default_branch.is_none());
+
+        git.init_repository(&path).unwrap();
+        let response = branches_response(&git, &path).unwrap();
+        assert!(response.is_repository);
+        assert!(response.branches.iter().any(|branch| branch.name == "main"));
+    }
+
+    #[tokio::test]
+    async fn creating_session_on_unborn_base_returns_actionable_error() {
+        let app = test_support::app().await;
+        let path = app.dir.path().join("unborn-session");
+        std::fs::create_dir(&path).unwrap();
+        test_support::git(&path, &["init", "-q", "-b", "main"]);
+        let error = runtime::TaskService::new(app.state.runtime())
+            .start_execution_session(runtime::StartExecutionSessionParams {
+                prompt: Some("hi".into()),
+                workspace_path: path,
+                use_worktree: Some(true),
+                target_branch: Some("main".into()),
+                execution_location: None,
+                resume_session_id: None,
+                force_new_attempt: None,
+                task_id: None,
+                executor_profile_id: None,
+                image_ids: None,
+                selected_skill_ids: Vec::new(),
+                context_refs: Vec::new(),
+            })
+            .await
+            .expect_err("an unborn base cannot start a worktree session");
+        assert!(matches!(
+            &error,
+            runtime::RuntimeError::Git(git::GitServiceError::UnbornHead)
+        ));
+        let message = error.to_string();
+        assert!(message.contains("first commit"), "{message}");
+        assert!(message.contains("switch off Worktree"), "{message}");
+        use axum::response::IntoResponse;
+        assert_eq!(
+            ApiError::Runtime(error).into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let tasks = db::models::TaskRecord::list_all(app.pool()).await.unwrap();
+        assert!(tasks.is_empty(), "reject before persisting a task");
+    }
 }

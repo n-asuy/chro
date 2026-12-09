@@ -1,18 +1,44 @@
+import ChroAPI
 import Foundation
 
 /// The coding agent a session runs on (`ExecutorKind` on the server).
-public enum AgentKind: String, Sendable, Codable, CaseIterable, Hashable {
-    case claudeCode = "CLAUDE_CODE"
-    case codex = "CODEX"
-    case pi = "PI"
+public struct AgentKind: OpenEnum, CaseIterable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    public static let claudeCode = Self(rawValue: "CLAUDE_CODE")
+    public static let codex = Self(rawValue: "CODEX")
+    public static let pi = Self(rawValue: "PI")
+    public static let gemini = Self(rawValue: "GEMINI")
+    public static let grok = Self(rawValue: "GROK")
+    public static let antigravity = Self(rawValue: "ANTIGRAVITY")
+    public static let hermes = Self(rawValue: "HERMES")
+    /// Choices this app can offer. New server values remain readable without
+    /// silently relabeling their sessions as the default agent.
+    public static let allCases: [Self] = [.claudeCode, .codex, .pi, .gemini, .grok, .antigravity, .hermes]
 
     public var displayName: String {
         switch self {
         case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         case .pi: return "pi"
+        case .gemini: return "Gemini"
+        case .grok: return "Grok"
+        case .antigravity: return "Antigravity"
+        case .hermes: return "Hermes"
+        default: return rawValue
         }
     }
+
+    /// The canonical cloud image carries only these three CLIs.
+    public var runsInCloud: Bool { [.claudeCode, .codex, .pi].contains(self) }
 }
 
 /// A project as the left panel and the project switcher know it.
@@ -56,6 +82,8 @@ public struct SessionSummary: Identifiable, Equatable, Sendable, Hashable {
     public var model: String?
     public var branch: String?
     public var targetBranch: String?
+    /// A `SessionIcon` name the titling call or a person chose; nil before one was.
+    public var icon: String?
     public var createdAt: Date
     /// Also the read watermark: advances when a run completes.
     public var updatedAt: Date
@@ -63,7 +91,8 @@ public struct SessionSummary: Identifiable, Equatable, Sendable, Hashable {
     public init(id: String, shortID: String, projectID: String, title: String?, status: String, isRunning: Bool = false,
                 awaitingInput: Bool = false, worktreeDeleted: Bool = false, delegatedFromID: String? = nil,
                 forkedFromTitle: String? = nil, note: String? = nil, summary: String? = nil, agent: AgentKind,
-                model: String? = nil, branch: String? = nil, targetBranch: String? = nil, createdAt: Date? = nil, updatedAt: Date) {
+                model: String? = nil, branch: String? = nil, targetBranch: String? = nil, icon: String? = nil, createdAt: Date? = nil,
+                updatedAt: Date) {
         self.id = id
         self.shortID = shortID
         self.projectID = projectID
@@ -80,6 +109,7 @@ public struct SessionSummary: Identifiable, Equatable, Sendable, Hashable {
         self.model = model
         self.branch = branch
         self.targetBranch = targetBranch
+        self.icon = icon
         self.createdAt = createdAt ?? updatedAt
         self.updatedAt = updatedAt
     }
@@ -94,7 +124,7 @@ public struct SessionSummary: Identifiable, Equatable, Sendable, Hashable {
         MarkerFields(isRunning: isRunning, status: status, worktreeDeleted: worktreeDeleted, updatedAt: updatedAt)
     }
 
-    public func marker(lastViewedAt: Date?) -> StatusMarker? {
-        StatusMarker.derive(markerFields, lastViewedAt: lastViewedAt)
+    public func marker(lastViewedAt: Date?, quiet: Bool = false) -> StatusMarker? {
+        StatusMarker.derive(markerFields, lastViewedAt: lastViewedAt, quiet: quiet)
     }
 }

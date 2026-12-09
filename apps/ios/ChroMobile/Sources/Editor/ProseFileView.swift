@@ -5,7 +5,7 @@ import SwiftUI
 /// The prose layout of Markdown and text (the mock's `proseEditor`, the
 /// desktop's live-preview editor): the title that renames the file, the
 /// frontmatter properties, and the body where each line renders until it is
-/// tapped, then edits as its Markdown source.
+/// tapped, then edits as its Markdown source. The lines of a diagram render as one.
 struct ProseFileView: View {
     let location: FileLocation
     let document: TextDocument
@@ -18,6 +18,7 @@ struct ProseFileView: View {
     @State private var focus: ProseFocus?
     @State private var title = ""
     @State private var titleError: String?
+    @State private var scroller = ConversationScroller()
     @FocusState private var titleFocused: Bool
 
     var body: some View {
@@ -34,11 +35,14 @@ struct ProseFileView: View {
                         sourceLayout
                     } else {
                         ScrollViewReader { proxy in
-                            ScrollView { prose }
+                            ScrollView { prose.background(ConversationScroller.Anchor(scroller: scroller)) }
                                 .scrollDismissesKeyboard(.interactively)
-                                .onAppear { if let line = location.line { proxy.scrollTo(line - 1, anchor: .center) } }
-                                .onChange(of: find.index) { _, _ in if let line = currentFindLine { proxy.scrollTo(line, anchor: .center) } }
-                                .onChange(of: find.query) { _, _ in if let line = currentFindLine { proxy.scrollTo(line, anchor: .center) } }
+                                // A diagram drawn above the reader does not move what they read.
+                                .coordinateSpace(.named(ContentGrowth.space))
+                                .environment(\.conversationGrew) { growth in Task { @MainActor in scroller.keepPlace(past: growth) } }
+                                .onAppear { if let line = location.line { proxy.scrollTo(row(of: line - 1), anchor: .center) } }
+                                .onChange(of: find.index) { _, _ in showCurrentMatch(proxy) }
+                                .onChange(of: find.query) { _, _ in showCurrentMatch(proxy) }
                         }
                     }
                 }
@@ -54,6 +58,51 @@ struct ProseFileView: View {
 
     // MARK: Prose
 
+    private enum Row {
+        case line(Int)
+        case diagram(DiagramSource.FileBlock)
+
+        /// Its first line.
+        var id: Int {
+            switch self {
+            case .line(let index): index
+            case .diagram(let block): block.lines.lowerBound
+            }
+        }
+    }
+
+    /// The body's rows: a diagram shows its lines while one is edited or holds the current find match.
+    private func rows(_ lines: [String], from start: Int) -> [Row] {
+        let shown = currentFindLine
+        var blocks = DiagramSource.blocks(in: lines, from: start).filter { block in
+            !(focus.map { block.lines.contains($0.line) } ?? false) && !(shown.map(block.lines.contains) ?? false)
+        }[...]
+        var rows: [Row] = []
+        var index = start
+        while index < lines.count {
+            if let block = blocks.first, block.lines.lowerBound == index {
+                rows.append(.diagram(block))
+                index = block.lines.upperBound + 1
+                blocks.removeFirst()
+            } else {
+                rows.append(.line(index))
+                index += 1
+            }
+        }
+        return rows
+    }
+
+    /// The row that shows a line.
+    private func row(of line: Int) -> Int {
+        rows(lines, from: frontmatter.bodyStart).last { $0.id <= line }?.id ?? line
+    }
+
+    private func showCurrentMatch(_ proxy: ScrollViewProxy) {
+        guard let line = currentFindLine else { return }
+        // After the layout that shows the lines of a diagram it is in.
+        Task { @MainActor in proxy.scrollTo(line, anchor: .center) }
+    }
+
     private var prose: some View {
         let lines = self.lines
         let fm = Frontmatter.parse(lines)
@@ -63,9 +112,18 @@ struct ProseFileView: View {
             PropertiesBlock(document: document, source: $source)
                 .padding(.top, 12)
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(fm.bodyStart..<max(fm.bodyStart, lines.count), id: \.self) { index in
-                    line(index, text: lines[index], changed: changed.contains(index + 1))
-                        .id(index)
+                ForEach(rows(lines, from: fm.bodyStart), id: \.id) { row in
+                    switch row {
+                    case .line(let index):
+                        line(index, text: lines[index], changed: changed.contains(index + 1))
+                            .id(index)
+                    case .diagram(let block):
+                        FileDiagram(source: block.source,
+                                    edit: document.isEditable ? { focus = ProseFocus(line: block.lines.lowerBound + 1, caret: 0) } : nil)
+                            .modifier(LineMarks(changed: block.lines.contains { changed.contains($0 + 1) },
+                                                isTarget: location.line.map { block.lines.contains($0 - 1) } ?? false))
+                            .id(block.lines.lowerBound)
+                    }
                 }
             }
             .padding(.top, 16)
@@ -117,13 +175,24 @@ struct ProseFileView: View {
             }
         }
         .frame(maxWidth: .infinity, minHeight: metrics.fontSize * metrics.lineHeight, alignment: .leading)
-        .background(alignment: .leading) {
-            if changed {
-                Rectangle().fill(Color(red: 46 / 255, green: 160 / 255, blue: 67 / 255).opacity(0.5))
-                    .frame(width: 3).padding(.vertical, 7).offset(x: -3)
-            }
+        .modifier(LineMarks(changed: changed, isTarget: location.line == index + 1))
+    }
+
+    /// The bar of changed lines, and the tint of the line the file was opened at.
+    private struct LineMarks: ViewModifier {
+        let changed: Bool
+        let isTarget: Bool
+
+        func body(content: Content) -> some View {
+            content
+                .background(alignment: .leading) {
+                    if changed {
+                        Rectangle().fill(Color(red: 46 / 255, green: 160 / 255, blue: 67 / 255).opacity(0.5))
+                            .frame(width: 3).padding(.vertical, 7).offset(x: -3)
+                    }
+                }
+                .background(isTarget ? Color(hex: 0x0C6CBE).opacity(0.08) : .clear)
         }
-        .background(location.line == index + 1 ? Color(hex: 0x0C6CBE).opacity(0.08) : .clear)
     }
 
     // MARK: Source

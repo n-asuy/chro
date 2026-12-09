@@ -9,7 +9,6 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::process::Command;
 use ts_rs::TS;
 
 use crate::cli_manifest::{self, CliManifest};
@@ -23,7 +22,7 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "cli-status.ts")]
 pub struct CliStatus {
-    /// Manifest name, e.g. `"claude"`, `"codex"`, `"pi"`.
+    /// Manifest name, e.g. `"claude"`, `"codex"`, `"pi"`, `"gemini"`, `"grok"`.
     pub name: String,
     /// Whether a binary was resolved at all.
     pub found: bool,
@@ -76,7 +75,7 @@ async fn probe_version(path: &std::path::Path) -> Option<String> {
     let invocation = prepare_invocation(path.to_path_buf(), vec!["--version".to_string()]).ok()?;
     let output = tokio::time::timeout(
         VERSION_PROBE_TIMEOUT,
-        Command::new(&invocation.program)
+        process::tokio_command(&invocation.program)
             .args(&invocation.args)
             .output(),
     )
@@ -99,12 +98,16 @@ async fn probe_version(path: &std::path::Path) -> Option<String> {
 
 /// Probe every known agent CLI concurrently.
 pub async fn probe_all_agent_clis() -> Vec<CliStatus> {
-    let (codex, claude, pi) = tokio::join!(
+    let (codex, claude, pi, gemini, grok, antigravity, hermes) = tokio::join!(
         probe_cli(&cli_manifest::CODEX),
         probe_cli(&cli_manifest::CLAUDE),
         probe_cli(&cli_manifest::PI),
+        probe_cli(&cli_manifest::GEMINI),
+        probe_cli(&cli_manifest::GROK),
+        probe_cli(&cli_manifest::ANTIGRAVITY),
+        probe_cli(&cli_manifest::HERMES),
     );
-    vec![claude, codex, pi]
+    vec![claude, codex, pi, gemini, grok, antigravity, hermes]
 }
 
 #[cfg(test)]

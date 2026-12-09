@@ -1,0 +1,33 @@
+{
+  "reference_revision": "e3b820b7",
+  "css_selector": ".edge-flare",
+  "css_stop_lengths_px": [
+    5.6,
+    6.0
+  ],
+  "box_css_px": [
+    6,
+    6
+  ],
+  "css_size": "farthest-corner",
+  "normalized_radius": "1.4142135623730951",
+  "normalized_stops": [
+    "0",
+    "0.6599663496017456",
+    "0.7071068286895752",
+    "1"
+  ],
+  "original_paint": {
+    "picture": {
+      "path": "/tmp/edge-parity/evidence/reference-recovery-v1/reference-light-take-a0-25.png.skp/layer_1.skp",
+      "sha256": "9c88b6913b0add28e4b6c96eb270f6c7d723685adaab0feaa2ea29d632182aac"
+    },
+    "radius_device_px": 16.970561981201172,
+    "device_scale": 2,
+    "paint_anti_alias": true,
+    "viewport_clip": false,
+    "gradient_color_space": "sRGB",
+    "surface_alpha_in_color_stops": 0.9490196078431372
+  },
+  "proof": "/tmp/edge-parity/evidence/fork-radial-gradient-stops-59705db-private-native-v1/original-picture-comparison.json"
+}

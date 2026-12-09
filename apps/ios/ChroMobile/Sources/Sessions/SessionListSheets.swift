@@ -2,7 +2,7 @@ import ChroDomain
 import ChroServices
 import SwiftUI
 
-/// A session row's context menu (projects-panel row menu): Pin, Continue in…, Archive.
+/// A session row's context menu (session-row.tsx): Pin, Continue in…, Archive, Delete.
 struct SessionRowMenu: View {
     let sessionID: String
     @Environment(WorkspaceStore.self) private var store
@@ -25,13 +25,10 @@ struct SessionRowMenu: View {
                 }
             }
             Divider()
-            Button {
-                Task {
-                    do { try await store.archive(sessionID) } catch { toasts.show("Failed to archive session", description: error.localizedDescription) }
-                }
-            } label: {
-                Label("Archive", lucide: .archive)
-            }
+            Button { store.removal.archive(session) } label: { Label("Archive", lucide: .archive) }
+            Button(role: .destructive) { store.removal.askToDelete(session) } label: { Label(SessionRemovalText.delete, lucide: .trash) }
+                // The role reddens the title only; the glyph follows the tint.
+                .tint(Palette.destructive)
         }
     }
 
@@ -132,20 +129,19 @@ struct TwoLineLabel: View {
     }
 }
 
-/// A project's archived sessions, searchable, each with Restore. The host
+/// A project's archived sessions, searchable, each with Restore and Delete. The host
 /// searches and sends them a page at a time; the next page loads at the end.
 struct ArchiveSheet: View {
     let projectID: String
     @Environment(WorkspaceStore.self) private var store
     @Environment(SheetPresenter.self) private var sheets
-    @Environment(ToastCenter.self) private var toasts
     @State private var query = ""
     @State private var archived: [ArchivedSession] = []
     @State private var total = 0
 
     var body: some View {
         let needle = query.trimmingCharacters(in: .whitespaces)
-        let shown = archived
+        let shown = archived.filter { !store.removal.isDeleting($0.id) }
         VStack(spacing: 0) {
             SheetHeader(title: "Archive")
             SheetSearchField(placeholder: "Search...", text: $query)
@@ -167,7 +163,10 @@ struct ArchiveSheet: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 Text(RelativeTime.format(entry.archivedAt)).textStyle(.menuDetail).foregroundStyle(Palette.t300)
-                                IconButton(icon: .rotateCcw, size: 15, label: "Restore session") { restore(entry.id) }
+                                HStack(spacing: 0) {
+                                    IconButton(icon: .rotateCcw, size: 15, label: SessionRemovalText.restore) { restore(entry.id) }
+                                    IconButton(icon: .trash, size: 15, label: SessionRemovalText.delete) { delete(entry.session) }
+                                }
                             }
                             .padding(.leading, 10)
                             .frame(minHeight: 48)
@@ -208,14 +207,16 @@ struct ArchiveSheet: View {
 
     private func restore(_ id: String) {
         Task {
-            do {
-                try await store.services.sessions.restore(sessionID: id)
-                await load(query.trimmingCharacters(in: .whitespaces))
-                if archived.isEmpty { sheets.dismiss() }
-            } catch {
-                toasts.show("Failed to restore session", description: error.localizedDescription)
-            }
+            guard await store.removal.restore(id) else { return }
+            await load(query.trimmingCharacters(in: .whitespaces))
+            if archived.isEmpty { sheets.dismiss() }
         }
+    }
+
+    /// Close first: the delete confirmation is a modal of its own.
+    private func delete(_ session: SessionSummary) {
+        sheets.dismiss()
+        store.removal.askToDelete(session)
     }
 }
 

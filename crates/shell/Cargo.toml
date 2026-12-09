@@ -1,0 +1,86 @@
+[package]
+name = "shell"
+version = "0.1.0"
+description = "Chro's shared UI over the portable host contract."
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+# Deterministic host doubles (a manual clock) for other crates' tests.
+test-support = []
+# The edge toolbar's geometry probe, for the edge pixel-parity captures.
+edge-parity = []
+# The parity probe: named region and surface bounds, settledness (plan E5).
+parity-probe = []
+
+[dependencies]
+ui-core.workspace = true
+accesskit.workspace = true
+workspace.workspace = true
+backend-protocol.workspace = true
+server-contract.workspace = true
+gpui.workspace = true
+fluid-ui.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+url = "2"
+unicode-normalization = "0.1"
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+mermaid-rs-renderer.workspace = true
+terminal-view.workspace = true
+browser-view.workspace = true
+tracing.workspace = true
+settings.workspace = true
+terminal-core.workspace = true
+knowledge-view.workspace = true
+chat-view.workspace = true
+scene.workspace = true
+render-gpui.workspace = true
+parser.workspace = true
+gpui_http_client.workspace = true
+indexmap.workspace = true
+image.workspace = true
+serde_yaml.workspace = true
+unicode-segmentation.workspace = true
+async-lock = "3.4"
+event-listener = "5.4"
+base64 = "0.22"
+calamine = "0.38.0"
+chrono-tz = "0.10"
+http = "1"
+icu_collator = "2"
+icu_locale = "2"
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13.4", default-features = false }
+qrcode = { version = "0.14", default-features = false }
+resvg = "0.43"
+serde_urlencoded = "0.7"
+tiny-skia = "0.11"
+usvg = "0.43"
+
+# The native Markdown editor and its engine are native only; wasm builds
+# take editor-view's document models alone.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+editor-view = { workspace = true, features = ["native-editor"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+editor-view.workspace = true
+uuid = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+ui-core = { workspace = true, features = ["contract-tests"] }
+
+# Service tests drive the shared services against fixture servers over the
+# backend client's HTTP transport.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+backend-client.workspace = true
+speech-to-text = { path = "../speech-to-text" }
+tokio = { workspace = true, features = ["test-util"] }

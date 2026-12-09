@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repository": "git@github.com:n-asuy/chro.git",
+    "commit": "0583d857c6b83a24d577270741de523ae943e15c",
+    "desktop_version": "0.1.47",
+    "server_version": "0.1.47"
+  },
+  "destination": {
+    "repository": "git@github.com:n-asuy/chro-rs.git",
+    "code_commit": "9bf9368"
+  },
+  "dependencies": {
+    "vorpal_repository": "git@github.com:n-asuy/vorpal.git",
+    "vorpal_revision": "d2f75a0beced4acfca475fb9d41fddbbb66f563c"
+  },
+  "contract": {
+    "revision": "chro-orig-0583d85",
+    "fingerprint_sha256": "4dd3c835598089eb21add0f432b1af863ae60ce347473b3c12e6d1337c246e65",
+    "components": [
+      {
+        "path": "crates/server",
+        "git_object": "ecf677d53df94c7235774047189a94013fc4f856"
+      },
+      {
+        "path": "crates/approvals",
+        "git_object": "ca9e225b7b14bc2aab72499eca09c29365b11b01"
+      },
+      {
+        "path": "crates/conversation",
+        "git_object": "40f6148a81342b7742802b3ef41869855f4278bd"
+      },
+      {
+        "path": "crates/log-types",
+        "git_object": "97007f9c1059419e9e313524e7e0e580db1c6baf"
+      },
+      {
+        "path": "crates/events",
+        "git_object": "32e2ae8259b0b69447bff01d9b25462cf366c755"
+      },
+      {
+        "path": "apps/desktop/src/session/types",
+        "git_object": "47f54572b8364b7fd9560c9b0e80376a4a953928"
+      },
+      {
+        "path": "apps/desktop/src/workspace-layout/types",
+        "git_object": "1558b645744a68372661b80729b2174b768286fc"
+      },
+      {
+        "path": "apps/desktop/src/files/domain",
+        "git_object": "cbb84acb0a1361c0b2cdb16500fa312e9a66f255"
+      }
+    ]
+  }
+}

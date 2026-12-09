@@ -1,3 +1,5 @@
+use super::credential_build::{self, BuildKind};
+use crate::credentials::{CredentialIdentity, CredentialStore, KeychainCredentials};
 use anyhow::{bail, Context, Result};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -79,14 +81,33 @@ pub fn validate_url(value: &str) -> Result<Url> {
 }
 
 fn settings_path() -> Result<PathBuf> {
-    let base = std::env::var_os("CHRO_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|p| p.join("chro")))
+    settings_path_for_profile(settings::isolated_app_data_dir(), || {
+        std::env::var_os("CHRO_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::config_dir().map(|p| p.join("chro")))
+    })
+}
+
+fn settings_path_for_profile(
+    profile: Option<PathBuf>,
+    default_base: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    // An explicit profile must not inspect the normal profile's configuration,
+    // even while passive status is deciding whether Cloud is configured.
+    let base = profile
+        .or_else(default_base)
         .context("Cannot locate cloud configuration")?;
     Ok(base.join("cloud-settings.json"))
 }
 
 impl CloudSettings {
+    /// The directory of this profile's Cloud settings. Other connection
+    /// settings of the profile (the remote host registry) live beside them.
+    pub fn directory() -> Result<PathBuf> {
+        let path = settings_path()?;
+        Ok(path.parent().map(PathBuf::from).unwrap_or_default())
+    }
+
     pub fn load() -> Result<Self> {
         let path = settings_path()?;
         let file = if path.exists() {
@@ -142,11 +163,34 @@ impl CloudSettings {
     }
 }
 
-fn credential(settings: &CloudSettings) -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(
-        "chro-cloud-access",
-        settings.control_plane_url.trim_end_matches('/'),
-    )?)
+/// The keychain service of the Cloud sign-in.
+const CLOUD_SERVICE: &str = "chro-cloud-access";
+
+impl CredentialIdentity {
+    fn for_profile(settings: &CloudSettings, profile: Option<&std::path::Path>) -> Result<Self> {
+        Self::with_classifier(settings, profile, &credential_build::current)
+    }
+
+    fn with_classifier(
+        settings: &CloudSettings,
+        profile: Option<&std::path::Path>,
+        classifier: &dyn Fn() -> BuildKind,
+    ) -> Result<Self> {
+        Self::scoped(
+            CLOUD_SERVICE,
+            settings.control_plane_url.trim_end_matches('/'),
+            profile,
+            classifier,
+        )
+    }
+
+    fn of_cloud(settings: &CloudSettings) -> Result<Self> {
+        Self::for_profile(settings, settings::isolated_app_data_dir().as_deref())
+    }
+}
+
+fn delete_token(identity: &CredentialIdentity, store: &dyn CredentialStore) -> Result<()> {
+    store.delete(identity)
 }
 
 fn valid_token(token: &str, audience: &str) -> Result<()> {
@@ -176,8 +220,8 @@ fn valid_token(token: &str, audience: &str) -> Result<()> {
 }
 
 pub(super) fn load_token(settings: &CloudSettings) -> Result<String> {
-    let token = credential(settings)?
-        .get_password()
+    let token = KeychainCredentials
+        .load(&CredentialIdentity::of_cloud(settings)?)
         .context("Sign in to Cloud first")?;
     valid_token(&token, &settings.audience)?;
     Ok(token)
@@ -186,14 +230,18 @@ pub(super) fn load_token(settings: &CloudSettings) -> Result<String> {
 /// Remove the local application credential on sign-out or Access rejection.
 pub async fn sign_out() -> Result<()> {
     cancel_sign_in().await;
-    attempt().lock().unwrap().error = None;
+    {
+        let mut state = attempt().lock().unwrap();
+        state.error = None;
+        state.credential_access_requested = false;
+    }
     let settings = CloudSettings::load()?;
     tokio::task::spawn_blocking(move || {
         let _guard = credential_lock().lock().unwrap();
-        match credential(&settings)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        delete_token(
+            &CredentialIdentity::of_cloud(&settings)?,
+            &KeychainCredentials,
+        )
     })
     .await?
 }
@@ -230,8 +278,10 @@ pub struct CloudStatus {
     pub error: Option<SignInError>,
 }
 
-pub async fn status() -> CloudStatus {
-    tokio::task::spawn_blocking(status_blocking)
+/// Passive status must pass false when the beta is off. Explicit cloud actions
+/// may request a credential check, including CLI sign-in's completion polling.
+pub async fn status(check_credentials: bool) -> CloudStatus {
+    tokio::task::spawn_blocking(move || status_blocking(check_credentials))
         .await
         .unwrap_or_else(|error| CloudStatus {
             configured: false,
@@ -241,35 +291,78 @@ pub async fn status() -> CloudStatus {
         })
 }
 
-fn status_blocking() -> CloudStatus {
-    let mut status = match CloudSettings::load() {
-        Err(err) => CloudStatus {
-            configured: false,
-            signed_in: false,
-            message: Some(err.to_string()),
-            error: Some(SignInError::NotConfigured),
-            ..CloudStatus::default()
-        },
-        Ok(settings) => match load_token(&settings) {
-            Ok(token) => CloudStatus {
-                configured: true,
-                signed_in: true,
-                message: None,
-                email: token_email(&token),
-                ..CloudStatus::default()
-            },
-            Err(err) => CloudStatus {
-                configured: true,
-                signed_in: false,
-                message: Some(err.to_string()),
-                ..CloudStatus::default()
-            },
-        },
-    };
+fn status_blocking(check_credentials: bool) -> CloudStatus {
+    let requested = attempt()
+        .lock()
+        .unwrap()
+        .check_credentials(check_credentials);
+    let mut status = status_with_store(
+        CloudSettings::load(),
+        requested,
+        settings::isolated_app_data_dir().as_deref(),
+        &KeychainCredentials,
+    );
     let attempt = attempt().lock().unwrap();
     status.busy = attempt.cancel.is_some();
     status.sign_in_url = attempt.url.clone();
-    status.error = status.error.or_else(|| attempt.error.clone());
+    status.error = status.error.or(attempt.error);
+    status
+}
+
+fn status_with_store(
+    settings: Result<CloudSettings>,
+    check_credentials: bool,
+    profile: Option<&std::path::Path>,
+    store: &dyn CredentialStore,
+) -> CloudStatus {
+    status_with_classifier(
+        settings,
+        check_credentials,
+        profile,
+        store,
+        &credential_build::current,
+    )
+}
+
+fn status_with_classifier(
+    settings: Result<CloudSettings>,
+    check_credentials: bool,
+    profile: Option<&std::path::Path>,
+    store: &dyn CredentialStore,
+    classifier: &dyn Fn() -> BuildKind,
+) -> CloudStatus {
+    let settings = match settings {
+        Err(err) => {
+            return CloudStatus {
+                message: Some(err.to_string()),
+                error: Some(SignInError::NotConfigured),
+                ..CloudStatus::default()
+            }
+        }
+        Ok(settings) => settings,
+    };
+    let mut status = CloudStatus {
+        configured: true,
+        ..CloudStatus::default()
+    };
+    if check_credentials {
+        let token = (|| {
+            let token = store
+                .load(&CredentialIdentity::with_classifier(
+                    &settings, profile, classifier,
+                )?)
+                .context("Sign in to Cloud first")?;
+            valid_token(&token, &settings.audience)?;
+            Ok::<_, anyhow::Error>(token)
+        })();
+        match token {
+            Ok(token) => {
+                status.signed_in = true;
+                status.email = token_email(&token);
+            }
+            Err(error) => status.message = Some(error.to_string()),
+        }
+    }
     status
 }
 
@@ -282,10 +375,24 @@ fn token_email(token: &str) -> Option<String> {
 
 #[derive(Default)]
 struct Attempt {
+    credential_access_requested: bool,
     cancel: Option<tokio_util::sync::CancellationToken>,
     url: Option<String>,
     error: Option<SignInError>,
 }
+impl Attempt {
+    fn check_credentials(&mut self, beta_or_explicit_action: bool) -> bool {
+        // Deliver the final result of an explicit sign-in once. Later passive
+        // polls must respect the beta switch again, including after disabling it.
+        let pending = if self.cancel.is_some() {
+            true
+        } else {
+            std::mem::take(&mut self.credential_access_requested)
+        };
+        beta_or_explicit_action || pending
+    }
+}
+
 fn attempt() -> &'static Mutex<Attempt> {
     static ATTEMPT: OnceLock<Mutex<Attempt>> = OnceLock::new();
     ATTEMPT.get_or_init(Default::default)
@@ -304,10 +411,22 @@ pub async fn cancel_sign_in() {
     attempt.error = Some(SignInError::Cancelled);
 }
 
+/// Start a sign-in and open its page in this computer's browser.
+pub async fn begin_sign_in() -> Result<()> {
+    if let Some(page) = start_sign_in().await? {
+        // The URL remains available for copying if the OS cannot launch a browser.
+        let _ = open::that(page);
+    }
+    Ok(())
+}
+
+/// Start a sign-in and return the page it is approved on, or `None` when one
+/// is already waiting.
+///
 /// Compatible with the Access CLI transfer protocol: ephemeral Curve25519 key,
 /// browser approval, long-poll, nonce-prefixed NaCl box. No credential file or
 /// organization token is written; only the app token enters the OS keychain.
-pub async fn begin_sign_in() -> Result<()> {
+pub async fn start_sign_in() -> Result<Option<String>> {
     let settings = CloudSettings::load()?;
     let secret = SecretKey::generate(&mut OsRng);
     let key = URL_SAFE.encode(secret.public_key().as_bytes());
@@ -328,14 +447,13 @@ pub async fn begin_sign_in() -> Result<()> {
     {
         let mut state = attempt().lock().unwrap();
         if state.cancel.is_some() {
-            return Ok(());
+            return Ok(None);
         }
+        state.credential_access_requested = true;
         state.cancel = Some(cancel.clone());
         state.url = Some(browser.to_string());
         state.error = None;
     }
-    // The URL remains available for copying if the OS cannot launch a browser.
-    let _ = open::that(browser.as_str());
     tokio::spawn(async move {
         let result = tokio::select! {
             _ = cancel.cancelled() => return,
@@ -350,14 +468,14 @@ pub async fn begin_sign_in() -> Result<()> {
             state.error = result.err().map(|e| SignInError::of(&e));
         }
     });
-    Ok(())
+    Ok(Some(browser.into()))
 }
 
 /// CLI callers keep the runtime alive until the transfer has settled.
 pub async fn sign_in() -> Result<()> {
     begin_sign_in().await?;
     loop {
-        let status = status().await;
+        let status = status(true).await;
         if !status.busy {
             if status.signed_in {
                 return Ok(());
@@ -428,8 +546,8 @@ async fn finish_sign_in(
             if cancel.is_cancelled() {
                 return Err(SignInError::Cancelled.into());
             }
-            credential(&settings)?
-                .set_password(&token)
+            KeychainCredentials
+                .save(&CredentialIdentity::of_cloud(&settings)?, &token)
                 .context("Cannot save cloud sign-in in OS keychain")
         })
         .await??;
@@ -441,6 +559,324 @@ async fn finish_sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::credentials::audit_credential_entry;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn credential_audit_is_present_in_the_unified_log() {
+        let service = format!(
+            "chro-cloud-access-development-audit-test-{}",
+            std::process::id()
+        );
+        assert!(
+            audit_credential_entry(&service),
+            "unified logging is disabled for this process"
+        );
+        let message = format!("Cloud credential entry service={service}");
+        let predicate = format!(
+            "processIdentifier == {} AND composedMessage == \"Cloud credential entry service={}\"",
+            std::process::id(),
+            service,
+        );
+        for _ in 0..10 {
+            let output = process::std_command("/usr/bin/log")
+                .args([
+                    "show",
+                    "--style",
+                    "ndjson",
+                    "--last",
+                    "1m",
+                    "--info",
+                    "--debug",
+                    "--predicate",
+                    &predicate,
+                ])
+                .output()
+                .expect("read this process's non-secret audit log");
+            assert!(output.status.success());
+            let delivered = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|record| {
+                    record
+                        .get("eventMessage")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(message.as_str())
+                });
+            if delivered {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("native credential audit did not reach the unified log");
+    }
+
+    #[test]
+    fn development_classifier_never_accesses_shared_credentials_with_beta_on() {
+        let settings = test_settings();
+        let store = MemoryCredentials::default();
+        let shared =
+            CredentialIdentity::with_classifier(&settings, None, &|| BuildKind::Release).unwrap();
+        store
+            .values
+            .lock()
+            .unwrap()
+            .insert(shared.clone(), "synthetic shared credential".into());
+        for profile in [None, Some(std::path::Path::new("/tmp/credential-guard"))] {
+            let identity =
+                CredentialIdentity::with_classifier(&settings, profile, &|| BuildKind::Development)
+                    .unwrap();
+            assert!(identity
+                .service
+                .starts_with("chro-cloud-access-development"));
+            store.save(&identity, "synthetic token").unwrap();
+            store.load(&identity).unwrap();
+            delete_token(&identity, &store).unwrap();
+            let status =
+                status_with_classifier(Ok(settings.clone()), true, profile, &store, &|| {
+                    BuildKind::Development
+                });
+            assert!(!status.signed_in);
+        }
+        assert_eq!(
+            store
+                .values
+                .lock()
+                .unwrap()
+                .get(&shared)
+                .map(String::as_str),
+            Some("synthetic shared credential")
+        );
+        assert_eq!(store.accesses.lock().unwrap().len(), 8);
+        assert!(store.accesses.lock().unwrap().iter().all(|id| {
+            id.service != "chro-cloud-access"
+                && id.service.starts_with("chro-cloud-access-development")
+        }));
+    }
+
+    #[test]
+    fn only_release_classifier_without_profile_keeps_shared_identity() {
+        let settings = test_settings();
+        let release = || BuildKind::Release;
+        let identity = CredentialIdentity::with_classifier(&settings, None, &release).unwrap();
+        assert_eq!(identity.service, "chro-cloud-access");
+        let isolated = CredentialIdentity::with_classifier(
+            &settings,
+            Some(std::path::Path::new("/tmp/release-profile")),
+            &release,
+        )
+        .unwrap();
+        assert!(isolated.service.starts_with("chro-cloud-access-profile-"));
+        assert_ne!(identity, isolated);
+    }
+
+    #[test]
+    fn explicit_sign_in_allows_polling_through_its_final_result_only() {
+        let mut attempt = Attempt::default();
+        assert!(!attempt.check_credentials(false));
+        assert!(attempt.check_credentials(true));
+        assert!(!attempt.check_credentials(false));
+        attempt.cancel = Some(tokio_util::sync::CancellationToken::new());
+        attempt.credential_access_requested = true;
+        assert!(attempt.check_credentials(false));
+        assert!(attempt.check_credentials(false));
+        attempt.cancel = None;
+        assert!(attempt.check_credentials(false));
+        assert!(!attempt.check_credentials(false));
+    }
+
+    #[derive(Default)]
+    struct MemoryCredentials {
+        values: Mutex<std::collections::HashMap<CredentialIdentity, String>>,
+        accesses: Mutex<Vec<CredentialIdentity>>,
+    }
+
+    impl CredentialStore for MemoryCredentials {
+        fn load(&self, identity: &CredentialIdentity) -> Result<String> {
+            self.accesses.lock().unwrap().push(identity.clone());
+            self.values
+                .lock()
+                .unwrap()
+                .get(identity)
+                .cloned()
+                .context("missing test credential")
+        }
+        fn save(&self, identity: &CredentialIdentity, token: &str) -> Result<()> {
+            self.accesses.lock().unwrap().push(identity.clone());
+            self.values
+                .lock()
+                .unwrap()
+                .insert(identity.clone(), token.into());
+            Ok(())
+        }
+        fn delete(&self, identity: &CredentialIdentity) -> Result<()> {
+            self.accesses.lock().unwrap().push(identity.clone());
+            self.values.lock().unwrap().remove(identity);
+            Ok(())
+        }
+    }
+
+    fn test_settings() -> CloudSettings {
+        CloudSettings {
+            control_plane_url: "https://cloud.example.test/".into(),
+            audience: "test".into(),
+            transfer_url: "https://relay.example.test".into(),
+        }
+    }
+
+    #[test]
+    fn development_credential_scope_isolates_every_override() {
+        let settings = test_settings();
+        let default = CredentialIdentity::for_profile(&settings, None).unwrap();
+        assert_eq!(default.service, "chro-cloud-access-development");
+        assert_eq!(default.account, "https://cloud.example.test");
+        let first = CredentialIdentity::for_profile(
+            &settings,
+            Some(std::path::Path::new("/tmp/profile-a")),
+        )
+        .unwrap();
+        let again = CredentialIdentity::for_profile(
+            &settings,
+            Some(std::path::Path::new("/tmp/profile-a")),
+        )
+        .unwrap();
+        let other = CredentialIdentity::for_profile(
+            &settings,
+            Some(std::path::Path::new("/tmp/profile-b")),
+        )
+        .unwrap();
+        assert_eq!(first, again);
+        assert_ne!(first.service, default.service);
+        assert_ne!(first.service, other.service);
+        let explicit_default =
+            CredentialIdentity::for_profile(&settings, Some(&settings::app_data_dir())).unwrap();
+        assert_ne!(explicit_default.service, default.service);
+    }
+
+    #[test]
+    fn credential_profile_identity_is_stable_before_directory_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new-profile");
+        let settings = test_settings();
+        let before = CredentialIdentity::for_profile(&settings, Some(&path)).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(
+            before,
+            CredentialIdentity::for_profile(&settings, Some(&path)).unwrap()
+        );
+        assert_eq!(
+            before,
+            CredentialIdentity::for_profile(&settings, Some(&path.join("nested/.."))).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_paths_cannot_alias_another_profiles_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("elsewhere/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&nested, &alias).unwrap();
+        let settings = test_settings();
+        let actual = dir.path().join("elsewhere/profile");
+        let lexical = dir.path().join("profile");
+        let through_alias =
+            CredentialIdentity::for_profile(&settings, Some(&alias.join("../profile"))).unwrap();
+        assert_eq!(
+            through_alias,
+            CredentialIdentity::for_profile(&settings, Some(&actual)).unwrap()
+        );
+        assert_ne!(
+            through_alias,
+            CredentialIdentity::for_profile(&settings, Some(&lexical)).unwrap()
+        );
+    }
+
+    #[test]
+    fn status_with_beta_off_never_accesses_credentials() {
+        let store = MemoryCredentials::default();
+        let status = status_with_store(Ok(test_settings()), false, None, &store);
+        assert!(status.configured);
+        assert!(!status.signed_in);
+        assert!(status.email.is_none());
+        assert!(store.accesses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enabled_status_reads_only_its_profile_and_validates_token() {
+        let store = MemoryCredentials::default();
+        let settings = test_settings();
+        let profile = std::path::Path::new("/tmp/profile-a");
+        let identity = CredentialIdentity::for_profile(&settings, Some(profile)).unwrap();
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+            "aud":"test", "exp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600,
+            "email":"profile@example.test"
+        })).unwrap());
+        store
+            .save(&identity, &format!("header.{payload}.signature"))
+            .unwrap();
+        store.accesses.lock().unwrap().clear();
+        let status = status_with_store(Ok(settings), true, Some(profile), &store);
+        assert!(status.signed_in);
+        assert_eq!(status.email.as_deref(), Some("profile@example.test"));
+        assert_eq!(*store.accesses.lock().unwrap(), vec![identity]);
+    }
+
+    #[test]
+    fn sign_out_deletes_only_the_current_profiles_credential() {
+        let store = MemoryCredentials::default();
+        let settings = test_settings();
+        let default = CredentialIdentity::for_profile(&settings, None).unwrap();
+        let first = CredentialIdentity::for_profile(
+            &settings,
+            Some(std::path::Path::new("/tmp/profile-a")),
+        )
+        .unwrap();
+        let other = CredentialIdentity::for_profile(
+            &settings,
+            Some(std::path::Path::new("/tmp/profile-b")),
+        )
+        .unwrap();
+        for identity in [&default, &first, &other] {
+            store.save(identity, "synthetic token").unwrap();
+        }
+        store.accesses.lock().unwrap().clear();
+        delete_token(&first, &store).unwrap();
+        delete_token(&first, &store).unwrap();
+        assert_eq!(
+            *store.accesses.lock().unwrap(),
+            vec![first.clone(), first.clone()]
+        );
+        let values = store.values.lock().unwrap();
+        assert!(values.contains_key(&default));
+        assert!(values.contains_key(&other));
+        assert!(!values.contains_key(&first));
+    }
+
+    #[test]
+    fn isolated_cloud_configuration_never_consults_the_default_directory() {
+        let profile = PathBuf::from("/tmp/cloud-isolated-profile");
+        assert_eq!(
+            settings_path_for_profile(Some(profile.clone()), || {
+                panic!("isolated status must not inspect normal Cloud configuration")
+            })
+            .unwrap(),
+            profile.join("cloud-settings.json")
+        );
+    }
+
+    #[test]
+    fn normal_cloud_configuration_keeps_its_existing_location() {
+        let default = PathBuf::from("/tmp/normal-cloud-config");
+        assert_eq!(
+            settings_path_for_profile(None, || Some(default.clone())).unwrap(),
+            default.join("cloud-settings.json")
+        );
+        assert!(settings_path_for_profile(None, || None).is_err());
+    }
+
     #[test]
     fn configuration_precedence_and_unavailable_build() {
         let resolve = |url, audience, file| {

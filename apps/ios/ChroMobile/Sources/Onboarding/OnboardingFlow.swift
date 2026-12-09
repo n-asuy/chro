@@ -151,7 +151,7 @@ private struct WelcomeStep: View {
                     .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.border))
                     .accessibilityLabel("Chro")
                 Text("Welcome to Chro").textStyle(.welcomeTitle).foregroundStyle(Palette.fg).padding(.top, 18)
-                Text("Run your coding agents as real teammates — assign a task, watch it work in an isolated worktree, review the diff. Four quick steps.")
+                Text("Run your coding agents as real teammates: assign a task, watch it work in an isolated worktree, review the diff. Four quick steps.")
                     .textStyle(.welcomeBody).foregroundStyle(Palette.t300).multilineTextAlignment(.center).padding(.top, 12)
             }
             .padding(.horizontal, 28)
@@ -179,7 +179,7 @@ private struct AgentStep: View {
 
     var body: some View {
         StepScaffold(step: .agent, title: "Pick your coding agent",
-                     message: "Chro detects the CLI agents already on your machine. Choose a default — you can install any that are missing and switch any time.",
+                     message: "Chro detects the CLI agents already on your machine. Choose a default. You can install any that are missing and switch any time.",
                      model: model) {
             VStack(alignment: .leading, spacing: 0) {
                 OnboardingCaption(text: "Tools")
@@ -192,6 +192,10 @@ private struct AgentStep: View {
                 agentCard(.claudeCode, fallback: "Anthropic CLI agent", logoSize: 22)
                 agentCard(.codex, fallback: "OpenAI CLI agent", logoSize: 20)
                 agentCard(.pi, fallback: "pi CLI agent", logoSize: 20)
+                agentCard(.gemini, fallback: "Google CLI agent", logoSize: 20)
+                agentCard(.grok, fallback: "xAI CLI agent", logoSize: 20)
+                agentCard(.antigravity, fallback: "Google CLI agent", logoSize: 20)
+                agentCard(.hermes, fallback: "Nous Research agent", logoSize: 20)
                 Text("Not installed? Follow the agent's own install guide, then come back: Chro picks it up automatically. You'll sign in the first time you run the agent's CLI.")
                     .textStyle(.footnote).foregroundStyle(Palette.t300).padding(.top, 6)
             }
@@ -429,7 +433,7 @@ private struct WorkspaceStep: View {
                             .frame(width: 40, height: 40).background(RoundedRectangle(cornerRadius: 8).fill(Palette.bg80))
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Open a folder").textStyle(.cardTitle).foregroundStyle(Palette.fg)
-                            Text("Choose an existing folder on this machine — git repos are detected")
+                            Text("Choose an existing folder on this machine. Git repos are detected")
                                 .textStyle(TextStyle(size: 12.5, lineHeight: 1.45)).foregroundStyle(Palette.t300)
                                 .multilineTextAlignment(.leading)
                         }

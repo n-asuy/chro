@@ -1,0 +1,8 @@
+# Wasm checks of the shell run from this directory with the nightly the web
+# client builds with (thread support in GPUI's web platform needs it). Root
+# builds, native included, keep the stable toolchain of the root file.
+[toolchain]
+channel = "nightly-2026-12-03"
+components = ["rust-src", "clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

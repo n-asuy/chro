@@ -28,6 +28,17 @@ struct LiveSettingsTests {
             == ["language": "en", "show_hidden_entries": true] as NSDictionary)
     }
 
+    /// The server's whole answer is these two keys; keys of a newer server are ignored.
+    @Test(arguments: [
+        #"{"preferences":{"language":"ja","show_hidden_entries":true}}"#,
+        #"{"preferences":{"language":"ja","show_hidden_entries":true,"added_later":{"on":true}},"also_added":1}"#,
+    ])
+    func preferencesDecodeTheServersAnswer(_ answer: String) async throws {
+        desktop.edit { $0.replies["GET /rpc/preferences"] = .json(status: 200, answer) }
+        let (settings, _) = try await service()
+        #expect(try await settings.preferences() == SharedPreferences(language: .ja, showHiddenEntries: true))
+    }
+
     @Test func mergeTemplateEditorAndAccent() async throws {
         desktop.reply("GET /rpc/preferences/merge", ["merge_commit_template": "{{title}}"])
         desktop.reply("PUT /rpc/preferences/merge", ["merge_commit_template": MergeTemplate.defaultTemplate])
@@ -62,6 +73,59 @@ struct LiveSettingsTests {
         #expect(try await settings.defaultAgent() == .codex)
         try await settings.setDefaultAgent(.pi)
         #expect(desktop.profile["executor"] as? String == "PI")
+    }
+
+    static let questionToolOn = #"{"question_tool_agents":["CLAUDE_CODE"],"question_tool_disabled":[]}"#
+    static let questionToolOff = #"{"question_tool_agents":["CLAUDE_CODE"],"question_tool_disabled":["CLAUDE_CODE"]}"#
+
+    @Test func questionToolRoundTrip() async throws {
+        desktop.edit {
+            $0.replies["GET /rpc/executor/question-tool"] = .json(status: 200, Self.questionToolOn)
+            $0.replies["PUT /rpc/executor/question-tool"] = .json(status: 200, Self.questionToolOff)
+        }
+        let (settings, _) = try await service()
+        let loaded = try #require(try await settings.questionTool())
+        #expect(loaded.isOn(.claudeCode) == true)
+        #expect(loaded.isOn(.codex) == nil)
+        #expect(try await settings.setQuestionTool(false, for: .claudeCode).isOn(.claudeCode) == false)
+        #expect(desktop.requests("PUT", "/rpc/executor/question-tool").first?.bodyObject as? NSDictionary
+            == ["executor": "CLAUDE_CODE", "enabled": false] as NSDictionary)
+    }
+
+    @Test func questionToolIgnoresAgentsThePhoneDoesNotKnow() async throws {
+        desktop.edit {
+            $0.replies["GET /rpc/executor/question-tool"] = .json(status: 200,
+                #"{"question_tool_agents":["LATER","CLAUDE_CODE"],"question_tool_disabled":["LATER"],"launch":1}"#)
+        }
+        let (settings, _) = try await service()
+        #expect(try await settings.questionTool() == QuestionToolSettings(agents: [.claudeCode], disabled: []))
+    }
+
+    /// A server from before the routes refuses them to phones (RPC `forbidden`) or has none (403, 404).
+    @Test func aServerWithoutTheQuestionToolRoutesHasNoSetting() async throws {
+        let (settings, _) = try await service()
+        #expect(try await settings.questionTool() == nil)
+        for status in [403, 404] {
+            desktop.edit { $0.failures["/rpc/executor/question-tool"] = (status, "refused") }
+            #expect(try await settings.questionTool() == nil)
+        }
+        desktop.edit { $0.failures["/rpc/executor/question-tool"] = (500, "config unreadable") }
+        await #expect(throws: ServiceError.refused("config unreadable")) { try await settings.questionTool() }
+    }
+
+    @Test func aRefusedQuestionToolChangeCarriesItsCode() async throws {
+        let (settings, _) = try await service()
+        for (code, expected) in [("question_tool_flag", QuestionToolRejected.managedByArguments), ("question_tool_unsupported", .unsupported)] {
+            desktop.reply("PUT /rpc/executor/question-tool", ["error": ["code": code, "message": "m"]], status: 400)
+            await #expect(throws: expected) { try await settings.setQuestionTool(false, for: .claudeCode) }
+        }
+        desktop.reply("PUT /rpc/executor/question-tool", ["error": ["code": "added_later", "message": "m"]], status: 400)
+        await #expect(throws: ServiceError.self) { try await settings.setQuestionTool(false, for: .claudeCode) }
+        desktop.edit {
+            $0.replies["PUT /rpc/executor/question-tool"] = nil
+            $0.failures["/rpc/executor/question-tool"] = (500, "disk full")
+        }
+        await #expect(throws: ServiceError.refused("disk full")) { try await settings.setQuestionTool(false, for: .claudeCode) }
     }
 
     nonisolated(unsafe) static let claudeConfig: [String: Any] = [

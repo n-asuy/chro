@@ -105,11 +105,8 @@ pub struct CmdOverrides {
 impl CmdOverrides {
     pub fn is_empty(&self) -> bool {
         self.base_command_override.is_none()
-            && self
-                .additional_params
-                .as_ref()
-                .map_or(true, |v| v.is_empty())
-            && self.env.as_ref().map_or(true, |v| v.is_empty())
+            && self.additional_params.as_ref().is_none_or(|v| v.is_empty())
+            && self.env.as_ref().is_none_or(|v| v.is_empty())
     }
 }
 

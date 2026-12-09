@@ -210,6 +210,25 @@ mod tests {
         assert_eq!(props.get("tags"), Some(&json!(["work", "writing"])));
         assert_eq!(props.get("priority"), Some(&json!(2)));
         assert_eq!(props.get("done"), Some(&json!(false)));
+        for (case, yaml, expected) in [
+            ("null", "value: null", json!(null)),
+            ("unsigned", "value: 18446744073709551615", json!(u64::MAX)),
+            ("fraction", "value: 1.5", json!(1.5)),
+            ("nonfinite", "value: .inf", json!(null)),
+            ("mapping", "value: {nested: true}", json!("[object Object]")),
+            (
+                "mixed sequence",
+                "value: [true, 3, null, {nested: true}]",
+                json!(["true", "3", "null", "[object Object]"]),
+            ),
+        ] {
+            let content = format!("---\n{yaml}\n---\n");
+            let props = extract_properties(&content);
+            assert_eq!(props.get("value"), Some(&expected), "{case}");
+        }
+        let props = extract_properties("---\n42: ignored\nvalue: kept\n---\n");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props.get("value"), Some(&json!("kept")));
     }
 
     #[test]
@@ -283,27 +302,27 @@ mod tests {
     #[test]
     fn read_file_properties_returns_empty_without_a_valid_block() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, content: &str| {
-            let path = dir.path().join(name);
+        for (case, content) in [
+            ("no frontmatter", "# Heading\n".to_string()),
+            ("unclosed", "---\ntitle: X\nbody\n".to_string()),
+            ("not first line", "\n---\ntitle: X\n---\n".to_string()),
+            ("empty", String::new()),
+            ("unterminated opening", "---".to_string()),
+            ("sequence block", "---\n- item\n---\n".to_string()),
+            (
+                "oversized block",
+                format!("---\n{}\n---\n", "x".repeat(MAX_FRONTMATTER_BYTES + 1)),
+            ),
+        ] {
+            let path = dir.path().join("note.md");
             std::fs::write(&path, content).unwrap();
-            path
-        };
-
-        // No frontmatter at all.
-        assert!(read_file_properties(&write("a.md", "# Heading\n"))
-            .unwrap()
-            .is_empty());
-        // Opening delimiter never closed.
-        assert!(read_file_properties(&write("b.md", "---\ntitle: X\nbody\n"))
-            .unwrap()
-            .is_empty());
-        // Delimiter not on the first line.
-        assert!(
-            read_file_properties(&write("c.md", "\n---\ntitle: X\n---\n"))
-                .unwrap()
-                .is_empty()
+            assert!(read_file_properties(&path).unwrap().is_empty(), "{case}");
+        }
+        assert_eq!(
+            read_file_properties(&dir.path().join("missing.md"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
         );
-        // Empty file.
-        assert!(read_file_properties(&write("d.md", "")).unwrap().is_empty());
     }
 }

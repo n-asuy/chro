@@ -7,18 +7,18 @@ use axum::{
     Json,
 };
 use db::models::ProjectRecord;
-use server_contract::api::{EnsureProject, ProjectList, ProjectView};
+use server_contract::operator::api::{EnsureProject, ProjectList, ProjectView};
 
 use super::{selectors, views::project_view, V1Result, V1};
 use crate::AppState;
 
 pub(crate) async fn list(State(state): State<AppState>) -> V1Result<ProjectList> {
-    let chats = config::chats_dir();
+    let general = ProjectRecord::general_project_ids(state.pool()).await?;
     let projects = ProjectRecord::list_all(state.pool())
         .await?
         .iter()
         // The hidden project behind scratch chats is not something to address.
-        .filter(|project| std::path::Path::new(&project.git_repo_path) != chats)
+        .filter(|project| !general.contains(&project.id))
         .map(project_view)
         .collect();
     Ok(V1(ProjectList { projects }))

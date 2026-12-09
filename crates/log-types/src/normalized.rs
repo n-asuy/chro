@@ -83,7 +83,7 @@ pub enum NormalizedEntryType {
     /// Tool use action
     ToolUse {
         tool_name: String,
-        action_type: ActionType,
+        action_type: Box<ActionType>,
         status: ToolStatus,
     },
     /// System message (initialization, model info, etc.)
@@ -191,6 +191,11 @@ pub enum ActionType {
     /// Running a command
     CommandRun {
         command: String,
+        /// Short natural-language summary the agent supplied alongside the
+        /// command. Preferred over the raw command line when rendering a
+        /// one-line activity row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<CommandRunResult>,
     },
@@ -243,30 +248,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suppresses_exact_system_status() {
-        assert!(should_suppress_system_message("System: status"));
-    }
-
-    #[test]
-    fn suppresses_trimmed_system_status() {
-        assert!(should_suppress_system_message("  System: status\n"));
-    }
-
-    #[test]
-    fn suppresses_system_status_with_trailing_detail() {
-        assert!(should_suppress_system_message("System: status running"));
-    }
-
-    #[test]
-    fn does_not_suppress_unrelated_system_messages() {
-        assert!(!should_suppress_system_message("Run with Opus 4.7"));
-        assert!(!should_suppress_system_message("System: init"));
-        assert!(!should_suppress_system_message("System message"));
-        assert!(!should_suppress_system_message(""));
-    }
-
-    #[test]
-    fn does_not_suppress_word_boundary_false_positive() {
-        assert!(!should_suppress_system_message("System: statusbar"));
+    fn system_status_suppression_respects_content_and_word_boundaries() {
+        for (name, content, expected) in [
+            ("exact status", "System: status", true),
+            ("trimmed status", "  System: status\n", true),
+            ("trailing detail", "System: status running", true),
+            ("model instruction", "Run with Opus 4.7", false),
+            ("initialization", "System: init", false),
+            ("other system message", "System message", false),
+            ("empty", "", false),
+            ("word boundary", "System: statusbar", false),
+        ] {
+            assert_eq!(should_suppress_system_message(content), expected, "{name}");
+        }
     }
 }

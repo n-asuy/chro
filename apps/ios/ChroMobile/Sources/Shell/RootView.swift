@@ -3,13 +3,14 @@ import ChroServices
 import SwiftUI
 import UIKit
 
-/// The app's root: pairing, host choice, onboarding or the workspace, with
+/// The app's root: pairing, host choice, connecting, onboarding or the workspace, with
 /// the shared sheet and toast layers above all of them.
 struct RootView: View {
     @Bindable var app: AppModel
     let external: ExternalScreens
     let launch: LaunchOptions
     @AppStorage(ThemeChoice.storageKey) private var theme = ThemeChoice.system.rawValue
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ToastHost(center: app.toasts) {
@@ -25,11 +26,17 @@ struct RootView: View {
         .environment(app.workspace)
         .environment(app.router)
         .environment(app.drafts)
+        .environment(app.flags)
+        .environment(app.cloud)
         .environment(\.externalScreens, external)
         .preferredColorScheme(ThemeChoice(rawValue: theme)?.colorScheme)
         .dynamicTypeSize(...Typography.maximumDynamicTypeSize)
         .tint(Palette.primary)
         .onOpenURL { app.handle(url: $0) }
+        .task(id: scenePhase == .active ? app.pairing?.activeHostID : nil) {
+            guard scenePhase == .active, app.pairing?.activeHostID != nil else { return }
+            await app.cloud.keepFresh()
+        }
         .task {
             app.start()
             if launch.screen == .hostList { await app.services.pairing.activate(hostID: nil) }
@@ -46,15 +53,24 @@ struct RootView: View {
                 .id(app.isAddingHost)
         case .hostList:
             HostListScreen(state: app.pairing!, service: app.services.pairing) { app.isAddingHost = true }
+        case .connecting:
+            if let host = app.pairing?.activeHost {
+                HostConnectingScreen(
+                    host: host,
+                    onRetry: { Task { await app.services.pairing.reconnect() } },
+                    onShowDesktops: { Task { await app.services.pairing.activate(hostID: nil) } }
+                )
+            }
         case .onboarding:
             OnboardingFlow(services: app.services, startAt: launch.screen == .onboardingAgent ? .agent : nil) { landing in
                 app.finishOnboarding(landing: landing)
             }
         case .workspace:
             let refused = app.pairing.flatMap { state in
-                state.connection == .authFailed || state.connection == .incompatible ? state.activeHost.map { ($0, state.connection) } : nil
+                state.connection.isRefused ? state.activeHost.map { ($0, state.connection) } : nil
             }
             WorkspaceShell(launch: launch)
+                .modifier(SessionRemovalDialogs(removal: app.workspace.removal))
                 .allowsHitTesting(refused == nil)
                 .overlay(alignment: .top) {
                     if let (host, connection) = refused {
@@ -109,7 +125,7 @@ struct WorkspaceShell: View {
     @ViewBuilder private func destination(_ route: Route) -> some View {
         switch route {
         case .home(let projectID): ProjectLauncherScreen(projectID: projectID, kind: .home)
-        case .newSession(let projectID, let homeDir): ProjectLauncherScreen(projectID: projectID, kind: .newSession, homeDir: homeDir)
+        case .newSession(let projectID): ProjectLauncherScreen(projectID: projectID, kind: .newSession)
         case .session(let id): external.session?(id)
         case .folderPicker:
             FolderPickerScreen(onCancel: { router.pop() }) { project in router.reset(to: [.home(projectID: project.id)]) }
@@ -142,6 +158,10 @@ struct WorkspaceShell: View {
             guard let focus = launch.focusedSessionID else { return }
             if screen == .sessionConflict { (store.services.conversation as? FixtureWorkspace)?.enterCapturedConflict(sessionID: focus) }
             router.reset(to: [.session(id: focus)])
+        case .deleteSession:
+            guard let focus = launch.focusedSessionID, let session = store.session(focus) else { return }
+            router.reset(to: [.session(id: focus)])
+            store.removal.askToDelete(session)
         case .continueIn:
             guard let focus = launch.focusedSessionID else { return }
             Task {
@@ -203,12 +223,12 @@ struct WorkspaceShell: View {
         case .feedback: sheet(external.feedback, tall: false)
         case .workspacePicker:
             router.reset(to: [.folderPicker(.openProject)])
-        case .agentDirectory:
+        case .dockReveal:
             router.reset(to: [.home(projectID: project)])
             guard let dock = external.dock else { return }
             sheets.present(tall: true) { dock(DockContext(projectID: project, sessionID: nil, panel: .files, revealPath: "docs/skus")) }
         case .list, .palette, .home, .newSessionModel, .onboardingAgent,
-             .newChat, .session, .sessionConflict, .continueIn, .hostList: break
+             .newChat, .session, .sessionConflict, .deleteSession, .continueIn, .hostList: break
         }
     }
 }

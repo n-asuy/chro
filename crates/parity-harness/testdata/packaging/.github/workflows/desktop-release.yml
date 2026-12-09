@@ -1,0 +1,358 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      recovery_action:
+        description: Signed emergency action for the current latest release
+        required: true
+        type: choice
+        options:
+          - disable
+          - rollback
+      release_tag:
+        description: Current latest release tag whose manifests will be replaced
+        required: true
+        type: string
+      rollback_tag:
+        description: Previously published tag to restore (rollback only)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CHRO_UPDATE_REPOSITORY: n-asuy/chro
+
+jobs:
+  supply-chain:
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    uses: ./.github/workflows/supply-chain.yml
+    secrets: inherit
+
+  release-inputs:
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    runs-on: [self-hosted, spark]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify stable tag, versions and curated notes
+        run: python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: [supply-chain, release-inputs]
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+          - runner: macos-15-xlarge
+            arch: aarch64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Check out chro-gpui
+        uses: actions/checkout@v4
+
+      - name: Configure repository SSH key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust release target
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --version 0.11.0 --locked
+
+      - name: Import Apple signing certificate
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          test -n "$CERTIFICATE"
+          keychain="$RUNNER_TEMP/chro-signing.keychain-db"
+          certificate="$RUNNER_TEMP/chro-signing.p12"
+          printf '%s' "$CERTIFICATE" | openssl base64 -d -A > "$certificate"
+          security create-keychain -p actions "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p actions "$keychain"
+          security import "$certificate" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k actions "$keychain"
+
+      - name: Build self-contained app, bundle and sign
+        env:
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          test -n "$APPLE_SIGNING_IDENTITY"
+          bash scripts/package-macos.sh
+
+      - name: Notarize, staple and recreate updater archive
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          test -n "$APPLE_NOTARY_KEY"
+          test -n "$APPLE_NOTARY_KEY_ID"
+          test -n "$APPLE_NOTARY_ISSUER_ID"
+          target="$CHRO_RELEASE_TARGET"
+          app="target/$target/release/bundle/osx/Chro.app"
+          case "$target" in
+            x86_64-apple-darwin) expected_arch=x86_64 ;;
+            aarch64-apple-darwin) expected_arch=arm64 ;;
+            *) echo "unsupported macOS target: $target" >&2; exit 1 ;;
+          esac
+          bash scripts/check-macos-bundle.sh "$app" "$expected_arch"
+          key="$RUNNER_TEMP/AuthKey_$APPLE_NOTARY_KEY_ID.p8"
+          archive="$RUNNER_TEMP/Chro-notary.zip"
+          printf '%s' "$APPLE_NOTARY_KEY" > "$key"
+          ditto -c -k --keepParent "$app" "$archive"
+          xcrun notarytool submit "$archive" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          version="${GITHUB_REF_NAME#v}"
+          output="dist/Chro-$version-$target.app.tar.gz"
+          tar -C "$(dirname "$app")" -czf "$output" "$(basename "$app")"
+          updater_name="$(python3 scripts/release.py asset-name "$target" updater)"
+          dmg_name="$(python3 scripts/release.py asset-name "$target" dmg)"
+          mv "$output" "dist/$updater_name"
+          bash scripts/package-dmg.sh "$app" "dist/$dmg_name"
+
+      - name: Sign the native pack inventory and prove the signed app loads it
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          brew install minisign
+          target="$CHRO_RELEASE_TARGET"
+          manifest="dist/native-packs-$target.json"
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d -i packaging/updater-public-key.pub.b64 > "$public_key"
+          minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig"
+          rm -f "$key"
+          minisign -Vm "$manifest" -x "$manifest.minisig" -p "$public_key"
+          # Positive admission: the notarized, hardened app with library
+          # validation must accept the engine signed with the same certificate
+          # and reach the engine's model-open call. No model is needed for that.
+          cache="$RUNNER_TEMP/native-pack-cache"
+          python3 scripts/release.py stage-native-packs "$manifest" "$cache"
+          app="target/$target/release/bundle/osx/Chro.app"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          answer="$("$app/Contents/MacOS/$executable" --speech-worker "$RUNNER_TEMP/no-speech-model" "$cache" </dev/null | head -1)"
+          python3 scripts/release.py check-native-pack-load "$answer"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    needs: [supply-chain, release-inputs]
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out chro-gpui
+        uses: actions/checkout@v4
+
+      - name: Configure repository SSH key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install installer compiler
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Setup Azure Artifact Signing
+        if: github.event_name == 'push'
+        uses: ./.github/actions/setup-artifact-signing
+        with:
+          client-id: ${{ vars.ARTIFACT_SIGNING_CLIENT_ID }}
+          certificate-profile: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+
+      - name: Build and verify signed app, CLI and installer
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Sign update metadata and publish
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: [macos, windows]
+    runs-on: [self-hosted, spark]
+    timeout-minutes: 30
+    steps:
+      - name: Check out release metadata
+        uses: actions/checkout@v4
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release tag
+        run: |
+          python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
+
+      - name: Sign updater packages and generate target manifests
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d packaging/updater-public-key.pub.b64 > "$public_key"
+          version="${GITHUB_REF_NAME#v}"
+          notes="$(python3 scripts/release.py notes "$version")"
+          printf '%s\n' "$notes" > dist/release-notes.md
+          for package in dist/*.app.tar.gz dist/*-setup.exe; do
+            minisign -S -s "$key" -m "$package" -x "$package.minisig"
+            minisign -Vm "$package" -x "$package.minisig" -p "$public_key"
+            signature="$(base64 -w0 < "$package.minisig")"
+            filename="$(basename "$package")"
+            case "$filename" in
+              Chro_aarch64.app.tar.gz) target=darwin-aarch64 ;;
+              Chro_x64.app.tar.gz) target=darwin-x86_64 ;;
+              Chro_x64-setup.exe) target=windows-x86_64 ;;
+              *) echo "unknown updater target: $filename" >&2; exit 1 ;;
+            esac
+            url="https://github.com/${CHRO_UPDATE_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${filename}"
+            jq -n --arg version "$version" --arg notes "$notes" --arg url "$url" --arg signature "$signature" \
+              '{version:$version,notes:$notes,url:$url,signature:$signature}' > "dist/latest-$target.json"
+            minisign -S -s "$key" -m "dist/latest-$target.json" -x "dist/latest-$target.json.minisig"
+            minisign -Vm "dist/latest-$target.json" -x "dist/latest-$target.json.minisig" -p "$public_key"
+          done
+
+          python3 scripts/release.py compatibility-feeds dist
+          for os in darwin windows; do
+            minisign -S -s "$key" -m "dist/latest-$os.json" -x "dist/latest-$os.json.minisig"
+            minisign -Vm "dist/latest-$os.json" -x "dist/latest-$os.json.minisig" -p "$public_key"
+          done
+          # Installed apps fetch their engine from their own release tag.
+          minisign -Vm dist/native-packs-aarch64-apple-darwin.json -x dist/native-packs-aarch64-apple-darwin.json.minisig -p "$public_key"
+
+      - name: Create draft, upload immutable artifacts, and publish atomically
+        env:
+          GH_TOKEN: ${{ secrets.CHRO_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          packages=(dist/*.app.tar.gz dist/*-setup.exe)
+          test "${#packages[@]}" -eq 3
+          dmgs=(dist/*.dmg)
+          test "${#dmgs[@]}" -eq 2
+          for artifact in "${packages[@]}" "${dmgs[@]}"; do
+            test -s "$artifact"
+          done
+          for package in "${packages[@]}"; do
+            test -s "$package.minisig"
+          done
+          for target in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+            test -s "dist/latest-$target.json"
+            test -s "dist/latest-$target.json.minisig"
+          done
+          test -s dist/native-packs-aarch64-apple-darwin.json
+          test -s dist/native-packs-aarch64-apple-darwin.json.minisig
+          test -s dist/speech-engine-aarch64-apple-darwin.dylib
+
+          if gh release view "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --draft --notes-file dist/release-notes.md --verify-tag
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --draft=false --latest
+
+  recovery:
+    name: Sign and publish emergency updater controls
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, spark]
+    timeout-minutes: 30
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+
+      - name: Replace latest manifests with a signed disable or rollback
+        env:
+          GH_TOKEN: ${{ secrets.CHRO_RELEASE_TOKEN }}
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          RECOVERY_ACTION: ${{ inputs.recovery_action }}
+          RECOVERY_RELEASE_TAG: ${{ inputs.release_tag }}
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          test "$(gh release view --repo "$CHRO_UPDATE_REPOSITORY" --json tagName --jq .tagName)" = "$RECOVERY_RELEASE_TAG"
+          if [ "$RECOVERY_ACTION" = rollback ]; then
+            test -n "$ROLLBACK_TAG"
+            test "$ROLLBACK_TAG" != "$RECOVERY_RELEASE_TAG"
+            source_tag="$ROLLBACK_TAG"
+          else
+            source_tag="$RECOVERY_RELEASE_TAG"
+          fi
+
+          mkdir source recovery
+          gh release download "$source_tag" --repo "$CHRO_UPDATE_REPOSITORY" --pattern 'latest-*.json' --dir source
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d packaging/updater-public-key.pub.b64 > "$public_key"
+
+          for target in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+            input="source/latest-$target.json"
+            output="recovery/latest-$target.json"
+            test -s "$input"
+            if [ "$RECOVERY_ACTION" = disable ]; then
+              jq '.disabled = true | .allowDowngrade = false | .notes = ("Distribution paused. " + (.notes // ""))' "$input" > "$output"
+            else
+              jq '.disabled = false | .allowDowngrade = true | .notes = ("Emergency rollback. " + (.notes // ""))' "$input" > "$output"
+            fi
+            minisign -S -s "$key" -m "$output" -x "$output.minisig"
+            minisign -Vm "$output" -x "$output.minisig" -p "$public_key"
+          done
+          python3 scripts/release.py compatibility-feeds recovery
+          for os in darwin windows; do
+            minisign -S -s "$key" -m "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig"
+            minisign -Vm "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig" -p "$public_key"
+          done
+          gh release upload "$RECOVERY_RELEASE_TAG" --repo "$CHRO_UPDATE_REPOSITORY" recovery/* --clobber

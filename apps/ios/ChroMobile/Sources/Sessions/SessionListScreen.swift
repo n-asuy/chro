@@ -309,7 +309,8 @@ private struct SessionRow: View {
 
     var body: some View {
         SessionRowView(
-            row: row, basePadding: basePadding, marker: store.marker(for: row.session), subline: store.subline(for: row, inPinned: inPinned),
+            row: row, basePadding: basePadding, marker: store.marker(for: row.session),
+            leading: store.leadingMarker(for: row.session, showsSchedule: true), subline: store.subline(for: row, inPinned: inPinned),
             isFocused: store.focusedSessionID == row.id, isRelated: related.contains(row.id), now: now,
             onToggleDelegation: inPinned ? nil : { store.toggleDelegation(row.id) },
             onOpen: { open() }

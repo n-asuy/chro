@@ -107,3 +107,26 @@ ref
 /playwright-report/
 /playwright/.cache/
 /.e2e-tmp/
+
+# Desktop leftovers from the retired web/Tauri build: bundles, installers,
+# sidecar binaries, native addons and generated routes. Never tracked.
+apps/desktop/dist-vite/
+apps/desktop/release/
+apps/desktop/src-tauri/
+apps/desktop/.native/
+apps/desktop/src/routeTree.gen.ts
+
+# Native packaging and Python release checks
+/apps/desktop/bundle-resources/
+/apps/desktop/packaging/generated/
+__pycache__/
+.pytest_cache/
+
+/ci-timings.jsonl
+
+# Files written under the working dir when TMPDIR is empty (tests, app runs)
+/crates/server/.tmp*/
+/apps/desktop/chro/
+
+# chro session worktrees created inside the checkout
+/chro/worktrees/

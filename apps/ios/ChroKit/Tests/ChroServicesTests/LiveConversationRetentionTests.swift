@@ -72,11 +72,13 @@ struct LiveConversationRetentionTests {
         var isSet: Bool { lock.withLock { value } }
     }
 
-    @Test func hundredsOfTurnsKeepOnlyTheHistoryWindowsLogs() async throws {
+    /// As on the desktop, a turn the reader has loaded stays while the session is open,
+    /// so finishing another never shifts what is being read; closing returns to the window.
+    @Test func turnsLoadedWhileOpenStayUntilTheSessionCloses() async throws {
         seed(sessions: 1)
         let task = Self.taskID(0)
         desktop.edit { d in
-            for index in 1...300 {
+            for index in 1...80 {
                 d.streamSnapshots[FakeDesktop.streamKey("/streams/task-runs/:id/logs", id: "run-t\(index)")] =
                     [Self.logMessage("turn \(index)"), FakeDesktop.text(["finished": true])]
             }
@@ -87,21 +89,24 @@ struct LiveConversationRetentionTests {
         defer { reader.cancel() }
         try await eventually("first log") { phone.workspace.conversations.retention[task]?.logs == 1 }
         // One turn at a time, as a session runs them.
-        for index in 1...300 {
+        for index in 1...80 {
             let run = "run-t\(index)"
             try await desktop.push("/streams/tasks/:task_id/runs", id: task,
                                    Self.patchMessage([Self.patch("/task_runs/\(run)", Self.run(run, task: task, status: "completed", at: index))]))
             try await eventually("turn \(index) shown") { latest.get()?.entries.last?.kind == .assistantMessage("turn \(index)") }
         }
-        #expect(latest.get()?.entries.map(\.kind) == [.assistantMessage("turn 298"), .assistantMessage("turn 299"), .assistantMessage("turn 300")])
+        // The turn loaded on opening, then every turn since.
+        #expect(latest.get()?.entries.dropFirst().map(\.kind) == (1...80).map { .assistantMessage("turn \($0)") })
+        #expect(phone.workspace.conversations.retention[task]?.logs == 81)
+        // A replay's subscription ends with it, however many turns are held.
         let window = ConversationWire.historyPage
-        try await eventually("pruned to the window") {
-            guard let retained = phone.workspace.conversations.retention[task] else { return false }
-            return retained.logs <= window && retained.runFeeds <= window
-        }
-        // Only the window's log subscriptions stay open on the desktop.
         try await eventually("old log subscriptions released") {
             desktop.responders.flatMap(\.subscriptions).filter { $0.stream == "/streams/task-runs/:id/logs" }.count <= window
+        }
+        reader.cancel()
+        try await eventually("closed to the window") {
+            guard let retained = phone.workspace.conversations.retention[task] else { return false }
+            return !retained.isOpen && retained.logs == window && retained.runFeeds == 0
         }
         #expect(desktop.violations.isEmpty)
     }

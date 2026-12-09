@@ -3,7 +3,7 @@ import ChroServices
 import Foundation
 import Observation
 
-/// What the Files, Search and Agent panels keep while the dock sheet is
+/// What the Files and Search panels keep while the dock sheet is
 /// closed or replaced by one of their own sheets (the desktop keeps the same
 /// in its files and right-dock stores). One instance lives for the app run.
 @MainActor @Observable
@@ -23,8 +23,6 @@ final class FilesDockState {
     var renaming: (scope: CheckoutScope, path: String)?
     /// A delete waiting for the confirmation dialog.
     var pendingDelete: PendingDelete?
-    /// The Agent panel's directory per project (`""` is the root), set by tapping a folder.
-    var agentTargets: [String: String] = [:]
     private var searches: [String: SearchState] = [:]
 
     struct PendingDelete: Equatable {

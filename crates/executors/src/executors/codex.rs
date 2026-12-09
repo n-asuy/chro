@@ -19,7 +19,6 @@ use async_trait::async_trait;
 use codex_app_server_protocol::{
     AskForApproval as CodexAskForApproval, SandboxMode as CodexSandboxMode,
 };
-use command_group::AsyncCommandGroup;
 use derivative::Derivative;
 use events::MsgStore;
 use log_types::LogEntry;
@@ -55,6 +54,64 @@ use crate::{
 /// `~/.codex`). Returns `None` when the user has no home directory.
 pub fn codex_home() -> Option<PathBuf> {
     cli_manifest::resolve_home(&cli_manifest::CODEX)
+}
+
+/// Query without starting a thread or sending a prompt. The process is killed
+/// on timeout/cancellation and never leaves a helper server behind.
+pub async fn list_model_pages() -> Result<Vec<Value>, ExecutorError> {
+    let invocation = CommandBuilder::for_manifest(&cli_manifest::CODEX)
+        .extend_params(["app-server"])
+        .build_initial()?
+        .into_resolved()
+        .await?;
+    let mut child = process::tokio_command(invocation.program)
+        .args(invocation.args)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let client = AppServerClient::new(
+        LogWriter::new(tokio::io::sink()),
+        None,
+        false,
+        CancellationToken::new(),
+    );
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let peer = jsonrpc::JsonRpcPeer::spawn(
+        child.stdin.take().expect("piped stdin"),
+        child.stdout.take().expect("piped stdout"),
+        client.clone(),
+        ExitSignalSender::new(tx),
+    );
+    client.connect(peer);
+    let result = async {
+        client.initialize().await?;
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = client.list_models(cursor.clone()).await?;
+            let next = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            pages.push(page);
+            if next.is_none() {
+                break;
+            }
+            if next == cursor || pages.len() >= 100 {
+                return Err(ExecutorError::Io(std::io::Error::other(
+                    "invalid model pagination",
+                )));
+            }
+            cursor = next;
+        }
+        Ok(pages)
+    }
+    .await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    result
 }
 
 fn fork_params_from(thread_id: String, params: ThreadStartRequest) -> ThreadForkRequest {
@@ -322,7 +379,7 @@ impl Codex {
             args,
         } = command_parts.into_resolved().await?;
 
-        let mut process = Command::new(program_path);
+        let mut process = process::tokio_command(program_path);
         process
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
@@ -332,7 +389,7 @@ impl Codex {
             .args(&args);
         apply_environment(&mut process, env);
 
-        let mut child = process.group_spawn()?;
+        let mut child = process::group(&mut process).spawn()?;
 
         let child_stdout = child.inner().stdout.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("Codex app server missing stdout"))
@@ -404,6 +461,7 @@ impl Codex {
             child: child.into(),
             exit_signal: Some(exit_signal_rx),
             cancel: Some(cancel),
+            stop_grace: None,
         })
     }
 
@@ -512,7 +570,7 @@ impl StandardCodingAgentExecutor for Codex {
             .into_resolved()
             .await?;
 
-        let mut process = Command::new(program);
+        let mut process = process::tokio_command(program);
         // A directory that belongs to no project, so the call reads nothing
         // of the workspace.
         process.current_dir(std::env::temp_dir()).args(&args);

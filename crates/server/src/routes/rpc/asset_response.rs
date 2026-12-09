@@ -9,20 +9,32 @@
 //! reports link clicks back to the app instead (`preview_link_bridge.js`) and
 //! the overlay that lets the user comment on elements of the rendered page
 //! (`preview_annotation_overlay.js`).
+//!
+//! The browser client shows previews in a sandboxed frame with an opaque
+//! origin, which sends no cookie. Its session grants it a capability prefix
+//! (`/rpc/preview/<capability>/`) for one asset root instead: read only, and
+//! revoked with the session (`web_session`). Those responses opt out of the
+//! app's `require-corp` isolation for the frame itself.
+
+use std::path::PathBuf;
 
 use axum::{
     body::{Body, Bytes},
-    http::{header, HeaderMap, StatusCode},
-    response::Response,
+    extract::{Extension, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
 };
 use filesystem::WorkspaceBinaryFile;
 use futures::{stream, StreamExt};
-use serde::Deserialize;
+use runtime::ProjectFileService;
+use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use super::path_resolve::stream_binary_response;
-use crate::ApiError;
+use crate::{asset_roots::AssetRoot, web_session::BrowserSession, ApiError, AppState};
 
 /// Assets are edited live and re-read on every preview refresh, so they must
 /// never be served from the webview cache.
@@ -48,6 +60,8 @@ pub(crate) struct AssetQuery {
     /// requests omit it and are served verbatim.
     #[serde(default)]
     preview_bridge: Option<String>,
+    #[serde(default)]
+    editor_shell: bool,
 }
 
 impl AssetQuery {
@@ -65,6 +79,116 @@ fn is_html(mime_type: &str) -> bool {
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/html"))
 }
 
+/// The directory an asset root's URLs resolve against.
+async fn asset_directory(state: &AppState, root: &AssetRoot) -> Result<PathBuf, ApiError> {
+    match root {
+        AssetRoot::Project(id) => Ok(super::projects::resolve_project_path(state, id).await?.1),
+        AssetRoot::TaskRun(id) => super::task_runs::task_run_asset_directory(state, id).await,
+        AssetRoot::Workspace(encoded) => {
+            crate::asset_roots::registered_asset_root(state, encoded).await
+        }
+    }
+}
+
+/// Serve one file of an asset root by its root-relative URL path.
+pub(super) async fn read_asset(
+    state: &AppState,
+    root: &AssetRoot,
+    relative_path: &str,
+    query: &AssetQuery,
+    request_headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    if relative_path.trim().is_empty() {
+        return Err(ApiError::BadRequest("asset path is required".into()));
+    }
+    let directory = asset_directory(state, root).await?;
+    let binary_file = ProjectFileService::new(state.runtime(), directory)
+        .read_binary_file(relative_path)
+        .await?;
+    stream_asset_response(binary_file, query, request_headers).await
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewGrantRequest {
+    /// Any asset URL path of the root to preview, such as
+    /// `/rpc/projects/<id>/asset/`.
+    asset_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PreviewGrant {
+    /// `/rpc/preview/<capability>/`; append a root-relative path.
+    prefix: String,
+}
+
+/// Grant the calling browser session a capability prefix for one asset root
+/// the app has opened.
+async fn grant_preview(
+    State(state): State<AppState>,
+    session: Option<Extension<BrowserSession>>,
+    Json(request): Json<PreviewGrantRequest>,
+) -> Response {
+    let Some(Extension(session)) = session else {
+        return (
+            StatusCode::FORBIDDEN,
+            "Preview capabilities belong to a browser session",
+        )
+            .into_response();
+    };
+    let Some(root) = AssetRoot::from_asset_path(&request.asset_path) else {
+        return ApiError::BadRequest("asset_path does not name an asset root".into())
+            .into_response();
+    };
+    if let Err(error) = asset_directory(&state, &root).await {
+        return error.into_response();
+    }
+    match session.grant_preview(root) {
+        Some(capability) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(PreviewGrant {
+                prefix: format!("{}{capability}/", crate::auth::PREVIEW_PREFIX),
+            }),
+        )
+            .into_response(),
+        None => (StatusCode::UNAUTHORIZED, "Browser session ended").into_response(),
+    }
+}
+
+/// Serve a file under a preview capability. Authentication resolved the
+/// capability to its root, so the path segment itself is not consulted here.
+async fn read_preview_asset(
+    State(state): State<AppState>,
+    Extension(root): Extension<AssetRoot>,
+    Path((_capability, relative_path)): Path<(String, String)>,
+    Query(query): Query<AssetQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = read_asset(&state, &root, &relative_path, &query, &headers)
+        .await
+        .into_response();
+    // The frame is embedded by a `require-corp` document, so it must declare
+    // an embedder policy of its own; `credentialless` lets the previewed page
+    // load third-party subresources without credentials. Its own
+    // subresources come from an opaque origin, so they must be embeddable
+    // cross-origin.
+    for (name, value) in [
+        ("cross-origin-embedder-policy", "credentialless"),
+        ("cross-origin-resource-policy", "cross-origin"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+pub(super) fn router() -> Router<AppState> {
+    Router::new().route("/preview", post(grant_preview)).route(
+        "/preview/:capability/*relative_path",
+        get(read_preview_asset),
+    )
+}
+
 /// Serve an asset, appending the preview bridge when the request opted in and
 /// the file is an HTML document.
 pub(crate) async fn stream_asset_response(
@@ -72,6 +196,16 @@ pub(crate) async fn stream_asset_response(
     query: &AssetQuery,
     request_headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
+    if query.editor_shell {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, ASSET_CACHE_CONTROL)
+            .body(Body::from(
+                "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>",
+            ))
+            .map_err(|error| ApiError::Internal(error.to_string()));
+    }
     if query.wants_preview_bridge() && is_html(&binary_file.mime_type) {
         return stream_with_suffix(binary_file, PREVIEW_BRIDGE_SUFFIX).await;
     }
@@ -114,6 +248,7 @@ mod tests {
     fn query(preview_bridge: Option<&str>) -> AssetQuery {
         AssetQuery {
             preview_bridge: preview_bridge.map(str::to_string),
+            editor_shell: false,
         }
     }
 
@@ -132,6 +267,26 @@ mod tests {
             .await
             .expect("collect body");
         String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    #[tokio::test]
+    async fn editor_shell_keeps_the_asset_origin_without_executing_document_bytes() {
+        let query: AssetQuery = serde_json::from_str(r#"{"editor_shell":true}"#).unwrap();
+        let response = stream_asset_response(
+            html_file(PathBuf::from("unused.md"), 0),
+            &query,
+            &HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            body_string(response).await,
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
+        );
     }
 
     #[test]

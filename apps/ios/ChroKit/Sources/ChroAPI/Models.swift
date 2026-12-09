@@ -1,6 +1,6 @@
 import Foundation
 
-// Request and result bodies of crates/server-contract/src/api.rs.
+// Request and result bodies of crates/server-contract/src/operator/api.rs.
 // Field names follow the wire (snake_case is converted by APIDecoder/APIEncoder).
 
 public struct ProjectView: Codable, Equatable, Sendable, Identifiable {
@@ -70,7 +70,7 @@ public struct SessionView: Codable, Equatable, Sendable, Identifiable {
 public struct SessionList: Codable, Equatable, Sendable { public let sessions: [SessionView] }
 
 public struct AgentChoice: Codable, Equatable, Sendable {
-    /// `claude`, `codex` or `pi`.
+    /// The server's agent name, retained as a string for newer executors.
     public var agent: String?
     public var model: String?
     /// `low`, `medium`, `high`, `xhigh`, `max` or `ultra`.

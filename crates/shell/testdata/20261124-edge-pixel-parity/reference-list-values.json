@@ -1,0 +1,57 @@
+{
+  "reference_source": {
+    "manifest": "evidence-runs/reference-sort-preview-both.json",
+    "path": "/private/tmp/edge-parity/evidence/reference-sort-preview-both/reference.json",
+    "sha256": "ea499854b931e863ff26a33f4708138ceed3fd9623a764b58a23a014cb2d678c",
+    "bytes": 67665188,
+    "source_files": {
+      "capture-reference.cjs": "88cdbb00a993468a10025752e65d65b30278b08c331bb2ce93c7da1be3799aad",
+      "reference.tsx": "8dcd4a53c12a0ef85d0a518d7c141a9ffd446be2880c659628f4a68d515241ba",
+      "fixtures.json": "94300b5a76a043637a263b65635ffdbb83e2dea959aa8afd6403e139a454c06f"
+    }
+  },
+  "values": {
+    "sort_width": {
+      "surface": "dark/list-sort",
+      "element": 84,
+      "property": "width",
+      "value": "172px"
+    },
+    "sort_height": {
+      "surface": "dark/list-sort",
+      "element": 84,
+      "property": "height",
+      "value": "100px"
+    },
+    "sort_button": {
+      "surface": "dark/list",
+      "element": 4,
+      "property": "width",
+      "value": "24px"
+    },
+    "list_new_button": {
+      "surface": "dark/list",
+      "element": 11,
+      "property": "width",
+      "value": "20px"
+    },
+    "list_mic_button": {
+      "surface": "dark/list",
+      "element": 25,
+      "property": "width",
+      "value": "20px"
+    },
+    "list_row_height": {
+      "surface": "dark/list",
+      "element": 15,
+      "property": "height",
+      "value": "32px"
+    },
+    "list_row_tracking": {
+      "surface": "dark/list",
+      "element": 15,
+      "property": "letter-spacing",
+      "value": "-0.06px"
+    }
+  }
+}

@@ -162,21 +162,6 @@ struct LiveFilesTests {
         }
     }
 
-    @Test func theDirectoryAgentReadsBriefsAndTheLedger() async throws {
-        desktop.reply("GET /rpc/projects/\(Self.project)/directory-agent", [
-            "path": "src", "brief": NSNull(), "inheritedBrief": ["path": "AGENTS.md"],
-            "ledger": [["taskId": "t-1", "slug": NSNull(), "title": "Add removeStock", "summary": "Done.", "outcome": "merged", "updatedAt": "2026-11-14T09:00:00Z"]],
-        ])
-        let (files, _) = try await service()
-        let agent = try await files.directoryAgent(projectID: Self.project, path: "src")
-        #expect(agent.path == "src")
-        #expect(agent.brief == nil)
-        #expect(agent.inheritedBrief == "AGENTS.md")
-        #expect(agent.ledger == [.init(sessionID: "t-1", title: "Add removeStock", summary: "Done.", outcome: .merged,
-                                       updatedAt: RFC3339.parse("2026-11-14T09:00:00Z")!)])
-        #expect(desktop.requests("GET", "/rpc/projects/\(Self.project)/directory-agent").first?.query == ["path": "src"])
-    }
-
     @Test func pathProbesAskTheTaskOrTheProject() async throws {
         desktop.reply("POST /rpc/tasks/\(Self.session)/probe-paths", ["results": [
             ["exists": true, "kind": "file", "absolute_path": "/wt/a/src/stock.ts", "root": "/wt/a", "relative_path": "src/stock.ts", "line": 7, "column": NSNull()],

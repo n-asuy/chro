@@ -1,137 +1,47 @@
-# @chro/desktop
+# Chro desktop
 
-Electron desktop application with a React SPA renderer. The frontend uses TanStack Router (file-based routing), Vite, Zustand, and Tailwind CSS. A bundled Rust server (Axum) handles backend logic, database persistence, and real-time streaming.
+Chro's desktop is the native Rust/GPUI `app` package in the root workspace.
+Its sources and assets live here; release inputs live in `packaging/`.
+The app re-executes `chro-gpui --chro-embedded-server` to run its authenticated
+backend in a separate process. No sibling server installation is needed.
 
-## Development
+Build from the repository root on Spark:
 
-```bash
-bun dev
+```sh
+~/.claude/skills/macos-cross/build.sh build -p app --profile preview --locked
 ```
 
-This starts three processes concurrently:
+Launch the returned `target/aarch64-apple-darwin/preview/chro-gpui`
+binary. Use `--data-dir /tmp/chro-desktop-profile` for an isolated profile.
+The default root Cargo member is this desktop. See [AGENTS.md](../../AGENTS.md)
+for workspace tests, Clippy and the CMake-enabled speech build.
 
-| Process | Command | Port |
-|---------|---------|------|
-| Rust server | `cargo run ... chro-server` | `4310` |
-| Vite dev server | `vite` | `3400` |
-| Electron shell | `electron .` | — |
+The framework/editor dependencies retain the root manifest's pinned Git
+revision. Compile-time contract data is in `crates/server-contract/data`;
+shared UI test fixtures are in `crates/shell/testdata/`. Private evidence stays in root docs.
 
-### Web-only (no Electron)
+## Idle measurement
 
-```bash
-bun dev:web
-```
+Use a separate `--data-dir` profile with the conversation already open, then
+set `CHRO_PERF=1`, `CHRO_PERF_SCENARIO=idle`, `CHRO_PERF_TASK_ID` to its task UUID,
+and `CHRO_PERF_REPORT` to the output JSON path. Start through `opdev` as usual.
+`CHRO_PERF_IDLE_MS` defaults to 30000 (range 1000–60000);
+`CHRO_PERF_EXIT_AFTER_REPORT=1` quits that isolated instance after reporting.
 
-Runs only the Rust server and Vite. The app is accessible at `http://localhost:3400` in any browser, useful for rapid UI iteration.
-
-In dev, `dev:vite` also builds a small `napi-rs` addon (`.native/chro-filesystem.node`) and uses it for fast local handling of:
-
-- `GET /rpc/projects/:projectId/entries`
-- `GET /rpc/projects/:projectId/file`
-
-Set `CHRO_ENABLE_NAPI_FS=0` to disable the addon and force pure HTTP proxy behavior.
-
-The bundled Rust server now uses an explicit CORS allowlist. Defaults cover the desktop renderer in dev (`http://localhost:3400`, `http://127.0.0.1:3400`) and the packaged app on every platform: macOS and Linux load it from `tauri://localhost`, while the Windows webview serves the same assets over `http://tauri.localhost` (`https://tauri.localhost` when the secure scheme is enabled). Add browser extension origins with `CHRO_ALLOWED_ORIGINS`, for example `CHRO_ALLOWED_ORIGINS=chrome-extension://<extension-id>`.
-
-## Directory Layout
-
-```
-apps/desktop/
-├── src/                    # React SPA (renderer process)
-│   ├── main.tsx            # Entry point
-│   ├── routes/             # TanStack Router file-based routes
-│   │   ├── __root.tsx      # Root layout with providers
-│   │   ├── index.tsx       # Home / onboarding
-│   │   └── projects/
-│   │       └── $projectId/
-│   │           ├── files.tsx   # File explorer
-│   │           ├── session/    # Agent session view
-│   │           └── settings.tsx
-│   ├── tasks/              # Task / project data layer (API, types)
-│   ├── files/              # File explorer (state, components)
-│   ├── session/            # Agent session (state, components)
-│   ├── sidebar/            # Sidebar navigation
-│   ├── settings/           # Settings UI
-│   ├── components/         # Shared React components
-│   ├── dialogs/            # Modal dialogs
-│   ├── lib/                # API clients and utilities
-│   │   ├── backend-client.ts
-│   │   ├── desktop-bridge.ts
-│   │   ├── executor-client.ts
-│   │   ├── git-client.ts
-│   │   └── workspace-client.ts
-│   ├── hooks/              # Global custom hooks
-│   ├── types/              # TypeScript type definitions
-│   ├── i18n/               # Internationalization
-│   └── styles/             # Global CSS
-├── electron/               # Electron main process
-│   ├── main.ts             # Window management, app lifecycle
-│   ├── preload.ts          # IPC bridge (contextBridge)
-│   ├── db.ts               # SQLite setup
-│   ├── protocol.ts         # Custom protocol handlers
-│   ├── tray.ts             # System tray
-│   └── shell-utils.ts      # Shell integration
-├── public/                 # Static assets
-├── assets/                 # App icons and logos
-├── build/                  # macOS entitlements
-├── scripts/                # Build and deploy scripts
-├── index.html              # Root HTML
-├── vite.config.ts          # Vite configuration
-├── tailwind.config.ts      # Tailwind CSS configuration
-└── package.json            # Dependencies and build config
-```
-
-## Key Patterns
-
-### State Management
-
-- **Zustand** stores for local UI state (task board, file tree, session, prompt editor).
-- **React Query** for server state, caching, and optimistic updates.
-- **React Context** for global providers (language, settings modal).
-
-### IPC Bridge
-
-The Electron preload script exposes `window.desktop` via `contextBridge`:
-
-- `desktop.selectWorkspace()` — native folder picker
-- `desktop.update.check()` / `desktop.update.download()` — auto-updates
-
-### API Clients
-
-HTTP clients in `src/lib/` communicate with the Rust backend on port `4310`:
-
-- `taskApi` — task CRUD and RPC endpoints
-- `workspaceClient` — workspace management
-- `gitClient` — git operations (commit, branch, diff)
-- `executorClient` — agent executor profiles
-- `filesystemApi` — file read/write/search
-
-### Routing
-
-TanStack Router with file-based routing in `src/routes/`. Dynamic segments use `$param` convention (e.g., `$projectId`, `$taskId`).
-
-## Building & Packaging
-
-```bash
-bun run build               # Vite build + unsigned Tauri build
-bun run package:mac:nosign  # Local unsigned macOS bundle, for QA
-bun run package:win:nosign  # Local unsigned Windows bundle, for QA
-```
-
-The `:nosign` scripts exist to reproduce problems that only appear in a
-packaged app (updater behaviour, sidecar resolution, the packaged webview's
-origin) without needing signing credentials. They stay local: nothing here
-publishes.
-
-Releases are cut with `bun run release` (see `.claude/commands/release.md`),
-which only bumps the version and pushes a `v*` tag. Everything after that —
-building, signing, and publishing every platform — happens in CI, so a release
-cannot skip the export-sanitization, provenance, and signing gates.
-
-Tauri is configured for:
-- **macOS** — dmg + app (signed and notarized)
-- **Windows** — nsis (signed via Azure Artifact Signing in CI; see `.github/actions/setup-artifact-signing`)
-
-The packaged app bundles:
-- Compiled Vite output (`dist-vite/`)
-- Rust server binary (`chro-server`) as a Tauri sidecar
+The scenario waits for the real conversation and file panel, allows three
+seconds for entrance motion, then observes without injecting input or requesting
+frames. The report includes painted main-window roots, idle FPS, kernel-accounted
+main-thread CPU, and mean shell construction plus root layout/prepaint/paint work
+per frame. The latter excludes GPU execution and is null when no frames paint.
+`fixture_ready` and `idle_cpu_target_met` are separate checks. Ordinary feed,
+animation, accessibility and native-pane work remains enabled. The scenario does
+not activate a window unless `CHRO_PERF_ACTIVATE=1` is set. That option activates
+once before settling, and the report records activation changes during the
+interval. Launching the desktop can still take focus.
+`CHRO_PERF_FOCUS_COMPOSER=1` focuses the open conversation's composer before
+settling, including its normal caret blinking in the workload. The report
+records composer focus at both boundaries for matched comparisons.
+For a separate macOS background-window case, `CHRO_PERF_DEACTIVATE=1`
+deactivates only the isolated application before settling. It keeps the
+conversation and its input focus mounted, so inactive caret wakeups can be
+compared without disabling the caret feature or changing its blink interval.

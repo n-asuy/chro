@@ -2,31 +2,33 @@ import ChroDomain
 import ChroServices
 import SwiftUI
 
-/// `.gprompt`: the composer card and, in a git project, the From / Worktree tray.
+/// `.gprompt`: the composer card and, in a git project, the execution tray above it.
 struct ComposerView: View {
     @Bindable var model: ComposerModel
-    /// The From / Worktree tray; a session's composer has none.
+    /// The execution tray; a session's composer has none.
     var showsTray: Bool?
     /// Nothing in the model pill can change (a turn is running).
     var isModelPickerDisabled = false
     /// Inside the card above the editor: the conversation's queue and image tiles.
     var header: AnyView?
-    /// After the model pill: the conversation's Refs button.
+    /// After the model pill: the conversation's Refs button, a beta feature.
     var accessory: AnyView?
     /// Replaces the Send button: the conversation's Send / Add to queue / Stop.
     var trailing: AnyView?
     let onSend: () -> Void
     @Environment(SheetPresenter.self) private var sheets
+    @Environment(FeatureFlags.self) private var flags
+    @Environment(Dictation.self) private var dictation
     @FocusState private var editorFocused: Bool
 
     private static let placeholder = "Research, write, or ship from your notes... @ for files, / for skills"
 
     var body: some View {
         VStack(spacing: 0) {
+            if showsTray ?? (!model.isScratch && model.isRepository) { ComposerTray(model: model) }
             // The composer keeps its full height (it grows with the text size);
             // what sits above it gives way instead.
             card.fixedSize(horizontal: false, vertical: true)
-            if showsTray ?? !model.isScratch { tray }
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -46,28 +48,19 @@ struct ComposerView: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                TextField("", text: $model.text, axis: .vertical)
-                    .textStyle(.composer)
-                    .foregroundStyle(Palette.fg)
-                    .lineLimit(1...5)
-                    .focused($editorFocused)
-                    .accessibilityLabel("Message")
+                ComposerTextField(model: model, focused: $editorFocused)
             }
                 .frame(minHeight: 24, alignment: .top)
                 .onChange(of: model.text) { old, new in openPickerOnTrigger(old: old, new: new) }
+            DictationLiveWords(model: model)
+            DictationNoticeBanner(model: model)
             HStack(spacing: 8) {
-                HStack(spacing: 2) {
-                    Button { sheets.present { ComposerContextSheet(model: model) } } label: {
-                        Icon(.plus, size: 19).frame(width: 40, height: 40).minimumHitArea()
-                    }
-                    .buttonStyle(PressableStyle(cornerRadius: 20))
-                    .foregroundStyle(Palette.t300)
-                    .accessibilityLabel("Add context")
-                    Rectangle().fill(Palette.border).frame(width: 1, height: 18).padding(.horizontal, 4)
-                    modelPill
-                    if let accessory { accessory }
+                if dictation.phase.target == model.dictationTarget {
+                    DictationRecorder(model: model)
+                } else {
+                    controls
+                    DictationButton(model: model)
                 }
-                Spacer(minLength: 0)
                 if let trailing { trailing } else { sendButton }
             }
         }
@@ -75,6 +68,23 @@ struct ComposerView: View {
         .background(RoundedRectangle(cornerRadius: 16).surface(Palette.bg, elevation: editorFocused ? .raised : .hairline))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.border))
         .zIndex(2)
+        .dictationComposer(model, dictation: dictation)
+    }
+
+    /// Context, the model and the accessory; the recorder takes their place while dictating.
+    @ViewBuilder private var controls: some View {
+        HStack(spacing: 2) {
+            Button { sheets.present { ComposerContextSheet(model: model) } } label: {
+                Icon(.plus, size: 19).frame(width: 40, height: 40).minimumHitArea()
+            }
+            .buttonStyle(PressableStyle(cornerRadius: 20))
+            .foregroundStyle(Palette.t300)
+            .accessibilityLabel("Add context")
+            Rectangle().fill(Palette.border).frame(width: 1, height: 18).padding(.horizontal, 4)
+            modelPill
+            if let accessory, flags.isEnabled(.sessionReferencesPopover) { accessory }
+        }
+        Spacer(minLength: 0)
     }
 
     private var referencePills: some View {
@@ -122,45 +132,23 @@ struct ComposerView: View {
     }
 
     private var sendButton: some View {
-        Button(action: onSend) {
+        Button { Task { if await dictation.settle(model.dictationTarget) { onSend() } } } label: {
             Group {
                 if model.isSending { Spinner(size: 17) } else { Icon(.arrowUpBold, size: 18) }
             }
             .frame(width: 36, height: 36)
-            .primaryFill(isEnabled: model.canSend, in: Circle())
+            .primaryFill(isEnabled: canSend, in: Circle())
             .minimumHitArea()
         }
         .buttonStyle(.plain)
-        .allowsHitTesting(model.canSend)
+        .allowsHitTesting(canSend)
         .accessibilityLabel("Send")
-        .accessibilityAddTraits(model.canSend ? [] : .isStaticText)
+        .accessibilityAddTraits(canSend ? [] : .isStaticText)
     }
 
-    /// `.tray`: tucked under the card.
-    private var tray: some View {
-        HStack(spacing: 4) {
-            TrayChip(icon: .gitBranch, label: model.baseBranch, accessibility: "From") {
-                sheets.present { BranchSheet(model: model) }
-            }
-            // execution-options-controls.tsx: a dropdown of Worktree and Local.
-            Menu {
-                Picker("Checkout", selection: $model.useWorktree) {
-                    Text("Worktree").tag(true)
-                    Text("Local").tag(false)
-                }
-            } label: {
-                TrayChipLabel(icon: .laptop, label: model.useWorktree ? "Worktree" : "Local")
-            }
-            .accessibilityLabel("Checkout: \(model.useWorktree ? "Worktree" : "Local")")
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 26)
-        .frame(minHeight: 70, alignment: .top)
-        .background(UnevenRoundedRectangle(bottomLeadingRadius: 16, bottomTrailingRadius: 16).fill(Palette.muted.opacity(0.6)))
-        .padding(.horizontal, 2)
-        .padding(.top, -26)
-        .zIndex(1)
+    /// The draft can be sent, or words being dictated into it can.
+    private var canSend: Bool {
+        model.canSend || (!model.isSending && dictation.phase.target == model.dictationTarget && !dictation.liveText.isEmpty)
     }
 
     /// Typing `@` at a word start opens the context picker, `/` opens Skills.
@@ -169,36 +157,6 @@ struct ComposerView: View {
         let before = new.dropLast().last
         guard before == nil || before!.isWhitespace else { return }
         sheets.present(tall: true) { ContextPickerSheet(model: model, view: typed == "/" ? .skills : .root) }
-    }
-}
-
-/// `.xchip`
-struct TrayChip: View {
-    let icon: LucideName
-    let label: String
-    let accessibility: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) { TrayChipLabel(icon: icon, label: label) }
-            .buttonStyle(PressableStyle())
-            .accessibilityLabel("\(accessibility): \(label)")
-    }
-}
-
-/// A tray chip's glyph and value, shared by its button and menu forms.
-struct TrayChipLabel: View {
-    let icon: LucideName
-    let label: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Icon(icon, size: 16).foregroundStyle(Palette.t300)
-            Text(label).textStyle(.trayChip).foregroundStyle(Palette.fg).lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
     }
 }
 

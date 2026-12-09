@@ -12,6 +12,9 @@ import Testing
 struct LiveSessionsTests {
     static let project = "11111111-0000-4000-8000-000000000001"
     static let general = "22222222-0000-4000-8000-000000000002"
+    static let idle = "aaaa0000-0000-4000-8000-000000000001"
+    static let running = "bbbb0000-0000-4000-8000-000000000002"
+    static let archived = "cccc0000-0000-4000-8000-000000000003"
     let desktop = FakeDesktop()
 
     init() {
@@ -64,6 +67,19 @@ struct LiveSessionsTests {
         #expect(phone.workspace.sessionList.value.count == 2)
     }
 
+    /// The host sends an archive, by hand or after a merge, as the archived row
+    /// with its reason (a deletion is a removal): the list drops the row.
+    @Test func anArchivedRowFromALivePatchLeavesTheList() async throws {
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        var archived = FakeDesktop.task(Self.idle, project: Self.project, title: "Older", status: "cancelled", updatedAt: "2026-11-14T10:00:00.000Z")
+        archived["archive_reason"] = "manual"
+        archived["archived_at"] = "2026-11-14T10:00:00.000Z"
+        try await desktop.upsertTask(archived)
+        try await eventually("archived row dropped") { phone.workspace.sessionList.value.map(\.id) == [Self.running] }
+        #expect(try await phone.workspace.status(of: Self.idle) == "cancelled")
+    }
+
     /// The host ending the task stream (a reply too large for an old host, a restart)
     /// keeps the rows until the next snapshot replaces them: an open session screen
     /// never loses its session while the stream starts over.
@@ -90,39 +106,120 @@ struct LiveSessionsTests {
         _ = try await listed(phone.workspace, 1)
     }
 
-    @Test func archiveCancelsALiveRunThenSetsCancelled() async throws {
+    @Test func archivingARunningSessionStopsItThenSetsCancelled() async throws {
         let phone = try desktop.phone()
         _ = try await listed(phone.workspace, 2)
-        try await phone.workspace.archive(sessionID: "bbbb0000-0000-4000-8000-000000000002")
+        try await phone.workspace.archive(sessionID: Self.running, stoppingRun: true)
         let writes = desktop.requests.filter { $0.method != "GET" }
-        #expect(writes.map(\.path) == ["/rpc/tasks/bbbb0000-0000-4000-8000-000000000002/cancel", "/rpc/tasks/bbbb0000-0000-4000-8000-000000000002/status"])
+        #expect(writes.map(\.path) == ["/rpc/tasks/\(Self.running)/cancel", "/rpc/tasks/\(Self.running)/status"])
         #expect(writes[1].method == "PATCH")
         #expect(writes[1].bodyObject as? [String: String] == ["status": "cancelled"])
-        #expect(phone.workspace.sessionList.value.map(\.id) == ["aaaa0000-0000-4000-8000-000000000001"])
+        #expect(phone.workspace.sessionList.value.map(\.id) == [Self.idle])
         let archived = try await phone.workspace.archivedSessions(projectID: Self.project, matching: "", offset: 0).sessions
-        #expect(archived.map(\.id) == ["bbbb0000-0000-4000-8000-000000000002", "cccc0000-0000-4000-8000-000000000003"])
+        #expect(archived.map(\.id) == [Self.running, Self.archived])
         #expect(archived[0].archivedAt > archived[1].archivedAt)
     }
 
     @Test func archivingAnIdleSessionDoesNotCancel() async throws {
         let phone = try desktop.phone()
         _ = try await listed(phone.workspace, 2)
-        try await phone.workspace.archive(sessionID: "aaaa0000-0000-4000-8000-000000000001")
-        #expect(desktop.requests("POST", "/rpc/tasks/aaaa0000-0000-4000-8000-000000000001/cancel").isEmpty)
+        try await phone.workspace.archive(sessionID: Self.idle, stoppingRun: false)
+        #expect(desktop.requests("POST", "/rpc/tasks/\(Self.idle)/cancel").isEmpty)
+        #expect(desktop.requests("PATCH", "/rpc/tasks/\(Self.idle)/status").count == 1)
     }
 
-    @Test func restoreReturnsTheTaskToPending() async throws {
+    @Test func aRunAlreadyStoppedCountsAsStopped() async throws {
+        desktop.edit { $0.failures["/rpc/tasks/\(Self.running)/cancel"] = (404, "Not found") }
         let phone = try desktop.phone()
         _ = try await listed(phone.workspace, 2)
-        try await phone.workspace.restore(sessionID: "cccc0000-0000-4000-8000-000000000003")
-        #expect(desktop.requests("PATCH", "/rpc/tasks/cccc0000-0000-4000-8000-000000000003/status").first?.bodyObject as? [String: String] == ["status": "pending"])
-        #expect(phone.workspace.sessionList.value.contains { $0.id == "cccc0000-0000-4000-8000-000000000003" })
+        try await phone.workspace.archive(sessionID: Self.running, stoppingRun: true)
+        #expect(phone.workspace.sessionList.value.map(\.id) == [Self.idle])
     }
 
-    @Test func archivingAnUnknownSessionIsNotFound() async throws {
+    @Test func aRunThatCannotBeStoppedIsNotArchived() async throws {
+        desktop.edit { $0.failures["/rpc/tasks/\(Self.running)/cancel"] = (500, "stop failed") }
         let phone = try desktop.phone()
         _ = try await listed(phone.workspace, 2)
-        await #expect(throws: ServiceError.notFound("Session")) { try await phone.workspace.archive(sessionID: "nope") }
+        await #expect(throws: ServiceError.unavailable("stop failed")) { try await phone.workspace.archive(sessionID: Self.running, stoppingRun: true) }
+        #expect(desktop.requests("PATCH", "/rpc/tasks/\(Self.running)/status").isEmpty)
+        #expect(phone.workspace.sessionList.value.count == 2)
+    }
+
+    @Test func aStopWhoseAnswerWasLostIsNotArchived() async throws {
+        desktop.edit { $0.rpcErrors["POST /rpc/tasks/\(Self.running)/cancel"] = ("deadline_exceeded", "too long") }
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        await #expect(throws: ServiceError.outcomeUnknown("too long")) { try await phone.workspace.archive(sessionID: Self.running, stoppingRun: true) }
+        #expect(desktop.requests("PATCH", "/rpc/tasks/\(Self.running)/status").isEmpty)
+    }
+
+    @Test func restoreSetsTheGivenStatus() async throws {
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        try await phone.workspace.restore(sessionID: Self.archived, to: "failed")
+        #expect(desktop.requests("PATCH", "/rpc/tasks/\(Self.archived)/status").first?.bodyObject as? [String: String] == ["status": "failed"])
+        #expect(phone.workspace.sessionList.value.first { $0.id == Self.archived }?.status == "failed")
+    }
+
+    @Test func archivingAnUnknownSessionIsTheDesktopsError() async throws {
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        await #expect(throws: ServiceError.unavailable("Not found")) { try await phone.workspace.archive(sessionID: "nope", stoppingRun: false) }
+    }
+
+    // MARK: Deleting
+
+    @Test func theDeletePlanIsReadFromTheDesktop() async throws {
+        desktop.edit { $0.deletePlans[Self.idle] = ["branch": "ch/aaaa-x", "worktrees": ["/w"], "uncommitted_files": NSNull()] }
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        #expect(try await phone.workspace.deletePlan(sessionID: Self.idle) == SessionDeletePlan(branch: "ch/aaaa-x", worktrees: ["/w"], uncommittedFiles: nil))
+    }
+
+    @Test func deleteRemovesTheSessionAndTheStreamDropsIt() async throws {
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        try await phone.workspace.delete(sessionID: Self.idle)
+        #expect(desktop.requests("DELETE", "/rpc/tasks/\(Self.idle)").count == 1)
+        try await eventually("dropped") { phone.workspace.sessionList.value.map(\.id) == [Self.running] }
+        #expect(desktop.violations.isEmpty)
+    }
+
+    @Test func aRefusedDeleteIsTheDesktopsError() async throws {
+        desktop.edit { $0.failures["/rpc/tasks/\(Self.running)"] = (500, "run did not stop") }
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        await #expect(throws: ServiceError.unavailable("run did not stop")) { try await phone.workspace.delete(sessionID: Self.running) }
+    }
+
+    /// A desktop whose allowlist predates the two routes.
+    @Test func anOlderDesktopRefusesBothRoutes() async throws {
+        let refusal = (code: "forbidden", message: "this endpoint is not available to paired devices")
+        desktop.edit {
+            $0.rpcErrors["GET /rpc/tasks/\(Self.idle)/delete-plan"] = refusal
+            $0.rpcErrors["DELETE /rpc/tasks/\(Self.idle)"] = refusal
+        }
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        await #expect(throws: ServiceError.unavailable(refusal.message)) { try await phone.workspace.deletePlan(sessionID: Self.idle) }
+        await #expect(throws: ServiceError.unavailable(refusal.message)) { try await phone.workspace.delete(sessionID: Self.idle) }
+    }
+
+    @Test func aDeleteWhoseAnswerWasLostHasAnUnknownOutcome() async throws {
+        desktop.edit { $0.rpcErrors["DELETE /rpc/tasks/\(Self.idle)"] = ("deadline_exceeded", "too long") }
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        await #expect(throws: ServiceError.outcomeUnknown("too long")) { try await phone.workspace.delete(sessionID: Self.idle) }
+    }
+
+    @Test func theStatusIsReadPastTheStream() async throws {
+        let phone = try desktop.phone()
+        _ = try await listed(phone.workspace, 2)
+        #expect(try await phone.workspace.status(of: Self.idle) == "completed")
+        #expect(try await phone.workspace.status(of: Self.archived) == "cancelled")
+        #expect(try await phone.workspace.status(of: "eeee0000-0000-4000-8000-00000000000e") == nil)
+        desktop.edit { $0.rpcErrors["GET /v1/sessions/\(Self.idle)"] = ("deadline_exceeded", "too long") }
+        await #expect(throws: ServiceError.unavailable("too long")) { try await phone.workspace.status(of: Self.idle) }
     }
 
     // MARK: Starting

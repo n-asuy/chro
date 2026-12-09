@@ -36,6 +36,19 @@ public struct ToolRow: Equatable, Sendable {
         case denied(String)
     }
 
+    /// A plan the agent proposed: a card of its own (PlanPresentationCard).
+    public struct Plan: Equatable, Sendable {
+        public enum Tone: Equatable, Sendable { case proposed, denied, timedOut }
+
+        public var markdown: String
+        public var tone: Tone
+
+        public init(markdown: String, tone: Tone) {
+            self.markdown = markdown
+            self.tone = tone
+        }
+    }
+
     public let tool: ToolUse
 
     public init(_ tool: ToolUse) { self.tool = tool }
@@ -44,6 +57,15 @@ public struct ToolRow: Equatable, Sendable {
     public var isQuestion: Bool {
         if case .tool = tool.action { return tool.toolName == QuestionPrompt.toolName }
         return false
+    }
+
+    public var plan: Plan? {
+        guard case .planPresentation(let markdown) = tool.action else { return nil }
+        switch tool.status {
+        case .denied: return Plan(markdown: markdown, tone: .denied)
+        case .timedOut: return Plan(markdown: markdown, tone: .timedOut)
+        default: return Plan(markdown: markdown, tone: .proposed)
+        }
     }
 
     public var icon: IconKind {
@@ -61,12 +83,12 @@ public struct ToolRow: Equatable, Sendable {
     public var label: String { tool.toolName.isEmpty ? "Command" : tool.toolName }
 
     private var command: String {
-        if case .commandRun(let command, _) = tool.action { return command.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if case .commandRun(let command, _, _) = tool.action { return command.trimmingCharacters(in: .whitespacesAndNewlines) }
         return ""
     }
 
     private var commandResult: CommandResult? {
-        if case .commandRun(_, let result) = tool.action { return result }
+        if case .commandRun(_, let result, _) = tool.action { return result }
         return nil
     }
 
@@ -78,7 +100,8 @@ public struct ToolRow: Equatable, Sendable {
     /// The monospaced text after the label.
     public var summary: String? {
         switch tool.action {
-        case .commandRun:
+        case .commandRun(_, _, let description):
+            if let first = description.flatMap(ConversationLayout.firstNonEmptyLine) { return first }
             guard let first = ConversationLayout.firstNonEmptyLine(command) else { return nil }
             return "$ \(first)" + (command.contains("\n") ? " …" : "")
         case .fileRead(let path), .fileEdit(let path, _):
@@ -159,5 +182,20 @@ public struct ToolRow: Equatable, Sendable {
         default:
             return nil
         }
+    }
+}
+
+/// One line of a tool's unified diff (conversation-view.tsx DiffLine).
+public enum ToolDiffLine {
+    public enum Kind: Equatable, Sendable { case added, removed, hunk, context }
+
+    public static func kind(_ line: String) -> Kind {
+        if line.hasPrefix("+"), !line.hasPrefix("+++") { return .added }
+        if line.hasPrefix("-"), !line.hasPrefix("---") { return .removed }
+        return line.hasPrefix("@@") ? .hunk : .context
+    }
+
+    public static func lines(_ diff: String) -> [String] {
+        diff.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     }
 }

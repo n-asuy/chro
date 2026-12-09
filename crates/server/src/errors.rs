@@ -64,7 +64,10 @@ impl IntoResponse for ApiError {
                 (StatusCode::BAD_REQUEST, "invalid uuid").into_response()
             }
             ApiError::Runtime(err) => match err {
-                RuntimeError::BadRequest(_) => {
+                RuntimeError::Filesystem(FilesystemError::RevisionConflict) => {
+                    (StatusCode::CONFLICT, err.to_string()).into_response()
+                }
+                RuntimeError::BadRequest(_) | RuntimeError::Invalid(_) => {
                     (StatusCode::BAD_REQUEST, err.to_string()).into_response()
                 }
                 RuntimeError::NotFound(_) => {
@@ -82,6 +85,9 @@ impl IntoResponse for ApiError {
                 RuntimeError::Git(git_err) => {
                     use git::GitServiceError;
                     match git_err {
+                        GitServiceError::UnbornHead => {
+                            (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+                        }
                         GitServiceError::NothingToMerge(_) => {
                             (StatusCode::CONFLICT, err.to_string()).into_response()
                         }
@@ -115,11 +121,17 @@ impl IntoResponse for ApiError {
                 ImageError::NotFound => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
                 _ => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
             },
+            ApiError::McpConfig(err @ McpConfigError::Unsupported(_)) => {
+                (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+            }
             ApiError::McpConfig(err) => {
                 error!(?err, "mcp config error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "mcp_config_error").into_response()
             }
             ApiError::Filesystem(err) => match err {
+                FilesystemError::RevisionConflict => {
+                    (StatusCode::CONFLICT, err.to_string()).into_response()
+                }
                 FilesystemError::Timeout(_) => {
                     (StatusCode::REQUEST_TIMEOUT, err.to_string()).into_response()
                 }
@@ -152,6 +164,16 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_conflicts_return_http_409_through_both_error_paths() {
+        for error in [
+            ApiError::Filesystem(FilesystemError::RevisionConflict),
+            ApiError::Runtime(RuntimeError::Filesystem(FilesystemError::RevisionConflict)),
+        ] {
+            assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        }
+    }
 
     #[test]
     fn a_busy_session_is_a_conflict_not_a_server_error() {

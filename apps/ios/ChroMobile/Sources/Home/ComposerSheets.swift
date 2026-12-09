@@ -32,7 +32,7 @@ struct ModelSheet: View {
             VStack(spacing: 0) {
                 SheetBackHeader(label: "Model") { level = .root; query = "" }
                 SheetSearchField(placeholder: "Search models...", text: $query).padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 6)
-                let list = ModelOption.search(model.models, query: query)
+                let list = ModelOption.search(model.offeredModels, query: query)
                 ScrollView {
                     SheetMenu {
                         if list.isEmpty { SheetHint(text: "No models found") }
@@ -84,40 +84,6 @@ struct ModelSheet: View {
             TwoLineLabel(title: title, detail: detail)
             if model.runtime.speed == speed { Icon(.check, size: 16).foregroundStyle(Palette.t300) }
         }
-    }
-}
-
-/// "From": the branch a worktree starts from.
-struct BranchSheet: View {
-    @Bindable var model: ComposerModel
-    @State private var query = ""
-    @State private var branches: [BranchOption] = []
-    @Environment(SheetPresenter.self) private var sheets
-
-    var body: some View {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let shown = branches.filter { needle.isEmpty || $0.name.lowercased().contains(needle) }
-        VStack(spacing: 0) {
-            SheetHeader(title: "From", search: .init(placeholder: "Search branches...", text: $query))
-            ScrollView {
-                SheetMenu {
-                    if shown.isEmpty { SheetHint(text: "No branches found") }
-                    ForEach(shown) { branch in
-                        SheetMenuRow(isHighlighted: model.baseBranch == branch.name, action: {
-                            model.baseBranch = branch.name
-                            sheets.dismiss()
-                        }) {
-                            Text(branch.name).textStyle(.menuValue).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                            if branch.isCurrent { Badge(text: "current") }
-                            if model.baseBranch == branch.name { Icon(.check, size: 16).foregroundStyle(Palette.t300) }
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: 420)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .task { branches = (try? await model.services.composer.branches(projectID: model.projectID)) ?? [] }
     }
 }
 

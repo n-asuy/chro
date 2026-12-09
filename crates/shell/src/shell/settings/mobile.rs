@@ -1,0 +1,1085 @@
+//! Native desktop phone pairing settings and its asynchronous request bridge.
+use super::*;
+use crate::mobile_pairing::{MobileAction, MobileRequest, MobileResult, DEVICE_POLL_MS};
+
+/// A pairing code renews only while the window's frames are shown: a
+/// minimized, hidden or fully covered window waits until it is seen again.
+fn mobile_window_visible(window: &Window) -> bool {
+    window.is_visible()
+}
+
+fn mobile_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .focusable()
+        .tab_stop(!disabled)
+        .focus_visible(p::focus_ring_style)
+        .px(px(10.0))
+        .h(px(30.0))
+        .max_w_full()
+        .overflow_hidden()
+        .line_clamp(1)
+        .text_ellipsis()
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(p::card_border())
+        .text_size(px(13.0))
+        .text_color(p::text())
+        .when(disabled, |button| button.opacity(0.45))
+        .when(!disabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(p::hover()))
+                .on_click(on_click)
+        })
+        .child(label.into())
+        .into_any_element()
+}
+
+fn mobile_error(heading: impl Into<SharedString>, message: Option<&str>) -> Option<AnyElement> {
+    message.map(|message| {
+        div()
+            .text_size(px(12.0))
+            .text_color(p::deleted())
+            .child(heading.into())
+            .child(div().child(message.to_owned()))
+            .into_any_element()
+    })
+}
+
+/// Paint integer-sized modules with a four-module quiet zone. Generating the
+/// matrix locally avoids loading QR markup or a network image in the pane.
+fn mobile_qr(url: &str) -> Option<AnyElement> {
+    let code = qrcode::QrCode::with_error_correction_level(url, qrcode::EcLevel::M).ok()?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let mut element = canvas(
+        move |bounds, _, _| bounds,
+        move |_, bounds, window, _| {
+            window.paint_quad(gpui::fill(bounds, gpui::rgb(0xffffff)));
+            let scale = (f32::from(bounds.size.width) / (width + 8) as f32)
+                .floor()
+                .max(1.0);
+            let inset = (f32::from(bounds.size.width) - scale * width as f32) / 2.0;
+            for y in 0..width {
+                for x in 0..width {
+                    if colors[y * width + x] == qrcode::Color::Dark {
+                        let origin = bounds.origin
+                            + gpui::point(
+                                px(inset + x as f32 * scale),
+                                px(inset + y as f32 * scale),
+                            );
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(origin, size(px(scale), px(scale))),
+                            gpui::rgb(0x000000),
+                        ));
+                    }
+                }
+            }
+        },
+    )
+    .w_full()
+    .max_w(px(260.0));
+    element.style().aspect_ratio = Some(1.0);
+    Some(element.into_any_element())
+}
+
+impl ChroShell {
+    fn mobile_request(&self, action: MobileAction) {
+        self.api.request_mobile(MobileRequest {
+            generation: 0,
+            action,
+        });
+    }
+
+    fn mobile_visible(&self) -> bool {
+        self.settings_state.settings_section == crate::settings_view::SettingsSection::Mobile
+            && (self.settings_state.settings_modal_open
+                || self
+                    .workspace
+                    .layout
+                    .active_tab()
+                    .is_some_and(|tab| matches!(tab.kind, TabKind::Settings)))
+    }
+
+    pub(in crate::shell) fn ensure_mobile_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_state.mobile_panel.loaded
+            && !self.settings_state.mobile_panel.interfaces_loading
+            && self.settings_state.mobile_panel.interfaces_error.is_none()
+        {
+            self.reload_mobile_interfaces(cx);
+        }
+        if !self.settings_state.mobile_panel.devices_loaded
+            && !self.settings_state.mobile_panel.devices_loading
+            && self.settings_state.mobile_panel.devices_error.is_none()
+        {
+            self.reload_mobile_devices(false, cx);
+        }
+        if self.mobile_visible() && !self.settings_state.mobile_clock_running {
+            self.settings_state.mobile_clock_running = true;
+            let window_handle = self.window_handle;
+            cx.spawn(async move |shell, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let visible = window_handle
+                    .update(cx, |_, window, _| mobile_window_visible(window))
+                    .unwrap_or(false);
+                let keep_running = shell
+                    .update(cx, |shell, cx| {
+                        if !shell.mobile_visible() {
+                            shell.settings_state.mobile_clock_running = false;
+                            return false;
+                        }
+                        let now = shell.utc_now().timestamp_millis();
+                        let active = shell.window_active;
+                        if shell.settings_state.mobile_panel.should_renew(now, visible) {
+                            shell.generate_mobile_offer(true, cx);
+                        }
+                        if active
+                            && shell.settings_state.mobile_panel.waiting_for_scan(now)
+                            && now >= shell.settings_state.mobile_panel.next_device_poll
+                        {
+                            shell.settings_state.mobile_panel.next_device_poll =
+                                now + DEVICE_POLL_MS;
+                            shell.reload_mobile_devices(true, cx);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(in crate::shell) fn reload_mobile_interfaces(&mut self, cx: &mut Context<Self>) {
+        if self.settings_state.mobile_panel.interfaces_loading
+            || self.settings_state.mobile_panel.address_saving
+        {
+            return;
+        }
+        self.settings_state.mobile_panel.interfaces_loading = true;
+        self.settings_state.mobile_panel.interfaces_error = None;
+        self.mobile_request(MobileAction::Interfaces);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn reload_mobile_devices(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        if self.settings_state.mobile_panel.devices_loading
+            || self.settings_state.mobile_panel.revoking
+        {
+            return;
+        }
+        self.settings_state.mobile_panel.devices_loading = true;
+        if !quiet {
+            self.settings_state.mobile_panel.devices_error = None;
+        }
+        self.settings_state.mobile_panel.devices_generation = self
+            .settings_state
+            .mobile_panel
+            .devices_generation
+            .wrapping_add(1);
+        self.api.request_mobile(MobileRequest {
+            generation: self.settings_state.mobile_panel.devices_generation,
+            action: MobileAction::Devices { quiet },
+        });
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn generate_mobile_offer(
+        &mut self,
+        renewing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_state.mobile_panel.address_saving
+            || self.settings_state.mobile_panel.interfaces_loading
+        {
+            return;
+        }
+        if let Some(request) = self.settings_state.mobile_panel.begin_offer(renewing) {
+            self.api.request_mobile(request);
+            cx.notify();
+        }
+    }
+
+    fn save_mobile_address(
+        &mut self,
+        preference: backend_protocol::MobileAddressPreference,
+        detected: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_state.mobile_panel.address_saving
+            || self.settings_state.mobile_panel.interfaces_loading
+        {
+            return;
+        }
+        self.settings_state.mobile_panel.address_saving = true;
+        self.settings_state.mobile_panel.address_error = None;
+        self.mobile_request(MobileAction::SaveAddress {
+            preference,
+            detected,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn apply_mobile_result(
+        &mut self,
+        result: MobileResult,
+        cx: &mut Context<Self>,
+    ) {
+        let address_saved = matches!(result.request.action, MobileAction::SaveAddress { .. })
+            && result.result.is_ok();
+        let revoked =
+            matches!(result.request.action, MobileAction::Revoke(_)) && result.result.is_ok();
+        self.settings_state
+            .mobile_panel
+            .apply(result, self.utc_now().timestamp_millis());
+        if address_saved {
+            self.settings_state.mobile_address_dialog = false;
+        }
+        if revoked {
+            self.reload_mobile_devices(true, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn confirm_mobile_revoke(&mut self, cx: &mut Context<Self>) {
+        if self.settings_state.mobile_panel.revoking {
+            return;
+        }
+        if let Some(device) = self.settings_state.mobile_panel.pending_revoke.clone() {
+            self.settings_state.mobile_panel.devices_generation = self
+                .settings_state
+                .mobile_panel
+                .devices_generation
+                .wrapping_add(1);
+            self.settings_state.mobile_panel.devices_loading = false;
+            self.settings_state.mobile_panel.revoking = true;
+            self.settings_state.mobile_panel.revoke_error = None;
+            self.mobile_request(MobileAction::Revoke(device));
+            cx.notify();
+        }
+    }
+
+    fn select_mobile_address(&mut self, address: String, custom: bool, cx: &mut Context<Self>) {
+        if self.settings_state.mobile_panel.address_saving
+            || self.settings_state.mobile_panel.interfaces_loading
+        {
+            return;
+        }
+        self.settings_state.mobile_address_menu = false;
+        let state = &mut self.settings_state.mobile_panel;
+        if state.selected_address() == Some(&address) {
+            return;
+        }
+        if custom || state.preference.selected_custom_address.is_some() {
+            let mut preference = state.preference.clone();
+            preference.selected_custom_address = custom.then_some(address.clone());
+            let detected = if custom {
+                state.detected.clone()
+            } else {
+                Some(address)
+            };
+            self.save_mobile_address(preference, detected, cx);
+        } else {
+            state.drop_offer();
+            state.detected = Some(address);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn add_mobile_address(&mut self, cx: &mut Context<Self>) {
+        let address = self
+            .settings_state
+            .mobile_address_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_owned();
+        if address.is_empty() {
+            return;
+        }
+        let mut preference = self.settings_state.mobile_panel.preference.clone();
+        if !preference.custom_addresses.contains(&address) {
+            preference.custom_addresses.push(address.clone());
+        }
+        preference.selected_custom_address = Some(address);
+        self.save_mobile_address(
+            preference,
+            self.settings_state.mobile_panel.detected.clone(),
+            cx,
+        );
+    }
+
+    fn remove_mobile_address(&mut self, address: &str, cx: &mut Context<Self>) {
+        let mut preference = self.settings_state.mobile_panel.preference.clone();
+        preference.custom_addresses.retain(|saved| saved != address);
+        if preference.selected_custom_address.as_deref() == Some(address) {
+            preference.selected_custom_address = None;
+        }
+        self.save_mobile_address(
+            preference,
+            self.settings_state.mobile_panel.detected.clone(),
+            cx,
+        );
+    }
+
+    pub(in crate::shell) fn mobile_panel_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.settings_state.mobile_panel;
+        let now = self.utc_now().timestamp_millis();
+        let busy = state.address_saving || state.interfaces_loading;
+        let selected_label = match state.selected_address() {
+            Some(address) if state.preference.selected_custom_address.is_some() => {
+                self.text_with(T::MobileAddressCustomOption, &[("address", address)])
+            }
+            Some(address) => state
+                .addresses
+                .iter()
+                .find(|entry| entry.address == address)
+                .map(|entry| format!("{} ({})", entry.address, entry.label))
+                .unwrap_or_else(|| address.to_owned()),
+            None => self.text(T::MobileAddressNone).to_owned(),
+        };
+        let mut address = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(self.text(T::MobileAddressTitle)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(self.text(T::MobileAddressDescription)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(mobile_button(
+                        "mobile-address-picker",
+                        selected_label,
+                        busy,
+                        cx.surface_listener(|shell, _, _, cx| {
+                            shell.settings_state.mobile_address_menu =
+                                !shell.settings_state.mobile_address_menu;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mobile_button(
+                        "mobile-address-refresh",
+                        self.text(T::MobileAddressRefresh),
+                        busy,
+                        cx.surface_listener(|shell, _, _, cx| shell.reload_mobile_interfaces(cx)),
+                    )),
+            );
+        if state.interfaces_loading {
+            address = address.child(self.text(T::MobileAddressLoading));
+        }
+        if state.loaded && state.addresses.is_empty() {
+            address = address.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(self.text(T::MobileAddressEmpty)),
+            );
+        }
+        if self.settings_state.mobile_address_menu {
+            let mut menu = div()
+                .occlude()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p::card_border())
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            for (index, entry) in state.addresses.iter().enumerate() {
+                let picked = entry.address.clone();
+                let label = format!(
+                    "{}{} ({})",
+                    if state.selected_address() == Some(&entry.address) {
+                        "✓ "
+                    } else {
+                        ""
+                    },
+                    entry.address,
+                    entry.label
+                );
+                menu = menu.child(mobile_button(
+                    format!("mobile-address-{index}"),
+                    label,
+                    busy,
+                    cx.surface_listener(move |shell, _, _, cx| {
+                        shell.select_mobile_address(picked.clone(), false, cx)
+                    }),
+                ));
+            }
+            if !state.preference.custom_addresses.is_empty() {
+                menu = menu.child(self.text(T::MobileAddressCustomSection));
+            }
+            for (index, entry) in state.preference.custom_addresses.iter().enumerate() {
+                let picked = entry.clone();
+                let removed = entry.clone();
+                menu = menu.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(mobile_button(
+                            format!("mobile-custom-{index}"),
+                            self.text_with(T::MobileAddressCustomOption, &[("address", entry)]),
+                            busy,
+                            cx.surface_listener(move |shell, _, _, cx| {
+                                shell.select_mobile_address(picked.clone(), true, cx)
+                            }),
+                        ))
+                        .child(mobile_button(
+                            format!("mobile-remove-{index}"),
+                            self.text_with(T::MobileAddressRemoveCustom, &[("address", entry)]),
+                            busy,
+                            cx.surface_listener(move |shell, _, _, cx| {
+                                shell.remove_mobile_address(&removed, cx)
+                            }),
+                        )),
+                );
+            }
+            menu = menu.child(mobile_button(
+                "mobile-add-address",
+                self.text(T::MobileAddressAddCustom),
+                busy,
+                cx.surface_listener(|shell, _, window, cx| {
+                    shell.settings_state.mobile_address_menu = false;
+                    shell.settings_state.mobile_address_dialog = true;
+                    shell.settings_state.mobile_panel.address_error = None;
+                    shell
+                        .settings_state
+                        .mobile_address_input
+                        .update(cx, |input, cx| input.set_content("", cx));
+                    shell
+                        .settings_state
+                        .mobile_address_input
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
+                    cx.notify();
+                }),
+            ));
+            address = address.child(menu);
+        }
+        if self.settings_state.mobile_address_dialog {
+            address = address.child(
+                div()
+                    .occlude()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p::blue())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(self.text(T::MobileCustomAddressTitle))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p::muted())
+                            .child(self.text(T::MobileCustomAddressDescription)),
+                    )
+                    .child(text_field(
+                        self.settings_state.mobile_address_input.clone(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p::muted())
+                            .child(self.text(T::MobileCustomAddressHint)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(mobile_button(
+                                "mobile-address-save",
+                                self.text(T::MobileCustomAddressUse),
+                                busy || self
+                                    .settings_state
+                                    .mobile_address_input
+                                    .read(cx)
+                                    .content()
+                                    .trim()
+                                    .is_empty(),
+                                cx.surface_listener(|shell, _, _, cx| shell.add_mobile_address(cx)),
+                            ))
+                            .child(mobile_button(
+                                "mobile-address-cancel",
+                                self.text(T::MobileCustomAddressCancel),
+                                busy,
+                                cx.surface_listener(|shell, _, _, cx| {
+                                    shell.settings_state.mobile_address_dialog = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
+        }
+        address = address
+            .children(mobile_error(
+                self.text(T::MobileAddressLoadError),
+                state.interfaces_error.as_deref(),
+            ))
+            .children(mobile_error(
+                self.text(T::MobileAddressSaveError),
+                state.address_error.as_deref(),
+            ));
+        let mut offer = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(mobile_button(
+                "mobile-generate",
+                if state.offer.is_some() {
+                    self.text(T::MobileRegenerate)
+                } else {
+                    self.text(T::MobileGenerate)
+                },
+                busy || state.generating || state.selected_address().is_none(),
+                cx.surface_listener(|shell, _, _, cx| shell.generate_mobile_offer(false, cx)),
+            ))
+            .when(state.generating, |view| {
+                view.child(self.text(T::LoadingMessage))
+            })
+            .children(mobile_error(
+                self.text(T::MobileOfferError),
+                state.offer_error.as_deref(),
+            ));
+        if let Some(current) = &state.offer {
+            if state.expired(now) {
+                offer = offer.child(self.text(T::MobileQrExpired));
+            } else {
+                offer = offer.child(self.text(T::MobileQrReady));
+                if let Some(qr) = mobile_qr(&current.pairing_url) {
+                    offer = offer.child(qr);
+                } else {
+                    offer = offer.child(self.text(T::MobileQrRenderFailed));
+                }
+                let url = current.pairing_url.clone();
+                offer = offer
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(self.text(T::MobileQrInstructions)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p::muted())
+                            .child(self.text(T::MobileQrRefreshNote)),
+                    )
+                    .child(div().text_size(px(12.0)).child(format!(
+                        "{}: {}",
+                        self.text(T::MobileEndpointLabel),
+                        current.endpoint
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(self.text(T::MobileCopyLinkLabel)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .text_size(px(11.0))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(current.pairing_url.clone()),
+                    )
+                    .child(mobile_button(
+                        "mobile-copy",
+                        if state.copied_until > now {
+                            self.text(T::MobileCopyLinkDone)
+                        } else {
+                            self.text(T::MobileCopyLink)
+                        },
+                        false,
+                        cx.surface_listener(move |shell, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            shell.settings_state.mobile_panel.copied_until =
+                                shell.utc_now().timestamp_millis() + 2_000;
+                            cx.notify();
+                        }),
+                    ));
+            }
+        }
+        let mut devices = div().flex().flex_col().gap(px(12.0));
+        if !state.devices_loaded && state.devices_loading {
+            devices = devices.child(self.text(T::MobileDevicesLoading));
+        }
+        if state.devices_loaded && state.devices.is_empty() {
+            devices = devices.child(self.text(if state.offer.is_some() && !state.expired(now) {
+                T::MobileDevicesEmptyWithCode
+            } else {
+                T::MobileDevicesEmpty
+            }));
+        }
+        for (index, device) in state.devices.iter().enumerate() {
+            let target = device.clone();
+            let date = i64::try_from(device.paired_at)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|date| match self.locale() {
+                    Locale::En => date
+                        .with_timezone(&chrono::Local)
+                        .format("%b %-d, %Y")
+                        .to_string(),
+                    Locale::Ja => date
+                        .with_timezone(&chrono::Local)
+                        .format("%Y年%-m月%-d日")
+                        .to_string(),
+                })
+                .unwrap_or_default();
+            devices = devices.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div().child(device.name.clone()).child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(p::muted())
+                                .child(self.text_with(T::MobileDevicePairedOn, &[("date", &date)])),
+                        ),
+                    )
+                    .child(mobile_button(
+                        format!("mobile-revoke-{index}"),
+                        self.text_with(T::MobileDeviceRevokeLabel, &[("name", &device.name)]),
+                        state.revoking,
+                        cx.surface_listener(move |shell, _, _, cx| {
+                            shell.settings_state.mobile_panel.pending_revoke = Some(target.clone());
+                            shell.settings_state.mobile_panel.revoke_error = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        devices = devices
+            .children(mobile_error(
+                self.text(T::MobileDevicesLoadError),
+                state.devices_error.as_deref(),
+            ))
+            .children(mobile_error(
+                self.text_with(
+                    T::MobileRevokeError,
+                    &[(
+                        "name",
+                        state.revoke_error_name.as_deref().unwrap_or_default(),
+                    )],
+                ),
+                state.revoke_error.as_deref(),
+            ))
+            .child(mobile_button(
+                "mobile-devices-refresh",
+                self.text(T::MobileDevicesRetry),
+                state.devices_loading || state.revoking,
+                cx.surface_listener(|shell, _, _, cx| shell.reload_mobile_devices(false, cx)),
+            ));
+        if let Some(device) = &state.pending_revoke {
+            devices = devices.child(
+                div()
+                    .occlude()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p::deleted())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(self.text_with(T::MobileRevokeConfirmTitle, &[("name", &device.name)]))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(self.text(T::MobileRevokeConfirmDescription)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(mobile_button(
+                                "mobile-revoke-confirm",
+                                self.text(T::MobileDeviceRevoke),
+                                state.revoking,
+                                cx.surface_listener(|shell, _, _, cx| {
+                                    shell.confirm_mobile_revoke(cx)
+                                }),
+                            ))
+                            .child(mobile_button(
+                                "mobile-revoke-cancel",
+                                self.text(T::MobileRevokeCancel),
+                                state.revoking,
+                                cx.surface_listener(|shell, _, _, cx| {
+                                    shell.settings_state.mobile_panel.pending_revoke = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
+        }
+        let root = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(24.0))
+            .child(
+                div()
+                    .child(
+                        div()
+                            .text_size(px(20.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.text(T::MobileSettingsTitle)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .text_size(px(13.0))
+                            .text_color(p::muted())
+                            .child(self.text(T::MobileSettingsDescription)),
+                    ),
+            )
+            .child(
+                settings_section(
+                    self.text(T::MobilePairTitle),
+                    Some(self.text(T::MobilePairDescription)),
+                )
+                .child(
+                    settings_card()
+                        .p(px(20.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(address)
+                        .child(offer),
+                ),
+            )
+            .child(
+                settings_section(
+                    self.text(T::MobileDevicesTitle),
+                    Some(self.text(T::MobileDevicesDescription)),
+                )
+                .child(settings_card().p(px(20.0)).child(devices)),
+            );
+        // Windows asks before a firewall lets the phone reach the listener.
+        let root = if self.platform() != ui_core::host::Platform::Windows {
+            root
+        } else {
+            let port = state
+                .offer
+                .as_ref()
+                .and_then(|offer| url::Url::parse(&offer.endpoint).ok())
+                .and_then(|url| url.port());
+            root.child(
+                div()
+                    .text_size(px(12.0))
+                    .child(self.text(T::MobileFirewallTitle))
+                    .child(match port {
+                        Some(port) => self.text_with(
+                            T::MobileFirewallDescriptionWithPort,
+                            &[("port", &port.to_string())],
+                        ),
+                        None => self.text(T::MobileFirewallDescription).to_owned(),
+                    }),
+            )
+        };
+        root.into_any_element()
+    }
+}
+
+impl ChroShell {
+    pub(in crate::shell) fn append_mobile_settings_accessibility(
+        &self,
+        tree: &mut crate::accessibility::SnapshotBuilder,
+        parent: accesskit::NodeId,
+        key: &str,
+        bounds: crate::accessibility::LogicalRect,
+        cx: &gpui::App,
+    ) {
+        use crate::accessibility::{LogicalRect, NodeState};
+        use accesskit::Role;
+        let state = &self.settings_state.mobile_panel;
+        let mut y = bounds.y;
+        let mut button = |name: String, label: String, disabled: bool| {
+            tree.add_button(
+                parent,
+                format!("{key}.mobile.{name}"),
+                label,
+                LogicalRect::new(bounds.x, y, bounds.width, 30.0),
+                format!("settings.mobile.{name}"),
+                NodeState {
+                    disabled,
+                    ..Default::default()
+                },
+            );
+            y += 34.0;
+        };
+        let busy = state.address_saving || state.interfaces_loading;
+        button(
+            "address-refresh".into(),
+            self.text(T::MobileAddressRefresh).into(),
+            busy,
+        );
+        button(
+            "address-picker".into(),
+            state
+                .selected_address()
+                .unwrap_or(self.text(T::MobileAddressNone))
+                .into(),
+            busy,
+        );
+        if self.settings_state.mobile_address_menu {
+            for (index, address) in state.addresses.iter().enumerate() {
+                button(
+                    format!("address:{index}"),
+                    format!("{} ({})", address.address, address.label),
+                    busy,
+                );
+            }
+            for (index, address) in state.preference.custom_addresses.iter().enumerate() {
+                button(
+                    format!("custom:{index}"),
+                    self.text_with(T::MobileAddressCustomOption, &[("address", address)]),
+                    busy,
+                );
+                button(
+                    format!("remove:{index}"),
+                    self.text_with(T::MobileAddressRemoveCustom, &[("address", address)]),
+                    busy,
+                );
+            }
+            button(
+                "add-address".into(),
+                self.text(T::MobileAddressAddCustom).into(),
+                busy,
+            );
+        }
+        button(
+            "generate".into(),
+            self.text(if state.offer.is_some() {
+                T::MobileRegenerate
+            } else {
+                T::MobileGenerate
+            })
+            .into(),
+            busy || state.generating || state.selected_address().is_none(),
+        );
+        if state.offer.is_some() && !state.expired(self.utc_now().timestamp_millis()) {
+            button("copy".into(), self.text(T::MobileCopyLink).into(), false);
+        }
+        button(
+            "devices-refresh".into(),
+            self.text(T::MobileDevicesRetry).into(),
+            state.devices_loading || state.revoking,
+        );
+        for (index, device) in state.devices.iter().enumerate() {
+            button(
+                format!("revoke:{index}"),
+                self.text_with(T::MobileDeviceRevokeLabel, &[("name", &device.name)]),
+                state.revoking,
+            );
+        }
+        if let Some(device) = &state.pending_revoke {
+            button(
+                "revoke-confirm".into(),
+                self.text_with(T::MobileRevokeConfirmTitle, &[("name", &device.name)]),
+                state.revoking,
+            );
+            button(
+                "revoke-cancel".into(),
+                self.text(T::MobileRevokeCancel).into(),
+                state.revoking,
+            );
+        }
+        if self.settings_state.mobile_address_dialog {
+            button(
+                "address-save".into(),
+                self.text(T::MobileCustomAddressUse).into(),
+                busy || self
+                    .settings_state
+                    .mobile_address_input
+                    .read(cx)
+                    .content()
+                    .trim()
+                    .is_empty(),
+            );
+            button(
+                "address-cancel".into(),
+                self.text(T::MobileCustomAddressCancel).into(),
+                busy,
+            );
+            tree.add_text_input(
+                parent,
+                format!("{key}.mobile.address-input"),
+                self.text(T::MobileCustomAddressLabel),
+                self.settings_state.mobile_address_input.read(cx).content(),
+                false,
+                LogicalRect::new(bounds.x, y, bounds.width, 32.0),
+                "settings.mobile.address-input",
+                busy,
+            );
+        }
+        for (index, message) in [
+            state.interfaces_error.as_deref(),
+            state.address_error.as_deref(),
+            state.offer_error.as_deref(),
+            state.devices_error.as_deref(),
+            state.revoke_error.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .enumerate()
+        {
+            tree.add(
+                parent,
+                format!("{key}.mobile.error-{index}"),
+                Role::Alert,
+                message,
+                None,
+                bounds,
+                NodeState::default(),
+                &[],
+                None,
+            );
+        }
+    }
+
+    pub(in crate::shell) fn dispatch_mobile_accessibility(
+        &mut self,
+        event: &crate::accessibility::AccessibilityAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use accesskit::Action;
+        let control = event.control.trim_start_matches("settings.mobile.");
+        let click = event.action == Action::Click;
+        let busy = self.settings_state.mobile_panel.address_saving
+            || self.settings_state.mobile_panel.interfaces_loading;
+        match control {
+            "address-input" => {
+                if !busy && event.action == Action::SetValue {
+                    if let Some(value) = &event.value {
+                        self.settings_state
+                            .mobile_address_input
+                            .update(cx, |input, cx| input.set_content(value.clone(), cx));
+                    }
+                }
+                self.settings_state
+                    .mobile_address_input
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
+            }
+            "address-refresh" if click => self.reload_mobile_interfaces(cx),
+            "devices-refresh" if click => self.reload_mobile_devices(false, cx),
+            "address-picker" if click && !busy => {
+                self.settings_state.mobile_address_menu = !self.settings_state.mobile_address_menu
+            }
+            "add-address" if click && !busy => {
+                self.settings_state.mobile_address_menu = false;
+                self.settings_state.mobile_address_dialog = true;
+                self.settings_state.mobile_panel.address_error = None;
+                self.settings_state
+                    .mobile_address_input
+                    .update(cx, |input, cx| input.set_content("", cx));
+                self.settings_state
+                    .mobile_address_input
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
+            }
+            "address-save" if click => self.add_mobile_address(cx),
+            "address-cancel" if click && !busy => self.settings_state.mobile_address_dialog = false,
+            "generate" if click => self.generate_mobile_offer(false, cx),
+            "copy" if click => {
+                if !self
+                    .settings_state
+                    .mobile_panel
+                    .expired(self.utc_now().timestamp_millis())
+                {
+                    if let Some(offer) = &self.settings_state.mobile_panel.offer {
+                        cx.write_to_clipboard(ClipboardItem::new_string(offer.pairing_url.clone()));
+                        self.settings_state.mobile_panel.copied_until =
+                            self.utc_now().timestamp_millis() + 2_000;
+                    }
+                }
+            }
+            "revoke-confirm" if click => self.confirm_mobile_revoke(cx),
+            "revoke-cancel" if click && !self.settings_state.mobile_panel.revoking => {
+                self.settings_state.mobile_panel.pending_revoke = None
+            }
+            control if click && !busy && control.starts_with("address:") => {
+                if let Some(entry) = control
+                    .strip_prefix("address:")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .and_then(|index| self.settings_state.mobile_panel.addresses.get(index))
+                {
+                    self.select_mobile_address(entry.address.clone(), false, cx);
+                }
+            }
+            control
+                if click
+                    && !busy
+                    && (control.starts_with("custom:") || control.starts_with("remove:")) =>
+            {
+                if let Some(address) = control
+                    .split_once(':')
+                    .and_then(|(_, index)| index.parse::<usize>().ok())
+                    .and_then(|index| {
+                        self.settings_state
+                            .mobile_panel
+                            .preference
+                            .custom_addresses
+                            .get(index)
+                    })
+                    .cloned()
+                {
+                    if control.starts_with("remove:") {
+                        self.remove_mobile_address(&address, cx);
+                    } else {
+                        self.select_mobile_address(address, true, cx);
+                    }
+                }
+            }
+            control
+                if click
+                    && !self.settings_state.mobile_panel.revoking
+                    && control.starts_with("revoke:") =>
+            {
+                if let Some(device) = control
+                    .strip_prefix("revoke:")
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .and_then(|index| self.settings_state.mobile_panel.devices.get(index))
+                {
+                    self.settings_state.mobile_panel.pending_revoke = Some(device.clone());
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}

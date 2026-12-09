@@ -86,20 +86,21 @@ Tải và cài đặt. Miễn phí trong giai đoạn beta. Hoạt động với
 | macOS (Intel) | [Tải .dmg](https://github.com/n-asuy/chro/releases/latest) |
 | Windows | [Tải .exe](https://github.com/n-asuy/chro/releases/latest) |
 
-### CLI (Trình duyệt + Server cục bộ)
+### CLI (headless local server)
 
-Chạy Chro trên trình duyệt mà không cần ứng dụng desktop. Bạn cũng có sẵn các lệnh để quản lý tác vụ.
+The npm CLI runs the local server and provides operator commands. Use the
+native GPUI desktop for the workspace UI.
 
 ```bash
-npx @chro-ai/cli                # Khởi động Chro (trình duyệt + server cục bộ)
+npx @chro-ai/cli                # Start the headless local server
 ```
 
 ```bash
-npx @chro-ai/cli task list                              # Danh sách tác vụ
-npx @chro-ai/cli task create "Thêm unit test cho auth"  # Tạo tác vụ
-npx @chro-ai/cli task run <id>                          # Chạy agent trên tác vụ
-npx @chro-ai/cli task logs <id>                         # Xem log thực thi
-npx @chro-ai/cli task merge <id>                        # Merge thay đổi của agent
+npx @chro-ai/cli session list
+npx @chro-ai/cli session new --prompt "Add unit tests for auth"
+npx @chro-ai/cli session show <id>
+npx @chro-ai/cli session read <id>
+npx @chro-ai/cli session merge <id>
 ```
 
 Chạy `npx @chro-ai/cli --help` để xem tham chiếu đầy đủ các lệnh.
@@ -126,65 +127,35 @@ Duyệt qua commit và diff của từng agent. Phê duyệt phần bạn muốn
 
 ```
 apps/
-  desktop/   → Electron + Vite + React + Markdown-first workspace UI
-  api/       → Cloudflare Workers (Rust → WASM, D1)
-  cli/       → CLI for browser mode + task management (Rust)
-packages/
-  ui/        → Shared UI components (Radix UI, Tailwind CSS)
-crates/      → Rust backend (17 crates)
-  server/    → Axum web server (JSON-RPC, WebSocket, worktrees, local DB)
-  db/        → SQLx + SQLite persistence layer
-  ...        → worktree, git, executors, events, etc.
-tooling/     → Build scripts, TS config, licenses
+  desktop/   → Native Rust + GPUI desktop (Cargo package: app)
+    packaging/ → Icons, entitlements, installer and updater public key
+  api/       → Independent Cloudflare Worker (excluded from Cargo workspace)
+  cli/       → npm distribution and operator command wrapper
+  ios/       → Native iOS client
+crates/      → Shared Rust services, views, embedded server, CLI and parity harness
 ```
 
-```
-┌──────────────────┐
-│  Electron Shell  │──────────┐
-│  (main process)  │   IPC    │
-└──────────────────┘          │
-                         ┌────▼─────────────┐
-┌──────────────────┐     │                  │
-│  CLI / Browser   │────>│    React SPA     │
-│  (npx @chro-ai)  │     │                  │
-└──────────────────┘     └────────┬─────────┘
-                                  │ JSON-RPC / WebSocket
-                         ┌────────▼─────────┐
-                         │  Rust Backend    │
-                         │   (Axum RPC)     │
-                         └───────┬────┬─────┘
-                                 │    │
-                  ┌──────────────▼────────┐  ┌▼───────────────┐
-                  │    Git Worktrees      │  │  SQLite / D1   │
-                  │   (agent sandboxes)   │  │ tasks, state,  │
-                  └───────────────────────┘  │  metadata      │
-                                             └────────────────┘
-```
-
-| Lớp | Stack |
-|-----|-------|
-| Desktop | Electron 38 |
-| Frontend | React 19, TanStack Router, Vite 7, Tailwind CSS, Zustand |
-| Nội dung | File Markdown-first, frontmatter, CodeMirror 6 WYSIWYG, Monaco Editor |
-| Dữ liệu | SQLite + SQLx cục bộ, D1 trên đám mây |
-| Backend | Rust, Axum 0.7, Tokio, JSON-RPC, WebSocket |
-| Build | Bun, Turborepo, Biome |
+The GPUI desktop re-executes its own executable in an authenticated headless
+mode for the embedded backend. The desktop and backend share the root Cargo
+workspace and lockfile. Native editor, chat, terminal and browser views use
+GPUI; SQLite and SQLx persist local data.
 
 ## Phát triển
 
-**Yêu cầu:** [Bun](https://bun.sh) v1.1+, [Rust](https://rustup.rs), [Git](https://git-scm.com)
+The Rust workspace uses the pinned toolchain in `rust-toolchain.toml`.
+See [the desktop guide](../../apps/desktop/README.md) for startup and
+[AGENTS.md](../../AGENTS.md) for the Spark build and test workflow.
 
 ```bash
-bun install          # Cài đặt dependencies
-bun dev:desktop      # Khởi động ứng dụng desktop đầy đủ (Rust + Vite + Electron)
-bun dev:cli          # Khởi động luồng CLI (UI trình duyệt + server cục bộ)
+opdev ~/.claude/skills/macos-cross/build.sh build -p app --profile preview --locked
+opdev bash scripts/speech-cross-build.sh test --workspace --all-targets --locked
+opdev bash scripts/speech-cross-build.sh clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-```bash
-bun test             # Chạy test
-bun lint             # Lint với Biome
-bun typecheck        # Kiểm tra kiểu TypeScript
-```
+Full workspace tests include the speech engine and require the CMake-enabled
+speech cross-build wrapper described in AGENTS.md. Commit before each build.
+The root workspace excludes `apps/api`; JavaScript tooling and iOS retain
+separate checks.
 
 ## Bảo mật và quyền riêng tư
 

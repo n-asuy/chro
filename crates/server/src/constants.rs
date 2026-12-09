@@ -1,1 +1,2 @@
-pub(crate) const MAX_IMAGE_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+/// Largest image accepted from any client: the app, a paired phone, or `chro`.
+pub(crate) const MAX_IMAGE_UPLOAD_BYTES: usize = server_contract::operator::api::MAX_IMAGE_BYTES;

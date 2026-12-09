@@ -53,7 +53,7 @@ extension LiveWorkspace {
         publishUIState()
     }
 
-    private func publishUIState() {
+    func publishUIState() {
         let (state, revision) = locked { (uiState, nextSnapshotRevision()) }
         preferenceState.publish(SessionListPreferences(uiState: state), revision: revision)
         publishProjects()
@@ -86,12 +86,15 @@ extension SessionListPreferences {
         }
         var nest = false
         if case .bool(let value)? = state[Key.nestDelegations] { nest = value }
+        var icons = true
+        if case .bool(let value)? = state[Key.sessionIcons] { icons = value }
         self.init(
             pins: LiveWorkspace.dateMap(state[Key.pins]),
             viewedAt: LiveWorkspace.dateMap(state[Key.viewedAt]),
             sortMode: sortMode,
             collapsedSections: collapsed,
-            nestDelegations: nest
+            nestDelegations: nest,
+            sessionIcons: icons
         )
     }
 }

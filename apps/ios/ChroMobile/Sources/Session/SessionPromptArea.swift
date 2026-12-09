@@ -15,13 +15,17 @@ struct SessionPromptArea: View {
     @Environment(SheetPresenter.self) private var sheets
     @Environment(ToastCenter.self) private var toasts
     @Environment(\.pathLinkScope) private var pathLinkScope
+    @Environment(Dictation.self) private var dictation
+    @Environment(CloudAccess.self) private var cloud
     @State private var confirmingAbort: ConflictBannerText?
 
     var body: some View {
         VStack(spacing: 0) {
             let banner = conflictBanner
-            if banner != nil || conversation.pendingApproval != nil {
+            let cloudResult = showsCloudResult ? model.cloudResult : nil
+            if banner != nil || conversation.pendingApproval != nil || cloudResult?.state != CloudResultModel.State.none {
                 let cards = VStack(spacing: 8) {
+                    if let cloudResult { CloudResultCard(model: cloudResult) }
                     if let banner { banner }
                     switch conversation.pendingApproval {
                     case .question?: QuestionCard(model: model)
@@ -46,11 +50,25 @@ struct SessionPromptArea: View {
             ComposerView(model: composer, showsTray: false, isModelPickerDisabled: locks.pickerDisabled,
                          header: composerHeader, accessory: AnyView(refsButton), trailing: AnyView(sendControls)) { submit() }
         }
+        // Read again whenever a turn of the session starts or ends.
+        .task(id: CloudResultRead(shown: showsCloudResult, running: session.isRunning)) {
+            if showsCloudResult { await model.cloudResult.refresh() }
+        }
         .confirmationDialog(confirmingAbort?.abortTitle ?? "", isPresented: Binding(get: { confirmingAbort != nil }, set: { if !$0 { confirmingAbort = nil } }),
                             presenting: confirmingAbort) { text in
             Button(text.abortTitle, role: .destructive) { abort(text) }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    // MARK: Cloud result
+
+    /// single-agent-session.tsx: the notice shows while Cloud is on, outside chats.
+    private var showsCloudResult: Bool { cloud.isAvailable && !isScratch }
+
+    private struct CloudResultRead: Equatable {
+        var shown: Bool
+        var running: Bool
     }
 
     private var locks: ExecutorLocks { ExecutorLocks(hasRun: conversation.hasRun, isRunning: session.isRunning) }
@@ -88,7 +106,7 @@ struct SessionPromptArea: View {
     }
 
     private var refsButton: some View {
-        Button { sheets.present { ReferencesSheet(references: conversation.references, pathScope: pathLinkScope, openSession: openSession) } } label: {
+        Button { sheets.present { ReferencesSheet(model: model, pathScope: pathLinkScope, openSession: openSession) } } label: {
             // At large text the word goes before the count does: an icon and a number read, "…" does not.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
@@ -113,8 +131,13 @@ struct SessionPromptArea: View {
     }
 
     private var refsCount: some View {
-        Text("\(conversation.references.count)")
-            .textStyle(TextStyle(size: 11, weight: 500))
+        Group {
+            if conversation.referencesState == .loading, conversation.references.isEmpty {
+                LoaderCircle(size: 12)
+            } else {
+                Text("\(conversation.references.count)").textStyle(TextStyle(size: 11, weight: 500))
+            }
+        }
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(RoundedRectangle(cornerRadius: 4).fill(Palette.muted))
     }
@@ -122,7 +145,7 @@ struct SessionPromptArea: View {
     @ViewBuilder private var sendControls: some View {
         switch model.sendControls(session) {
         case .send(let enabled):
-            RoundButton(icon: .arrowUpBold, kind: .solid, isEnabled: enabled && !model.isSubmitting, label: "Cmd or Ctrl + Enter to send") { submit() }
+            RoundButton(icon: .arrowUpBold, kind: .solid, isEnabled: (enabled || dictatingWords) && !model.isSubmitting, label: "Cmd or Ctrl + Enter to send") { submit() }
         case .running(let canQueue):
             HStack(spacing: 6) {
                 if canQueue { RoundButton(icon: .listPlus, kind: .solid, isEnabled: !model.isSubmitting, label: "Add to queue") { submit() } }
@@ -133,8 +156,13 @@ struct SessionPromptArea: View {
         }
     }
 
+    /// Words being dictated into this composer can be sent before they are in the draft.
+    private var dictatingWords: Bool { dictation.phase.target == composer.dictationTarget && !dictation.liveText.isEmpty }
+
     private func submit() {
         Task {
+            // Sending while dictating sends what is being said with the rest.
+            guard await dictation.settle(composer.dictationTarget) else { return }
             do { try await model.submit(session) } catch { toasts.show("Failed to send message", description: SessionModel.message(error)) }
         }
     }

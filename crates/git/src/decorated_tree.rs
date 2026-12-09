@@ -190,7 +190,10 @@ impl DirBuilder {
                 self.files.insert((*file).to_string());
             }
             [head, rest @ ..] => {
-                self.dirs.entry((*head).to_string()).or_default().insert(rest);
+                self.dirs
+                    .entry((*head).to_string())
+                    .or_default()
+                    .insert(rest);
             }
         }
     }
@@ -254,12 +257,17 @@ pub fn build_changed_files_tree(paths: &[String]) -> Vec<ChangedFileNode> {
     root.into_nodes("")
 }
 
+/// Collect the `path` of every directory node — used to expand-all on load.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FileChange;
 
-    fn status(staged: Vec<FileChange>, modified: Vec<FileChange>, untracked: Vec<&str>) -> GitStatus {
+    fn status(
+        staged: Vec<FileChange>,
+        modified: Vec<FileChange>,
+        untracked: Vec<&str>,
+    ) -> GitStatus {
         GitStatus {
             staged,
             modified,
@@ -305,7 +313,10 @@ mod tests {
     fn rolls_status_up_to_every_ancestor_folder() {
         let decorations = build_git_decorations(&status(
             vec![],
-            vec![change("apps/desktop/src/app.ts", FileChangeStatus::Modified)],
+            vec![change(
+                "apps/desktop/src/app.ts",
+                FileChangeStatus::Modified,
+            )],
             vec![],
         ));
         assert_eq!(
@@ -332,7 +343,10 @@ mod tests {
             vec![],
         ));
         // deleted outranks modified
-        assert_eq!(decorations.folders.get("src"), Some(&DecorationStatus::Deleted));
+        assert_eq!(
+            decorations.folders.get("src"),
+            Some(&DecorationStatus::Deleted)
+        );
     }
 
     #[test]

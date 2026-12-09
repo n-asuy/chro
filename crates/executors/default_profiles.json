@@ -18,6 +18,26 @@
       "DEFAULT": {
         "PI": {}
       }
+    },
+    "GEMINI": {
+      "DEFAULT": {
+        "GEMINI": {}
+      }
+    },
+    "GROK": {
+      "DEFAULT": {
+        "GROK": {}
+      }
+    },
+    "ANTIGRAVITY": {
+      "DEFAULT": {
+        "ANTIGRAVITY": {}
+      }
+    },
+    "HERMES": {
+      "DEFAULT": {
+        "HERMES": {}
+      }
     }
   }
 }

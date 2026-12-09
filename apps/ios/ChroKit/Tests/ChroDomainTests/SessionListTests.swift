@@ -153,7 +153,7 @@ struct SessionSummaryTests {
     }
 
     @Test func agentNames() {
-        #expect(AgentKind.allCases.map(\.displayName) == ["Claude Code", "Codex", "pi"])
-        #expect(AgentKind.allCases.map(\.rawValue) == ["CLAUDE_CODE", "CODEX", "PI"])
+        #expect(AgentKind.allCases.map(\.displayName) == ["Claude Code", "Codex", "pi", "Gemini", "Grok", "Antigravity", "Hermes"])
+        #expect(AgentKind.allCases.map(\.rawValue) == ["CLAUDE_CODE", "CODEX", "PI", "GEMINI", "GROK", "ANTIGRAVITY", "HERMES"])
     }
 }

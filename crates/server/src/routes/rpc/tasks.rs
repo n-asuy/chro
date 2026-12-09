@@ -12,10 +12,12 @@ use db::{
 };
 use runtime::{Runtime, SessionDeletePlan, TaskService};
 use serde::{Deserialize, Serialize};
+use server_contract::{
+    PathProbeBatchResponse, PathProbeRequest, TaskExchangeTurn, TaskExchangeTurnsResponse,
+};
 use uuid::Uuid;
 
 use super::context_refs::{resolve_context_refs, ContextRefRequest};
-use super::path_link::{PathProbeBatchResponse, PathProbeRequest};
 use crate::{identifiers::resolve_task_id, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
@@ -52,8 +54,9 @@ async fn probe_task_paths(
 ) -> Result<Json<PathProbeBatchResponse>, ApiError> {
     let task_id = resolve_task_id(state.pool(), &task_id).await?;
     let candidates = super::task_runs::task_path_candidates(&state, task_id).await?;
+    let direct = super::task_runs::task_read_path_candidates(&state, task_id).await?;
     Ok(Json(
-        super::path_link::probe_paths(&state, request, &candidates).await?,
+        super::path_link::probe_paths_scoped(&state, request, &direct, &candidates).await?,
     ))
 }
 
@@ -181,31 +184,11 @@ async fn get_task_last_message(
     }))
 }
 
-/// Character budget for a turn's prompt preview in the exchange-turn list.
-/// The rail renders one line per turn, so shipping full prompts (which can be
-/// many KB) would only inflate the payload.
+/// Character budget for the one-line prompt shown in the preview history
+/// rail. Full prompts remain available from the per-session endpoint.
 const TURN_PREVIEW_MAX_CHARS: usize = 280;
-
-/// Newest-first cap on the exchange-turn list. Bounds the hover-preview
-/// payload for long-lived tasks; older turns are simply not listed.
 const TURN_LIST_MAX: usize = 100;
 
-#[derive(Debug, Serialize)]
-struct TaskExchangeTurn {
-    session_id: Uuid,
-    user: String,
-    created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskExchangeTurnsResponse {
-    turns: Vec<TaskExchangeTurn>,
-}
-
-/// List a task's conversation turns (newest first) for the hover preview's
-/// history rail. Each turn is a task session that carries a user prompt; the
-/// prompt is truncated to a one-line preview and the full exchange is fetched
-/// per turn via `get_task_session_exchange`.
 async fn list_task_exchanges(
     State(state): State<AppState>,
     Path(identifier): Path<String>,
@@ -221,7 +204,10 @@ async fn list_task_exchanges(
                 return None;
             }
             let user = if prompt.chars().count() > TURN_PREVIEW_MAX_CHARS {
-                let truncated: String = prompt.chars().take(TURN_PREVIEW_MAX_CHARS).collect();
+                let truncated = prompt
+                    .chars()
+                    .take(TURN_PREVIEW_MAX_CHARS)
+                    .collect::<String>();
                 format!("{}…", truncated.trim_end())
             } else {
                 prompt.to_owned()
@@ -237,7 +223,6 @@ async fn list_task_exchanges(
     Ok(Json(TaskExchangeTurnsResponse { turns }))
 }
 
-/// Return the full user prompt and assistant reply for one conversation turn.
 async fn get_task_session_exchange(
     State(state): State<AppState>,
     Path((identifier, session_id)): Path<(String, Uuid)>,

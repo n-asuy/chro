@@ -16,7 +16,6 @@ use mobile_link::{
 };
 use rand::RngCore;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
@@ -692,7 +691,7 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_after_a_restart() 
     let start = |link: DiskLink| {
         let hub = MobileHub::new(app.state.clone(), Arc::new(link), HubConfig::default());
         async move {
-            hub.open(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            hub.open(super::listener::bind_loopback(&[0]).await.unwrap())
                 .await
                 .unwrap();
             hub.scope()
@@ -713,4 +712,186 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_after_a_restart() 
         .unwrap();
     assert_eq!(remote_row.last_source, Some(SourceClass::Tailnet));
     assert_eq!(start(restarted).await, Some(BindScope::Network));
+}
+
+/// The phone app's own client (`mobile_link::client::Link`) against the real
+/// listener over a real WebSocket: the QR as the phone decodes it, the
+/// handshake and capability negotiation, a router call, a subscription's
+/// snapshot, the ticket exchange, and the end of both links once the ticket
+/// is spent and the device revoked.
+#[tokio::test]
+async fn the_phone_client_pairs_calls_subscribes_exchanges_and_is_cut_off() {
+    use mobile_link::client::{
+        Link, LinkError, LinkHost, LinkLimits, LinkState, LinkTiming, RawRequest, RawResponse,
+        StreamEvent, WebSocketConnector,
+    };
+    use mobile_link::{CodeSource, Offer};
+
+    async fn reach(link: &Link, wanted: LinkState) {
+        let mut states = link.states();
+        tokio::time::timeout(Duration::from_secs(30), states.wait_for(|s| *s == wanted))
+            .await
+            .unwrap_or_else(|_| panic!("{wanted:?} in time, at {:?}", link.state()))
+            .expect("the link is alive");
+    }
+    fn link(offer: &Offer, token: &str) -> Link {
+        Link::new(
+            LinkHost::direct(offer.endpoint.clone(), offer.public_key),
+            token.to_owned(),
+            Arc::new(WebSocketConnector),
+            LinkTiming::default(),
+            LinkLimits::default(),
+            tokio::runtime::Handle::current(),
+        )
+    }
+    use std::time::Duration;
+
+    let server = server().await;
+    let project = server.app.project("phone-client-repo").await;
+    server.app.task(&project, "Seen by the phone client").await;
+    let (body, _) = server.offer(false).await;
+    let offer = Offer::decode(body["pairingUrl"].as_str().unwrap(), CodeSource::Camera)
+        .expect("the phone reads the desktop's QR");
+    assert_eq!(
+        offer.endpoint.to_string(),
+        format!("ws://127.0.0.1:{}", server.port)
+    );
+
+    let ticket_link = link(&offer, &offer.device_token);
+    ticket_link.start();
+    reach(&ticket_link, LinkState::Connected).await;
+
+    let status = ticket_link
+        .request("status.get", json!({}), None)
+        .await
+        .unwrap();
+    let device_id = offer.paired_device_id.clone().unwrap();
+    assert_eq!(status["deviceId"], device_id);
+    assert!(status["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pairing.ticket-exchange.v1")));
+
+    let RawResponse::Json { status, body } = ticket_link
+        .send(&RawRequest::get("/v1/status"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("/v1/status answers JSON")
+    };
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true, "{body}");
+
+    let mut tasks = ticket_link.subscribe("/streams/tasks", || json!({}));
+    assert_eq!(tasks.next().await, Some(Ok(StreamEvent::Started)));
+    let Some(Ok(StreamEvent::Message(snapshot))) = tasks.next().await else {
+        panic!("a snapshot follows")
+    };
+    assert!(snapshot.to_string().contains("Seen by the phone client"));
+
+    // The phone proposes its own token for the ticket, then proves it.
+    let own_token = device_token();
+    let exchanged = ticket_link
+        .request(
+            "pairing.exchangeTicket",
+            json!({"deviceToken": own_token}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exchanged["deviceId"], device_id);
+    let own_link = link(&offer, &own_token);
+    own_link.start();
+    reach(&own_link, LinkState::Connected).await;
+    let status = own_link
+        .request("status.get", json!({"probe": true}), None)
+        .await
+        .unwrap();
+    assert_eq!(status["deviceId"], device_id);
+
+    // The spent ticket is refused on its next frame and on every reconnect.
+    let _ = ticket_link.request("status.get", json!({}), None).await;
+    reach(&ticket_link, LinkState::AuthFailed).await;
+    // Updates published before the refusal (such as the creation broadcast of
+    // a task the snapshot already holds) may still arrive; the stream then
+    // ends refused.
+    let ended = loop {
+        match tasks.next().await {
+            Some(Ok(StreamEvent::Message(_))) => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(ended, Some(Err(LinkError::AuthFailed)));
+
+    // Revoking from the desktop cuts the device off for good.
+    let (status, body) = rpc(
+        &server.app,
+        Method::DELETE,
+        &format!("/rpc/mobile/devices/{device_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    reach(&own_link, LinkState::AuthFailed).await;
+    assert_eq!(
+        own_link.request("status.get", json!({}), None).await,
+        Err(LinkError::AuthFailed)
+    );
+}
+
+/// The phone app's pairing coordinator against the real desktop: the QR
+/// ticket is exchanged for the phone's own token, which then authenticates,
+/// and the spent ticket no longer does.
+#[tokio::test]
+async fn the_phone_pairing_coordinator_pairs_with_the_real_desktop() {
+    use mobile_link::client::{
+        Link, LinkHost, LinkLimits, LinkTiming, MemoryProposalStore, PairingCoordinator,
+        WebSocketConnector,
+    };
+    use mobile_link::CodeSource;
+
+    let server = server().await;
+    let (body, offer) = server.offer(false).await;
+    let proposals = Arc::new(MemoryProposalStore::default());
+    let coordinator = PairingCoordinator::new(
+        proposals,
+        Arc::new(WebSocketConnector),
+        LinkTiming::default(),
+        tokio::runtime::Handle::current(),
+    );
+    let (scanned, paired) = coordinator
+        .pair_text(
+            body["pairingUrl"].as_str().unwrap(),
+            CodeSource::Camera,
+            |_| {},
+            |offer, paired| Ok::<_, String>((offer.clone(), paired.clone())),
+        )
+        .await
+        .expect("the phone pairs");
+    assert_ne!(paired.token, offer.device_token);
+    assert!(paired.machine_name.is_some());
+    let devices = server.devices().await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], offer.paired_device_id);
+
+    let link = Link::new(
+        LinkHost::direct(scanned.endpoint.clone(), scanned.public_key),
+        paired.token.clone(),
+        Arc::new(WebSocketConnector),
+        LinkTiming::default(),
+        LinkLimits::default(),
+        tokio::runtime::Handle::current(),
+    );
+    link.start();
+    let status = link
+        .request("status.get", json!({}), None)
+        .await
+        .expect("the exchanged token authenticates");
+    assert_eq!(status["deviceId"], offer.paired_device_id);
+    link.stop();
+    let refused = Phone::connect(server.port, &public_key(&offer), &offer.device_token)
+        .await
+        .err()
+        .expect("the ticket is spent");
+    assert_eq!(refused.error.as_deref(), Some("unauthorized"));
 }

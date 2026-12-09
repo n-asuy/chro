@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::Serialize;
-use server_contract::{Envelope, ErrorBody, Meta};
+use server_contract::operator::{Envelope, ErrorBody, Meta};
 
 use super::client::Answer;
 
@@ -49,6 +49,11 @@ pub(crate) struct Failure(Box<(ErrorBody, Meta)>);
 impl Failure {
     pub(crate) fn new(error: ErrorBody, meta: Meta) -> Self {
         Self(Box::new((error, meta)))
+    }
+
+    /// The error alone, for a command that reports through another surface.
+    pub(crate) fn into_error(self) -> ErrorBody {
+        self.0 .0
     }
 }
 
@@ -109,7 +114,7 @@ fn print_json(value: &impl Serialize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use server_contract::ErrorCode;
+    use server_contract::operator::ErrorCode;
 
     #[test]
     fn pipes_get_json_and_terminals_get_text_unless_told_otherwise() {

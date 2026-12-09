@@ -74,6 +74,9 @@ fn write_private(p: &Path, value: &impl Serialize) -> Result<()> {
         f.write_all(&serde_json::to_vec_pretty(value)?)?;
         f.sync_all()?;
         fs::rename(&tmp, p)?;
+        // Directory handles can be synced on Unix. Windows keeps the synced
+        // staging file and atomic rename, without opening a directory as a file.
+        #[cfg(unix)]
         fs::File::open(par)?.sync_all()?;
         Ok(())
     })();

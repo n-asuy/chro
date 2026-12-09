@@ -59,20 +59,13 @@ impl ApprovalStatus {
 /// reads as [`ApprovalActor::User`]. Only the server sets
 /// [`ApprovalActor::Agent`], from the session token an agent's call carried;
 /// a client cannot claim it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalActor {
+    #[default]
     User,
     /// An agent answering from a chro session.
-    Agent {
-        session: Uuid,
-    },
-}
-
-impl Default for ApprovalActor {
-    fn default() -> Self {
-        ApprovalActor::User
-    }
+    Agent { session: Uuid },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,34 +1,70 @@
 //! Session transport endpoints. The instance gateway owns caller authentication;
 //! these routes are served by the same protected server as the ordinary RPC API.
-use crate::{ApiError, AppState};
+use crate::{operator::DeviceCaller, ApiError, AppState};
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
-use local_runtime::cloud;
+use db::models::SessionLocation;
+use local_runtime::cloud::{self, CloudStatus};
 use runtime::{Runtime, StartExecutionSessionParams, TaskService};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use server_contract::{ExecutionLocation, SessionLocationResponse};
 use uuid::Uuid;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
-        .route(
-            "/cloud/status",
-            get(|| async { Json(cloud::status().await) }),
-        )
+        .route("/cloud/status", get(status))
         .route("/cloud/login", post(login))
         .route("/cloud/logout", post(logout))
         .route("/cloud/cancel", post(cancel))
-        .route(
-            "/cloud/repositories/:id",
-            post(upload).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
-        )
         .route("/cloud/repositories/:id/start", post(start))
+        .route("/cloud/sessions/:task_id", get(session))
+        .route("/cloud/sessions/:task_id/screen", post(screen))
+        .route(
+            "/cloud/sessions/:task_id/agent-sign-in",
+            get(agent_sign_in_status),
+        )
+        .route(
+            "/cloud/sessions/:task_id/agent-sign-in/:agent/:action",
+            post(agent_sign_in_action),
+        )
         .route("/cloud/runs/:id/snapshot", get(snapshot))
-        .route("/cloud/runs/:id/bundle", get(bundle))
+        .route("/cloud/runs/:id/result", post(result))
+        .route(
+            "/cloud/sessions/:task_id/waiting-result",
+            get(waiting_result),
+        )
+        .route(
+            "/cloud/sessions/:task_id/waiting-result/resolution",
+            post(resolve),
+        )
+        .route("/cloud/sessions/:task_id/location", post(move_session))
+        .route(
+            "/cloud/sessions/:task_id/agent-session",
+            get(export_agent_session).put(import_agent_session),
+        )
         .route("/cloud/runs/:id/diff", get(diff))
+}
+
+#[derive(Default, Deserialize)]
+struct StatusQuery {
+    /// Only explicit user actions opt into a check while the beta is off.
+    #[serde(default)]
+    check_credentials: bool,
+}
+
+/// A paired device never gets the sign-in link: the sign-in it belongs to
+/// finishes on this computer, so on a phone the link has no use.
+async fn status(device: DeviceCaller, Query(query): Query<StatusQuery>) -> Json<CloudStatus> {
+    let mut status =
+        cloud::status(query.check_credentials || settings::cloud_sessions_beta_enabled()).await;
+    if device.is_some() {
+        status.sign_in_url = None;
+    }
+    Json(status)
 }
 
 async fn login() -> Result<Json<Value>, ApiError> {
@@ -57,59 +93,129 @@ async fn logout() -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({"signed_in": false})))
 }
 
+async fn location(state: &AppState, task_id: Uuid) -> Result<ExecutionLocation, ApiError> {
+    Ok(SessionLocation::get(state.pool(), task_id)
+        .await?
+        .unwrap_or_default())
+}
+
+async fn in_cloud(state: &AppState, task_id: Uuid) -> Result<bool, ApiError> {
+    Ok(location(state, task_id).await? == ExecutionLocation::Cloud)
+}
+
+/// Where the session runs: this computer, Cloud, or a remote host.
+async fn session(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<SessionLocationResponse>, ApiError> {
+    Ok(Json(SessionLocationResponse {
+        location: location(&state, task_id).await?,
+    }))
+}
+
+/// Opening the screen wakes the session's machine, so the address handed out
+/// is one that answers.
+async fn screen(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    if !in_cloud(&state, task_id).await? {
+        return Err(ApiError::BadRequest(
+            "This session does not run in Cloud".into(),
+        ));
+    }
+    let open = async {
+        let instance = cloud::CloudClient::connect()
+            .await?
+            .instance(&task_id.to_string())
+            .await?;
+        cloud::screen_url(&instance)
+    };
+    let url = open
+        .await
+        .map_err(|e: anyhow::Error| ApiError::BadRequest(e.to_string()))?;
+    Ok(Json(json!({"url": url})))
+}
+
+/// The address of the machine a cloud session last ran on.
+async fn session_endpoint(state: &AppState, task_id: Uuid) -> Result<String, ApiError> {
+    let endpoint: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT endpoint FROM session_execution_locations WHERE task_id = ? AND location = 'cloud'",
+    )
+    .bind(task_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
+    endpoint
+        .flatten()
+        .ok_or_else(|| ApiError::BadRequest("This session has no cloud machine yet".into()))
+}
+
+/// Whether the session's machine has its agents signed in, and how a sign-in
+/// in progress is going. Asking does not wake a sleeping machine.
+async fn agent_sign_in_status(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint = session_endpoint(&state, task_id).await?;
+    let answer = async {
+        cloud::CloudClient::connect()
+            .await?
+            .json::<Value>(&endpoint, reqwest::Method::GET, "/rpc/agent-sign-in", None)
+            .await
+    };
+    Ok(Json(answer.await.map_err(|e: anyhow::Error| {
+        ApiError::BadRequest(e.to_string())
+    })?))
+}
+
+#[derive(Deserialize, Default)]
+struct SignInAction {
+    code: Option<String>,
+}
+
+/// Starts, answers or stops a sign-in on the session's machine. Starting one
+/// wakes the machine first; the others reach the machine the sign-in runs on.
+async fn agent_sign_in_action(
+    State(state): State<AppState>,
+    Path((task_id, agent, action)): Path<(Uuid, String, String)>,
+    body: Option<Json<SignInAction>>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(agent.as_str(), "claude" | "codex") {
+        return Err(ApiError::BadRequest(format!("Unknown agent: {agent}")));
+    }
+    let body = match action.as_str() {
+        "start" | "cancel" => json!({}),
+        "code" => json!({ "code": body.and_then(|b| b.0.code).unwrap_or_default() }),
+        other => return Err(ApiError::BadRequest(format!("Unknown action: {other}"))),
+    };
+    if !in_cloud(&state, task_id).await? {
+        return Err(ApiError::BadRequest(
+            "This session does not run in Cloud".into(),
+        ));
+    }
+    let path = format!("/rpc/agent-sign-in/{agent}/{action}");
+    let answer = async {
+        let client = cloud::CloudClient::connect().await?;
+        let endpoint = if action == "start" {
+            client.instance(&task_id.to_string()).await?.endpoint
+        } else {
+            session_endpoint(&state, task_id)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        };
+        client
+            .json::<Value>(&endpoint, reqwest::Method::POST, &path, Some(body))
+            .await
+    };
+    Ok(Json(answer.await.map_err(|e: anyhow::Error| {
+        ApiError::BadRequest(e.to_string())
+    })?))
+}
+
 fn repository_path(state: &AppState, id: Uuid) -> std::path::PathBuf {
     // Per-server DB parent keeps local stand-ins and real instances isolated.
     state.runtime().cloud_repository_root().join(id.to_string())
-}
-
-async fn upload(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    bytes: axum::body::Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let repo = repository_path(&state, id);
-    if repo.exists() {
-        return Ok(Json(json!({"ready": true})));
-    }
-    let parent = repo
-        .parent()
-        .ok_or_else(|| ApiError::BadRequest("Invalid repository path".into()))?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let temp = tempfile::tempdir_in(parent).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let input = temp.path().join("input.bundle");
-    tokio::fs::write(&input, bytes)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let cloned = temp.path().join("checkout");
-    cloud::git(
-        temp.path(),
-        &[
-            "clone",
-            "--",
-            input.to_str().unwrap(),
-            cloned.to_str().unwrap(),
-        ],
-    )
-    .await
-    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    cloud::git(&cloned, &["branch", "cloud-base", "HEAD"])
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    cloud::git(&cloned, &["remote", "remove", "origin"])
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    cloud::git(&cloned, &["config", "user.name", "Chro"])
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    cloud::git(&cloned, &["config", "user.email", "agent@localhost"])
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    tokio::fs::rename(cloned, &repo)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok(Json(json!({"ready": true})))
 }
 
 #[derive(Deserialize)]
@@ -117,17 +223,66 @@ struct Start {
     prompt: String,
     executor_profile_id: executors::ExecutorProfileId,
     resume_session_id: Option<String>,
+    /// The ref the session's computer pushed the turn's starting state to.
+    snapshot: String,
 }
 
+/// Starts a turn from the state the session's computer pushed: the checkout
+/// becomes exactly that state before the agent runs.
 async fn start(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<Start>,
 ) -> Result<Json<Value>, ApiError> {
+    if !body.executor_profile_id.executor.runs_in_cloud() {
+        return Err(ApiError::BadRequest(format!(
+            "{} cannot run in Cloud",
+            body.executor_profile_id.executor
+        )));
+    }
     let path = repository_path(&state, id);
     if !path.join(".git").exists() {
-        return Err(ApiError::BadRequest("Upload repository first".into()));
+        return Err(ApiError::BadRequest(
+            "Push the session's state first".into(),
+        ));
     }
+    let Some((session, turn)) = cloud::transport::refs::parse_snapshot(&body.snapshot)
+        .filter(|(session, _)| *session == id)
+    else {
+        return Err(ApiError::BadRequest(
+            "The snapshot belongs to another session".into(),
+        ));
+    };
+    let restore = async {
+        let snapshot = cloud::git(
+            &path,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{}^{{commit}}", body.snapshot),
+            ],
+        )
+        .await?;
+        let namespace = cloud::transport::refs::snapshot_nested(session, turn);
+        let states = cloud::checkout::listed(&path, &snapshot, &namespace).await?;
+        cloud::checkout::restore(&path, &states, &namespace).await?;
+        // The diff shown while a turn runs compares against where the
+        // session's first turn here started.
+        let base = cloud::git_output(
+            &path,
+            &["rev-parse", "--verify", "-q", "refs/heads/cloud-base"],
+            &[],
+        )
+        .await?;
+        if !base.status.success() {
+            let head = cloud::git(&path, &["rev-parse", "HEAD"]).await?;
+            cloud::git(&path, &["update-ref", "refs/heads/cloud-base", &head]).await?;
+        }
+        anyhow::Ok(())
+    };
+    restore
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Could not restore the session's state: {e}")))?;
     let result = TaskService::new(state.runtime())
         .start_execution_session(StartExecutionSessionParams {
             prompt: Some(body.prompt),
@@ -180,17 +335,163 @@ async fn snapshot(
     ))
 }
 
-async fn bundle(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Vec<u8>, ApiError> {
+/// Records the state a finished turn left the checkout in, under the
+/// session's result ref, for the session's computer to fetch.
+async fn result(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
     let run = db::models::TaskRun::get(state.pool(), id).await?;
     if state.runtime().cloud_run_active(id).await {
-        return Err(ApiError::BadRequest("Cloud result is still running".into()));
+        return Err(ApiError::BadRequest("The turn is still running".into()));
     }
     let path = run
         .workspace_path
         .ok_or_else(|| ApiError::BadRequest("Missing run workspace".into()))?;
-    cloud::repository_bundle(std::path::Path::new(&path))
+    let path = std::path::PathBuf::from(path);
+    let session: Uuid = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest("This run is not a cloud session's".into()))?;
+    let reference = cloud::transport::refs::result(session, id);
+    let nested = cloud::transport::refs::result_nested(session, id);
+    let record = async {
+        let states = cloud::checkout::capture(&path).await?;
+        cloud::checkout::gather(&path, &states, &nested).await?;
+        cloud::git(&path, &["update-ref", &reference, &states[0].commit]).await?;
+        anyhow::Ok(states)
+    };
+    let states = record
         .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))
+        .map_err(|e| ApiError::BadRequest(format!("Could not record the turn's result: {e}")))?;
+    Ok(Json(json!({
+        "ref": reference,
+        "commit": states[0].commit,
+        "nested": nested,
+        "states": states,
+    })))
+}
+
+/// The session's cloud result that waits for a choice: the session's files
+/// changed while the turn ran, so the result was kept aside.
+async fn waiting_result(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Option<db::models::CloudTurn>>, ApiError> {
+    Ok(Json(
+        db::models::CloudTurn::waiting(state.pool(), task_id).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Resolution {
+    /// The waiting result the choice was made about, as `waiting-result`
+    /// answered it: a choice never lands on a result the person did not see.
+    task_run_id: Uuid,
+    choice: local_runtime::CloudResultChoice,
+}
+
+/// Carries out the choice made about the session's waiting cloud result.
+async fn resolve(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<Resolution>,
+) -> Result<Json<local_runtime::CloudResolution>, ApiError> {
+    use runtime::container::ContainerError;
+    let waiting = db::models::CloudTurn::waiting(state.pool(), task_id).await?;
+    if waiting.map(|turn| turn.task_run_id) != Some(body.task_run_id) {
+        return Err(ApiError::BadRequest(
+            "The cloud result was already dealt with".into(),
+        ));
+    }
+    match state
+        .runtime()
+        .resolve_cloud_result(body.task_run_id, body.choice)
+        .await
+    {
+        Ok(resolution) => Ok(Json(resolution)),
+        Err(ContainerError::BadRequest(message)) => Err(ApiError::BadRequest(message.into())),
+        Err(ContainerError::Sqlx(error)) => Err(error.into()),
+        Err(error) => Err(ApiError::BadRequest(format!(
+            "Could not apply the choice: {error}"
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct Move {
+    location: String,
+}
+
+/// Moves the session to run its next turn on this computer or in Cloud.
+async fn move_session(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<Move>,
+) -> Result<Json<SessionLocationResponse>, ApiError> {
+    let location = body
+        .location
+        .parse::<ExecutionLocation>()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    TaskService::new(state.runtime())
+        .move_session(task_id, location)
+        .await?;
+    Ok(Json(SessionLocationResponse { location }))
+}
+
+#[derive(Deserialize)]
+struct AgentSessionQuery {
+    agent: executors::executors::BaseCodingAgent,
+    id: String,
+}
+
+/// On a cloud machine: the agent's record of the session's conversation, for
+/// the session's computer to continue it there.
+async fn export_agent_session(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Query(query): Query<AgentSessionQuery>,
+) -> Result<Json<executors::session_files::SessionFile>, ApiError> {
+    let cwd = repository_path(&state, task_id);
+    tokio::task::spawn_blocking(move || {
+        executors::session_files::export(
+            &executors::session_files::Homes::of_this_machine(),
+            query.agent,
+            &query.id,
+            &cwd,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+    .map_err(|e| ApiError::BadRequest(e.to_string()))
+    .map(Json)
+}
+
+/// On a cloud machine: takes the agent's record of a conversation that ran
+/// on the session's computer, so the next turn here continues it.
+async fn import_agent_session(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(file): Json<executors::session_files::SessionFile>,
+) -> Result<Json<Value>, ApiError> {
+    let cwd = repository_path(&state, task_id);
+    if !cwd.join(".git").exists() {
+        return Err(ApiError::BadRequest(
+            "Push the session's state first".into(),
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        executors::session_files::import(
+            &executors::session_files::Homes::of_this_machine(),
+            &file,
+            &cwd,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(Json(json!({})))
 }
 
 async fn diff(

@@ -39,6 +39,11 @@ public enum AgentInstallGuide {
         case .claudeCode: return URL(string: "https://docs.anthropic.com/en/docs/claude-code/overview")!
         case .codex: return URL(string: "https://developers.openai.com/codex")!
         case .pi: return URL(string: "https://www.npmjs.com/package/@earendil-works/pi-coding-agent")!
+        case .antigravity: return URL(string: "https://antigravity.google/docs/cli/install")!
+        case .hermes: return URL(string: "https://hermes-agent.nousresearch.com/docs/")!
+        case .gemini: return URL(string: "https://github.com/google-gemini/gemini-cli")!
+        case .grok: return URL(string: "https://x.ai")!
+        default: return URL(string: "https://github.com/n-asuy/chro")!
         }
     }
 }

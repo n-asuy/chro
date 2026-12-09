@@ -7,7 +7,8 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `cloud_sessions` | experimental | local | opt-in | @n-asuy | 2026-11-19 | 2027-02-19 | off | Offer Cloud as the execution location for a new session. |
 | `edge_toolbar` | experimental | local | opt-in | @n-asuy | 2026-11-17 | 2027-02-17 | on | Show the screen-edge toolbar window: session dots, an Unread pager and a compact session panel for quick replies. |
-| `session_references_popover` | experimental | local | opt-out | @n-asuy | 2026-06-14 | 2027-02-19 | off | Show the task references popover (Uses / Referenced by) in the session composer. |
+| `remote_hosts` | experimental | local | opt-in | @n-asuy | 2026-12-05 | 2027-03-05 | off | Offer remote hosts (a machine running the Hermes agent's API) as an execution location and delegation target. |
+| `session_references_popover` | experimental | local | opt-out | @n-asuy | 2026-06-14 | 2027-02-19 | on | Show the task references popover (Uses / Referenced by) in the session composer. |
 
 ## Trying a flag on your own machine
 

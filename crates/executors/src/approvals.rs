@@ -26,6 +26,10 @@ impl ExecutorApprovalError {
 }
 
 /// Abstraction for executor approval backends.
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait generates must_use on an already must-use boxed future"
+)]
 #[async_trait]
 pub trait ExecutorApprovalService: Send + Sync {
     /// Creates a tool approval request and returns its approval_id.

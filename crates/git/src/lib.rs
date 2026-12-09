@@ -3,23 +3,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use git2::{
-    Branch, BranchType, DiffFindOptions, DiffOptions, MergeOptions, Reference, Repository,
-};
+use git2::{Branch, BranchType, DiffFindOptions, DiffOptions, MergeOptions, Reference, Repository};
 use log_types::{compute_line_change_counts, Diff, DiffChangeKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod home_dir;
+pub use home_dir::{common_ancestor_dir, normalize_home_dir};
+
 mod cli;
 pub mod decorated_tree;
-pub mod home_dir;
 
 use cli::{GitCli, GitCliError};
 pub use decorated_tree::{
     build_changed_files_tree, build_git_decorations, ChangedFileNode, DecorationStatus,
     GitDecorations, NodeKind,
 };
-pub use home_dir::{common_ancestor_dir, normalize_home_dir};
 
 #[derive(Debug, Error)]
 pub enum GitServiceError {
@@ -47,6 +46,8 @@ pub enum GitServiceError {
     WorkdirMissing,
     #[error("repository has no HEAD commit")]
     HeadMissing,
+    #[error("repository has no first commit; make a first commit or switch off Worktree")]
+    UnbornHead,
     #[error("rebase in progress; resolve or abort it before retrying")]
     RebaseInProgress,
 }
@@ -105,6 +106,17 @@ impl GitService {
         Repository::open(path.as_ref()).is_ok()
     }
 
+    /// An unborn HEAD names a branch but cannot be used as a worktree base.
+    pub fn is_head_unborn(&self, path: impl AsRef<Path>) -> Result<bool, GitServiceError> {
+        let repo = self.open_repo(path)?;
+        let head = repo.head();
+        match head {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn ensure_cli_commit_identity(&self, repo_path: &Path) -> Result<(), GitServiceError> {
         let repo = self.open_repo(repo_path)?;
         let cfg = repo.config()?;
@@ -132,9 +144,15 @@ impl GitService {
 
     pub fn init_repository(&self, path: &Path) -> Result<(), GitServiceError> {
         let repo = Repository::init(path)?;
+        match repo.head() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => {}
+            Err(error) => return Err(error.into()),
+        }
         let sig = self.signature_with_fallback(&repo)?;
-        let mut index = repo.index()?;
-        let tree_oid = index.write_tree()?;
+        // Build an empty tree without reading or writing the user's index.
+        // Existing unborn repositories may already contain staged files.
+        let tree_oid = repo.treebuilder(None)?.write()?;
         let tree = repo.find_tree(tree_oid)?;
         repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])?;
         Ok(())
@@ -151,6 +169,19 @@ impl GitService {
     /// Used to pin a fork's anchor: a source's `after`/`before` commit or its
     /// branch tip all name the same durable object, and any that still
     /// resolves is a valid floor even after the source's worktree is gone.
+    /// Resolve a revision only if it is in the worktree HEAD's ancestry.
+    pub fn ancestor_commit(&self, repo_path: &Path, revision: &str) -> Option<CommitId> {
+        let repo = self.open_repo(repo_path).ok()?;
+        let base = repo
+            .revparse_single(revision)
+            .ok()?
+            .peel_to_commit()
+            .ok()?
+            .id();
+        let head = repo.head().ok()?.peel_to_commit().ok()?.id();
+        (base == head || repo.graph_descendant_of(head, base).ok()?).then(|| CommitId::new(base))
+    }
+
     pub fn resolve_commit_sha(&self, repo_path: impl AsRef<Path>, rev: &str) -> Option<String> {
         let repo = self.open_repo(repo_path).ok()?;
         let object = repo.revparse_single(rev).ok()?;
@@ -211,6 +242,39 @@ impl GitService {
         } else {
             Err(GitServiceError::HeadMissing)
         }
+    }
+
+    /// Resolve the repository's advertised default branch from a remote HEAD.
+    /// This deliberately avoids assuming `main` or `master`; cloned repositories
+    /// normally retain this symbolic reference even while another branch is
+    /// checked out.
+    pub fn get_default_branch(
+        &self,
+        repo_path: impl AsRef<Path>,
+    ) -> Result<Option<String>, GitServiceError> {
+        let repo = self.open_repo(repo_path)?;
+        let remotes = repo.remotes()?;
+        let mut names = remotes.iter().flatten().collect::<Vec<_>>();
+        names.sort_unstable();
+        if let Some(origin) = names.iter().position(|name| *name == "origin") {
+            names.swap(0, origin);
+        }
+        for remote in names {
+            let reference_name = format!("refs/remotes/{remote}/HEAD");
+            let Ok(reference) = repo.find_reference(&reference_name) else {
+                continue;
+            };
+            let Some(target) = reference.symbolic_target() else {
+                continue;
+            };
+            let prefix = format!("refs/remotes/{remote}/");
+            if let Some(branch) = target.strip_prefix(&prefix) {
+                if !branch.is_empty() && branch != "HEAD" {
+                    return Ok(Some(branch.to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Commit all changes (staged, modified, and untracked files) if any exist.
@@ -487,10 +551,6 @@ impl GitService {
     /// workspace path can drift (reclaimed and re-provisioned worktrees, a
     /// checkout the agent made itself), and acting on the stale record is what
     /// produces "already used by worktree" failures.
-    ///
-    /// Registrations whose checkout no longer opens are skipped: git keeps
-    /// listing them with their branch, and returning one hands the caller a
-    /// path that fails with "could not find repository".
     pub fn worktree_for_branch(&self, repo_path: &Path, branch: &str) -> Option<PathBuf> {
         GitCli::new()
             .list_live_worktrees(repo_path)
@@ -500,18 +560,16 @@ impl GitService {
             .map(|wt| wt.path)
     }
 
-    /// Every worktree path git recognises, minus the ones whose checkout is
-    /// gone or broken.
     pub fn live_worktree_paths(&self, repo_path: &Path) -> Result<Vec<PathBuf>, GitServiceError> {
         let worktrees = GitCli::new().list_live_worktrees(repo_path).map_err(|e| {
             GitServiceError::InvalidRepository(format!("git worktree list failed: {e}"))
         })?;
-        Ok(worktrees.into_iter().map(|wt| wt.path).collect())
+        Ok(worktrees
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .collect())
     }
 
-    /// Drop registrations whose checkout is gone, releasing the branches they
-    /// hold. Without this a half-removed worktree keeps its branch reserved
-    /// forever and re-provisioning it fails with "already checked out".
     pub fn prune_worktrees(&self, repo_path: &Path) -> Result<(), GitServiceError> {
         GitCli::new().prune_worktrees(repo_path).map_err(|e| {
             GitServiceError::InvalidRepository(format!("git worktree prune failed: {e}"))
@@ -722,6 +780,23 @@ impl GitService {
         Ok(GitCli::new().ahead_behind(repo_path.as_ref(), branch_name, base_branch_name)?)
     }
 
+    /// Whether merging `branch_name` would change `base_branch_name` at all.
+    /// `false` is exactly the case `merge_changes` refuses with
+    /// [`GitServiceError::NothingToMerge`], so callers can offer Merge only
+    /// when it can succeed.
+    pub fn merge_would_change_base(
+        &self,
+        repo_path: impl AsRef<Path>,
+        branch_name: &str,
+        base_branch_name: &str,
+    ) -> Result<bool, GitServiceError> {
+        Ok(GitCli::new().merge_would_change_base(
+            repo_path.as_ref(),
+            branch_name,
+            base_branch_name,
+        )?)
+    }
+
     pub fn get_base_commit(
         &self,
         repo_path: &Path,
@@ -919,6 +994,11 @@ impl GitService {
     pub fn status(&self, repo_path: impl AsRef<Path>) -> Result<GitStatus, GitServiceError> {
         let raw = GitCli::new().status_porcelain(repo_path.as_ref())?;
         Ok(parse_porcelain_status(&raw))
+    }
+
+    /// Git-ignored files in the worktree; see [`GitCli::ignored_files`].
+    pub fn ignored_files(&self, repo_path: &Path) -> Result<Vec<String>, GitServiceError> {
+        Ok(GitCli::new().ignored_files(repo_path)?)
     }
 
     pub fn is_worktree_clean(&self, repo_path: &Path) -> Result<bool, GitServiceError> {
@@ -1219,6 +1299,10 @@ fn build_worktree_diffs(
             (old, new)
         };
 
+        let deleted = matches!(change, DiffChangeKind::Deleted);
+        let content_signature = (is_binary && !deleted)
+            .then(|| workdir_signature(&workdir, delta.new_file().path()))
+            .flatten();
         let mut entry = Diff {
             change,
             old_path,
@@ -1229,6 +1313,7 @@ fn build_worktree_diffs(
             additions: None,
             deletions: None,
             is_binary,
+            content_signature,
         };
         finalize_diff_entry(&mut entry);
         if !entry.content_omitted {
@@ -1277,6 +1362,11 @@ fn build_tree_diffs(
             (old, new)
         };
 
+        let deleted = matches!(change, DiffChangeKind::Deleted);
+        let content_signature = (is_binary && !deleted)
+            .then(|| delta.new_file().id())
+            .filter(|id| !id.is_zero())
+            .map(|id| id.to_string());
         let mut entry = Diff {
             change,
             old_path,
@@ -1287,6 +1377,7 @@ fn build_tree_diffs(
             additions: None,
             deletions: None,
             is_binary,
+            content_signature,
         };
         finalize_diff_entry(&mut entry);
         if !entry.content_omitted {
@@ -1330,6 +1421,18 @@ fn read_workdir_file(root: &Path, path: Option<&Path>) -> Option<String> {
     let path = path?;
     let full = root.join(path);
     fs::read_to_string(full).ok()
+}
+
+/// Size and modification time of a working-tree file: changes whenever an
+/// editor or agent rewrites it, without reading the bytes.
+fn workdir_signature(root: &Path, path: Option<&Path>) -> Option<String> {
+    let metadata = fs::metadata(root.join(path?)).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}-{}", metadata.len(), modified.as_nanos()))
 }
 
 fn normalize_path(path: &Path) -> String {
@@ -1467,6 +1570,46 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    #[test]
+    fn initializing_unborn_head_creates_only_one_empty_commit_and_preserves_files() {
+        let tmp = tempdir().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/current-branch").unwrap();
+        write_file(tmp.path(), "untracked.txt", "user content\n");
+        write_file(tmp.path(), "staged.txt", "staged content\n");
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+
+        let git = GitService::new();
+        git.init_repository(tmp.path()).unwrap();
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.message(), Some("Initial commit"));
+        assert_eq!(commit.parent_count(), 0);
+        assert!(commit.tree().unwrap().is_empty());
+        assert_eq!(repo.head().unwrap().shorthand(), Some("current-branch"));
+        assert_eq!(
+            repo.status_file(Path::new("untracked.txt")).unwrap(),
+            git2::Status::WT_NEW
+        );
+        assert_eq!(
+            repo.status_file(Path::new("staged.txt")).unwrap(),
+            git2::Status::INDEX_NEW
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("untracked.txt")).unwrap(),
+            "user content\n"
+        );
+
+        git.init_repository(tmp.path()).unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(commit.id()));
+        let mut walk = repo.revwalk().unwrap();
+        walk.push_head().unwrap();
+        assert_eq!(walk.count(), 1);
+        git.ensure_branch_exists(tmp.path(), "ch/first-session", Some("current-branch"))
+            .unwrap();
+    }
+
     fn init_repo() -> (tempfile::TempDir, Repository) {
         let tmp = tempdir().unwrap();
         let repo = Repository::init(tmp.path()).unwrap();
@@ -1483,10 +1626,66 @@ mod tests {
         (tmp, repo)
     }
 
+    #[test]
+    fn an_ancestor_of_head_resolves_and_a_rewritten_one_does_not() {
+        let (tmp, repo) = init_repo();
+        let service = GitService::new();
+        let sig = Signature::now("tester", "tester@example.com").unwrap();
+        let first = repo.head().unwrap().target().unwrap();
+        let commit_on = |parent: git2::Oid, message: &str| {
+            let parent = repo.find_commit(parent).unwrap();
+            let tree = parent.tree().unwrap();
+            repo.commit(None, &sig, &sig, message, &tree, &[&parent])
+                .unwrap()
+        };
+        let second = commit_on(first, "second");
+        repo.set_head_detached(second).unwrap();
+
+        let resolved = |rev: &str| {
+            service
+                .ancestor_commit(tmp.path(), rev)
+                .map(|commit| commit.as_oid())
+        };
+        assert_eq!(resolved(&first.to_string()), Some(first));
+        assert_eq!(resolved(&second.to_string()), Some(second));
+
+        // A sibling of HEAD (what a rebase leaves the old start as).
+        let sibling = commit_on(first, "rewritten away");
+        assert_eq!(resolved(&sibling.to_string()), None);
+        assert_eq!(resolved("0000000000000000000000000000000000000000"), None);
+    }
+
     fn write_file(root: &Path, name: &str, contents: &str) {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn default_branch_comes_from_the_remote_head_without_name_assumptions() {
+        let (tmp, repo) = init_repo();
+        let head = repo.head().unwrap().target().unwrap();
+        repo.remote("upstream", "https://example.invalid/repository.git")
+            .unwrap();
+        repo.reference(
+            "refs/remotes/upstream/trunk",
+            head,
+            true,
+            "test remote branch",
+        )
+        .unwrap();
+        repo.reference_symbolic(
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/trunk",
+            true,
+            "test remote HEAD",
+        )
+        .unwrap();
+
+        assert_eq!(
+            GitService::new().get_default_branch(tmp.path()).unwrap(),
+            Some("trunk".into())
+        );
     }
 
     /// A run's recorded workspace path drifts (worktree reclaimed and
@@ -1508,7 +1707,7 @@ mod tests {
             .unwrap();
         let wt_home = tempdir().unwrap();
         let task_wt = wt_home.path().join("task-worktree");
-        let added = std::process::Command::new("git")
+        let added = process::std_command("git")
             .current_dir(root)
             .args(["worktree", "add", task_wt.to_str().unwrap(), "ch/task"])
             .output()
@@ -1577,56 +1776,6 @@ mod tests {
         drop(repo);
     }
 
-    /// The worktree holding the branch was half-deleted: the directory is still
-    /// there but its `.git` file is gone, so git keeps listing the registration
-    /// (as prunable) with the branch attached. Following that listing handed
-    /// `Repository::open` a dead path and surfaced a raw libgit2
-    /// "could not find repository ...; class=Repository (6); code=NotFound (-3)".
-    #[test]
-    fn rebase_ignores_a_worktree_whose_checkout_is_dead() {
-        let (tmp, repo) = init_repo();
-        let service = GitService::new();
-        let root = tmp.path();
-        write_file(root, "base.txt", "base\n");
-        service.commit_all(root, "base commit").unwrap();
-        let base_branch = repo.head().unwrap().shorthand().unwrap().to_string();
-
-        service
-            .ensure_branch_exists(root, "ch/76fe-vela", Some(&base_branch))
-            .unwrap();
-        let wt_home = tempdir().unwrap();
-        let task_wt = wt_home.path().join("76fe-vela");
-        let added = std::process::Command::new("git")
-            .current_dir(root)
-            .args(["worktree", "add", task_wt.to_str().unwrap(), "ch/76fe-vela"])
-            .output()
-            .unwrap();
-        assert!(added.status.success());
-
-        // Interrupted cleanup: the checkout loses its `.git` file, everything
-        // else stays put.
-        fs::remove_file(task_wt.join(".git")).unwrap();
-        assert!(task_wt.is_dir(), "the residue directory still exists");
-        assert!(
-            service.worktree_for_branch(root, "ch/76fe-vela").is_none(),
-            "a dead checkout is not where the branch lives"
-        );
-
-        let err = service
-            .rebase_branch(root, &task_wt, &base_branch, &base_branch, "ch/76fe-vela")
-            .expect_err("nothing usable holds the branch");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("no worktree currently has"),
-            "expected chro's own wording, got: {msg}"
-        );
-        assert!(
-            !msg.contains("could not find repository"),
-            "raw libgit2 error leaked to the caller: {msg}"
-        );
-        drop(repo);
-    }
-
     /// Build a repo where the task branch is genuinely ahead of the base in
     /// commits, yet identical to it in content: its own change also reached the
     /// base independently, and the base was then merged back in. This is what a
@@ -1646,7 +1795,7 @@ mod tests {
             .unwrap();
         let wt_home = tempdir().unwrap();
         let task_wt = wt_home.path().join("task-worktree");
-        let added = std::process::Command::new("git")
+        let added = process::std_command("git")
             .current_dir(root)
             .args(["worktree", "add", task_wt.to_str().unwrap(), "ch/landed"])
             .output()
@@ -1664,7 +1813,7 @@ mod tests {
 
         // ...and the task branch takes the base back in, so it is no longer
         // behind. Identical additions merge without a conflict.
-        let merged = std::process::Command::new("git")
+        let merged = process::std_command("git")
             .current_dir(&task_wt)
             .args(["merge", "--no-edit", &base_branch])
             .output()
@@ -1714,7 +1863,7 @@ mod tests {
         service
             .ensure_branch_exists(root, "ch/parking", Some(&base_branch))
             .unwrap();
-        let parked = std::process::Command::new("git")
+        let parked = process::std_command("git")
             .current_dir(root)
             .args(["checkout", "ch/parking"])
             .output()
@@ -1731,6 +1880,150 @@ mod tests {
             "expected NothingToMerge, got: {err:?}"
         );
         assert_eq!(service.resolve_commit_sha(root, &base_branch), base_before);
+    }
+
+    fn git_in(cwd: &Path, args: &[&str]) {
+        let out = process::std_command("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A base repo with one commit plus a task branch `ch/task` checked out in
+    /// its own worktree. Returns `(repo dir, worktree home, task worktree,
+    /// base branch name)`.
+    fn repo_with_task_worktree() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, String) {
+        let (tmp, repo) = init_repo();
+        let root = tmp.path();
+        write_file(root, "base.txt", "base\n");
+        GitService::new().commit_all(root, "base commit").unwrap();
+        let base_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        drop(repo);
+
+        let wt_home = tempdir().unwrap();
+        let task_wt = wt_home.path().join("task-worktree");
+        git_in(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ch/task",
+                task_wt.to_str().unwrap(),
+            ],
+        );
+        (tmp, wt_home, task_wt, base_branch)
+    }
+
+    /// Commits that add a file and then remove it leave the branch ahead in
+    /// commits but with nothing to land. Status has to say so, because merging
+    /// it is refused.
+    #[test]
+    fn net_zero_branch_has_nothing_to_merge() {
+        let (tmp, _wt_home, task_wt, base_branch) = repo_with_task_worktree();
+        write_file(&task_wt, "scratch/cache.lock", "");
+        git_in(&task_wt, &["add", "-A"]);
+        git_in(&task_wt, &["commit", "-qm", "add scratch"]);
+        git_in(&task_wt, &["rm", "-rq", "scratch"]);
+        git_in(&task_wt, &["commit", "-qm", "remove scratch"]);
+
+        let service = GitService::new();
+        assert_eq!(
+            service
+                .get_branch_status(tmp.path(), "ch/task", &base_branch)
+                .unwrap(),
+            (2, 0)
+        );
+        assert!(!service
+            .merge_would_change_base(tmp.path(), "ch/task", &base_branch)
+            .unwrap());
+
+        let err = service
+            .merge_changes(tmp.path(), &task_wt, "ch/task", &base_branch, "squash")
+            .expect_err("a net-zero branch has nothing to merge");
+        assert!(matches!(err, GitServiceError::NothingToMerge(_)));
+    }
+
+    #[test]
+    fn branch_whose_content_already_landed_has_nothing_to_merge() {
+        let (tmp, _wt_home, _task_wt, base_branch) = repo_with_branch_already_contained();
+        assert!(!GitService::new()
+            .merge_would_change_base(tmp.path(), "ch/landed", &base_branch)
+            .unwrap());
+    }
+
+    #[test]
+    fn branch_with_a_real_change_has_something_to_merge() {
+        let (tmp, _wt_home, task_wt, base_branch) = repo_with_task_worktree();
+        write_file(&task_wt, "feature.txt", "feature\n");
+        git_in(&task_wt, &["add", "-A"]);
+        git_in(&task_wt, &["commit", "-qm", "feature"]);
+
+        assert!(GitService::new()
+            .merge_would_change_base(tmp.path(), "ch/task", &base_branch)
+            .unwrap());
+    }
+
+    /// Being behind does not hide the answer: the branch's own change still
+    /// lands on top of whatever the base gained meanwhile, and a net-zero
+    /// branch still lands nothing.
+    #[test]
+    fn behind_branch_is_judged_by_what_it_would_add() {
+        let (tmp, _wt_home, task_wt, base_branch) = repo_with_task_worktree();
+        let root = tmp.path();
+        write_file(root, "upstream.txt", "upstream\n");
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-qm", "base moves on"]);
+
+        write_file(&task_wt, "tmp.txt", "tmp\n");
+        git_in(&task_wt, &["add", "-A"]);
+        git_in(&task_wt, &["commit", "-qm", "add tmp"]);
+        git_in(&task_wt, &["rm", "-q", "tmp.txt"]);
+        git_in(&task_wt, &["commit", "-qm", "remove tmp"]);
+
+        let service = GitService::new();
+        assert_eq!(
+            service
+                .get_branch_status(root, "ch/task", &base_branch)
+                .unwrap(),
+            (2, 1)
+        );
+        assert!(!service
+            .merge_would_change_base(root, "ch/task", &base_branch)
+            .unwrap());
+
+        write_file(&task_wt, "feature.txt", "feature\n");
+        git_in(&task_wt, &["add", "-A"]);
+        git_in(&task_wt, &["commit", "-qm", "feature"]);
+        assert!(service
+            .merge_would_change_base(root, "ch/task", &base_branch)
+            .unwrap());
+    }
+
+    /// A conflicting branch certainly has something to land; Merge must stay
+    /// available so the replay can surface the conflict.
+    #[test]
+    fn conflicting_branch_has_something_to_merge() {
+        let (tmp, _wt_home, task_wt, base_branch) = repo_with_task_worktree();
+        let root = tmp.path();
+        write_file(root, "base.txt", "from base\n");
+        git_in(root, &["commit", "-qam", "base edit"]);
+        write_file(&task_wt, "base.txt", "from task\n");
+        git_in(&task_wt, &["commit", "-qam", "task edit"]);
+
+        assert!(GitService::new()
+            .merge_would_change_base(root, "ch/task", &base_branch)
+            .unwrap());
     }
 
     #[test]
@@ -1941,5 +2234,71 @@ mod tests {
             .expect("large untracked diff present");
         assert!(large.content_omitted);
         assert!(large.new_content.is_none());
+    }
+
+    /// Binary diffs carry no bytes, so the entry itself must say when the
+    /// file's bytes change; a viewer keys its image on that and nothing else.
+    #[test]
+    fn binary_diffs_identify_their_new_bytes() {
+        let (tmp, repo) = init_repo();
+        let service = GitService::new();
+        let root = tmp.path();
+        fs::write(root.join("gone.png"), [1u8, 2, 3]).unwrap();
+        service.commit_all(root, "base").unwrap();
+        let base = CommitId::new(repo.head().unwrap().target().unwrap());
+        let worktree = |service: &GitService| {
+            service
+                .get_diffs(
+                    DiffTarget::Worktree {
+                        worktree_path: root,
+                        base_commit: base,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let signature = |diffs: &[Diff], path: &str| {
+            diffs
+                .iter()
+                .find(|diff| diff.path_key() == Some(path))
+                .unwrap()
+                .content_signature
+                .clone()
+        };
+
+        fs::remove_file(root.join("gone.png")).unwrap();
+        fs::write(root.join("shot.png"), [0u8; 4]).unwrap();
+        write_file(root, "notes.txt", "text\n");
+        let first = worktree(&service);
+        let first_shot = signature(&first, "shot.png");
+        assert!(first_shot.is_some());
+        assert_eq!(first_shot, signature(&worktree(&service), "shot.png"));
+        assert_eq!(signature(&first, "gone.png"), None);
+        assert_eq!(signature(&first, "notes.txt"), None);
+
+        fs::write(root.join("shot.png"), [0u8; 8]).unwrap();
+        let rewritten = signature(&worktree(&service), "shot.png");
+        assert!(rewritten.is_some());
+        assert_ne!(rewritten, first_shot);
+
+        let commit = service.commit_all(root, "shot").unwrap().unwrap();
+        let committed = service
+            .get_diffs(
+                DiffTarget::Commit {
+                    repo_path: root,
+                    commit_sha: &commit,
+                },
+                None,
+            )
+            .unwrap();
+        let blob = repo
+            .head()
+            .unwrap()
+            .peel_to_tree()
+            .unwrap()
+            .get_path(Path::new("shot.png"))
+            .unwrap()
+            .id();
+        assert_eq!(signature(&committed, "shot.png"), Some(blob.to_string()));
     }
 }

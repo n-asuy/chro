@@ -8,11 +8,7 @@ struct McpPane: View {
 
     var body: some View {
         if let error = model.mcpLoadError {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Failed to Load Settings").textStyle(TextStyle(size: 13, weight: 600))
-                Text(error).textStyle(TextStyle(size: 12.5))
-            }
-            .foregroundStyle(Palette.destructive)
+            SettingsAlert(title: "Failed to Load Settings", text: error)
         }
         if case .failed(let message) = model.mcpSave {
             SettingsErrorLine(text: message)

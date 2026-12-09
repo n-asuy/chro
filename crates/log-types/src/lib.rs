@@ -1,3 +1,4 @@
+#[cfg(feature = "native-ws")]
 use axum::extract::ws::Message;
 use json_patch::Patch;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ mod entry_index;
 mod normalized;
 mod patch;
 mod replay_log;
+mod snapshot;
 pub use command_output::{
     COMMAND_OUTPUT_LIMIT, OutputTail, TRUNCATED_OUTPUT_MARKER, bound_command_output,
 };
@@ -19,6 +21,7 @@ pub use entry_index::*;
 pub use normalized::*;
 pub use patch::*;
 pub use replay_log::{Fold, PatchFolder, ReplayLog, fold_value_into};
+pub use snapshot::{SNAPSHOT_PART_BYTES, SNAPSHOT_PENDING_PATH, collection_snapshot};
 
 /// Trait for pushing log entries to a message store.
 pub trait LogEntryPusher: Send + Sync {
@@ -43,6 +46,11 @@ pub enum LogEntry {
 #[serde(rename_all = "snake_case")]
 pub enum UiEventKind {
     OpenSettings,
+    /// An automation was created, changed, read or deleted, by any client.
+    AutomationsChanged,
+    /// Settings changed outside the app's own settings screens (`chro
+    /// settings set`); windows reload them.
+    SettingsChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,13 +102,14 @@ impl LogEntry {
 
     /// Serialize the entry into a WebSocket text message without error handling.
     /// Falls back to an error message if serialization fails.
+    #[cfg(feature = "native-ws")]
     pub fn to_ws_message_unchecked(&self) -> Message {
         let json = match self {
             LogEntry::Finished => r#"{"type":"finished"}"#.to_string(),
             _ => serde_json::to_string(self)
                 .unwrap_or_else(|_| r#"{"error":"serialization_failed"}"#.to_string()),
         };
-        Message::Text(json.into())
+        Message::Text(json)
     }
 }
 
@@ -127,5 +136,22 @@ mod tests {
     fn approx_bytes_non_zero() {
         assert!(LogEntry::Finished.approx_bytes() > 0);
         assert!(LogEntry::Stdout("abc".into()).approx_bytes() > 3);
+    }
+}
+
+/// Scope of a task-run diff. Legacy clients omit it and receive the branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffScope {
+    Session,
+    #[default]
+    Branch,
+}
+impl DiffScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Branch => "branch",
+        }
     }
 }

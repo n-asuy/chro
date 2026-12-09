@@ -1,0 +1,97 @@
+{
+  "reference": "e3b820b7",
+  "source": "reference.json and specs; measured WAAPI effects",
+  "tables": {
+    "fade-in": [
+      [
+        0,
+        0.0
+      ],
+      [
+        1,
+        1.0
+      ]
+    ],
+    "receipt-in": [
+      [
+        0,
+        0.0
+      ],
+      [
+        1,
+        1.0
+      ]
+    ],
+    "take-x": [
+      [
+        0,
+        1
+      ],
+      [
+        0.4,
+        1.6
+      ],
+      [
+        1,
+        1
+      ]
+    ],
+    "take-y": [
+      [
+        0,
+        1
+      ],
+      [
+        0.4,
+        1.08
+      ],
+      [
+        1,
+        1
+      ]
+    ],
+    "halo-opacity": [
+      [
+        0,
+        0.0
+      ],
+      [
+        0.3,
+        1.0
+      ],
+      [
+        1,
+        0.0
+      ]
+    ],
+    "slot-halo-scale": [
+      [
+        0,
+        1
+      ],
+      [
+        0.3,
+        1.0
+      ],
+      [
+        1,
+        1.25
+      ]
+    ],
+    "row-halo-scale": [
+      [
+        0,
+        0.6
+      ],
+      [
+        0.3,
+        1.0
+      ],
+      [
+        1,
+        1.25
+      ]
+    ]
+  },
+  "row_halo_implicit_source": "Measured list-flash WAAPI .edge-status::after, including implicit .6 start"
+}

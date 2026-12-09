@@ -11,11 +11,25 @@ final class FixtureConversations: @unchecked Sendable {
         var checkout: ContinuationCheckout
     }
 
+    /// The captured checkouts the images of replies come from.
+    let checkouts = DockFixtureCheckouts()
     private let lock = NSLock()
     private var broadcasts: [String: ServiceBroadcast<SessionConversation>] = [:]
     private var starts: [String: NewSessionRequest] = [:]
     private var continuations: [String: Continuation] = [:]
+    /// The hand-made conversations sessions hold instead of their capture, by session id.
+    let handMade: [String: SessionConversation]
     private var images: [String: Data] = [ConversationCapture.shelfPhotoPath: ConversationCapture.shelfPhoto]
+
+    init(scenario: FixtureScenario, now: Date) {
+        let conversations: [SessionConversation] = switch scenario {
+        case .replies: [ReplyElements.conversation]
+        case .diagrams: [DiagramReplies.conversation]
+        case .automations: [AutomationCapture.dependencySession, AutomationCapture.sweepSession].compactMap { AutomationCapture.conversation($0, now: now) }
+        default: []
+        }
+        handMade = Dictionary(uniqueKeysWithValues: conversations.map { ($0.sessionID, $0) })
+    }
 
     func recordStart(of session: SessionSummary, request: NewSessionRequest) {
         lock.withLock { starts[session.id] = request }
@@ -65,10 +79,11 @@ extension FixtureWorkspace: ConversationService {
     }
 
     func conversationBroadcast(_ sessionID: String) -> ServiceBroadcast<SessionConversation> {
-        conversationState.broadcast(sessionID) { seedConversation(sessionID) }
+        conversationState.broadcast(sessionID) { conversationHistory.opened(seedConversation(sessionID)) }
     }
 
     private func seedConversation(_ sessionID: String) -> SessionConversation {
+        if let handMade = conversationState.handMade[sessionID] { return handMade }
         if let captured = ConversationCapture.conversation(sessionID) { return captured }
         let session = sessionList.value.first { $0.id == sessionID }
         let runtime = RuntimeChoice(agent: session?.agent ?? .claudeCode, model: session?.model)
@@ -133,11 +148,12 @@ extension FixtureWorkspace: ConversationService {
     }
 
     public func conversation(sessionID: String) -> AsyncStream<SessionConversation> {
-        conversationBroadcast(sessionID).stream()
+        historyStream(sessionID)
     }
 
-    /// The captured conversations are complete; there is nothing earlier to load.
-    public func loadEarlierHistory(sessionID: String) async {}
+    public func reloadReferences(sessionID: String) async {}
+
+    public func loadEarlierHistory(sessionID: String) async { await loadWithheldHistory(sessionID) }
 
     public func send(sessionID: String, prompt: String, runtime: RuntimeChoice, imageIDs: [String]) async throws {
         let session = try summary(sessionID)
@@ -152,12 +168,31 @@ extension FixtureWorkspace: ConversationService {
             session.model = runtime.model
             session.updatedAt = at
         }
-        if let replyPace { reply(sessionID, pace: replyPace) }
+        guard let replyPace else { return }
+        if sessionID == DiagramReplies.sessionID, conversationState.handMade[sessionID] != nil {
+            stream(DiagramReplies.streamed, to: sessionID, pace: replyPace)
+        } else {
+            reply(sessionID, pace: replyPace)
+        }
     }
 
     /// How many steps the fixture's agent takes to answer, and what it ends with.
     public static let replySteps = 12
-    public static let replyClosing = "All \(replySteps) batches are reconciled."
+    /// The closing carries a table whose second column wraps and one too wide for the screen.
+    public static let replyClosing = """
+        All \(replySteps) batches are reconciled.
+
+        | セッション | 内容 |
+        |---|---|
+        | A サーバー | スマホに許可するAPIの追加（削除、アーカイブ、設定の読み書き） |
+        | B 新規セッション | 選択メニューの刷新、Cloudでの実行、`worktree` の切り替え |
+        | C Settings › Agents | 検出済みと未検出の一覧、Set upの案内 |
+
+        | Batch | Warehouse | Discrepancies | Correction | Reviewer |
+        |---|---|---|---|---|
+        | 1 to 6 | Yokohama | None found | Not required | Reconciliation agent |
+        | 7 to 12 | Osaka | None found | Not required | Reconciliation agent |
+        """
 
     /// The fixture's agent at work: a command and a note per batch, each landing
     /// in front of the working sentinel as a real run's entries do, then the turn ends.
@@ -187,12 +222,44 @@ extension FixtureWorkspace: ConversationService {
                 guard let run = conversation.entries.last?.runID else { return }
                 conversation.entries.append(ConversationEntry(id: "\(run):reply-closing", runID: run, kind: .assistantMessage(Self.replyClosing)))
             }
-            let at = now()
-            updateSession(sessionID) { session in
-                session.isRunning = false
-                session.status = "completed"
-                session.updatedAt = at
+            complete(sessionID)
+        }
+    }
+
+    /// The fixture's agent writing one message a line at a time, in front of the working sentinel.
+    private func stream(_ message: String, to sessionID: String, pace: Duration) {
+        Task {
+            var written = ""
+            for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
+                try? await Task.sleep(for: pace)
+                guard (try? summary(sessionID).isRunning) == true else { return }
+                written += written.isEmpty ? line : "\n\(line)"
+                let shown = written
+                conversationBroadcast(sessionID).update { conversation in
+                    guard let sentinel = conversation.entries.lastIndex(where: { if case .loading = $0.kind { true } else { false } }) else { return }
+                    let run = conversation.entries[sentinel].runID
+                    let entry = ConversationEntry(id: "\(run):streamed", runID: run, kind: .assistantMessage(shown))
+                    if let index = conversation.entries.firstIndex(where: { $0.id == entry.id }) {
+                        conversation.entries[index] = entry
+                    } else {
+                        conversation.entries.insert(entry, at: sentinel)
+                    }
+                }
             }
+            try? await Task.sleep(for: pace)
+            guard (try? summary(sessionID).isRunning) == true else { return }
+            conversationBroadcast(sessionID).update { Self.endLive(&$0) }
+            complete(sessionID)
+        }
+    }
+
+    private func complete(_ sessionID: String) {
+        let at = now()
+        automationState.settle(sessionID: sessionID, now: at)
+        updateSession(sessionID) { session in
+            session.isRunning = false
+            session.status = "completed"
+            session.updatedAt = at
         }
     }
 

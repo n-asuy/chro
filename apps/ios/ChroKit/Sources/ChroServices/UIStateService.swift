@@ -14,14 +14,18 @@ public struct SessionListPreferences: Equatable, Sendable {
     public var collapsedSections: Set<SessionListSection>
     /// `workspace-layout:nest-delegations:v1` (Settings → Workspace).
     public var nestDelegations: Bool
+    /// `workspace-layout:session-icons:v1` (desktop Settings → Session icons): rows lead with
+    /// the session's icon; off, with status marks only. On unless set.
+    public var sessionIcons: Bool
 
     public init(pins: [String: Date] = [:], viewedAt: [String: Date] = [:], sortMode: SessionSortMode = .recent,
-                collapsedSections: Set<SessionListSection> = [], nestDelegations: Bool = true) {
+                collapsedSections: Set<SessionListSection> = [], nestDelegations: Bool = true, sessionIcons: Bool = true) {
         self.pins = pins
         self.viewedAt = viewedAt
         self.sortMode = sortMode
         self.collapsedSections = collapsedSections
         self.nestDelegations = nestDelegations
+        self.sessionIcons = sessionIcons
     }
 
     public enum Key {
@@ -30,6 +34,7 @@ public struct SessionListPreferences: Equatable, Sendable {
         public static let sortMode = "workspace-layout:projects-sort-mode:v1"
         public static let collapsedSections = "workspace-layout:projects-collapsed-sections:v1"
         public static let nestDelegations = "workspace-layout:nest-delegations:v1"
+        public static let sessionIcons = "workspace-layout:session-icons:v1"
     }
 }
 

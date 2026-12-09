@@ -1,0 +1,166 @@
+{
+  "reference_spec_sha256": "5ed25a817c216df7df41d25da95c96029d0087bd134c8a9422efe461751a37b3",
+  "scale": 2,
+  "centered_slots": [
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 0,
+      "part": "tile",
+      "parent_width": 12.5,
+      "child_width": 34,
+      "used_left": -10.75
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 0,
+      "part": "all",
+      "parent_width": 12.5,
+      "child_width": 34,
+      "used_left": -10.75
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 1,
+      "part": "tile",
+      "parent_width": 28.9375,
+      "child_width": 34,
+      "used_left": -2.53125
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 1,
+      "part": "all",
+      "parent_width": 28.9375,
+      "child_width": 34,
+      "used_left": -2.53125
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 2,
+      "part": "tile",
+      "parent_width": 33.1640625,
+      "child_width": 34,
+      "used_left": -0.4140625
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 2,
+      "part": "all",
+      "parent_width": 33.1640625,
+      "child_width": 34,
+      "used_left": -0.4140625
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 3,
+      "part": "tile",
+      "parent_width": 33.9296875,
+      "child_width": 34,
+      "used_left": -0.03125
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 3,
+      "part": "all",
+      "parent_width": 33.9296875,
+      "child_width": 34,
+      "used_left": -0.03125
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 4,
+      "part": "tile",
+      "parent_width": 34,
+      "child_width": 34,
+      "used_left": 0
+    },
+    {
+      "case": "light/collapsed-to-tiles",
+      "frame": 4,
+      "part": "all",
+      "parent_width": 34,
+      "child_width": 34,
+      "used_left": 0
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 0,
+      "part": "tile",
+      "parent_width": 34,
+      "child_width": 15,
+      "used_left": 9.5
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 0,
+      "part": "all",
+      "parent_width": 34,
+      "child_width": 34,
+      "used_left": 0
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 1,
+      "part": "tile",
+      "parent_width": 17.5546875,
+      "child_width": 15,
+      "used_left": 1.2734375
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 1,
+      "part": "all",
+      "parent_width": 17.5546875,
+      "child_width": 34,
+      "used_left": -8.21875
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 2,
+      "part": "tile",
+      "parent_width": 13.328125,
+      "child_width": 15,
+      "used_left": -0.8359375
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 2,
+      "part": "all",
+      "parent_width": 13.328125,
+      "child_width": 34,
+      "used_left": -10.3359375
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 3,
+      "part": "tile",
+      "parent_width": 12.5625,
+      "child_width": 15,
+      "used_left": -1.21875
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 3,
+      "part": "all",
+      "parent_width": 12.5625,
+      "child_width": 34,
+      "used_left": -10.71875
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 4,
+      "part": "tile",
+      "parent_width": 12.5,
+      "child_width": 15,
+      "used_left": -1.25
+    },
+    {
+      "case": "light/tiles-to-collapsed",
+      "frame": 4,
+      "part": "all",
+      "parent_width": 12.5,
+      "child_width": 34,
+      "used_left": -10.75
+    }
+  ]
+}

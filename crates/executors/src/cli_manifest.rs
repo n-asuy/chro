@@ -1,6 +1,6 @@
 //! Static CLI contract declarations used by the layered resolver.
 //!
-//! Each supported coding agent CLI (Codex, Claude) advertises:
+//! Each supported coding agent CLI (Codex, Claude, pi, Gemini, Grok) advertises:
 //!
 //! - the primary binary name used in `PATH` lookups,
 //! - an optional environment variable that overrides discovery entirely
@@ -105,6 +105,82 @@ const PI_CANDIDATES: &[Candidate] = &[
     Candidate::InPath("pi"),
 ];
 
+#[cfg(not(windows))]
+const GEMINI_CANDIDATES: &[Candidate] = &[
+    Candidate::UnderHome(".local/bin/gemini"),
+    Candidate::Absolute("/usr/local/bin/gemini"),
+    Candidate::Absolute("/opt/homebrew/bin/gemini"),
+    Candidate::InPath("gemini"),
+];
+
+#[cfg(windows)]
+const GEMINI_CANDIDATES: &[Candidate] = &[
+    Candidate::UnderHome(r".local\bin\gemini.exe"),
+    Candidate::UnderHome(r".local\bin\gemini.cmd"),
+    // npm global shim location, for GUI launches whose PATH missed the
+    // user-level npm prefix.
+    Candidate::UnderHome(r"AppData\Roaming\npm\gemini.cmd"),
+    Candidate::InPath("gemini.exe"),
+    Candidate::InPath("gemini.cmd"),
+    Candidate::InPath("gemini"),
+];
+
+#[cfg(not(windows))]
+const GROK_CANDIDATES: &[Candidate] = &[
+    Candidate::UnderHome(".local/bin/grok"),
+    // The official installer keeps versioned binaries under ~/.grok/bin and
+    // links the current one from ~/.local/bin.
+    Candidate::UnderHome(".grok/bin/grok"),
+    Candidate::Absolute("/usr/local/bin/grok"),
+    Candidate::Absolute("/opt/homebrew/bin/grok"),
+    Candidate::InPath("grok"),
+];
+
+#[cfg(windows)]
+const GROK_CANDIDATES: &[Candidate] = &[
+    Candidate::UnderHome(r".local\bin\grok.exe"),
+    Candidate::UnderHome(r".grok\bin\grok.exe"),
+    Candidate::UnderHome(r"AppData\Roaming\npm\grok.cmd"),
+    Candidate::InPath("grok.exe"),
+    Candidate::InPath("grok.cmd"),
+    Candidate::InPath("grok"),
+];
+
+#[cfg(not(windows))]
+const ANTIGRAVITY_CANDIDATES: &[Candidate] = &[
+    // The official installer's location.
+    Candidate::UnderHome(".local/bin/agy"),
+    Candidate::Absolute("/opt/homebrew/bin/agy"),
+    Candidate::Absolute("/usr/local/bin/agy"),
+    Candidate::InPath("agy"),
+];
+
+#[cfg(windows)]
+const ANTIGRAVITY_CANDIDATES: &[Candidate] = &[
+    Candidate::UnderHome(r".local\bin\agy.exe"),
+    Candidate::InPath("agy.exe"),
+    Candidate::InPath("agy.cmd"),
+    Candidate::InPath("agy"),
+];
+
+#[cfg(not(windows))]
+const HERMES_CANDIDATES: &[Candidate] = &[
+    // The official installer's command folder.
+    Candidate::UnderHome(".local/bin/hermes"),
+    Candidate::Absolute("/usr/local/bin/hermes"),
+    Candidate::Absolute("/opt/homebrew/bin/hermes"),
+    Candidate::InPath("hermes"),
+];
+
+#[cfg(windows)]
+const HERMES_CANDIDATES: &[Candidate] = &[
+    // The official installer's command folder, `%LOCALAPPDATA%\hermes\bin`.
+    Candidate::UnderHome(r"AppData\Local\hermes\bin\hermes.exe"),
+    Candidate::UnderHome(r".local\bin\hermes.exe"),
+    Candidate::InPath("hermes.exe"),
+    Candidate::InPath("hermes"),
+];
+
 /// Manifest for the Codex CLI.
 pub const CODEX: CliManifest = CliManifest {
     name: "codex",
@@ -139,6 +215,63 @@ pub const PI: CliManifest = CliManifest {
     default_home: Some(".pi/agent"),
     candidates: PI_CANDIDATES,
     install_hint: "Install pi: `npm install -g @earendil-works/pi-coding-agent`, then run `pi` in a terminal and sign in with `/login`.",
+};
+
+/// Manifest for the Gemini CLI.
+///
+/// Gemini keeps its config under `~/.gemini`; `GEMINI_CLI_HOME` relocates the
+/// *home* directory the CLI derives that from (so the config root becomes
+/// `$GEMINI_CLI_HOME/.gemini`), which is why it is not modelled as `home_env`.
+pub const GEMINI: CliManifest = CliManifest {
+    name: "gemini",
+    command: "gemini",
+    env_override: Some("GEMINI_BIN"),
+    home_env: None,
+    default_home: Some(".gemini"),
+    candidates: GEMINI_CANDIDATES,
+    install_hint: "Install Gemini CLI: `npm install -g @google/gemini-cli` (macOS: `brew install gemini-cli`), then run `gemini` in a terminal and sign in with `/auth`.",
+};
+
+/// Manifest for the Grok CLI.
+///
+/// Grok stores its config, sessions, and `auth.json` under `~/.grok`; the
+/// `GROK_HOME` env var relocates that directory.
+pub const GROK: CliManifest = CliManifest {
+    name: "grok",
+    command: "grok",
+    env_override: Some("GROK_BIN"),
+    home_env: Some("GROK_HOME"),
+    default_home: Some(".grok"),
+    candidates: GROK_CANDIDATES,
+    install_hint: "Install Grok CLI: `curl -fsSL https://x.ai/cli/install.sh | bash`, then run `grok` in a terminal and sign in.",
+};
+
+/// Manifest for the Antigravity CLI.
+///
+/// The binary is `agy`; its settings, logs and conversations live under
+/// `~/.gemini/antigravity-cli`. Sign-in is kept in the OS keychain.
+pub const ANTIGRAVITY: CliManifest = CliManifest {
+    name: "antigravity",
+    command: "agy",
+    env_override: Some("AGY_BIN"),
+    home_env: None,
+    default_home: Some(".gemini/antigravity-cli"),
+    candidates: ANTIGRAVITY_CANDIDATES,
+    install_hint: "Install Antigravity CLI: `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS: `brew install --cask antigravity-cli`, Windows: `winget install Google.AntigravityCLI`), then run `agy` in a terminal and sign in with Google.",
+};
+
+/// Manifest for the Hermes Agent CLI.
+///
+/// Hermes keeps its profile (model, provider, sessions) under `~/.hermes`;
+/// `HERMES_HOME` overrides it.
+pub const HERMES: CliManifest = CliManifest {
+    name: "hermes",
+    command: "hermes",
+    env_override: Some("HERMES_BIN"),
+    home_env: Some("HERMES_HOME"),
+    default_home: Some(".hermes"),
+    candidates: HERMES_CANDIDATES,
+    install_hint: "Install Hermes Agent: `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`, then run `hermes model` in a terminal to choose a model provider.",
 };
 
 /// Return the parent directories of every `UnderHome` / `Absolute` candidate
@@ -224,6 +357,57 @@ mod tests {
         assert_eq!(PI.home_env, Some("PI_CODING_AGENT_DIR"));
         let last = PI.candidates.last().expect("pi candidates non-empty");
         assert!(matches!(last, Candidate::InPath(_)));
+    }
+
+    #[test]
+    fn gemini_manifest_resolves_config_under_home() {
+        assert_eq!(GEMINI.default_home, Some(".gemini"));
+        assert_eq!(GEMINI.env_override, Some("GEMINI_BIN"));
+        let last = GEMINI
+            .candidates
+            .last()
+            .expect("gemini candidates non-empty");
+        assert!(matches!(last, Candidate::InPath(_)));
+    }
+
+    #[test]
+    fn grok_manifest_probes_installer_dir_and_honors_home_env() {
+        assert_eq!(GROK.default_home, Some(".grok"));
+        assert_eq!(GROK.home_env, Some("GROK_HOME"));
+        #[cfg(not(windows))]
+        {
+            let found = GROK.candidates.iter().any(|candidate| {
+                matches!(candidate, Candidate::UnderHome(path) if *path == ".grok/bin/grok")
+            });
+            assert!(found, "grok manifest must probe the official installer dir");
+        }
+        let last = GROK.candidates.last().expect("grok candidates non-empty");
+        assert!(matches!(last, Candidate::InPath(_)));
+    }
+
+    #[test]
+    fn antigravity_manifest_probes_the_official_installer_path() {
+        assert_eq!(ANTIGRAVITY.command, "agy");
+        #[cfg(not(windows))]
+        assert!(ANTIGRAVITY.candidates.iter().any(|candidate| {
+            matches!(candidate, Candidate::UnderHome(path) if *path == ".local/bin/agy")
+        }));
+        let last = ANTIGRAVITY.candidates.last().expect("candidates non-empty");
+        assert!(matches!(last, Candidate::InPath(_)));
+    }
+
+    #[test]
+    fn hermes_manifest_probes_the_installer_folder_first() {
+        #[cfg(not(windows))]
+        assert_eq!(
+            HERMES.candidates[0],
+            Candidate::UnderHome(".local/bin/hermes")
+        );
+        assert_eq!(HERMES.home_env, Some("HERMES_HOME"));
+        assert!(matches!(
+            HERMES.candidates.last(),
+            Some(Candidate::InPath(_))
+        ));
     }
 
     #[test]

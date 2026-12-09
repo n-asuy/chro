@@ -7,7 +7,7 @@
 //! never list commands, so they never teach the wrong ones when chro updates.
 //! The folder is written once to `~/.agents/skills/chro`, and each harness's
 //! skill folder links there, so harnesses never drift apart.
-//! The files live in `skills/chro` at the repository root, the layout skill
+//! The files live in `crates/server/skill`, the layout skill
 //! installers look for, so the same skill can also be installed from the
 //! repository without this binary. The guide stays out of that folder.
 //! Nothing a person made is deleted: a folder in the way is renamed aside, and
@@ -22,7 +22,7 @@ use std::{
 
 use clap::Subcommand;
 use serde::Serialize;
-use server_contract::{ErrorBody, ErrorCode, Meta};
+use server_contract::operator::{ErrorBody, ErrorCode, Meta};
 
 use super::{
     client::Answer,
@@ -36,22 +36,30 @@ pub(crate) type SkillFile = (&'static str, &'static str);
 const ENTRY_FILE: &str = "SKILL.md";
 /// What `install` puts in the harness folders. The entry file comes first.
 pub(crate) const SKILL_FILES: &[SkillFile] = &[
-    (ENTRY_FILE, include_str!("../../../../skills/chro/SKILL.md")),
+    (ENTRY_FILE, include_str!("../../skill/SKILL.md")),
     (
         "references/delegating.md",
-        include_str!("../../../../skills/chro/references/delegating.md"),
+        include_str!("../../skill/references/delegating.md"),
     ),
     (
         "references/delegated-session.md",
-        include_str!("../../../../skills/chro/references/delegated-session.md"),
+        include_str!("../../skill/references/delegated-session.md"),
     ),
     (
         "references/model-debate.md",
-        include_str!("../../../../skills/chro/references/model-debate.md"),
+        include_str!("../../skill/references/model-debate.md"),
     ),
     (
         "references/session-split.md",
-        include_str!("../../../../skills/chro/references/session-split.md"),
+        include_str!("../../skill/references/session-split.md"),
+    ),
+    (
+        "references/landing-work.md",
+        include_str!("../../skill/references/landing-work.md"),
+    ),
+    (
+        "references/operating-the-app.md",
+        include_str!("../../skill/references/operating-the-app.md"),
     ),
 ];
 /// The command guide, printed by `chro skill show`. Never installed, so a copy
@@ -327,7 +335,7 @@ fn make_link(target: &Path, link: &Path) -> Result<(), ErrorBody> {
 fn make_link(target: &Path, link: &Path) -> Result<(), ErrorBody> {
     // Directory symlinks need a privilege most Windows users lack; a junction
     // does not and behaves the same for readers.
-    std::process::Command::new("cmd")
+    process::std_command("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link)
         .arg(target)

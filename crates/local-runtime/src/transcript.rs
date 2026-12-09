@@ -49,8 +49,7 @@ impl LocalRuntime {
         let runs = db::models::TaskRun::list_by_task_id(self.db.pool(), task_id).await?;
         let mut assistant = None;
         for run in &runs {
-            let entries = self.container.fetch_logs(run.id).await?;
-            if let Some(text) = last_assistant_text(&entries) {
+            if let Some(text) = self.final_reply(run).await? {
                 assistant = Some(text);
                 break;
             }
@@ -72,10 +71,8 @@ impl LocalRuntime {
     }
 
     /// Return the user prompt and final assistant reply for one conversation
-    /// turn. A turn is a task session: each send inserts a session row linked
-    /// to the run that executed it, so the turn's reply is the last assistant
-    /// text in that run's log. `None` when the session does not belong to the
-    /// task.
+    /// turn. A turn is represented by a task session linked to the run that
+    /// executed it; sessions from another task are deliberately invisible.
     pub async fn task_session_exchange(
         &self,
         task_id: Uuid,
@@ -96,51 +93,24 @@ impl LocalRuntime {
             .filter(|prompt| !prompt.is_empty())
             .map(str::to_owned);
         let assistant = match session.task_run_id {
-            Some(run_id) => last_assistant_text(&self.container.fetch_logs(run_id).await?),
+            Some(run_id) => match db::models::TaskRun::find_by_id(self.db.pool(), run_id).await? {
+                Some(run) => self.final_reply(&run).await?,
+                None => None,
+            },
             None => None,
         };
 
         Ok(Some(runtime::LastExchange { user, assistant }))
     }
-}
 
-/// Find the last assistant text message within a single run's log entries.
-///
-/// Mirrors [`render_raw_transcript`]'s interpretation of the raw Claude
-/// stream-json `Stdout` lines, but walks backwards and stops at the first
-/// assistant message that carries non-empty text.
-pub(crate) fn last_assistant_text(entries: &[LogEntry]) -> Option<String> {
-    for entry in entries.iter().rev() {
-        let LogEntry::Stdout(chunk) = entry else {
-            continue;
-        };
-        for line in chunk.split('\n').rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(ClaudeJson::Assistant { message, .. }) =
-                serde_json::from_str::<ClaudeJson>(trimmed)
-            else {
-                continue;
-            };
-            let text = message
-                .content
-                .iter()
-                .filter_map(|item| match item {
-                    ClaudeContentItem::Text { text } if !text.trim().is_empty() => {
-                        Some(text.trim())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
+    /// The agent's last reply in a run, read off the blocking pool.
+    async fn final_reply(&self, run: &db::models::TaskRun) -> Result<Option<String>, RuntimeError> {
+        let entries = self.container.fetch_logs(run.id).await?;
+        let run = run.clone();
+        tokio::task::spawn_blocking(move || crate::run_replay::final_reply(Some(&run), &entries))
+            .await
+            .map_err(|err| RuntimeError::Io(std::io::Error::other(err)))
     }
-    None
 }
 
 /// Character budget for a one-line outcome summary. Wide enough for a full
@@ -626,68 +596,6 @@ mod tests {
     fn outcome_summary_none_for_non_prose() {
         assert_eq!(outcome_summary(""), None);
         assert_eq!(outcome_summary("```\ncode only\n```"), None);
-    }
-
-    #[test]
-    fn last_assistant_text_returns_latest_reply() {
-        let entries = vec![
-            LogEntry::Stdout(
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"First reply"}]}}"#
-                    .to_string(),
-            ),
-            LogEntry::Stdout(
-                r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Do more"}]}}"#
-                    .to_string(),
-            ),
-            LogEntry::Stdout(
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Second reply"}]}}"#
-                    .to_string(),
-            ),
-        ];
-        assert_eq!(
-            last_assistant_text(&entries),
-            Some("Second reply".to_string())
-        );
-    }
-
-    #[test]
-    fn last_assistant_text_skips_tool_only_and_empty_messages() {
-        let entries = vec![
-            LogEntry::Stdout(
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The real answer"}]}}"#
-                    .to_string(),
-            ),
-            LogEntry::Stdout(
-                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}}"#
-                    .to_string(),
-            ),
-            LogEntry::Stdout(
-                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#
-                    .to_string(),
-            ),
-        ];
-        assert_eq!(
-            last_assistant_text(&entries),
-            Some("The real answer".to_string())
-        );
-    }
-
-    #[test]
-    fn last_assistant_text_none_without_assistant_text() {
-        let entries = vec![LogEntry::UserPrompt("Just a prompt".to_string())];
-        assert_eq!(last_assistant_text(&entries), None);
-    }
-
-    #[test]
-    fn last_assistant_text_joins_multiple_text_blocks() {
-        let entries = vec![LogEntry::Stdout(
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Part one"},{"type":"text","text":"Part two"}]}}"#
-                .to_string(),
-        )];
-        assert_eq!(
-            last_assistant_text(&entries),
-            Some("Part one\n\nPart two".to_string())
-        );
     }
 
     #[test]

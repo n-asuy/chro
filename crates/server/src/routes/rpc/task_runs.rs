@@ -25,14 +25,14 @@ use runtime::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::asset_response::{stream_asset_response, AssetQuery};
+use super::asset_response::{read_asset, AssetQuery};
 use super::context_refs::{resolve_context_refs, ContextRefRequest};
 use super::images::{ImageListResponse, ImageResponse};
-use super::path_link::{PathProbeBatchResponse, PathProbeRequest};
 use super::path_resolve::{
     read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
 };
 use super::workspace::handle_file_events_ws;
+use crate::asset_roots::AssetRoot;
 use crate::routes::stream_sources::StreamSource;
 use crate::{
     identifiers::{resolve_project_id, resolve_task_id, resolve_task_run_id},
@@ -351,9 +351,11 @@ async fn start_execution_session(
 
     let context_refs =
         resolve_context_refs(state.pool(), &payload.prompt, &payload.context_refs).await?;
+    let execution_location =
+        super::remote_hosts::requested_location(payload.execution_location.as_deref())?;
     let runtime = state.runtime().clone();
     let params = StartExecutionSessionParams {
-        execution_location: payload.execution_location.clone(),
+        execution_location,
         prompt: Some(payload.prompt.clone()),
         workspace_path: PathBuf::from(&payload.workspace_path),
         resume_session_id: payload.resume_session_id.clone(),
@@ -675,7 +677,7 @@ async fn delegate_task(
 ) -> Result<Json<DelegateResponse>, ApiError> {
     let id = resolve_task_id(state.pool(), &id).await?;
     let task = TaskService::new(state.runtime())
-        .delegate_task(id, payload.prompt, None)
+        .delegate_task(id, payload.prompt, None, None)
         .await?;
     Ok(Json(DelegateResponse { task }))
 }
@@ -757,13 +759,15 @@ async fn message_params(
     task_id: Uuid,
     payload: &SendTaskMessageRequest,
 ) -> Result<SendTaskMessageParams, ApiError> {
+    let execution_location =
+        super::remote_hosts::requested_location(payload.execution_location.as_deref())?;
     let context_refs =
         resolve_context_refs(state.pool(), &payload.prompt, &payload.context_refs).await?;
     Ok(SendTaskMessageParams {
         task_id,
         prompt: payload.prompt.clone(),
         options: MessageOptions {
-            execution_location: payload.execution_location.clone(),
+            execution_location,
             mode: payload.mode.into(),
             executor_profile_id: payload.executor_profile_id.clone(),
             image_ids: payload.image_ids.clone(),
@@ -893,10 +897,7 @@ async fn send_queued_message_now(
     Ok(Json(SendQueuedMessageNowResponse { started }))
 }
 
-#[derive(Debug, Deserialize)]
-struct DiffStreamQuery {
-    stats_only: Option<bool>,
-}
+use server_contract::DiffStreamQuery;
 
 async fn stream_task_run_diff(
     ws: WebSocketUpgrade,
@@ -904,8 +905,13 @@ async fn stream_task_run_diff(
     Path(id): Path<String>,
     Query(params): Query<DiffStreamQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let source =
-        StreamSource::task_run_diff(&state, &id, params.stats_only.unwrap_or(false)).await?;
+    let source = StreamSource::task_run_diff(
+        &state,
+        &id,
+        params.stats_only.unwrap_or(false),
+        params.scope,
+    )
+    .await?;
     Ok(crate::routes::streams::upgrade(ws, state, source))
 }
 
@@ -1011,6 +1017,7 @@ async fn list_task_run_branches(
 struct BranchStatusResponse {
     commits_ahead: Option<usize>,
     commits_behind: Option<usize>,
+    has_changes_to_merge: Option<bool>,
     target_branch: Option<String>,
     is_rebase_in_progress: bool,
     merges: Vec<TaskMerge>,
@@ -1030,6 +1037,7 @@ async fn get_task_run_branch_status(
     Ok(Json(BranchStatusResponse {
         commits_ahead: status.commits_ahead,
         commits_behind: status.commits_behind,
+        has_changes_to_merge: status.has_changes_to_merge,
         target_branch: status.target_branch,
         is_rebase_in_progress: status.is_rebase_in_progress,
         merges: status.merges,
@@ -1164,7 +1172,7 @@ struct TaskRunFileQuery {
 /// path. The worktree is the actual location reads/writes target; the project
 /// root is a secondary candidate so absolute paths emitted by the agent
 /// (which often reference the host source checkout) can be normalized.
-async fn task_run_path_candidates(
+async fn task_run_primary_roots(
     state: &AppState,
     run: &TaskRun,
 ) -> Result<(String, Vec<String>), ApiError> {
@@ -1182,29 +1190,61 @@ async fn task_run_path_candidates(
             }
         }
     }
-    // Extend with every other registered project's checkout so a relative path
-    // that names a file living in a *different* project (e.g. an asset path
-    // shown in this run's conversation) still resolves. The workspace spans all
-    // projects, not just this run's own checkout. Reads try candidates in order
-    // (see `first_readable_root`); mutations stay confined to the worktree via
-    // `resolve_task_run_full_path`, which ignores these extra candidates.
-    candidates.extend(workspace_extra_roots(state, &candidates).await);
+    Ok((worktree, candidates))
+}
+
+/// Direct file reads retain the registered-root fallback. Merely probing a
+/// conversation name must not build indexes or acquire permanent watchers for
+/// every one of those roots.
+async fn task_run_path_candidates(
+    state: &AppState,
+    run: &TaskRun,
+) -> Result<(String, Vec<String>), ApiError> {
+    let (worktree, mut candidates) = task_run_primary_roots(state, run).await?;
+    candidates.extend(workspace_extra_roots(state, &candidates, false).await);
+    Ok((worktree, candidates))
+}
+
+async fn task_run_name_candidates(
+    state: &AppState,
+    run: &TaskRun,
+) -> Result<(String, Vec<String>), ApiError> {
+    let (worktree, mut candidates) = task_run_primary_roots(state, run).await?;
+    candidates.extend(workspace_extra_roots(state, &candidates, true).await);
     Ok((worktree, candidates))
 }
 
 /// The roots a task's conversation resolves references against: its latest
 /// run's candidates when it has run, otherwise the project checkout plus the
-/// rest of the workspace. Keyed by task rather than run so a follow-up (a new
+/// other open projects. Keyed by task rather than run so a follow-up (a new
 /// run on the same worktree) does not change what already-rendered links
 /// resolve to.
 pub(super) async fn task_path_candidates(
     state: &AppState,
     task_id: Uuid,
 ) -> Result<Vec<String>, ApiError> {
+    task_path_candidates_in_scope(state, task_id, true).await
+}
+
+pub(super) async fn task_read_path_candidates(
+    state: &AppState,
+    task_id: Uuid,
+) -> Result<Vec<String>, ApiError> {
+    task_path_candidates_in_scope(state, task_id, false).await
+}
+
+async fn task_path_candidates_in_scope(
+    state: &AppState,
+    task_id: Uuid,
+    opened_only: bool,
+) -> Result<Vec<String>, ApiError> {
     if let Some(run) = TaskRun::latest_for_task(state.pool(), task_id).await? {
-        return task_run_path_candidates(state, &run)
-            .await
-            .map(|(_, candidates)| candidates);
+        return if opened_only {
+            task_run_name_candidates(state, &run).await
+        } else {
+            task_run_path_candidates(state, &run).await
+        }
+        .map(|(_, candidates)| candidates);
     }
     let task = TaskRecord::get(state.pool(), task_id).await?;
     let project = ProjectRecord::get(state.pool(), task.project_id).await?;
@@ -1212,16 +1252,27 @@ pub(super) async fn task_path_candidates(
     if !project.git_repo_path.is_empty() {
         candidates.push(project.git_repo_path);
     }
-    candidates.extend(workspace_extra_roots(state, &candidates).await);
+    candidates.extend(workspace_extra_roots(state, &candidates, opened_only).await);
     Ok(candidates)
 }
 
-/// Every registered project's git checkout root, excluding any already in
-/// `existing`. Backs multi-root path resolution: a relative reference with no
-/// project identity resolves against the whole workspace of projects. A DB
-/// failure degrades to no extra roots (single-project behavior) rather than
-/// failing the read.
-async fn workspace_extra_roots(state: &AppState, existing: &[String]) -> Vec<String> {
+/// Registered checkout roots, excluding any already in `existing`. Name
+/// inference considers open projects only; direct reads retain all registered
+/// roots. A DB failure degrades to the conversation's own roots.
+async fn workspace_extra_roots(
+    state: &AppState,
+    existing: &[String],
+    opened_only: bool,
+) -> Vec<String> {
+    let config = state.runtime().current_config().await;
+    let opened: std::collections::HashSet<Uuid> = config
+        .ui_state
+        .get("chro.openProjectTabs")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("id")?.as_str()?.parse().ok())
+        .collect();
     let projects = match ProjectRecord::list_all(state.pool()).await {
         Ok(projects) => projects,
         Err(error) => {
@@ -1231,6 +1282,9 @@ async fn workspace_extra_roots(state: &AppState, existing: &[String]) -> Vec<Str
     };
     let mut roots: Vec<String> = Vec::new();
     for project in projects {
+        if opened_only && !opened.contains(&project.id) {
+            continue;
+        }
         let root = project.git_repo_path;
         if root.is_empty() || existing.contains(&root) || roots.contains(&root) {
             continue;
@@ -1242,24 +1296,15 @@ async fn workspace_extra_roots(state: &AppState, existing: &[String]) -> Vec<Str
 
 #[derive(Debug, Deserialize)]
 struct TaskRunResolveFileQuery {
-    /// A file reference from a link or chat: a bare name (`note.md`), an
-    /// extensionless wikilink target (`note`), or a path suffix
-    /// (`docs/note.md`).
     name: String,
 }
 
 #[derive(Debug, Serialize)]
 struct TaskRunResolveFileResponse {
-    /// Workspace root the file was found under, or `None` when unresolved.
     root: Option<String>,
-    /// Path relative to `root`, or `None` when unresolved.
     relative_path: Option<String>,
 }
 
-/// Resolve a file reference against the run's candidate roots in priority
-/// order (worktree, own project checkout, sibling projects). Roots that no
-/// longer exist on disk — a cleaned-up worktree — are skipped instead of
-/// failing the whole resolution.
 async fn resolve_task_run_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1271,40 +1316,36 @@ async fn resolve_task_run_file(
             "query parameter 'name' is required".into(),
         ));
     }
-
     let id = resolve_task_run_id(state.pool(), &id).await?;
     let run = TaskRun::get(state.pool(), id).await?;
-    let (_, candidates) = task_run_path_candidates(&state, &run).await?;
-
+    let (_, candidates) = task_run_name_candidates(&state, &run).await?;
     for candidate in &candidates {
-        let root = std::path::Path::new(candidate);
-        if let Some(relative) = super::projects::resolve_in_root(&state, root, &name).await {
+        if let Some(relative_path) =
+            super::projects::resolve_in_root(&state, std::path::Path::new(candidate), &name).await
+        {
             return Ok(Json(TaskRunResolveFileResponse {
                 root: Some(candidate.clone()),
-                relative_path: Some(relative),
+                relative_path: Some(relative_path),
             }));
         }
     }
-
     Ok(Json(TaskRunResolveFileResponse {
         root: None,
         relative_path: None,
     }))
 }
 
-/// Probe a path-like reference from this run's conversation against the run's
-/// candidate roots. See `path_link` for why link rendering resolves up front.
 async fn probe_task_run_paths(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(request): Json<PathProbeRequest>,
-) -> Result<Json<PathProbeBatchResponse>, ApiError> {
+    Json(request): Json<server_contract::PathProbeRequest>,
+) -> Result<Json<server_contract::PathProbeBatchResponse>, ApiError> {
     let id = resolve_task_run_id(state.pool(), &id).await?;
     let run = TaskRun::get(state.pool(), id).await?;
-    let (_, candidates) = task_run_path_candidates(&state, &run).await?;
-
+    let (_, candidates) = task_run_name_candidates(&state, &run).await?;
+    let (_, direct) = task_run_path_candidates(&state, &run).await?;
     Ok(Json(
-        super::path_link::probe_paths(&state, request, &candidates).await?,
+        super::path_link::probe_paths_scoped(&state, request, &direct, &candidates).await?,
     ))
 }
 
@@ -1337,17 +1378,25 @@ async fn read_task_run_asset(
     Query(asset_query): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if relative_path.trim().is_empty() {
-        return Err(ApiError::BadRequest("asset path is required".into()));
-    }
-    let id = resolve_task_run_id(state.pool(), &id).await?;
-    let run = TaskRun::get(state.pool(), id).await?;
-    let (worktree, candidates) = task_run_path_candidates(&state, &run).await?;
-    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    let service = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree));
-    let binary_file = read_binary_resolving(&service, &relative_path, &candidate_refs).await?;
+    read_asset(
+        &state,
+        &AssetRoot::TaskRun(id),
+        &relative_path,
+        &asset_query,
+        &headers,
+    )
+    .await
+}
 
-    stream_asset_response(binary_file, &asset_query, &headers).await
+/// The worktree a run's asset URLs resolve against.
+pub(super) async fn task_run_asset_directory(
+    state: &AppState,
+    identifier: &str,
+) -> Result<PathBuf, ApiError> {
+    let id = resolve_task_run_id(state.pool(), identifier).await?;
+    let run = TaskRun::get(state.pool(), id).await?;
+    let (worktree, _) = task_run_primary_roots(state, &run).await?;
+    Ok(PathBuf::from(worktree))
 }
 
 #[derive(Debug, Serialize)]
@@ -1362,6 +1411,7 @@ struct TaskRunFileResponse {
     size: u64,
     truncated: bool,
     modified_at: Option<String>,
+    revision: String,
 }
 
 async fn read_task_run_file(
@@ -1383,6 +1433,7 @@ async fn read_task_run_file(
 
     Ok(Json(TaskRunFileEnvelope {
         file: TaskRunFileResponse {
+            revision: super::projects::content_revision(&file.content),
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
@@ -1396,6 +1447,8 @@ async fn read_task_run_file(
 struct WriteTaskRunFileRequest {
     relative_path: String,
     content: String,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 /// Write a text file inside the run's worktree. Unlike reads, which fall back
@@ -1413,12 +1466,18 @@ async fn write_task_run_file(
     let run = TaskRun::get(state.pool(), id).await?;
     let (worktree, _candidates) = task_run_path_candidates(&state, &run).await?;
     let resolved = require_internal(&payload.relative_path, &worktree)?;
-    let file = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree))
-        .write_file(&resolved, &payload.content)
+    let service = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree));
+    let file = service
+        .write_file_with_revision(
+            &resolved,
+            &payload.content,
+            payload.expected_revision.as_deref(),
+        )
         .await?;
 
     Ok(Json(TaskRunFileEnvelope {
         file: TaskRunFileResponse {
+            revision: super::projects::content_revision(&file.content),
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
@@ -1637,5 +1696,95 @@ impl ExecutionProcessRecord {
             created_at: run.created_at,
             updated_at: run.updated_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod path_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn cross_project_name_lookup_only_schedules_open_projects() {
+        let app = crate::test_support::app().await;
+        let primary = app.project("primary").await;
+        let opened = app.project("opened").await;
+        let _closed = app.project("registered-but-closed").await;
+        let task = app.task(&primary, "conversation").await;
+        app.state.runtime().config().write().await.ui_state.insert(
+            "chro.openProjectTabs".into(),
+            json!([
+                {"id": opened.id.to_string()},
+                {"id": opened.id.to_string()},
+                {"id": "deleted-project"}
+            ]),
+        );
+        let roots = task_path_candidates(&app.state, task.id).await.unwrap();
+        assert_eq!(roots, vec![primary.git_repo_path, opened.git_repo_path]);
+    }
+
+    #[tokio::test]
+    async fn exact_paths_in_closed_projects_do_not_build_name_indexes() {
+        let app = crate::test_support::app().await;
+        let primary = app.project("primary").await;
+        let closed = app.project("closed").await;
+        let task = app.task(&primary, "conversation").await;
+        let directory = std::path::Path::new(&closed.git_repo_path).join("docs");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("closed.md"), "# closed").unwrap();
+        app.state
+            .runtime()
+            .config()
+            .write()
+            .await
+            .ui_state
+            .remove("chro.openProjectTabs");
+        let names = task_path_candidates(&app.state, task.id).await.unwrap();
+        let direct = task_read_path_candidates(&app.state, task.id)
+            .await
+            .unwrap();
+        assert!(!names.contains(&closed.git_repo_path));
+        assert!(direct.contains(&closed.git_repo_path));
+        let cache = app.state.runtime().file_search_cache();
+        let before = *cache.subscribe_updates().borrow();
+        let result = super::super::path_link::probe_paths_scoped(
+            &app.state,
+            server_contract::PathProbeRequest {
+                paths: vec!["docs/closed.md".into()],
+            },
+            &direct,
+            &names,
+        )
+        .await
+        .unwrap();
+        assert!(result.results[0].exists);
+        assert_eq!(
+            result.results[0].root.as_deref(),
+            Some(closed.git_repo_path.as_str())
+        );
+        assert_eq!(
+            *cache.subscribe_updates().borrow(),
+            before,
+            "an exact path needs no index build"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_always_keeps_its_own_root_without_open_tabs() {
+        let app = crate::test_support::app().await;
+        let primary = app.project("primary").await;
+        let _closed = app.project("registered-but-closed").await;
+        let task = app.task(&primary, "conversation").await;
+        app.state
+            .runtime()
+            .config()
+            .write()
+            .await
+            .ui_state
+            .remove("chro.openProjectTabs");
+        assert_eq!(
+            task_path_candidates(&app.state, task.id).await.unwrap(),
+            vec![primary.git_repo_path]
+        );
     }
 }

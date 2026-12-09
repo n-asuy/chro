@@ -55,6 +55,15 @@ struct ConversationLiveWireTests {
 
         #expect(ConversationWire.entry(json(#"{"type":{"type":"error_message","error_type":{"type":"api_error"}},"content":"limit"}"#), runID: "r", index: 0)?.kind
             == .errorMessage("limit", .apiError))
+        // conversation-view.tsx words the server's cloud statuses and plain errors for the reader, nothing else.
+        #expect(ConversationWire.entry(json(#"{"type":{"type":"error_message","error_type":{"type":"other"}},"content":"Cloud execution: Sign in to Cloud first"}"#), runID: "r", index: 0)?.kind
+            == .errorMessage("Sign in to Cloud first.", .other))
+        #expect(ConversationWire.entry(json(#"{"type":{"type":"system_message"},"content":"Agent is running in Cloud"}"#), runID: "r", index: 0)?.kind
+            == .systemMessage("Agent is running in Cloud."))
+        #expect(ConversationWire.entry(json(#"{"type":{"type":"error_message","error_type":{"type":"api_error"}},"content":"Cloud limit"}"#), runID: "r", index: 0)?.kind
+            == .errorMessage("Cloud limit", .apiError))
+        #expect(ConversationWire.entry(json(#"{"type":{"type":"user_feedback","denied_tool":"Bash"},"content":"Cloud no"}"#), runID: "r", index: 0)?.kind
+            == .systemMessage("Cloud no"))
         #expect(ConversationWire.entry(json(#"{"type":{"type":"user_feedback","denied_tool":"Bash"},"content":"no"}"#), runID: "r", index: 0)?.kind == .systemMessage("no"))
         #expect(ConversationWire.entry(json(#"{"type":{"type":"assistant_message"},"content":"hi"}"#), runID: "r", index: 0)?.kind == .assistantMessage("hi"))
         #expect(ConversationWire.entry(json(#"{"type":{"type":"mystery"},"content":"?"}"#), runID: "r", index: 0) == nil)
@@ -96,7 +105,7 @@ struct ConversationLiveWireTests {
     @Test func theLiveRunIsTheRunningOneUntilItsLogFinishes() {
         func run(_ id: String, _ status: String) -> ConversationWire.Run { .init(id: id, status: status, createdAt: .distantPast) }
         var finished = ConversationWire.RunLog()
-        finished.finished = true
+        finished.finish()
         let open = ConversationWire.RunLog()
 
         #expect(ConversationWire.liveRun(runs: [run("a", "completed"), run("b", "running")], logs: [:], current: nil) == "b", "live before its log is read")
@@ -197,5 +206,82 @@ struct ConversationLiveWireTests {
         #expect(rows.map(\.id) == ["r1", "r2"])
         #expect(rows[1].isActive)
         #expect(rows[0].containerRef == "/wt")
+    }
+
+    /// findPendingToolApproval: a command approval is asked when no question or MCP approval is.
+    @Test func aCommandApprovalIsAskedLast() {
+        func approval(_ tool: String, _ input: JSONValue, run: String = "r", status: String = "pending") -> JSONValue {
+            .object(["id": .string("ap-\(tool)"), "task_run_id": .string(run), "tool_name": .string(tool), "tool_input": input,
+                     "status": .object(["status": .string(status)])])
+        }
+        let bash = approval("Bash", .object(["command": .string("make")]))
+        let mcp = approval(McpApprovalPrompt.toolName, .object(["server": .string("github"), "message": .string("Allow?"), "options": .array([.string("allow")])]))
+        var log = ConversationWire.RunLog(entries: [:], approvals: ["a": bash])
+        #expect(ConversationWire.pendingApproval(log, runID: "r") == .mcp(approvalID: "ap-Bash", prompt: .tool("Bash", input: .object(["command": .string("make")]))))
+        #expect(ConversationWire.pendingApproval(log, runID: "other") == nil)
+        log.approvals["b"] = mcp
+        guard case .mcp("ap-codex.mcp_tool_call", _)? = ConversationWire.pendingApproval(log, runID: "r") else { Issue.record("the MCP approval first"); return }
+        log.approvals = ["a": approval("Bash", .null, status: "approved")]
+        #expect(ConversationWire.pendingApproval(log, runID: "r") == nil)
+    }
+
+    @Test func aPromptIsTimedByItsRun() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let session = try #require(ConversationWire.TaskSession(.object(["id": .string("s"), "prompt": .string("hi")])))
+        #expect(ConversationWire.entries(run: "r", startedAt: start, log: nil, prompt: session).first?.timestamp == start)
+    }
+}
+
+/// A run's log that starts over on a new subscription while it is shown.
+struct RunLogReplayTests {
+    private func read(_ texts: String...) -> ConversationWire.RunLog {
+        var log = ConversationWire.RunLog()
+        for (index, text) in texts.enumerated() { log.apply([patch(index, text)]) }
+        return log
+    }
+
+    private func patch(_ index: Int, _ text: String, op: String = "add") -> JSONValue {
+        .object(["op": .string(op), "path": .string("/entries/\(index)"), "value": .string(text)])
+    }
+
+    private func texts(_ log: ConversationWire.RunLog) -> [String] { log.entries.sorted { $0.key < $1.key }.compactMap(\.value.stringValue) }
+
+    @Test func whatWasReadStaysUntilTheReplayReplacesIt() {
+        var log = read("a", "b", "c")
+        log.replayStarts()
+        #expect(texts(log) == ["a", "b", "c"])
+        log.apply([patch(0, "A"), patch(1, "B")])
+        #expect(texts(log) == ["A", "B", "c"])
+        log.apply([patch(2, "C"), patch(3, "D")])
+        log.finish()
+        #expect(texts(log) == ["A", "B", "C", "D"])
+        #expect(log.finished)
+    }
+
+    @Test func whatTheReplayDoesNotHoldGoesWhenItEnds() {
+        var log = read("a", "b", "c")
+        log.apply([.object(["op": .string("add"), "path": .string("/approvals/x"), "value": .object([:])])])
+        log.replayStarts()
+        log.apply([patch(0, "A")])
+        log.finish()
+        #expect(texts(log) == ["A"])
+        #expect(log.approvals.isEmpty)
+    }
+
+    @Test func anEmptyReplayErasesNothing() {
+        var log = read("a", "b")
+        log.replayStarts()
+        log.finish()
+        #expect(texts(log) == ["a", "b"])
+    }
+
+    @Test func aSecondReplayStartsOverAgain() {
+        var log = read("a", "b")
+        log.replayStarts()
+        log.apply([patch(0, "A")])
+        log.replayStarts()
+        log.apply([patch(1, "B")])
+        log.finish()
+        #expect(texts(log) == ["B"], "the second replay does not hold 0")
     }
 }

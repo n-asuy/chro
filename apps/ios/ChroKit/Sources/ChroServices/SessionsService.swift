@@ -54,16 +54,20 @@ public struct NewSessionRequest: Equatable, Sendable {
     public var runtime: RuntimeChoice
     /// "From": the branch the worktree starts from; nil in a scratch chat.
     public var baseBranch: String?
-    /// Worktree or Local checkout; always false in a scratch chat.
+    /// Worktree or the current checkout; always false in a scratch chat.
     public var useWorktree: Bool
+    /// This computer or Cloud; always this computer in a scratch chat.
+    public var executionLocation: ExecutionLocation
     public var references: [ComposerReference]
 
-    public init(projectID: String, prompt: String, runtime: RuntimeChoice, baseBranch: String?, useWorktree: Bool, references: [ComposerReference] = []) {
+    public init(projectID: String, prompt: String, runtime: RuntimeChoice, baseBranch: String?, useWorktree: Bool,
+                executionLocation: ExecutionLocation = .computer, references: [ComposerReference] = []) {
         self.projectID = projectID
         self.prompt = prompt
         self.runtime = runtime
         self.baseBranch = baseBranch
         self.useWorktree = useWorktree
+        self.executionLocation = executionLocation
         self.references = references
     }
 }
@@ -105,8 +109,18 @@ public protocol SessionsService: Sendable {
     func holdSession(sessionID: String) async
     /// A page of the project's archive whose titles contain `query`, newest first.
     func archivedSessions(projectID: String, matching query: String, offset: Int) async throws -> ArchivedPage
-    func archive(sessionID: String) async throws
-    func restore(sessionID: String) async throws
+    /// Archives the session, after stopping its run when it has one; a run that
+    /// cannot be stopped is not archived.
+    func archive(sessionID: String, stoppingRun: Bool) async throws
+    /// Takes the session out of the archive with the given status.
+    func restore(sessionID: String, to status: String) async throws
+    /// What deleting the session would remove.
+    func deletePlan(sessionID: String) async throws -> SessionDeletePlan
+    /// Deletes the conversation, its logs and the worktrees only this session uses; the branch stays.
+    func delete(sessionID: String) async throws
+    /// The session's status on the host now, live or archived, read past the
+    /// list's stream; nil when the host no longer has it.
+    func status(of sessionID: String) async throws -> String?
     func startSession(_ request: NewSessionRequest) async throws -> SessionSummary
     /// "Continue in new session" / "Continue in new worktree": fork the
     /// conversation into a new idle session. A running session cannot be forked.

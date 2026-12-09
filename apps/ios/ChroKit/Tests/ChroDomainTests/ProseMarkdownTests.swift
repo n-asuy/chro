@@ -75,6 +75,7 @@ import Testing
 @Suite struct ViewerZoomTests {
     @Test func imageZoomStepsAndBounds() {
         #expect(ViewerZoom.image.zoomIn(1) == 1.25)
+        #expect(ViewerZoom.diagram.zoomIn(4.9) == 5 && ViewerZoom.diagram.zoomOut(0.3) == 0.25 && ViewerZoom.diagram.zoomIn(1) == 1.25)
         #expect(ViewerZoom.image.zoomOut(1) == 0.8)
         #expect(ViewerZoom.image.zoomIn(7.9) == 8)
         #expect(ViewerZoom.image.zoomOut(0.26) == 0.25)

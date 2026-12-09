@@ -1,0 +1,832 @@
+//! What a reply's text names, on the session screen (SwiftUI app:
+//! Session/ReplyImages.swift, Diagrams/DiagramBlock.swift, DiagramViewer.swift,
+//! Files/PathLinks.swift, Session/SessionSheets.swift `PromptImageViewer`):
+//! path links that open the file or the dock, the images a reply shows, its
+//! Mermaid diagrams, and the full-screen viewers of an image and a diagram.
+use super::colors::alpha;
+use super::markdown::ReplyHost;
+use super::SessionScreen;
+use crate::bridge::diagram::{Diagram, DiagramAppearance, DiagramRenderer, DiagramRequest};
+use crate::screens::dock::{self, DockContext, DockPanel, Panels};
+use crate::services::conversation::images::{fitted_size, image_size, ReplyImage, ReplyImages};
+use crate::services::conversation::links::{Answer, ImageSource, PathLinks, PathTarget};
+use crate::shell::FileLocation;
+use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
+use crate::ui::icon;
+use gpui::{
+    div, img, prelude::*, px, AnyElement, App, Context, Image, ImageFormat, ObjectFit,
+    SharedString, WeakEntity, Window,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// markdown.tsx waits for streamed text to settle before asking about what it names.
+const SETTLE: Duration = Duration::from_millis(150);
+
+/// One session's media: path resolution, images and diagrams, kept while the
+/// screen shows the session.
+pub struct SessionMedia {
+    me: Weak<SessionMedia>,
+    pub links: PathLinks,
+    pub images: ReplyImages,
+    panels: Option<Rc<Panels>>,
+    screen: WeakEntity<SessionScreen>,
+    state: RefCell<MediaState>,
+    /// The text column's width, for images drawn at their own size.
+    pub column: Cell<f32>,
+    /// The screen's pixels per point, for diagrams drawn as images.
+    pub scale: Cell<f32>,
+}
+
+#[derive(Default)]
+struct MediaState {
+    wanted_paths: Vec<String>,
+    wanted_images: Vec<ImageSource>,
+    wanted_diagrams: Vec<DiagramRequest>,
+    /// Asked for and waiting out the settle delay.
+    scheduled: HashSet<String>,
+    diagrams: HashMap<DiagramRequest, DiagramShown>,
+    /// Diagram blocks switched to their source.
+    raw: HashSet<String>,
+    /// Images decoded for drawing, by source, with the bytes they came from.
+    decoded: HashMap<String, (Arc<Vec<u8>>, Arc<Image>)>,
+}
+
+#[derive(Clone)]
+enum DiagramShown {
+    Drawing,
+    Drawn { diagram: Diagram, image: Arc<Image> },
+    Failed,
+}
+
+/// A full-screen view above the conversation.
+pub enum Viewer {
+    /// An image attached to a prompt.
+    PromptImage {
+        name: String,
+        image: Option<Arc<Image>>,
+        failed: bool,
+    },
+    /// An expanded diagram, at a zoom.
+    Diagram {
+        image: Arc<Image>,
+        width: f32,
+        height: f32,
+        zoom: f32,
+    },
+}
+
+/// The diagram viewer's zoom steps (ViewerZoom.diagram).
+const DIAGRAM_ZOOM: (f32, f32, f32) = (0.25, 5., 0.25);
+
+impl SessionMedia {
+    pub fn new(
+        links: PathLinks,
+        panels: Option<Rc<Panels>>,
+        screen: WeakEntity<SessionScreen>,
+    ) -> Rc<Self> {
+        Rc::new_cyclic(|me| Self {
+            me: me.clone(),
+            images: ReplyImages::new(links.clone()),
+            links,
+            panels,
+            screen,
+            state: RefCell::default(),
+            column: Cell::new(320.),
+            scale: Cell::new(2.),
+        })
+    }
+
+    fn rc(&self) -> Rc<Self> {
+        self.me
+            .upgrade()
+            .expect("the media is alive while it draws")
+    }
+
+    /// What a path opens, once known; None where files cannot be opened.
+    pub fn path_target_of(&self, text: &str) -> Option<PathTarget> {
+        self.panels.as_ref()?;
+        self.links.target(text)
+    }
+
+    /// Asks for what the text of a row names: its path candidates.
+    pub fn want_paths(&self, paths: Vec<String>) {
+        self.state.borrow_mut().wanted_paths.extend(paths);
+    }
+
+    /// Opens what a path link names: a file on its screen, a folder in the dock's Files.
+    pub fn open(&self, target: PathTarget, window: &mut Window, cx: &mut App) {
+        let Some(panels) = &self.panels else {
+            return;
+        };
+        if target.is_directory {
+            let mut context = DockContext::new(
+                target.project_id.clone(),
+                target.session_id.clone(),
+                Some(DockPanel::Files),
+            );
+            context.reveal_path = Some(target.path);
+            dock::present(panels, context, cx);
+        } else {
+            panels.open_file(
+                FileLocation {
+                    project_id: target.project_id,
+                    session_id: target.session_id,
+                    path: target.path,
+                    line: target.line,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Starts what the rows drawn since the last call asked for: path probes
+    /// and image loads after the settle delay, diagrams at once.
+    pub fn flush(&self, cx: &mut Context<SessionScreen>) {
+        let (paths, images, diagrams) = {
+            let mut state = self.state.borrow_mut();
+            let mut paths: Vec<String> = std::mem::take(&mut state.wanted_paths)
+                .into_iter()
+                .filter(|p| matches!(self.links.resolution(p), Answer::Unknown))
+                .collect();
+            paths.retain(|p| state.scheduled.insert(format!("p:{p}")));
+            let mut images: Vec<ImageSource> = std::mem::take(&mut state.wanted_images)
+                .into_iter()
+                .filter(|s| matches!(self.images.image(s), Answer::Unknown))
+                .collect();
+            images.retain(|s| state.scheduled.insert(format!("i:{s:?}")));
+            let mut diagrams: Vec<DiagramRequest> = Vec::new();
+            for request in std::mem::take(&mut state.wanted_diagrams) {
+                if !state.diagrams.contains_key(&request) {
+                    state
+                        .diagrams
+                        .insert(request.clone(), DiagramShown::Drawing);
+                    diagrams.push(request);
+                }
+            }
+            (paths, images, diagrams)
+        };
+        if !paths.is_empty() || !images.is_empty() {
+            let media = self.rc();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SETTLE).await;
+                {
+                    let mut state = media.state.borrow_mut();
+                    for path in &paths {
+                        state.scheduled.remove(&format!("p:{path}"));
+                    }
+                    for image in &images {
+                        state.scheduled.remove(&format!("i:{image:?}"));
+                    }
+                }
+                let located = media.links.resolve(paths);
+                let loaded = media.images.resolve(images);
+                if let Some(located) = located {
+                    located.await;
+                }
+                if let Some(loaded) = loaded {
+                    loaded.await;
+                }
+                this.update(cx, |this, cx| this.media_arrived(cx)).ok();
+            })
+            .detach();
+        }
+        let scale = self.scale.get();
+        for request in diagrams {
+            let media = self.rc();
+            let renderer = DiagramRenderer::shared(cx);
+            let drawing = renderer.update(cx, |renderer, cx| {
+                renderer.diagram(request.clone(), Rc::new(|_| 0.), cx)
+            });
+            cx.spawn(async move |this, cx| {
+                let shown = match drawing.await {
+                    Ok(diagram) => match diagram.image(scale) {
+                        Ok(image) => DiagramShown::Drawn { diagram, image },
+                        Err(_) => DiagramShown::Failed,
+                    },
+                    Err(_) => DiagramShown::Failed,
+                };
+                media.state.borrow_mut().diagrams.insert(request, shown);
+                this.update(cx, |this, cx| this.media_arrived(cx)).ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Leaving the conversation lets its image bytes go.
+    pub fn forget(&self) {
+        self.images.forget();
+        self.state.borrow_mut().decoded.clear();
+    }
+
+    fn appearance(cx: &App) -> DiagramAppearance {
+        match cx.global::<Theme>().appearance {
+            Appearance::Light => DiagramAppearance::Light,
+            Appearance::Dark => DiagramAppearance::Dark,
+        }
+    }
+
+    fn decoded(&self, source: &str, image: &ReplyImage) -> Option<Arc<Image>> {
+        let mut state = self.state.borrow_mut();
+        if let Some((data, decoded)) = state.decoded.get(source) {
+            if Arc::ptr_eq(data, &image.data) {
+                return Some(decoded.clone());
+            }
+        }
+        let decoded = Arc::new(Image::from_bytes(
+            image_format(&image.data)?,
+            image.data.to_vec(),
+        ));
+        state
+            .decoded
+            .insert(source.to_owned(), (image.data.clone(), decoded.clone()));
+        Some(decoded)
+    }
+
+    fn notify(&self, cx: &mut App) {
+        self.screen.update(cx, |_, cx| cx.notify()).ok();
+    }
+
+    /// Opens an attached prompt image on the whole screen.
+    pub fn view_prompt_image(&self, name: String, path: String, cx: &mut App) {
+        let links = self.links.clone();
+        self.screen
+            .update(cx, |screen, cx| {
+                screen.viewer = Some(Viewer::PromptImage {
+                    name,
+                    image: None,
+                    failed: false,
+                });
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let task = links.client().runtime().spawn({
+                        let links = links.clone();
+                        async move {
+                            crate::services::conversation::images::prompt_image(&links, &path).await
+                        }
+                    });
+                    let loaded = task.await.ok().and_then(Result::ok).flatten();
+                    this.update(cx, |screen, cx| {
+                        if let Some(Viewer::PromptImage { image, failed, .. }) = &mut screen.viewer
+                        {
+                            match loaded.as_ref().and_then(|i| {
+                                Some(Arc::new(Image::from_bytes(
+                                    image_format(&i.data)?,
+                                    i.data.to_vec(),
+                                )))
+                            }) {
+                                Some(decoded) => *image = Some(decoded),
+                                None => *failed = true,
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            })
+            .ok();
+    }
+}
+
+/// An image's format, from its first bytes.
+pub fn image_format(data: &[u8]) -> Option<ImageFormat> {
+    Some(if data.starts_with(b"\x89PNG") {
+        ImageFormat::Png
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        ImageFormat::Jpeg
+    } else if data.starts_with(b"GIF8") {
+        ImageFormat::Gif
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        ImageFormat::Webp
+    } else if data.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else if std::str::from_utf8(data).is_ok_and(|text| text.contains("<svg")) {
+        ImageFormat::Svg
+    } else {
+        return None;
+    })
+}
+
+impl ReplyHost for SessionMedia {
+    fn path_target(&self, text: &str) -> Option<PathTarget> {
+        self.path_target_of(text)
+    }
+
+    fn open_path(&self, target: PathTarget, window: &mut Window, cx: &mut App) {
+        self.open(target, window, cx);
+    }
+
+    /// An image an agent wrote into its reply (markdown.tsx `MarkdownImage`):
+    /// shown at reading size, since it is the content rather than a reference to it.
+    fn image(&self, id: &str, alt: &str, source: &str, cx: &App) -> AnyElement {
+        let parsed = ImageSource::of(source);
+        let label = ImageSource::chip_label(alt, source);
+        let answer = self.images.image(&parsed);
+        if let ImageSource::Relative(path) = &parsed {
+            self.state.borrow_mut().wanted_paths.push(path.clone());
+        }
+        match answer {
+            Answer::Unknown => {
+                self.state.borrow_mut().wanted_images.push(parsed);
+                chip(ChipThumb::Loading, &label, None, cx)
+            }
+            Answer::Missing => chip(ChipThumb::Missing, &label, None, cx),
+            Answer::Found(image) => {
+                let Some(decoded) = self.decoded(source, &image) else {
+                    return chip(ChipThumb::Missing, &label, None, cx);
+                };
+                if matches!(parsed, ImageSource::Attached(_)) {
+                    let name = image
+                        .file_name
+                        .as_deref()
+                        .map(|n| ImageSource::chip_label("", n))
+                        .unwrap_or(label);
+                    let format = image.format.as_deref().map(str::to_uppercase);
+                    return chip(ChipThumb::Image(decoded), &name, format, cx);
+                }
+                let Some(size) = image_size(&image.data) else {
+                    return chip(ChipThumb::Missing, &label, None, cx);
+                };
+                let (width, height) = fitted_size(size, self.column.get());
+                let p = cx.palette();
+                let picture = div()
+                    .id(SharedString::from(format!("reply-image-{id}")))
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(alpha(p.border, 0.5))
+                    .child(img(decoded).size_full().object_fit(ObjectFit::Contain));
+                match image.target.filter(|_| self.panels.is_some()) {
+                    Some(target) => {
+                        let media = self.rc();
+                        picture
+                            .on_click(move |_, window, cx| media.open(target.clone(), window, cx))
+                            .into_any_element()
+                    }
+                    None => picture.into_any_element(),
+                }
+            }
+        }
+    }
+
+    /// A diagram in a reply (markdown.tsx `MermaidCodeBlock`): drawn or as its
+    /// source, as wide as the text. A tap opens it on the whole screen.
+    fn diagram(
+        &self,
+        id: &str,
+        source: &str,
+        shows_source: bool,
+        raw: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let request = DiagramRequest {
+            source: source.trim().to_owned(),
+            appearance: Self::appearance(cx),
+        };
+        let shown = {
+            let mut state = self.state.borrow_mut();
+            match state.diagrams.get(&request).cloned() {
+                Some(shown) => shown,
+                None => {
+                    state.wanted_diagrams.push(request.clone());
+                    DiagramShown::Drawing
+                }
+            }
+        };
+        let picked_raw = self.state.borrow().raw.contains(id);
+        let rendered = !(shows_source || picked_raw);
+        let failed = matches!(shown, DiagramShown::Failed);
+        let segment = |label: &'static str, on: bool, raw: bool| {
+            let media = self.rc();
+            let key = id.to_owned();
+            div()
+                .id(SharedString::from(format!("diagram-{label}-{id}")))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .when(on, |s| s.bg(p.muted))
+                .text_style(TextStyle::new(11.))
+                .text_color(if on { p.fg } else { p.t300 })
+                .child(label)
+                .on_click(move |_, _, cx| {
+                    {
+                        let mut state = media.state.borrow_mut();
+                        if raw {
+                            state.raw.insert(key.clone());
+                        } else {
+                            state.raw.remove(&key);
+                        }
+                    }
+                    media.notify(cx);
+                })
+        };
+        let expand = match (&shown, rendered) {
+            (DiagramShown::Drawn { diagram, image }, true) => {
+                let (image, width, height) =
+                    (image.clone(), diagram.width as f32, diagram.height as f32);
+                let screen = self.screen.clone();
+                Some(
+                    div()
+                        .id(SharedString::from(format!("diagram-expand-{id}")))
+                        .mr(px(8.))
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(alpha(p.bg, 0.8))
+                        .border_1()
+                        .border_color(alpha(p.border, 0.6))
+                        .child(icon("maximize-2", 14., p.t300))
+                        .on_click(move |_, _, cx| {
+                            open_diagram(&screen, image.clone(), width, height, cx)
+                        }),
+                )
+            }
+            _ => None,
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .bg(alpha(p.muted, 0.3))
+            .child(
+                div()
+                    .flex_1()
+                    .text_style(TextStyle::new(11.).weight(500.))
+                    .text_color(p.t300)
+                    .child("MERMAID"),
+            )
+            .children(expand)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(4.))
+                    .bg(alpha(p.bg, 0.8))
+                    .border_1()
+                    .border_color(alpha(p.border, 0.6))
+                    .child(segment("Rendered", rendered, false))
+                    .child(segment("Raw", !rendered, true)),
+            );
+        let body = if !rendered || failed {
+            div().p(px(12.)).child(raw).into_any_element()
+        } else {
+            match &shown {
+                DiagramShown::Drawn { diagram, image } => {
+                    let screen = self.screen.clone();
+                    let (image, width, height) =
+                        (image.clone(), diagram.width as f32, diagram.height as f32);
+                    // `min-w-full h-auto`: as wide as the block, however wide it is itself.
+                    let column = self.column.get() - 24.;
+                    div()
+                        .p(px(12.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("diagram-{id}")))
+                                .w(px(column))
+                                .h(px(height * column / width))
+                                .child(
+                                    img(image.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    open_diagram(&screen, image.clone(), width, height, cx)
+                                }),
+                        )
+                        .into_any_element()
+                }
+                _ => div()
+                    .p(px(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(fluid_ui::spinner::spinner(p.t300, 14.))
+                    .child(
+                        div()
+                            .text_style(TextStyle::new(12.))
+                            .text_color(p.t300)
+                            .child("Rendering diagram..."),
+                    )
+                    .into_any_element(),
+            }
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(4.))
+            .overflow_hidden()
+            .bg(alpha(p.muted, 0.2))
+            .border_1()
+            .border_color(alpha(p.border, 0.5))
+            .child(header)
+            .child(div().h(px(1.)).bg(alpha(p.border, 0.5)))
+            .child(body)
+            .when(failed && rendered, |block| {
+                block
+                    .child(div().h(px(1.)).bg(alpha(p.border, 0.5)))
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_style(TextStyle::new(12.))
+                            .text_color(p.destructive)
+                            .child(
+                                "Unable to render Mermaid diagram. Switch to Raw to inspect the source.",
+                            ),
+                    )
+            })
+            .into_any_element()
+    }
+}
+
+fn open_diagram(
+    screen: &WeakEntity<SessionScreen>,
+    image: Arc<Image>,
+    width: f32,
+    height: f32,
+    cx: &mut App,
+) {
+    screen
+        .update(cx, |screen, cx| {
+            screen.viewer = Some(Viewer::Diagram {
+                image,
+                width,
+                height,
+                zoom: 1.,
+            });
+            cx.notify();
+        })
+        .ok();
+}
+
+enum ChipThumb {
+    Loading,
+    Missing,
+    Image(Arc<Image>),
+}
+
+/// Stands in for an image that cannot be shown (yet), or an attached image:
+/// a thumbnail with its name (and format).
+fn chip(thumb: ChipThumb, label: &str, detail: Option<String>, cx: &App) -> AnyElement {
+    let p = cx.palette();
+    let thumbnail = match thumb {
+        ChipThumb::Loading => fluid_ui::spinner::spinner(p.t300, 20.).into_any_element(),
+        ChipThumb::Missing => icon("circle-help", 20., p.t300).into_any_element(),
+        ChipThumb::Image(image) => img(image)
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(4.))
+        .bg(p.muted)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .size(px(40.))
+                .flex_none()
+                .rounded(px(4.))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(thumbnail),
+        )
+        .child(
+            div()
+                .max_w(px(120.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_style(TextStyle::new(12.))
+                        .text_color(p.t300)
+                        .child(label.to_owned()),
+                )
+                .children(detail.map(|detail| {
+                    div()
+                        .text_style(TextStyle::new(10.))
+                        .text_color(alpha(p.t300, 0.7))
+                        .child(detail)
+                })),
+        )
+        .into_any_element()
+}
+
+/// The viewer over the whole screen: an attached image on black with Done, or
+/// an expanded diagram with its zoom controls.
+pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option<AnyElement> {
+    let viewer = screen.viewer.as_ref()?;
+    let close = cx.listener(|this, _, _, cx| {
+        this.viewer = None;
+        cx.notify();
+    });
+    Some(match viewer {
+        Viewer::PromptImage {
+            name,
+            image,
+            failed,
+        } => div()
+            .id("image-viewer")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .bg(gpui::black())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(8.))
+                    .text_color(gpui::white())
+                    .child(
+                        div()
+                            .flex_1()
+                            .pl(px(10.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_style(TextStyle::new(15.))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("image-viewer-done")
+                            .min_h(px(44.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .text_style(TextStyle::new(17.).weight(600.))
+                            .child("Done")
+                            .on_click(close),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match image {
+                        Some(image) => img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        None if !failed => {
+                            fluid_ui::spinner::spinner(gpui::white(), 20.).into_any_element()
+                        }
+                        None => div().into_any_element(),
+                    }),
+            )
+            .into_any_element(),
+        Viewer::Diagram {
+            image,
+            width,
+            height,
+            zoom,
+        } => {
+            let appearance = cx.global::<Theme>().appearance;
+            let (ground, glyph, glyph_ground) = match appearance {
+                Appearance::Light => (gpui::white(), gpui::white(), gpui::hsla(0., 0., 0., 0.6)),
+                Appearance::Dark => (
+                    gpui::rgb(0x1E1E1E).into(),
+                    gpui::rgb(0xE5E5E5).into(),
+                    gpui::hsla(0., 0., 1., 0.15),
+                ),
+            };
+            let viewport = screen.list.viewport_bounds().size;
+            let fit = (f32::from(viewport.width) / width)
+                .min((f32::from(viewport.height) + 160.) / height)
+                .min(1.);
+            let (shown_w, shown_h) = (width * fit * zoom, height * fit * zoom);
+            let (min, max, step) = DIAGRAM_ZOOM;
+            let zoom = *zoom;
+            let control = |id: &'static str, glyph_name: &'static str, enabled: bool| {
+                div()
+                    .id(id)
+                    .size(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!enabled, |c| c.opacity(0.4))
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .rounded(px(4.))
+                            .bg(glyph_ground)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(glyph_name, 16., glyph)),
+                    )
+            };
+            let set_zoom = move |next: f32| {
+                move |this: &mut SessionScreen,
+                      _: &gpui::ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<SessionScreen>| {
+                    if let Some(Viewer::Diagram { zoom, .. }) = &mut this.viewer {
+                        *zoom = next.clamp(min, max);
+                        cx.notify();
+                    }
+                }
+            };
+            div()
+                .id("diagram-viewer")
+                .absolute()
+                .inset_0()
+                .bg(ground)
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("diagram-viewport")
+                        .size_full()
+                        .overflow_scroll()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(image.clone())
+                                .flex_none()
+                                .w(px(shown_w))
+                                .h(px(shown_h))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.))
+                        .child(
+                            control("diagram-zoom-in", "zoom-in", zoom < max - 1e-6)
+                                .on_click(cx.listener(set_zoom(zoom + step))),
+                        )
+                        .child(
+                            control("diagram-zoom-out", "zoom-out", zoom > min + 1e-6)
+                                .on_click(cx.listener(set_zoom(zoom - step))),
+                        )
+                        .child(
+                            control("diagram-zoom-reset", "rotate-ccw", true)
+                                .on_click(cx.listener(set_zoom(1.))),
+                        )
+                        .child(control("diagram-close", "minimize-2", true).on_click(close)),
+                )
+                .into_any_element()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_are_sniffed_from_the_bytes() {
+        assert_eq!(image_format(b"\x89PNG\r\n"), Some(ImageFormat::Png));
+        assert_eq!(image_format(&[0xFF, 0xD8, 0xFF]), Some(ImageFormat::Jpeg));
+        assert_eq!(
+            image_format(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some(ImageFormat::Webp)
+        );
+        assert_eq!(
+            image_format(br#"<?xml version="1.0"?><svg/>"#),
+            Some(ImageFormat::Svg)
+        );
+        assert_eq!(image_format(b"plain text"), None);
+    }
+}

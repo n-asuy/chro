@@ -112,6 +112,9 @@ pub enum ClaudeJson {
         result: Option<Value>,
         #[serde(default)]
         error: Option<String>,
+        /// Why a turn that never started failed (e.g. a signed-out CLI).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        errors: Vec<String>,
         #[serde(default, alias = "numTurns")]
         num_turns: Option<u32>,
         #[serde(default, alias = "sessionId")]
@@ -367,16 +370,22 @@ pub enum ClaudeToolData {
         #[serde(default)]
         limit: Option<u32>,
     },
-    #[serde(rename = "LS", alias = "list_directory", alias = "ls")]
+    #[serde(
+        rename = "LS",
+        alias = "list_directory",
+        alias = "ls",
+        alias = "list_dir"
+    )]
     LS {
+        #[serde(alias = "target_directory")]
         path: String,
     },
-    #[serde(rename = "Read", alias = "read")]
+    #[serde(rename = "Read", alias = "read", alias = "read_file")]
     Read {
-        #[serde(alias = "path")]
+        #[serde(alias = "path", alias = "target_file")]
         file_path: String,
     },
-    #[serde(rename = "Bash", alias = "bash")]
+    #[serde(rename = "Bash", alias = "bash", alias = "run_terminal_command")]
     Bash {
         #[serde(alias = "cmd", alias = "command_line")]
         command: String,
@@ -394,7 +403,7 @@ pub enum ClaudeToolData {
     ExitPlanMode {
         plan: String,
     },
-    #[serde(rename = "Edit", alias = "edit_file")]
+    #[serde(rename = "Edit", alias = "edit_file", alias = "search_replace")]
     Edit {
         #[serde(alias = "path")]
         file_path: String,
@@ -409,7 +418,12 @@ pub enum ClaudeToolData {
         file_path: String,
         edits: Vec<ClaudeEditItem>,
     },
-    #[serde(rename = "Write", alias = "create_file", alias = "write_file")]
+    #[serde(
+        rename = "Write",
+        alias = "create_file",
+        alias = "write_file",
+        alias = "write"
+    )]
     Write {
         #[serde(alias = "path")]
         file_path: String,
@@ -534,6 +548,35 @@ pub struct AmpBashResult {
     pub exit_code: i32,
 }
 
+/// Grok's typed shell tool_result payload, as carried in the `content` string
+/// of a `tool_result` block when the CLI runs in its Claude-compatible
+/// `streaming-messages-json` mode. Only the fields chro renders are modelled;
+/// the raw byte-array `output` field is deliberately skipped in favour of the
+/// prompt-facing text.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct GrokShellResult {
+    pub output_for_prompt: String,
+    pub exit_code: i32,
+}
+
+impl GrokShellResult {
+    /// The command output without the leading `exit: <code>` line Grok
+    /// prepends for the model; the exit code is carried separately.
+    pub fn output(&self) -> String {
+        let text = self.output_for_prompt.as_str();
+        match text.split_once('\n') {
+            Some((first, rest)) if is_exit_line(first) => rest.to_string(),
+            None if is_exit_line(text) => String::new(),
+            _ => text.to_string(),
+        }
+    }
+}
+
+fn is_exit_line(line: &str) -> bool {
+    line.strip_prefix("exit: ")
+        .is_some_and(|code| !code.is_empty() && code.trim().parse::<i32>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +654,71 @@ mod tests {
             }
             _ => panic!("expected Assistant variant"),
         }
+    }
+
+    #[test]
+    fn parse_grok_tool_dialect_into_structured_tools() {
+        let read =
+            r#"{"type":"tool_use","id":"t1","name":"read_file","input":{"target_file":"a.txt"}}"#;
+        match serde_json::from_str::<ClaudeContentItem>(read).unwrap() {
+            ClaudeContentItem::ToolUse { tool_data, .. } => {
+                assert!(
+                    matches!(&tool_data, ClaudeToolData::Read { file_path } if file_path == "a.txt")
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let edit = r#"{"type":"tool_use","id":"t2","name":"search_replace","input":{"file_path":"/w/a.txt","old_string":"hello","new_string":"hello world"}}"#;
+        match serde_json::from_str::<ClaudeContentItem>(edit).unwrap() {
+            ClaudeContentItem::ToolUse { tool_data, .. } => {
+                assert!(matches!(tool_data, ClaudeToolData::Edit { .. }));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let shell = r#"{"type":"tool_use","id":"t3","name":"run_terminal_command","input":{"command":"ls","description":"List files"}}"#;
+        match serde_json::from_str::<ClaudeContentItem>(shell).unwrap() {
+            ClaudeContentItem::ToolUse { tool_data, .. } => {
+                assert!(
+                    matches!(&tool_data, ClaudeToolData::Bash { command, .. } if command == "ls")
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let list =
+            r#"{"type":"tool_use","id":"t4","name":"list_dir","input":{"target_directory":"."}}"#;
+        match serde_json::from_str::<ClaudeContentItem>(list).unwrap() {
+            ClaudeContentItem::ToolUse { tool_data, .. } => {
+                assert!(matches!(&tool_data, ClaudeToolData::LS { path } if path == "."));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let write = r#"{"type":"tool_use","id":"t5","name":"write","input":{"file_path":"/w/b.txt","content":"alpha"}}"#;
+        match serde_json::from_str::<ClaudeContentItem>(write).unwrap() {
+            ClaudeContentItem::ToolUse { tool_data, .. } => {
+                assert!(matches!(tool_data, ClaudeToolData::Write { .. }));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_shell_result_strips_exit_line_and_keeps_code() {
+        let raw = r#"{"type":"Bash","output":[104,105,10],"output_for_prompt":"exit: 0\nhello.txt\n","exit_code":0,"command":"ls"}"#;
+        let parsed: GrokShellResult = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.exit_code, 0);
+        assert_eq!(parsed.output(), "hello.txt\n");
+
+        let only_exit: GrokShellResult =
+            serde_json::from_str(r#"{"output_for_prompt":"exit: 1","exit_code":1}"#).unwrap();
+        assert_eq!(only_exit.output(), "");
+
+        let plain: GrokShellResult =
+            serde_json::from_str(r#"{"output_for_prompt":"no prefix","exit_code":0}"#).unwrap();
+        assert_eq!(plain.output(), "no prefix");
     }
 
     #[test]

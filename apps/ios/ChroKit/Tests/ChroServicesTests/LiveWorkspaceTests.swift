@@ -102,6 +102,30 @@ struct LiveWorkspaceTests {
 
     // MARK: Projects
 
+    /// The broadcasts start empty: an empty start is not a host with nothing open.
+    @Test func projectsAreNotLoadedUntilTheHostsUIStateArrives() async throws {
+        desktop.edit { $0.failures[LiveWorkspace.uiStatePath] = (503, "starting") }
+        let phone = try desktop.phone()
+        try await eventually("projects listed") { desktop.requests("GET", "/rpc/projects").count >= 1 }
+        #expect(phone.workspace.projectState.value.isLoaded == false)
+        desktop.edit { $0.failures = [:] }
+        await phone.workspace.reloadUIState()
+        #expect(phone.workspace.projectState.value.isLoaded)
+        #expect(phone.workspace.projectState.value.openProjects.map(\.id) == [Self.inventory])
+    }
+
+    @Test func leavingAHostForgetsWhatItShowed() async throws {
+        let phone = try await connected()
+        #expect(phone.workspace.projectState.value.isLoaded)
+        await phone.workspace.activate(hostID: nil)
+        try await eventually("the host's state is gone") {
+            let projects = phone.workspace.projectState.value
+            return !projects.isLoaded && projects.openProjects.isEmpty && projects.recents.isEmpty
+                && phone.workspace.preferenceState.value.sortMode == .recent
+        }
+        #expect(phone.workspace.preferenceState.value.pins.isEmpty)
+    }
+
     @Test func projectsComeFromTheOpenTabsRecentsAndRecords() async throws {
         let phone = try await connected()
         let state = phone.workspace.projectState.value
@@ -212,12 +236,26 @@ struct LiveWorkspaceTests {
         #expect(models.last == ModelOption(label: "Claude X", value: "anthropic/claude-x", agent: .pi, description: "anthropic", efforts: [], supportsFastSpeed: false))
     }
 
+    @Test func antigravityModelsFollowPiAndTakeNoEffort() async throws {
+        desktop.edit {
+            $0.piModels = [["value": "anthropic/claude-x", "label": "Claude X", "provider": "anthropic"]]
+            $0.antigravityModels = [["value": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"]]
+        }
+        let phone = try await connected()
+        let models = try await phone.workspace.models()
+        #expect(models.count == 14)
+        #expect(models.last == ModelOption(label: "Gemini 4 Neon (High)", value: "gemini-4-neon-high", agent: .antigravity, description: "", efforts: [], supportsFastSpeed: false))
+        #expect(RuntimeChoice(agent: .antigravity).efforts(in: models).isEmpty)
+    }
+
     @Test func theDefaultRuntimeIsTheProfileWithTheModelsLabel() async throws {
         desktop.edit { $0.profile = ["executor": "CLAUDE_CODE", "model": "opus", "reasoning_effort": "xhigh", "speed": "fast"] }
         let phone = try await connected()
         #expect(try await phone.workspace.defaultRuntime() == RuntimeChoice(agent: .claudeCode, model: "Opus 5.5", effort: .xhigh, speed: .fast))
         desktop.edit { $0.profile = ["executor": "PI"] }
         #expect(try await phone.workspace.defaultRuntime() == RuntimeChoice(agent: .pi))
+        desktop.edit { $0.profile = ["executor": "ANTIGRAVITY", "model": "gemini-4-neon-high"] }
+        #expect(try await phone.workspace.defaultRuntime() == RuntimeChoice(agent: .antigravity, model: "gemini-4-neon-high"))
     }
 
     @Test func branchesAreLocalWithTheCurrentFirst() async throws {
@@ -229,8 +267,15 @@ struct LiveWorkspaceTests {
             ]
         }
         let phone = try await connected()
-        #expect(try await phone.workspace.branches(projectID: Self.inventory) == [BranchOption(name: "main", isCurrent: true), BranchOption(name: "feature")])
+        #expect(try await phone.workspace.branches(projectID: Self.inventory)
+            == ProjectBranches(branches: [BranchOption(name: "main", isCurrent: true), BranchOption(name: "feature")]))
         #expect(desktop.requests("GET", "/rpc/projects/\(Self.inventory)/git/branches").count == 1)
+    }
+
+    @Test func aFolderWithoutGitSaysSo() async throws {
+        desktop.edit { $0.isRepository = false; $0.branches = [] }
+        let phone = try await connected()
+        #expect(try await phone.workspace.branches(projectID: Self.inventory) == ProjectBranches(isRepository: false, branches: []))
     }
 
     @Test func skillsShowTheDesktopsSourceLabel() async throws {
@@ -269,6 +314,8 @@ struct LiveWorkspaceTests {
                 "claude_code": ["installed": true, "command": "claude", "resolved_path": "/bin/claude", "detected_version": "2.1.323"],
                 "codex": ["installed": false, "command": "codex"],
                 "pi": ["installed": true, "command": "pi"],
+                "antigravity": ["installed": true, "command": "agy", "detected_version": "1.5.18"],
+                "hermes": ["installed": true, "command": "hermes", "detected_version": "0.23.4"],
                 "git": ["installed": true, "command": "git", "detected_version": "2.43.0"],
             ]
         }
@@ -276,7 +323,12 @@ struct LiveWorkspaceTests {
         let status = try await phone.workspace.installStatus()
         #expect(status == InstallStatus(git: .installed(version: "2.43.0"), agents: [
             .claudeCode: .installed(version: "2.1.323"), .codex: .notInstalled, .pi: .installed(version: nil),
+            .antigravity: .installed(version: "1.5.18"), .hermes: .installed(version: "0.23.4"),
+            .gemini: .notInstalled, .grok: .notInstalled,
         ]))
+        // A desktop from before Antigravity support reports no such key.
+        desktop.edit { $0.installStatus["antigravity"] = nil }
+        #expect(try await phone.workspace.installStatus().agent(.antigravity) == .notInstalled)
 
         try await phone.workspace.setDefaultAgent(.codex)
         let profile = try #require(desktop.requests("PUT", "/rpc/executor/profile").first?.bodyObject as? [String: Any])

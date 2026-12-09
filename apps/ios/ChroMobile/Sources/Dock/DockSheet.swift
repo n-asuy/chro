@@ -6,7 +6,6 @@ enum DockPanel: String, CaseIterable, Identifiable {
     case files = "filetree"
     case search
     case sourceControl = "source-control"
-    case agent
 
     var id: String { rawValue }
 
@@ -15,7 +14,6 @@ enum DockPanel: String, CaseIterable, Identifiable {
         case .files: return "Files"
         case .search: return "Search files"
         case .sourceControl: return "Source Control"
-        case .agent: return "Agent"
         }
     }
 
@@ -25,7 +23,6 @@ enum DockPanel: String, CaseIterable, Identifiable {
         case .files: return selected ? .folderTree : .folderTreeThin
         case .search: return selected ? .search : .searchThin
         case .sourceControl: return selected ? .gitBranch : .gitBranchThin
-        case .agent: return selected ? .waypoints : .waypointsThin
         }
     }
 
@@ -71,7 +68,6 @@ struct DockSheet: View {
                 case .files: FilesPanel(context: context)
                 case .search: SearchPanel(context: context)
                 case .sourceControl: SourceControlPanel(context: context)
-                case .agent: AgentPanel(context: context)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

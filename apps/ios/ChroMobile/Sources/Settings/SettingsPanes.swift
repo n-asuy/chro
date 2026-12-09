@@ -59,6 +59,8 @@ private struct GeneralPane: View {
                 .disabled(model.preferences == nil)
             }
         }
+        DictationSettingsSection(model: model)
+        BetaFeaturesSection()
         if let error = model.preferencesError { SettingsErrorLine(text: error) }
     }
 }
@@ -146,7 +148,7 @@ private struct WorkspacePane: View {
                 }
             }
             SettingsRow(title: "Nest delegated sessions",
-                        description: "List sessions started with chro task delegate under the session that delegated them in the left panel.") {
+                        description: "List sessions started with chro session delegate under the session that delegated them in the left panel.") {
                 SettingsSwitch(title: "Nest delegated sessions", isOn: model.nestDelegations ?? true, isEnabled: model.nestDelegations != nil) { on in
                     Task { await model.setNestDelegations(on) }
                 }

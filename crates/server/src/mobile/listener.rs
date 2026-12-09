@@ -1,9 +1,10 @@
 //! The phone listener: a WebSocket port separate from the app's HTTP port.
 //!
 //! It answers any path and reads no headers; devices authenticate inside the
-//! encrypted handshake. It binds to loopback until a phone pairs over the
-//! network (or one already has), then rebinds the same port on all
-//! interfaces. Limits:
+//! encrypted handshake. It listens on loopback until a phone pairs over the
+//! network (or one already has), then opens the same port on all interfaces.
+//! On macOS and Linux the network socket is reserved but not listening until
+//! promotion; the original loopback listener stays open throughout. Limits:
 //!
 //! | limit | value | on breach |
 //! |---|---|---|
@@ -38,7 +39,8 @@ use std::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::{SinkExt, StreamExt};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{mpsc, oneshot},
     time::Instant,
 };
@@ -62,8 +64,8 @@ use super::{
     MobileHub,
 };
 
-/// The default port, then the fallback range (6769 stays free for
-/// development), then whatever the OS gives.
+/// The default port and the fallback range (6769 stays free for
+/// development). See [`port_plan`] for the order.
 pub(crate) const DEFAULT_PORT: u16 = 6768;
 pub(crate) const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 6770..=6799;
 const FALLBACK_PORT_FILE: &str = "mobile-ws-fallback-port.json";
@@ -151,8 +153,8 @@ impl ListenerHandle {
 /// Which port the phone listener takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PortChoice {
-    /// The default port, the remembered fallback, the fallback range, then
-    /// any free port. A port other than the default is remembered.
+    /// The port remembered from the last start, the default port, the
+    /// fallback range, then any free port. The port taken is remembered.
     Planned,
     /// Exactly this port, or any free port for 0. Never remembered. For a
     /// second server on the machine, so it cannot take the ports phones
@@ -174,44 +176,105 @@ impl PortChoice {
     }
 }
 
-/// Ports to try, in order.
+/// Ports to try, in order. A remembered port comes first: phones paired
+/// while the default port was taken dial that port, so the listener stays
+/// on it even after the default port becomes free again.
 pub(crate) fn port_plan(data_dir: &Path) -> Vec<u16> {
-    let mut plan = vec![DEFAULT_PORT];
-    if let Some(saved) = saved_fallback_port(data_dir) {
-        if saved != DEFAULT_PORT {
-            plan.push(saved);
-        }
-    }
-    let fallbacks: Vec<u16> = FALLBACK_PORTS.filter(|port| !plan.contains(port)).collect();
-    plan.extend(fallbacks);
+    let mut plan: Vec<u16> = saved_port(data_dir).into_iter().collect();
+    plan.extend(
+        std::iter::once(DEFAULT_PORT)
+            .chain(FALLBACK_PORTS)
+            .filter(|port| !plan.contains(port))
+            .collect::<Vec<_>>(),
+    );
     plan.push(0);
     plan
 }
 
-fn saved_fallback_port(data_dir: &Path) -> Option<u16> {
+fn saved_port(data_dir: &Path) -> Option<u16> {
     let text = std::fs::read_to_string(data_dir.join(FALLBACK_PORT_FILE)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value["port"]
         .as_u64()
         .and_then(|port| u16::try_from(port).ok())
-        .filter(|port| *port != 0)
+        .filter(|port| *port != 0 && *port != DEFAULT_PORT)
 }
 
-/// Remember a port other than the default, so phones keep finding this
-/// server after a restart.
-pub(crate) fn save_fallback_port(data_dir: &Path, port: u16) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
+/// Remember the port the listener took, so the next start tries it first.
+/// The default port needs no record: landing on it means a remembered port
+/// was taken, so it is forgotten and the next start begins at the default.
+pub(crate) fn remember_port(data_dir: &Path, port: u16) -> std::io::Result<()> {
     let path = data_dir.join(FALLBACK_PORT_FILE);
+    if port == DEFAULT_PORT {
+        return match std::fs::remove_file(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(data_dir)?;
     let tmp: PathBuf = data_dir.join(format!("{FALLBACK_PORT_FILE}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::json!({ "port": port }).to_string())?;
     std::fs::rename(tmp, path)
 }
 
+/// A loopback listener and, on macOS and Linux, its non-listening network
+/// reservation.
+#[derive(Debug)]
+pub(crate) struct BoundListener {
+    loopback: TcpListener,
+    network_reservation: Option<TcpSocket>,
+}
+
+impl BoundListener {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.loopback.local_addr()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn bind_port(port: u16) -> std::io::Result<BoundListener> {
+    // A loopback-only ephemeral port may already be in use on another local
+    // interface. Reserve the whole port first so exposure cannot discover that
+    // conflict later, and never release it: promotion listens on this socket.
+    // Binding is not listening: network SYNs are still refused.
+    let reservation = shared_port_socket()?;
+    reservation.bind((Ipv4Addr::UNSPECIFIED, port).into())?;
+    let port = reservation.local_addr()?.port();
+    let loopback = shared_port_socket()?;
+    loopback.bind((Ipv4Addr::LOCALHOST, port).into())?;
+    Ok(BoundListener {
+        loopback: loopback.listen(1024)?,
+        network_reservation: Some(reservation),
+    })
+}
+
+/// A socket that may share its port with this listener's other socket. macOS
+/// lets a SO_REUSEADDR wildcard socket coexist with a loopback listener;
+/// Linux needs SO_REUSEPORT on both, which it grants only within one user.
+/// Either way a plain bind of the port by anyone else still fails.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn shared_port_socket() -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    #[cfg(target_os = "macos")]
+    socket.set_reuseaddr(true)?;
+    #[cfg(target_os = "linux")]
+    socket.set_reuseport(true)?;
+    Ok(socket)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn bind_port(port: u16) -> std::io::Result<BoundListener> {
+    Ok(BoundListener {
+        loopback: TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?,
+        network_reservation: None,
+    })
+}
+
 /// Bind the first free port of `plan` on loopback.
-pub(crate) async fn bind_loopback(plan: &[u16]) -> std::io::Result<TcpListener> {
+pub(crate) async fn bind_loopback(plan: &[u16]) -> std::io::Result<BoundListener> {
     let mut last_error = None;
     for port in plan {
-        match TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).await {
+        match bind_port(*port).await {
             Ok(listener) => return Ok(listener),
             Err(err) => last_error = Some(err),
         }
@@ -220,13 +283,14 @@ pub(crate) async fn bind_loopback(plan: &[u16]) -> std::io::Result<TcpListener> 
 }
 
 /// Accept connections until the hub is dropped.
-pub(crate) fn spawn(hub: Arc<MobileHub>, listener: TcpListener) -> std::io::Result<ListenerHandle> {
-    let port = listener.local_addr()?.port();
+pub(crate) fn spawn(hub: Arc<MobileHub>, bound: BoundListener) -> std::io::Result<ListenerHandle> {
+    let port = bound.local_addr()?.port();
     let scope = Arc::new(Mutex::new(BindScope::Loopback));
     let (control, control_rx) = mpsc::channel(4);
     tokio::spawn(accept_loop(
         Arc::downgrade(&hub),
-        listener,
+        bound.loopback,
+        bound.network_reservation,
         port,
         Arc::clone(&scope),
         control_rx,
@@ -241,13 +305,26 @@ pub(crate) fn spawn(hub: Arc<MobileHub>, listener: TcpListener) -> std::io::Resu
 async fn accept_loop(
     hub: std::sync::Weak<MobileHub>,
     mut listener: TcpListener,
+    mut network_reservation: Option<TcpSocket>,
     port: u16,
     scope: Arc<Mutex<BindScope>>,
     mut control: mpsc::Receiver<Control>,
 ) {
+    // A wildcard listener does not reserve the specific loopback address on
+    // macOS: another listener could bind there and steal its clients. Keep the
+    // original socket (and its backlog) when adding network access.
+    let mut network_listener: Option<TcpListener> = None;
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = async {
+                match &network_listener {
+                    Some(network) => tokio::select! {
+                        accepted = listener.accept() => accepted,
+                        accepted = network.accept() => accepted,
+                    },
+                    None => listener.accept().await,
+                }
+            } => {
                 let Some(hub) = hub.upgrade() else { return };
                 match accepted {
                     Ok((stream, peer)) => {
@@ -267,6 +344,29 @@ async fn accept_loop(
             }
             command = control.recv() => match command {
                 Some(Control::Expose(reply)) => {
+                    // Several callers may have queued this before the first
+                    // promotion completed. Do not rebind an exposed listener.
+                    if *scope.lock().unwrap() == BindScope::Network {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    if cfg!(any(target_os = "macos", target_os = "linux")) {
+                        let network = network_reservation
+                            .take()
+                            .ok_or_else(|| std::io::Error::other("network reservation unavailable"))
+                            .and_then(|socket| socket.listen(1024));
+                        match network {
+                            Ok(network) => {
+                                network_listener = Some(network);
+                                *scope.lock().unwrap() = BindScope::Network;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
+                        continue;
+                    }
                     drop(listener);
                     let rebound = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
                     match rebound {
@@ -487,6 +587,7 @@ async fn run(
     let mut missed_pongs = 0u32;
     let mut decryption_failures = 0u32;
     let mut writer_ended = false;
+    let mut oversized = false;
 
     let close = |code: u16, reason: &'static str| {
         let _ = command_tx.send(WriterCommand::Close(code, reason));
@@ -524,6 +625,7 @@ async fn run(
             }
             Some(Ok(Message::Ping(_) | Message::Frame(_))) => continue,
             Some(Err(tungstenite::Error::Capacity(_))) => {
+                oversized = true;
                 close(1009, "Message too big");
                 break false;
             }
@@ -562,11 +664,30 @@ async fn run(
     if !writer_ended {
         // A terminated connection drops TCP without a close handshake;
         // otherwise the writer gets a short grace to send its close frame.
+        let deadline = Instant::now() + timing.close_grace;
         let closed_in_time = !terminated && {
             drop(command_tx);
-            tokio::time::timeout(timing.close_grace, &mut writer)
-                .await
-                .is_ok()
+            match tokio::time::timeout_at(deadline, &mut writer).await {
+                Ok(Ok(sink)) => {
+                    if oversized {
+                        if let Ok(mut socket) = sink.reunite(inbound) {
+                            // Frame limits are checked before the payload is read.
+                            // Dropping TCP with unread input can reset the connection
+                            // on Windows and discard the 1009 we just flushed. Half
+                            // close, then discard input with bounded memory within
+                            // the existing close grace. Never allocate the payload.
+                            let _ = tokio::time::timeout_at(deadline, async {
+                                let stream = socket.get_mut();
+                                stream.shutdown().await?;
+                                tokio::io::copy(stream, &mut tokio::io::sink()).await
+                            })
+                            .await;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
         };
         if !closed_in_time {
             // Dropping a JoinHandle would detach a writer stuck on a peer
@@ -613,7 +734,7 @@ async fn write(
     mut writer: Writer,
     mut outbound: mpsc::Receiver<Queued>,
     mut commands: mpsc::UnboundedReceiver<WriterCommand>,
-) {
+) -> futures::stream::SplitSink<Socket, Message> {
     // The connection authenticated just now.
     let mut standing_read_at = Instant::now();
     loop {
@@ -623,11 +744,11 @@ async fn write(
                 Some(WriterCommand::Ping) => (Message::Ping(Vec::new()), None),
                 Some(WriterCommand::Close(code, reason)) => {
                     writer.close(code, reason).await;
-                    return;
+                    return writer.sink;
                 }
                 None => {
                     writer.finish().await;
-                    return;
+                    return writer.sink;
                 }
             },
             queued = outbound.recv() => match queued {
@@ -635,7 +756,7 @@ async fn write(
                     if standing_read_at.elapsed() >= writer.timing.standing_recheck {
                         if standing_of(&writer.link, &writer.grant).await == Standing::Revoked {
                             writer.close(CLOSE_INVALID, "Unauthorized").await;
-                            return;
+                            return writer.sink;
                         }
                         standing_read_at = Instant::now();
                     }
@@ -655,17 +776,17 @@ async fn write(
                 None => match commands.recv().await {
                     Some(WriterCommand::Close(code, reason)) => {
                         writer.close(code, reason).await;
-                        return;
+                        return writer.sink;
                     }
                     _ => {
                         writer.finish().await;
-                        return;
+                        return writer.sink;
                     }
                 },
             },
         };
         if !writer.send(message).await {
-            return;
+            return writer.sink;
         }
     }
 }
@@ -675,18 +796,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_port_plan_prefers_the_default_then_the_saved_fallback() {
+    fn the_port_plan_starts_with_the_default_when_nothing_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let plan = port_plan(dir.path());
-        assert_eq!(plan[0], 6768);
-        assert_eq!(plan[1], 6770);
+        assert_eq!(&plan[..2], &[6768, 6770]);
         assert_eq!(*plan.last().unwrap(), 0);
         assert!(!plan.contains(&6769), "6769 stays free for development");
+    }
 
-        save_fallback_port(dir.path(), 6783).unwrap();
+    #[test]
+    fn the_saved_port_comes_before_the_default() {
+        // Phones paired on the saved port keep finding this server even
+        // after the default port becomes free again.
+        let dir = tempfile::tempdir().unwrap();
+        remember_port(dir.path(), 6783).unwrap();
         let plan = port_plan(dir.path());
-        assert_eq!(&plan[..3], &[6768, 6783, 6770]);
+        assert_eq!(&plan[..3], &[6783, 6768, 6770]);
         assert_eq!(plan.iter().filter(|port| **port == 6783).count(), 1);
+    }
+
+    #[test]
+    fn landing_on_the_default_forgets_the_saved_port() {
+        let dir = tempfile::tempdir().unwrap();
+        remember_port(dir.path(), 6783).unwrap();
+        remember_port(dir.path(), DEFAULT_PORT).unwrap();
+        assert!(!dir.path().join(FALLBACK_PORT_FILE).exists());
+        assert_eq!(port_plan(dir.path())[0], DEFAULT_PORT);
+        // Forgetting twice is fine.
+        remember_port(dir.path(), DEFAULT_PORT).unwrap();
+    }
+
+    #[test]
+    fn landing_elsewhere_replaces_the_saved_port() {
+        let dir = tempfile::tempdir().unwrap();
+        remember_port(dir.path(), 6783).unwrap();
+        remember_port(dir.path(), 6790).unwrap();
+        assert_eq!(&port_plan(dir.path())[..2], &[6790, 6768]);
     }
 
     #[test]
@@ -699,7 +844,7 @@ mod tests {
     #[test]
     fn a_fixed_port_is_the_whole_plan() {
         let dir = tempfile::tempdir().unwrap();
-        save_fallback_port(dir.path(), 6783).unwrap();
+        remember_port(dir.path(), 6783).unwrap();
         assert_eq!(PortChoice::Fixed(7001).plan(dir.path()), vec![7001]);
         assert_eq!(PortChoice::Fixed(0).plan(dir.path()), vec![0]);
         assert_eq!(PortChoice::from_arg(None), PortChoice::Planned);

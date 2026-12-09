@@ -5,6 +5,7 @@
 # and App Store profile), passed in the environment:
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (path to AuthKey_<id>.p8, kept outside the repo)
 # The app record com.chro-ai.ios must already exist in App Store Connect.
+# Nothing is uploaded unless the archive carries this checkout's release (verify-archive.sh).
 # Usage: apps/ios/scripts/testflight.sh [build number]   (default: UTC timestamp)
 set -euo pipefail
 auth=(-allowProvisioningUpdates
@@ -20,6 +21,7 @@ xcodegen generate >/dev/null
 xcodebuild -project ChroMobile.xcodeproj -scheme ChroMobile -configuration Release \
   -destination "generic/platform=iOS" -archivePath "$out/Chro.xcarchive" \
   "${auth[@]}" CURRENT_PROJECT_VERSION="$build_number" archive
+"$ios/scripts/verify-archive.sh" "$out/Chro.xcarchive"
 cat > "$out/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -59,6 +59,32 @@ impl TaskSession {
         session
     }
 
+    /// Persist the session row with every column as given.
+    pub async fn insert<'e, E>(&self, executor: E) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
+        sqlx::query(
+            "INSERT INTO task_sessions (id, task_id, task_run_id, agent_profile_id, external_session_id, prompt, summary, handoff_from_session_id, worktree_commit, state_snapshot, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(self.id)
+        .bind(self.task_id)
+        .bind(self.task_run_id)
+        .bind(self.agent_profile_id)
+        .bind(&self.external_session_id)
+        .bind(&self.prompt)
+        .bind(&self.summary)
+        .bind(self.handoff_from_session_id)
+        .bind(&self.worktree_commit)
+        .bind(&self.state_snapshot)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
     /// Record the one-line outcome summary on the session that executed a run.
     /// A per-session historical record; the latest value is also denormalized
     /// onto the task via `TaskRecord::set_last_summary`.

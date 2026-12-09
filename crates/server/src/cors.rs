@@ -51,6 +51,10 @@ impl AllowedOrigins {
             }
         }
 
+        if let Some(origin) = crate::web_session::configured_origin()? {
+            origins.insert(origin);
+        }
+
         let values = origins.into_iter().collect::<Vec<_>>();
         let header_values = values
             .iter()
@@ -97,24 +101,77 @@ impl AllowedOrigins {
     }
 }
 
+/// The origin a sandboxed document sends: it has an opaque origin.
+const OPAQUE_ORIGIN: &str = "null";
+/// The only methods a preview capability serves.
+const PREVIEW_METHODS: &str = "GET, HEAD";
+
 pub(crate) async fn enforce_allowed_origin(
     State(allowed_origins): State<AllowedOrigins>,
     request: Request,
     next: Next,
 ) -> Response {
+    let preview = crate::auth::preview_capability(request.uri().path()).is_some();
     if let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .map(normalize_origin)
     {
-        if !allowed_origins.contains(&origin) {
+        let opaque_preview = preview && origin == OPAQUE_ORIGIN;
+        if !opaque_preview && !allowed_origins.contains(&origin) {
             warn!(origin, path = %request.uri().path(), "blocked disallowed cross-origin request");
             return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
         }
     }
+    if preview {
+        return preview_cors(request, next).await;
+    }
 
     next.run(request).await
+}
+
+/// CORS for preview capability paths (`/rpc/preview/<capability>/...`).
+///
+/// Their readers are sandboxed preview frames, whose `fetch()` and module
+/// scripts are CORS requests from an opaque origin. The capability in the
+/// path is the only credential and every reader gets the same bytes, so the
+/// grant is public (`*`), never carries credentials, and covers only the
+/// read methods. Writes reach the capability check, which refuses them.
+async fn preview_cors(request: Request, next: Next) -> Response {
+    let any_origin = (
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    if request.method() == Method::OPTIONS {
+        if let Some(requested) = request.headers().get(header::ACCESS_CONTROL_REQUEST_METHOD) {
+            return if matches!(requested.as_bytes(), b"GET" | b"HEAD") {
+                (
+                    StatusCode::NO_CONTENT,
+                    [
+                        any_origin,
+                        (
+                            header::ACCESS_CONTROL_ALLOW_METHODS,
+                            HeaderValue::from_static(PREVIEW_METHODS),
+                        ),
+                    ],
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(header::ALLOW, PREVIEW_METHODS)],
+                )
+                    .into_response()
+            };
+        }
+    }
+    let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let mut response = next.run(request).await;
+    if read {
+        response.headers_mut().insert(any_origin.0, any_origin.1);
+    }
+    response
 }
 
 fn split_origins(raw: &str) -> impl Iterator<Item = String> + '_ {

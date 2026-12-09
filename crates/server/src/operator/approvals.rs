@@ -16,7 +16,7 @@ use axum::{
 use db::models::TaskRun;
 use runtime::Runtime;
 use serde::Deserialize;
-use server_contract::{
+use server_contract::operator::{
     api::{ApprovalList, ApprovalView, Decision, Respond, Responded},
     ErrorCode,
 };

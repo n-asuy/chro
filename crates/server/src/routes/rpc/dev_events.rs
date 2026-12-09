@@ -1,9 +1,9 @@
 //! Dev-only activity recording.
 //!
-//! Two halves of the same feature: a middleware over the whole RPC router, so
-//! every backend-visible user action is recorded without instrumenting call
-//! sites one by one, and the ingest endpoint the renderer flushes its own
-//! events to. Both write to [`analytics::dev`], which never transmits.
+//! Records backend-visible RPC activity and accepts renderer event batches.
+//! Both paths write only to the local [`analytics::dev`] sink.
+
+use std::time::Instant;
 
 use analytics::dev::{self, DevEvent, Source};
 use axum::{
@@ -16,19 +16,11 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Instant;
 
 use crate::{perf, AppState};
 
-/// Recording the ingest call itself would make the renderer's own flushes the
-/// loudest signal in the log.
 const INGEST_ROUTE: &str = "/dev-events";
-
-/// Liveness polling is not user activity.
 const HEALTH_PATH: &str = "/health";
-
-/// Upper bound on one renderer flush, so a runaway client cannot pin the
-/// writer thread.
 const MAX_EVENTS_PER_REQUEST: usize = 1_000;
 
 pub(super) fn router() -> Router<AppState> {
@@ -37,7 +29,6 @@ pub(super) fn router() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 struct IngestRequest {
-    /// Identifies one renderer page load, so events can be grouped by app run.
     session: String,
     events: Vec<IncomingEvent>,
 }
@@ -73,15 +64,9 @@ async fn ingest(Json(payload): Json<IngestRequest>) -> StatusCode {
                 session: Some(session.clone()),
             }),
     );
-
     StatusCode::NO_CONTENT
 }
 
-/// Record every API call: which endpoint, how it ended, how long it took.
-///
-/// The request body is deliberately not read. Buffering it here would change
-/// the semantics of streaming and multipart endpoints, and the endpoint plus
-/// outcome is what makes the log answerable ("which features do I use").
 pub(crate) async fn recorder(req: Request, next: Next) -> Response {
     if !dev::is_active() {
         return next.run(req).await;
@@ -95,7 +80,6 @@ pub(crate) async fn recorder(req: Request, next: Next) -> Response {
     let method = req.method().to_string();
     let start = Instant::now();
     let response = next.run(req).await;
-
     dev::record(DevEvent::backend(
         "rpc",
         json!({
@@ -106,12 +90,9 @@ pub(crate) async fn recorder(req: Request, next: Next) -> Response {
             "duration_ms": perf::elapsed_ms(start),
         }),
     ));
-
     response
 }
 
-/// Path as the client sent it. `Router::nest` rewrites the inner request URI,
-/// so the un-nested path only appears in the `OriginalUri` extension.
 fn request_path(req: &Request) -> String {
     req.extensions().get::<OriginalUri>().map_or_else(
         || req.uri().path().to_string(),
@@ -157,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ingest_route_and_health_are_excluded_from_recording() {
+    fn ingest_and_health_routes_are_excluded_from_recording() {
         assert!("/rpc/dev-events".ends_with(INGEST_ROUTE));
         assert!(!"/rpc/tasks".ends_with(INGEST_ROUTE));
         assert_eq!("/health", HEALTH_PATH);

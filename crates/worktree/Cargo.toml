@@ -5,11 +5,15 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+process = { path = "../process" }
 git = { path = "../git" }
 once_cell = "1.20"
 thiserror = "1.0"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

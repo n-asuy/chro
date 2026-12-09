@@ -248,6 +248,7 @@ impl BrowserService {
                 user_data_dir: profile_dir.clone(),
                 headless: config.headless,
                 start_url: config.start_url,
+                extra_args: Vec::new(),
             })
             .await?,
         );

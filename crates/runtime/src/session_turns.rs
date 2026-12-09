@@ -155,10 +155,17 @@ impl<R: Runtime> TaskService<'_, R> {
                     return Ok(SendOutcome::Queued { position });
                 }
                 // Idle with a backlog: the backlog goes first, in order.
-                self.start_next_queued(task_id).await?;
-                Ok(SendOutcome::Queued {
-                    position: position.saturating_sub(1),
-                })
+                let position = match self.start_next_queued(task_id).await {
+                    Ok(Some(_)) => position.saturating_sub(1),
+                    Ok(None) => position,
+                    Err(error) => {
+                        // The new item is already persisted. A failed head start
+                        // must not ask the composer to restore and resend it.
+                        warn!(%task_id, %error, "queued head did not start; message remains queued");
+                        position
+                    }
+                };
+                Ok(SendOutcome::Queued { position })
             }
             Admission::Interrupt => {
                 let (item_id, _) = self.enqueue(&params).await?;
@@ -334,6 +341,7 @@ impl<R: Runtime> TaskService<'_, R> {
 
     /// Everything that follows a finished run, in order:
     ///
+    /// 0. If the run was an automation's, record its outcome.
     /// 1. If the run's session was delegated, hand its result back to the
     ///    delegating session (which may wake it).
     /// 2. The finished session takes its next queued message.
@@ -344,6 +352,12 @@ impl<R: Runtime> TaskService<'_, R> {
     /// see a busy session and defer to the next finished run.
     pub async fn settle_after_run(&self, run_id: Uuid) -> Result<(), RuntimeError> {
         let run = TaskRun::get(self.pool(), run_id).await?;
+        if let Err(err) = crate::automations::AutomationService::new(self.runtime())
+            .settle_run(run_id)
+            .await
+        {
+            warn!(%run_id, error = %err, "automation run settlement failed");
+        }
         if let Err(err) = self.settle_delegation_handoff(run_id).await {
             warn!(%run_id, error = %err, "delegation handoff settlement failed");
         }

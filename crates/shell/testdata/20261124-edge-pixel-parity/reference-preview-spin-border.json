@@ -1,0 +1,47 @@
+{
+  "reference_revision": "e3b820b7",
+  "css_source": {
+    "path": "/tmp/edge-parity/orig/apps/desktop/src/edge-toolbar/edge-toolbar.css",
+    "sha256": "2caa8904b05f1dd22c25b02f15f1131e5cac008f53d0bffdec428d9931f41f7b",
+    "selector": ".edge-tp-spin"
+  },
+  "scale": 2,
+  "css_size": 12,
+  "css_border_width": 1.5,
+  "css_border_right_color": "transparent",
+  "measured_element": {
+    "id": 27,
+    "tag": "SPAN",
+    "class": "edge-tp-spin",
+    "box": {
+      "x": 558.5,
+      "y": 617.5,
+      "width": 12,
+      "height": 12
+    }
+  },
+  "native_metal_control": {
+    "path": "/tmp/edge-parity/evidence/recovery-preview-border-native-source-v1/original-paint.jsonl",
+    "sha256": "d41cbdb103ee9db257f3ededb139d5170b0c56ad5cd5bcf6312aa2cae1036dc3",
+    "outer_physical_rect": [
+      0,
+      0,
+      24,
+      24
+    ],
+    "inner_physical_rect": [
+      3,
+      3,
+      21,
+      21
+    ],
+    "outer_radius_device_px": 12,
+    "inner_radius_device_px": 9,
+    "clip_aa": [
+      true,
+      true
+    ],
+    "whole26x26_actual_app_source_comparison": "/tmp/edge-parity/evidence/recovery-preview-border-native-source-v1/comparison.json"
+  },
+  "contract": "CSS border inner contour and transparent side width; a stroked SVG arc is not the original primitive."
+}

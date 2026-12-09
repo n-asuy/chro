@@ -19,7 +19,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use server_contract::{routes::HEADER_REQUEST_ID, ErrorCode};
+use server_contract::operator::{routes::HEADER_REQUEST_ID, ErrorCode};
 
 use super::{Caller, V1Error};
 use crate::AppState;

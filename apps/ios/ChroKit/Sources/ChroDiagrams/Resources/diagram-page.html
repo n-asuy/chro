@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src chro-diagram://app; style-src 'unsafe-inline'; font-src chro-diagram://app; base-uri 'none'; form-action 'none'">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<style>
+@font-face { font-family: "InterVariable"; src: url(chro-diagram://app/font); font-weight: 100 900; }
+html, body { margin: 0; background: transparent; }
+body { font-family: "InterVariable", system-ui, sans-serif; font-feature-settings: "cv05", "calt"; }
+#stage { position: absolute; top: 0; left: 0; }
+#stage > svg { display: block; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="chro-diagram://app/library.js"></script>
+<script src="chro-diagram://app/page.js"></script>
+</body>
+</html>

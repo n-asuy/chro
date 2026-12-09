@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use log_types::LogEntry;
@@ -95,6 +97,13 @@ impl ExecutionLogWriter {
     }
 
     pub async fn append_entry(&mut self, entry: &LogEntry) -> std::io::Result<()> {
+        self.append_entry_buffered(entry).await?;
+        // Tokio's file write may still be pending after write_all returns.
+        // Complete it before a stream writer drops on Finished or a reader opens it.
+        self.file.flush().await
+    }
+
+    async fn append_entry_buffered(&mut self, entry: &LogEntry) -> std::io::Result<()> {
         // Never persist normalized JSON-Patch snapshots. They are pure dead
         // weight on disk (replay reconstructs them from raw `Stdout`) and are
         // the source of the O(n^2) log explosion.
@@ -145,7 +154,7 @@ impl ExecutionLogWriter {
 
     pub async fn append_entries(&mut self, entries: &[LogEntry]) -> std::io::Result<()> {
         for entry in entries {
-            self.append_entry(entry).await?;
+            self.append_entry_buffered(entry).await?;
         }
         self.file.flush().await
     }
@@ -199,20 +208,68 @@ pub async fn read_log_entries_with_limit(
     max_bytes: u64,
 ) -> std::io::Result<Vec<LogEntry>> {
     let path = log_file_path(logs_dir, task_run_id);
-    let file = match tokio::fs::File::open(&path).await {
+    let cancellation = ReplayReadCancellation(Arc::new(AtomicBool::new(false)));
+    let cancelled = cancellation.0.clone();
+    let queued_at = std::time::Instant::now();
+    // One bounded blocking operation owns the file and parses/redacts its
+    // records. Async file reads otherwise re-enter the blocking pool for each
+    // small buffer and run JSON parsing on the shared async workers.
+    let result = tokio::task::spawn_blocking(move || {
+        let queue_wait_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
+        let started = std::time::Instant::now();
+        let result = read_log_entries_file(&path, max_bytes, &cancelled);
+        runtime::perf::record_event(
+            "persisted_log_read",
+            serde_json::json!({
+                "task_run_id": task_run_id,
+                "queue_wait_ms": queue_wait_ms,
+                "work_ms": started.elapsed().as_secs_f64() * 1000.0,
+                "rows": result.as_ref().map(Vec::len).ok(),
+                "ok": result.is_ok(),
+            }),
+        );
+        result
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    drop(cancellation);
+    result
+}
+
+struct ReplayReadCancellation(Arc<AtomicBool>);
+
+impl Drop for ReplayReadCancellation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_log_entries_file(
+    path: &Path,
+    max_bytes: u64,
+    cancelled: &AtomicBool,
+) -> std::io::Result<Vec<LogEntry>> {
+    use std::io::BufRead as _;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
 
-    let mut reader = BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file);
     let mut entries = Vec::new();
     let mut retained_bytes: u64 = 0;
     let mut line = String::new();
 
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = reader.read_line(&mut line)?;
         if n == 0 {
             break;
         }
@@ -346,6 +403,41 @@ fn redact_secrets_owned(s: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn persisted_replay_read_has_a_bounded_wakeup_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_id = Uuid::new_v4();
+        let output = "fixed output ".repeat(2_731);
+        let mut serialized = String::new();
+        for _ in 0..256 {
+            serialized.push_str(&LogEntry::Stdout(output.clone()).to_json_line().unwrap());
+            serialized.push('\n');
+        }
+        serialized.push_str(&LogEntry::Finished.to_json_line().unwrap());
+        serialized.push('\n');
+        let path = log_file_path(dir.path(), run_id);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, serialized).await.unwrap();
+        let mut read = Box::pin(read_log_entries(dir.path(), run_id));
+        let mut polls = 0;
+        let entries = std::future::poll_fn(|cx| {
+            polls += 1;
+            std::future::Future::poll(read.as_mut(), cx)
+        })
+        .await
+        .unwrap();
+        println!("persisted_replay rows=257 read_future_polls={polls}");
+        assert_eq!(entries.len(), 257);
+        assert_eq!(entries[0], LogEntry::Stdout(output));
+        assert!(matches!(entries.last(), Some(LogEntry::Finished)));
+        assert!(
+            polls <= 8,
+            "one persisted replay must wake at most 8 times, got {polls}"
+        );
+    }
 
     #[tokio::test]
     async fn write_and_read_roundtrip() {
@@ -775,5 +867,154 @@ mod cloud_page_tests {
         let (page, _, caught_up) = read_log_page(root.path(), id, cursor).await.unwrap();
         assert_eq!(page, vec![LogEntry::Stdout("two".into())]);
         assert!(caught_up);
+    }
+}
+
+/// How text an agent wrote can appear in a run's log: as written, and inside
+/// one or two levels of JSON strings (the agent CLI's protocol line, then the
+/// log entry that stores it).
+fn logged_forms(text: &str) -> Vec<String> {
+    let mut forms = vec![text.to_string()];
+    let mut current = text.to_string();
+    for _ in 0..2 {
+        let quoted = serde_json::to_string(&current).unwrap_or_default();
+        current = quoted[1..quoted.len().saturating_sub(1)].to_string();
+        if !forms.contains(&current) {
+            forms.push(current.clone());
+        }
+    }
+    forms
+}
+
+/// Whether any of the runs' logs holds any of `texts`, in any form the log
+/// stores it in. Logs are read in chunks, newest run first (callers pass them
+/// in that order), and the search stops at the first hit.
+pub async fn logs_mention(
+    logs_dir: &Path,
+    run_ids: &[Uuid],
+    texts: &[&str],
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    const CHUNK: usize = 1024 * 1024;
+    let forms: Vec<String> = texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .flat_map(|text| logged_forms(text))
+        .collect();
+    let Some(longest) = forms.iter().map(String::len).max() else {
+        return Ok(false);
+    };
+    let pattern = forms
+        .iter()
+        .map(|form| regex::escape(form))
+        .collect::<Vec<_>>()
+        .join("|");
+    let finder = regex::bytes::Regex::new(&pattern)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    for run_id in run_ids {
+        let mut file = match tokio::fs::File::open(log_file_path(logs_dir, *run_id)).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        // The window keeps the last `longest - 1` bytes of the previous chunk,
+        // so a mention split across two reads is still whole in one window.
+        let mut window: Vec<u8> = Vec::with_capacity(CHUNK + longest);
+        let mut chunk = vec![0u8; CHUNK];
+        loop {
+            let read = file.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            window.extend_from_slice(&chunk[..read]);
+            if finder.is_match(&window) {
+                return Ok(true);
+            }
+            let keep = window.len().min(longest - 1);
+            window.drain(..window.len() - keep);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    async fn log(root: &Path, entries: &[LogEntry]) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut writer = ExecutionLogWriter::new(root, id).await.unwrap();
+        writer.append_entries(entries).await.unwrap();
+        id
+    }
+
+    /// A reply line as an agent CLI prints it: the text inside a JSON string.
+    fn reply(text: &str) -> LogEntry {
+        LogEntry::Stdout(serde_json::json!({"type": "assistant", "text": text}).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_path_a_reply_names_is_found_in_any_run() {
+        let root = tempfile::tempdir().unwrap();
+        let older = log(root.path(), &[reply("![shot](/tmp/shot.png)")]).await;
+        let newer = log(root.path(), &[reply("nothing here")]).await;
+        assert!(
+            logs_mention(root.path(), &[newer, older], &["/tmp/shot.png"])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !logs_mention(root.path(), &[newer, older], &["/tmp/other.png"])
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn escaped_characters_match_as_the_log_stores_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = r#"C:\Users\me\"quoted" shot.png"#;
+        let id = log(root.path(), &[reply(&format!("see {path}"))]).await;
+        assert!(logs_mention(root.path(), &[id], &[path]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_mention_split_between_two_reads_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        // Puts the path across the first 1 MiB boundary of the file: measure
+        // where the entry's framing puts the text, then pad to the boundary.
+        let path = "/var/folders/xy/screenshot-at-the-boundary.png";
+        let offset_of = |raw: &[u8]| {
+            raw.windows(path.len())
+                .position(|w| w == path.as_bytes())
+                .unwrap()
+        };
+        let probe = log(root.path(), &[reply(path)]).await;
+        let framing = offset_of(
+            &tokio::fs::read(log_file_path(root.path(), probe))
+                .await
+                .unwrap(),
+        );
+        let padding = "x".repeat(1024 * 1024 - 20 - framing);
+        let id = log(root.path(), &[reply(&format!("{padding}{path}"))]).await;
+        let at = offset_of(
+            &tokio::fs::read(log_file_path(root.path(), id))
+                .await
+                .unwrap(),
+        );
+        assert!(at < 1024 * 1024 && at + path.len() > 1024 * 1024, "at {at}");
+        assert!(logs_mention(root.path(), &[id], &[path]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_logs_and_empty_texts_mention_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            !logs_mention(root.path(), &[Uuid::new_v4()], &["/tmp/a.png"])
+                .await
+                .unwrap()
+        );
+        let id = log(root.path(), &[reply("anything")]).await;
+        assert!(!logs_mention(root.path(), &[id], &[""]).await.unwrap());
     }
 }

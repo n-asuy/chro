@@ -26,7 +26,11 @@ struct ImageUpload: Identifiable, Equatable {
 final class SessionModel {
     let sessionID: String
     let services: ChroServiceContainer
-    private(set) var conversation: SessionConversation?
+    /// What the streams say; `conversation` is what the screen shows.
+    private var streamed: SessionConversation?
+    /// A sent follow-up the streams have not answered yet.
+    private var pendingFollowUp: PendingFollowUp?
+    var conversation: SessionConversation? { streamed.map { pendingFollowUp?.shown(in: $0) ?? $0 } }
     private(set) var composer: ComposerModel?
     var uploads: [ImageUpload] = []
 
@@ -40,16 +44,23 @@ final class SessionModel {
     /// Counts submits: each brings the conversation back to its end (scrollToBottomSignal).
     private(set) var submitCount = 0
 
+    /// Where the reader left the conversation; taken when it is shown again.
+    @ObservationIgnored var readingPosition: ReadingPosition?
+
     // Conversation presentation
     var stepsOpen: [String: Bool] = [:]
     var toolsOpen: Set<String> = []
     var promptsOpen: Set<String> = []
-    /// Each prompt's full text height as last laid out. Kept here, not in the
-    /// card, because the lazy conversation recreates a pinned card as it scrolls;
-    /// a card that forgot its height would change size and re-place the stack forever.
+    /// Each prompt's full text height as last laid out: a reopened conversation folds its prompts from the first frame.
     var promptTextHeights: [String: CGFloat] = [:]
     var copiedEntryID: String?
     var queueEdit: (id: String, text: String)?
+    /// Rows of folded automation runs the reader unfolded, by block key.
+    var quietRunsOpen: Set<String> = []
+    /// Automation runs seen at work: they stay where they are when they turn out quiet.
+    /// Kept as long as the model, as the reading position is, so a reopened
+    /// conversation is laid out as it was left.
+    @ObservationIgnored var watchedRuns: Set<String> = []
 
     // Find
     var isFinding = false
@@ -60,6 +71,8 @@ final class SessionModel {
     var isEditingTitle = false
     var titleDraft = ""
 
+    /// The sessions and images the conversation names; made once the file links are known.
+    @ObservationIgnored private var knownReferences: ConversationReferences?
     @ObservationIgnored private var subscription: Task<Void, Never>?
     /// The session's project, for the composer's pickers.
     @ObservationIgnored private var composerContext: (projectID: String, isScratch: Bool)?
@@ -69,10 +82,27 @@ final class SessionModel {
         self.services = services
     }
 
-    /// Leaving the screen releases the conversation's streams; the state stays for the next visit.
+    /// Leaving the screen releases the conversation's streams and images; the state stays for the next visit.
     func stopFeed() {
         subscription?.cancel()
         subscription = nil
+        knownReferences?.releaseImages()
+    }
+
+    /// The session's cloud result waiting for a choice; kept across visits like the rest.
+    @ObservationIgnored private var knownCloudResult: CloudResultModel?
+    var cloudResult: CloudResultModel {
+        if let knownCloudResult { return knownCloudResult }
+        let created = CloudResultModel(service: services.cloud, sessionID: sessionID)
+        knownCloudResult = created
+        return created
+    }
+
+    func references(paths: PathLinkResolver?) -> ConversationReferences {
+        if let knownReferences { return knownReferences }
+        let created = ConversationReferences(conversation: services.conversation, paths: paths)
+        knownReferences = created
+        return created
     }
 
     private(set) var isLoadingEarlier = false
@@ -97,13 +127,14 @@ final class SessionModel {
 
     /// A session this phone just started opens on its prompt until the streams carry it.
     func showStarted(prompt: String, runtime: RuntimeChoice) {
-        guard conversation == nil, !prompt.isEmpty else { return }
-        conversation = .started(sessionID: sessionID, prompt: prompt, runtime: runtime)
+        guard streamed == nil, !prompt.isEmpty else { return }
+        streamed = .started(sessionID: sessionID, prompt: prompt, runtime: runtime)
     }
 
     private func receive(_ value: SessionConversation) {
-        let value = conversation?.superseded(by: value) ?? value
-        conversation = value
+        let value = streamed?.superseded(by: value) ?? value
+        streamed = value
+        if pendingFollowUp?.isAnswered(by: value) == true { pendingFollowUp = nil }
         makeComposer(value)
         composer?.runtimeLocked = ExecutorLocks(hasRun: value.hasRun, isRunning: false).runtimeLocked
         if case .question(let id, let questions)? = value.pendingApproval {
@@ -208,11 +239,35 @@ final class SessionModel {
         submitCount += 1
         switch QueueRules.submitIntent(turnInFlight: session.isRunning, waiting: conversation?.queue.count ?? 0) {
         case .send:
-            try await services.conversation.send(sessionID: sessionID, prompt: prompt, runtime: composer.runtime, imageIDs: imageIDs)
+            try await sendTurn(prompt, runtime: composer.runtime, imageIDs: imageIDs)
         case .queue:
             try await services.conversation.enqueue(sessionID: sessionID, prompt: prompt)
         }
         clearDraft()
+    }
+
+    /// Sends the next turn and shows it at once; a refused send takes it back.
+    private func sendTurn(_ prompt: String, runtime: RuntimeChoice, imageIDs: [String]) async throws {
+        pendingFollowUp = streamed.map { PendingFollowUp(prompt: prompt, in: $0) }
+        do {
+            try await services.conversation.send(sessionID: sessionID, prompt: prompt, runtime: runtime, imageIDs: imageIDs)
+        } catch {
+            pendingFollowUp = nil
+            throw error
+        }
+    }
+
+    /// Retry on an error that stopped a turn: prompts the agent to take it up again.
+    func retryTurn(_ prompt: String) {
+        guard !isSubmitting, let composer else { return }
+        isSubmitting = true
+        submitCount += 1
+        Task {
+            defer { isSubmitting = false }
+            do { try await sendTurn(prompt, runtime: composer.runtime, imageIDs: []) } catch {
+                onActionFailure?("Failed to send message", Self.message(error))
+            }
+        }
     }
 
     func stop() async throws {
@@ -303,12 +358,26 @@ final class SessionModel {
     var findMatches: [ConversationFind.Match] {
         guard isFinding, let conversation else { return [] }
         let inherited = conversation.continuation?.nativeEntries ?? []
-        return ConversationFind.matches(query: findQuery, in: inherited + conversation.entries)
+        return ConversationFind.matches(query: findQuery, in: inherited + conversation.entries, sessionLabel: sessionLabel)
     }
+
+    /// How the screen shows a session named by its slug (find matches what the reader sees).
+    @ObservationIgnored var sessionLabel: (String) -> String? = { _ in nil }
 
     var activeMatch: ConversationFind.Match? {
         let matches = findMatches
         return matches.isEmpty ? nil : matches[min(findIndex, matches.count - 1)]
+    }
+
+    /// What the open find bar looks for and which match is current; nil while it looks for nothing.
+    struct FindState: Equatable {
+        var query: String
+        var active: ConversationFind.Match?
+    }
+
+    var findState: FindState? {
+        guard isFinding, !findQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return FindState(query: findQuery, active: activeMatch)
     }
 
     func stepFind(_ delta: Int) { findIndex = ConversationFind.step(findIndex, by: delta, total: findMatches.count) }

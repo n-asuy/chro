@@ -7,32 +7,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-use server_contract::{ErrorBody, ErrorCode};
+use server_contract::operator::{ErrorBody, ErrorCode};
 
 use super::discovery::{self, Target};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// What launching the app means for the binary at `exe`: the `.app` bundle on
-/// macOS, otherwise the `chro-desktop` executable beside it.
+/// macOS, otherwise the `chro-gpui` executable beside it.
 fn launcher(exe: &Path) -> Option<Command> {
     let dir = exe.parent()?;
     if cfg!(target_os = "macos") {
         // .../Chro.app/Contents/MacOS/chro
         let bundle = dir.parent()?.parent()?;
         if bundle.extension().is_some_and(|ext| ext == "app") {
-            let mut command = Command::new("open");
+            let mut command = process::std_command("open");
             command.arg(bundle);
             return Some(command);
         }
     }
     let name = if cfg!(windows) {
-        "chro-desktop.exe"
+        "chro-gpui.exe"
     } else {
-        "chro-desktop"
+        "chro-gpui"
     };
     let sibling = dir.join(name);
-    sibling.is_file().then(|| Command::new(sibling))
+    sibling.is_file().then(|| process::std_command(sibling))
 }
 
 pub(crate) fn open() -> Result<Target, ErrorBody> {
@@ -91,9 +91,9 @@ mod tests {
     fn the_desktop_executable_beside_the_cli_is_the_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let name = if cfg!(windows) {
-            "chro-desktop.exe"
+            "chro-gpui.exe"
         } else {
-            "chro-desktop"
+            "chro-gpui"
         };
         std::fs::write(dir.path().join(name), b"").unwrap();
         assert!(launcher(&dir.path().join("chro")).is_some());

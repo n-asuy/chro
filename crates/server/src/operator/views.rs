@@ -8,7 +8,7 @@ use db::{
     types::RunStatus,
 };
 use runtime::{Runtime, TaskService};
-use server_contract::api::{
+use server_contract::operator::api::{
     ApprovalView, ProjectView, QueuedMessage, SessionRef, SessionState, SessionView, TurnView,
 };
 use uuid::Uuid;
@@ -168,6 +168,7 @@ impl<'a> SessionViewer<'a> {
                 .collect(),
             parent,
             children,
+            icon: task.icon.clone(),
             created_at: task.created_at,
             updated_at: task.updated_at,
         })

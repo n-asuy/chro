@@ -1,0 +1,194 @@
+{
+  "format": 1,
+  "clock": "2026-12-04T09:00:00Z",
+  "projects": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "slug": "greeting-service",
+      "name": "Greeting service",
+      "repository": "repo",
+      "created_at": "2026-12-01T08:00:00Z",
+      "updated_at": "2026-12-01T08:00:00Z"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "00000000-0000-4000-8000-000000000101",
+      "slug": "japanese-greeting",
+      "project_id": "00000000-0000-4000-8000-000000000001",
+      "title": "Add a Japanese greeting",
+      "prompt": "Greet Japanese users in Japanese.",
+      "status": "completed",
+      "sort_order": 1,
+      "last_executor": "CLAUDE_CODE",
+      "last_summary": "greet() answers in Japanese for the ja locale.",
+      "created_at": "2026-12-03T10:00:00Z",
+      "updated_at": "2026-12-03T10:06:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000102",
+      "slug": "blank-guest",
+      "project_id": "00000000-0000-4000-8000-000000000001",
+      "title": "Treat blank names as guests",
+      "prompt": "Names made only of spaces should greet a guest.",
+      "status": "completed",
+      "sort_order": 2,
+      "branch": "fixture/blank-guest",
+      "worktree": "worktrees/blank-guest",
+      "last_executor": "CLAUDE_CODE",
+      "last_summary": "formatName() trims every whitespace character.",
+      "created_at": "2026-12-04T08:00:00Z",
+      "updated_at": "2026-12-04T08:04:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000103",
+      "slug": "check-tree",
+      "project_id": "00000000-0000-4000-8000-000000000001",
+      "title": "Check the working tree",
+      "prompt": "Check the working tree before changing the greeting.",
+      "status": "in_progress",
+      "sort_order": 3,
+      "last_executor": "CLAUDE_CODE",
+      "created_at": "2026-12-04T08:50:00Z",
+      "updated_at": "2026-12-04T08:55:00Z"
+    }
+  ],
+  "runs": [
+    {
+      "id": "00000000-0000-4000-8000-000000000201",
+      "slug": "japanese-greeting-1",
+      "task_id": "00000000-0000-4000-8000-000000000101",
+      "status": "completed",
+      "run_reason": "desktop",
+      "executor_action": "CLAUDE_CODE",
+      "executor_label": "CLAUDE_CODE",
+      "exit_code": 0,
+      "before_head_commit": "bd7263ecb4818c9e4706a05eca50171beaaff1bc",
+      "after_head_commit": "bd7263ecb4818c9e4706a05eca50171beaaff1bc",
+      "started_at": "2026-12-03T10:00:01Z",
+      "completed_at": "2026-12-03T10:05:59Z",
+      "created_at": "2026-12-03T10:00:00Z",
+      "updated_at": "2026-12-03T10:05:59Z",
+      "log": [
+        {
+          "type": "user_prompt",
+          "payload": "Greet Japanese users in Japanese."
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fixture-session-1\",\"model\":\"claude-opus-5-5\"}"
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"greet() now returns こんにちは、<name>さん when the locale is ja and keeps the English greeting otherwise.\"}]}}"
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"greet() now returns こんにちは、<name>さん when the locale is ja and keeps the English greeting otherwise.\"}"
+        },
+        {
+          "type": "finished"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000202",
+      "slug": "blank-guest-1",
+      "task_id": "00000000-0000-4000-8000-000000000102",
+      "status": "completed",
+      "run_reason": "desktop",
+      "executor_action": "CLAUDE_CODE",
+      "executor_label": "CLAUDE_CODE",
+      "exit_code": 0,
+      "before_head_commit": "bd7263ecb4818c9e4706a05eca50171beaaff1bc",
+      "after_head_commit": "bd7263ecb4818c9e4706a05eca50171beaaff1bc",
+      "branch_name": "fixture/blank-guest",
+      "target_branch": "main",
+      "workspace": "worktrees/blank-guest",
+      "started_at": "2026-12-04T08:00:01Z",
+      "completed_at": "2026-12-04T08:03:59Z",
+      "created_at": "2026-12-04T08:00:00Z",
+      "updated_at": "2026-12-04T08:03:59Z",
+      "log": [
+        {
+          "type": "user_prompt",
+          "payload": "Names made only of spaces should greet a guest."
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fixture-session-2\",\"model\":\"claude-opus-5-5\"}"
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"formatName() now trims every whitespace character, so a name made only of spaces greets a guest. The change is in src/format.ts and is not committed.\"}]}}"
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"formatName() now trims every whitespace character, so a name made only of spaces greets a guest. The change is in src/format.ts and is not committed.\"}"
+        },
+        {
+          "type": "finished"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000203",
+      "slug": "check-tree-1",
+      "task_id": "00000000-0000-4000-8000-000000000103",
+      "status": "running",
+      "awaiting_approval": true,
+      "run_reason": "desktop",
+      "executor_action": "CLAUDE_CODE",
+      "executor_label": "CLAUDE_CODE",
+      "before_head_commit": "bd7263ecb4818c9e4706a05eca50171beaaff1bc",
+      "started_at": "2026-12-04T08:50:01Z",
+      "created_at": "2026-12-04T08:50:00Z",
+      "updated_at": "2026-12-04T08:55:00Z",
+      "log": [
+        {
+          "type": "user_prompt",
+          "payload": "Check the working tree before changing the greeting."
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fixture-session-3\",\"model\":\"claude-opus-5-5\"}"
+        },
+        {
+          "type": "stdout",
+          "payload": "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will look at the working tree first.\"}]}}"
+        }
+      ]
+    }
+  ],
+  "sessions": [
+    {
+      "id": "00000000-0000-4000-8000-000000000301",
+      "task_id": "00000000-0000-4000-8000-000000000101",
+      "run_id": "00000000-0000-4000-8000-000000000201",
+      "external_session_id": "fixture-session-1",
+      "prompt": "Greet Japanese users in Japanese.",
+      "summary": "greet() answers in Japanese for the ja locale.",
+      "created_at": "2026-12-03T10:00:00Z",
+      "updated_at": "2026-12-03T10:05:59Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000302",
+      "task_id": "00000000-0000-4000-8000-000000000102",
+      "run_id": "00000000-0000-4000-8000-000000000202",
+      "external_session_id": "fixture-session-2",
+      "prompt": "Names made only of spaces should greet a guest.",
+      "summary": "formatName() trims every whitespace character.",
+      "created_at": "2026-12-04T08:00:00Z",
+      "updated_at": "2026-12-04T08:03:59Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000303",
+      "task_id": "00000000-0000-4000-8000-000000000103",
+      "run_id": "00000000-0000-4000-8000-000000000203",
+      "external_session_id": "fixture-session-3",
+      "prompt": "Check the working tree before changing the greeting.",
+      "created_at": "2026-12-04T08:50:00Z",
+      "updated_at": "2026-12-04T08:55:00Z"
+    }
+  ]
+}

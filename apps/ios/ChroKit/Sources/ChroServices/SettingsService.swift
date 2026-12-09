@@ -78,7 +78,57 @@ public struct McpStatus: Equatable, Sendable {
     }
 
     /// Agents whose connections the desktop can check.
-    public static func isSupported(_ agent: AgentKind) -> Bool { agent != .pi }
+    public static func isSupported(_ agent: AgentKind) -> Bool { [.claudeCode, .codex, .gemini, .grok, .antigravity].contains(agent) }
+}
+
+/// `/rpc/executor/question-tool`: which agents may ask multiple-choice questions.
+public struct QuestionToolSettings: Equatable, Sendable {
+    /// Agents that have a question tool chro can turn off.
+    public var agents: Set<AgentKind>
+    /// Agents whose question tool is off.
+    public var disabled: Set<AgentKind>
+
+    public init(agents: Set<AgentKind>, disabled: Set<AgentKind>) {
+        self.agents = agents
+        self.disabled = disabled
+    }
+
+    /// nil for an agent without a question tool.
+    public func isOn(_ agent: AgentKind) -> Bool? { agents.contains(agent) ? !disabled.contains(agent) : nil }
+
+    public func setting(_ agent: AgentKind, on: Bool) -> QuestionToolSettings {
+        var next = self
+        if on { next.disabled.remove(agent) } else { next.disabled.insert(agent) }
+        return next
+    }
+}
+
+/// Why the server refused a question tool change; worded by the pane.
+public enum QuestionToolRejected: String, Error, Equatable, Sendable {
+    /// The agent has no question tool to turn off.
+    case unsupported = "question_tool_unsupported"
+    /// The agent's launch arguments name the question tool.
+    case managedByArguments = "question_tool_flag"
+}
+
+/// One row of Settings > Agents: an agent and what the desktop found of its CLI.
+public struct AgentRow: Equatable, Sendable, Identifiable {
+    public var kind: AgentKind
+    public var status: CliStatus.Agent
+    public var id: AgentKind { kind }
+}
+
+extension CliStatus {
+    /// Agents on the desktop's machine, in the pane's order (agent-list.tsx).
+    public var installedAgents: [AgentRow] { rows(found: true) }
+    /// Agents the desktop looked for and did not find.
+    public var missingAgents: [AgentRow] { rows(found: false) }
+
+    private func rows(found: Bool) -> [AgentRow] {
+        AgentKind.allCases.compactMap { kind in
+            agents.first { AgentCliText.agent(forManifestName: $0.name) == kind && $0.found == found }.map { AgentRow(kind: kind, status: $0) }
+        }
+    }
 }
 
 /// The settings the phone shares with the desktop. Theme, the editor's font
@@ -107,6 +157,11 @@ public protocol SettingsService: Sendable {
     func defaultAgent() async throws -> AgentKind
     /// PUT /rpc/executor/profile.
     func setDefaultAgent(_ agent: AgentKind) async throws
+    /// GET /rpc/executor/question-tool; nil from a server that does not offer it to phones.
+    func questionTool() async throws -> QuestionToolSettings?
+    /// PUT /rpc/executor/question-tool `{executor, enabled}`; returns what the server
+    /// stored, or throws `QuestionToolRejected`.
+    func setQuestionTool(_ on: Bool, for agent: AgentKind) async throws -> QuestionToolSettings
     /// GET /rpc/mcp-config?executor=.
     func mcpConfig(for agent: AgentKind) async throws -> McpConfigFile
     /// PUT /rpc/mcp-config?executor= `{servers, executor}`; returns the file as saved.

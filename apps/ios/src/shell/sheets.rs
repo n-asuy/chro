@@ -1,0 +1,279 @@
+//! The app's bottom sheet: the phone's form of a desktop menu, popover or
+//! dialog (SwiftUI app: DesignSystem/Sheets.swift). One sheet shows at a
+//! time; presenting another replaces it. The rise and fall are a spring
+//! sampled per frame and applied as the panel's offset, so content a sheet
+//! loads a moment later moves with it. Dragging the grabber down lowers it.
+use super::motion::Motion;
+use crate::theme::ThemeExt;
+use gpui::{
+    canvas, div, prelude::*, px, AnyView, Bounds, Context, DispatchPhase, IntoElement, Pixels,
+    TouchDragEvent, TouchPhase, Window,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Instant;
+
+/// A drag lowers the sheet when it travels this far, or is still moving down fast.
+const DISMISS_DISTANCE: f32 = 120.;
+/// Height of the zone at the panel's top that a finger can drag.
+const GRAB_ZONE: f32 = 28.;
+
+struct Layer {
+    id: u64,
+    view: AnyView,
+    tall: bool,
+    /// How far the sheet has risen: 0 below the screen, 1 resting.
+    motion: Motion,
+    leaving: bool,
+    /// The panel's height from the last frame (unknown before the first).
+    height: Rc<Cell<Option<Pixels>>>,
+    /// How far a finger has pulled the panel down.
+    drag: Rc<Cell<f32>>,
+}
+
+#[derive(Default)]
+pub struct Sheets {
+    layers: Vec<Layer>,
+    next_id: u64,
+    /// Slows the motion down (`-ChroMotionScale`).
+    motion_scale: Option<f32>,
+}
+
+impl Sheets {
+    pub fn new(motion_scale: Option<f32>) -> Self {
+        Self {
+            motion_scale,
+            ..Self::default()
+        }
+    }
+
+    fn motion(&self, from: f32, to: f32, now: Instant) -> Motion {
+        Motion::new(from, to, now).scaled(self.motion_scale.unwrap_or(1.))
+    }
+
+    /// Shows `view` in a sheet, replacing the one on screen. A tall sheet
+    /// takes 92% of the screen; a fitted one takes its content's height.
+    pub fn present(&mut self, view: AnyView, tall: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.lower_all(now);
+        self.next_id += 1;
+        self.layers.push(Layer {
+            id: self.next_id,
+            view,
+            tall,
+            motion: self.motion(0., 1., now),
+            leaving: false,
+            height: Rc::default(),
+            drag: Rc::default(),
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.lower_all(Instant::now());
+        cx.notify();
+    }
+
+    /// Whether a sheet is shown (not one on its way down).
+    pub fn is_presented(&self) -> bool {
+        self.layers.iter().any(|l| !l.leaving)
+    }
+
+    fn lower_all(&mut self, now: Instant) {
+        let scale = self.motion_scale.unwrap_or(1.);
+        for layer in self.layers.iter_mut().filter(|l| !l.leaving) {
+            layer.motion = Motion::new(layer.motion.value(now), 0., now).scaled(scale);
+            layer.leaving = true;
+        }
+    }
+
+    /// The end of a drag: lower the sheet from where the finger left it, or
+    /// let it rise back.
+    fn release(&mut self, id: u64, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let scale = self.motion_scale.unwrap_or(1.);
+        if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id && !l.leaving) {
+            let pulled = layer.drag.replace(0.);
+            let travel = layer.height.get().map_or(1., f32::from).max(1.);
+            let shown = (1. - pulled / travel).clamp(0., 1.);
+            if pulled > DISMISS_DISTANCE {
+                layer.motion = Motion::new(shown, 0., now).scaled(scale);
+                layer.leaving = true;
+            } else {
+                layer.motion = Motion::new(shown, 1., now).scaled(scale);
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Sheets {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        self.layers
+            .retain(|l| !(l.leaving && l.motion.is_finished(now)));
+        if self.layers.is_empty() {
+            return div();
+        }
+        if self.layers.iter().any(|l| !l.motion.is_finished(now)) {
+            window.request_animation_frame();
+        }
+        let p = cx.palette().clone();
+        let screen = window.viewport_size().height;
+        let scrim = self
+            .layers
+            .iter()
+            .map(|l| l.motion.value(now))
+            .fold(0f32, f32::max);
+        let presented = self.is_presented();
+        let mut scrim_color = p.scrim;
+        scrim_color.a *= scrim;
+        let mut stack = div().absolute().inset_0().child(
+            div()
+                .id("sheet-scrim")
+                .absolute()
+                .inset_0()
+                .bg(scrim_color)
+                .when(presented, |s| {
+                    s.on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+                }),
+        );
+        for layer in &self.layers {
+            let shown = layer.motion.value(now);
+            let travel = layer.height.get().unwrap_or(screen);
+            let offset = travel * (1. - shown) + px(layer.drag.get().max(0.));
+            let measured = layer.height.clone();
+            let drag = layer.drag.clone();
+            let id = layer.id;
+            let sheets = cx.entity().downgrade();
+            let grab_zone = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+            let zone = grab_zone.clone();
+            stack = stack.child(
+                div()
+                    .id(("sheet", id))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(-offset)
+                    .when(layer.tall, |panel| panel.h(screen * 0.92))
+                    .flex()
+                    .flex_col()
+                    // 30pt above the screen's bottom edge, as the SwiftUI sheet sits.
+                    .pb(px(30.))
+                    .rounded_t(px(12.))
+                    .bg(p.bg)
+                    // Taps on the panel stay in the panel.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(13.))
+                            .flex()
+                            .justify_center()
+                            .pt(px(6.))
+                            .child(div().w(px(36.)).h(px(5.)).rounded(px(2.5)).bg(p.grabber)),
+                    )
+                    .child(div().flex_1().min_h_0().child(layer.view.clone()))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                measured.set(Some(bounds.size.height));
+                                zone.set(Bounds::new(
+                                    bounds.origin,
+                                    gpui::size(bounds.size.width, px(GRAB_ZONE)),
+                                ));
+                            },
+                            move |_, _, window, _| {
+                                let drag = drag.clone();
+                                let sheets = sheets.clone();
+                                let zone = grab_zone.clone();
+                                window.on_mouse_event(
+                                    move |event: &TouchDragEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Bubble {
+                                            return;
+                                        }
+                                        match event.phase {
+                                            TouchPhase::Started => {
+                                                if zone.get().contains(&event.start_position) {
+                                                    window.prevent_default();
+                                                }
+                                            }
+                                            TouchPhase::Moved => {
+                                                if zone.get().contains(&event.start_position) {
+                                                    drag.set(f32::from(
+                                                        event.position.y - event.start_position.y,
+                                                    ));
+                                                    window.refresh();
+                                                }
+                                            }
+                                            TouchPhase::Ended | TouchPhase::Cancelled => {
+                                                if zone.get().contains(&event.start_position) {
+                                                    sheets
+                                                        .update(cx, |sheets, cx| {
+                                                            sheets.release(id, cx)
+                                                        })
+                                                        .ok();
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            );
+        }
+        stack
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    struct Content;
+    impl Render for Content {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().h(px(200.)).child("menu")
+        }
+    }
+
+    fn sheets(cx: &mut TestAppContext) -> (gpui::Entity<Sheets>, &mut VisualTestContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        cx.add_window_view(|_, _| Sheets::default())
+    }
+
+    #[gpui::test]
+    fn presenting_replaces_and_dismissing_lowers(cx: &mut TestAppContext) {
+        let (sheets, cx) = sheets(cx);
+        sheets.update_in(cx, |sheets, _, cx| {
+            assert!(!sheets.is_presented());
+            sheets.present(cx.new(|_| Content).into(), false, cx);
+            sheets.present(cx.new(|_| Content).into(), true, cx);
+            assert!(sheets.is_presented());
+            assert_eq!(sheets.layers.iter().filter(|l| !l.leaving).count(), 1);
+            sheets.dismiss(cx);
+            assert!(!sheets.is_presented());
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_pull_lowers_the_sheet_and_a_short_one_lets_it_rise_back(cx: &mut TestAppContext) {
+        let (sheets, cx) = sheets(cx);
+        let id = sheets.update_in(cx, |sheets, _, cx| {
+            sheets.present(cx.new(|_| Content).into(), false, cx);
+            sheets.layers[0].id
+        });
+        sheets.update_in(cx, |sheets, _, cx| {
+            sheets.layers[0].drag.set(40.);
+            sheets.release(id, cx);
+            assert!(sheets.is_presented());
+            sheets.layers[0].drag.set(DISMISS_DISTANCE + 10.);
+            sheets.release(id, cx);
+            assert!(!sheets.is_presented());
+        });
+    }
+}

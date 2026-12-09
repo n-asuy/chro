@@ -3,13 +3,15 @@ import ChroServices
 import Foundation
 import Observation
 
-/// What the app shows: pair a desktop, pick one, set it up, or the workspace.
+/// What the app shows: pair a desktop, pick one, reach it, set it up, or the workspace.
 @MainActor @Observable
 final class AppModel {
     enum Phase: Equatable {
         case loading
         case pairing
         case hostList
+        /// The active desktop has not answered yet.
+        case connecting
         case onboarding
         case workspace
     }
@@ -20,6 +22,8 @@ final class AppModel {
     let sheets = SheetPresenter()
     let toasts = ToastCenter()
     let drafts = ComposerDrafts()
+    let flags: FeatureFlags
+    let cloud: CloudAccess
 
     private(set) var pairing: PairingState?
     private(set) var onboardingComplete: Bool?
@@ -30,17 +34,28 @@ final class AppModel {
 
     @ObservationIgnored private var subscription: Task<Void, Never>?
     @ObservationIgnored private var checkedHostID: String?
+    @ObservationIgnored private var onboardingCheck: Task<Void, Never>?
 
     init(services: ChroServiceContainer) {
         self.services = services
         workspace = WorkspaceStore(services: services)
+        flags = FeatureFlags(service: services.flags)
+        cloud = CloudAccess(service: services.cloud, flags: flags)
+        let removal = workspace.removal
+        removal.onNotice = { [toasts] notice in toasts.show(notice, from: removal) }
+        workspace.automations.onNotice = { [toasts] notice in toasts.show(notice.text) }
+        removal.onDeleting = { [router, workspace] sessionID in
+            router.close(sessionID: sessionID)
+            if workspace.focusedSessionID == sessionID { workspace.focusedSessionID = nil }
+        }
     }
 
     var phase: Phase {
         guard let pairing else { return .loading }
         guard pairing.activeHost != nil else { return pairing.hosts.isEmpty || isAddingHost ? .pairing : .hostList }
         switch onboardingComplete {
-        case nil: return .loading
+        // A refusal shows over the workspace, which it keeps read-only.
+        case nil: return pairing.connection.isRefused ? .workspace : .connecting
         case false?: return .onboarding
         case true?: return .workspace
         }
@@ -49,22 +64,49 @@ final class AppModel {
     func start() {
         guard subscription == nil else { return }
         subscription = Task { [weak self, services] in
-            for await state in services.pairing.hosts() { await self?.receive(state) }
+            for await state in services.pairing.hosts() { self?.receive(state) }
         }
     }
 
-    private func receive(_ state: PairingState) async {
+    private func receive(_ state: PairingState) {
         pairing = state
         if state.activeHostID != nil { isAddingHost = false }
-        guard state.activeHostID != checkedHostID else { return }
-        checkedHostID = state.activeHostID
+        if state.activeHostID != checkedHostID { switchHost(to: state.activeHostID) }
+        checkOnboarding()
+    }
+
+    private func switchHost(to hostID: String?) {
+        checkedHostID = hostID
         onboardingComplete = nil
+        onboardingCheck?.cancel()
+        onboardingCheck = nil
+        flags.reset()
+        cloud.reset()
+        workspace.removal.reset()
+        workspace.automations.reset()
         router.reset(to: [])
         sheets.dismiss()
-        guard state.activeHostID != nil else { workspace.stop(); return }
+        guard hostID != nil else { workspace.stop(); return }
         workspace.start()
-        onboardingComplete = (try? await services.onboarding.isOnboardingComplete()) ?? true
     }
+
+    /// Asks the active desktop whether it is set up, once it is connected. Asking an
+    /// unreachable one would hold the screen until the request timed out; a call the
+    /// link drops is asked again on the next connection.
+    private func checkOnboarding() {
+        guard onboardingComplete == nil, onboardingCheck == nil, pairing?.connection == .connected, let hostID = checkedHostID else { return }
+        onboardingCheck = Task { [weak self, services] in
+            let complete = try? await services.onboarding.isOnboardingComplete()
+            guard let self, !Task.isCancelled, checkedHostID == hostID else { return }
+            if complete == nil { try? await Task.sleep(for: Self.onboardingRetryDelay) }
+            guard !Task.isCancelled, checkedHostID == hostID else { return }
+            onboardingCheck = nil
+            onboardingComplete = complete
+            checkOnboarding()
+        }
+    }
+
+    private static let onboardingRetryDelay: Duration = .seconds(2)
 
     /// Onboarding finished (or skipped); land on the opened project when there is one.
     func finishOnboarding(landing: Route?) {

@@ -20,6 +20,20 @@ final class ConversationFindTests: XCTestCase {
         XCTAssertEqual(ConversationFind.matches(query: "s pr", in: entries), [], "a match never spans text nodes")
     }
 
+    func testASessionIsFoundByTheTitleTheReaderSees() {
+        let entries = [ConversationEntry(id: "r:0", runID: "r", kind: .assistantMessage("Delegated to 20CFfEXi.")),
+                       ConversationEntry(id: "r:1", runID: "r", kind: .errorMessage("**batch** failed\nrun 2 of the batch", .other))]
+        let label: (String) -> String? = { $0 == "20CFfEXi" ? "Fix batch 2" : nil }
+        XCTAssertEqual(ConversationFind.matches(query: "batch", in: entries, sessionLabel: label),
+                       [.init(entryID: "r:0", localIndex: 0), .init(entryID: "r:1", localIndex: 0), .init(entryID: "r:1", localIndex: 1)])
+        XCTAssertEqual(ConversationFind.matches(query: "20CF", in: entries, sessionLabel: label), [])
+    }
+
+    func testFirstMatchOrdinalsCountByText() {
+        let document = MarkdownDocument.parse("batch batch\n\n- one\n- batch\n\n| a | batch |\n|-|-|\n| batch | c |")
+        XCTAssertEqual(document.firstMatchOrdinals(of: "batch"), [0, 2, 2, 3, 3, 4, 5])
+    }
+
     func testCounterAndStepping() {
         XCTAssertEqual(ConversationFind.counter(current: 0, total: 0), "0/0")
         XCTAssertEqual(ConversationFind.counter(current: 2, total: 5), "3/5")

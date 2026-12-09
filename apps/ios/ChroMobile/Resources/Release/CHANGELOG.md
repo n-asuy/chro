@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.64
+
+- The iPhone app catches up with the desktop: delete a session and undo an archive from the list, the reworked Settings › Agents with Ask questions, Cloud sign-in and Task references under Beta features, the new base branch, checkout and location pickers for a new session, and in conversations session links, images an agent wrote, nested lists, error details and Retry, plan cards and Allow / Deny cards for commands
+- Fixed the iPhone app's settings failing to load against chro 0.1.63, which no longer sends the usage analytics setting
+- Fixed a long iPhone conversation freezing when scrolled up
+- Fixed the delete confirmation counting the project folder as a worktree that would be removed
+- Fixed the iPhone session list sometimes showing “Show 1 more” after a session was deleted
+
+## 0.1.63
+
+- Added dictation to the composer on Apple silicon Macs: press the microphone beside Send or ⇧⌘D, speak, and press it again to insert the text at the caret. ⌘Return while dictating sends with what you said, and Esc cancels. Speech is read on your Mac by Qwen3-ASR 1.7B, downloaded once (2.52 GB) when you first use it. Settings › General has the model and the spoken language
+- The edge toolbar’s talk and the ask field of a region capture now use the same speech recognition as dictation, with punctuation and mixed languages, and still show your words as you speak. Talking no longer asks for the Speech Recognition permission and needs an Apple silicon Mac. The talk language is now the one setting shared with dictation
+- Removed usage telemetry: chro no longer sends usage data anywhere, and the Usage Analytics switch is gone from Settings on the desktop and on the phone
+- Sign in to Cloud from Settings › Beta features with “Sign in with browser”. Copy the sign-in link or cancel while waiting, see your account email after signing in, and sign out to remove Cloud from the session picker. Connection problems, cancelled or timed-out sign-ins, and accounts without access now show their own messages
+- Restyled the pickers above a new session's prompt: the base branch, worktree or current checkout, and location menus now share one look, with a search field at the top, an icon on each row and the same size and motion as the composer's "+" menu, and the worktree chip shows an icon for the mode in use
+
 ## 0.1.62
 
 - Fixed the command-line tool and server of 0.1.61, which failed to build for every platform because the Linux build could not link the system keychain library. Sign-in for cloud sessions now keeps its token in the kernel keyring on Linux, which needs no system library, and the macOS Keychain and Windows Credential Manager as before
@@ -327,7 +343,7 @@
 
 ## 0.1.31
 
-- Unified the desktop userData directory with the Rust server's default DB path so the desktop app and `chro` CLI now share a single SQLite database, with chained migrations that flatten earlier `Chronist/` → `Chro/chronist/` → `Chro/chro/` layouts down to `<appData>/chro/`
+- Unified the desktop userData directory with the Rust server's default DB path so the desktop app and `chro` CLI now share a single SQLite database, with chained migrations that flatten earlier legacy layouts down to `<appData>/chro/`
 - Made project switching (header tabs and project switcher dropdown) navigate to the project's persisted focused tab instead of overwriting the saved layout with a stray "new session" tab on every reopen
 - Introduced a shared `path_resolve` helper and reworked file/filesystem/task-run RPC endpoints to normalize absolute paths against project and task-run worktree roots, so URLs and docs pasted or emitted by agents now open correctly
 - Added a split-drop preview overlay while dragging a tab so the target split region is highlighted before the drop

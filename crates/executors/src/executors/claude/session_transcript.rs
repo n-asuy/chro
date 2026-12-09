@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// The project-dir name Claude Code derives from a working directory: the
 /// canonical path with every non-alphanumeric character replaced by `-`.
 /// Verified empirically (`/tmp/ab_c.d` → `-private-tmp-ab-c-d`).
-pub(super) fn project_dir_name(cwd: &Path) -> String {
+pub(crate) fn project_dir_name(cwd: &Path) -> String {
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     canonical
         .to_string_lossy()
@@ -17,7 +17,7 @@ pub(super) fn project_dir_name(cwd: &Path) -> String {
 
 /// Where the CLI keeps session transcripts, honoring the same config-dir
 /// override the CLI itself reads.
-pub(super) fn projects_dir() -> Option<PathBuf> {
+pub(crate) fn projects_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -33,7 +33,11 @@ pub(super) fn transcript_path(cwd: &Path, session_id: &str) -> Option<PathBuf> {
     transcript_path_in(&projects_dir()?, cwd, session_id)
 }
 
-fn transcript_path_in(projects_dir: &Path, cwd: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn transcript_path_in(
+    projects_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
     let file_name = format!("{session_id}.jsonl");
     let own = projects_dir.join(project_dir_name(cwd)).join(&file_name);
     if own.is_file() {

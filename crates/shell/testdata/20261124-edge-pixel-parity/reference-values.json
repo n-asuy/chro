@@ -1,0 +1,159 @@
+{
+  "commit": "e3b820b7",
+  "variables": {
+    "--edge-blue": "#4691e2",
+    "--edge-green": "#74bd00",
+    "--edge-amber": "#febe29",
+    "--edge-amber-dim": "#8b4e23",
+    "--edge-idle": "#818179",
+    "--edge-raised": "#313130",
+    "--edge-text-2": "#9e9e99",
+    "--edge-hair": "rgba(255, 255, 255, 0.08)",
+    "--edge-list-w": "343px",
+    "--edge-usage-w": "320px",
+    "--edge-settings-menu-w": "300px",
+    "--edge-settings-fly-w": "320px",
+    "--edge-sort-menu-w": "172px",
+    "--edge-dock-w": "34px",
+    "--edge-dock-gap": "7.5px",
+    "--edge-dock-edge": "8px",
+    "--edge-dot-pitch": "15px",
+    "--edge-tile-slot": "32px",
+    "--edge-tile-ink": "#f1efe6",
+    "--edge-tab-w": "12.5px",
+    "--edge-card-gap": "23.5px",
+    "--edge-panel-w": "390px",
+    "--edge-surface": "rgba(38, 38, 38, 0.95)",
+    "--edge-surface-edge": "0 0 0 1px rgba(114, 114, 110, 0.95),\n    0 0 0 1.75px rgba(0, 0, 0, 0.8),\n    0 2px 4px -1px rgba(0, 0, 0, 0.7)",
+    "--edge-tool-ink": "rgba(252, 252, 248, 0.8)",
+    "--edge-text": "#fcfcf8",
+    "--edge-text-3": "#818179",
+    "--edge-control": "#363635",
+    "--edge-control-dim": "#313130",
+    "--edge-chip": "#4e4d4b",
+    "--edge-key": "#4e4d4b",
+    "--edge-key-text": "#d5d5d2",
+    "--edge-take": "520ms",
+    "--edge-spring": "linear(0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.9%, 1.041 23.1%, 1.039 26.2%, 1.014 33.4%, 0.999 41.5%, 0.996 50%, 1)",
+    "--edge-ease-out": "cubic-bezier(0.22, 1, 0.36, 1)",
+    "--edge-chrome-move": "420ms",
+    "--edge-chrome-fade": "220ms",
+    "--edge-chrome-morph": "300ms",
+    "--edge-chrome-height": "160ms",
+    "--edge-capsule-delay": "30ms",
+    "--edge-inbox-delay": "60ms",
+    "--edge-more-delay": "90ms",
+    "--edge-toggle-move": "180ms",
+    "--edge-bar-step": "50ms",
+    "--edge-talk-open-fade": "90ms",
+    "--edge-talk-open-grow": "380ms",
+    "--edge-talk-open-delay": "60ms",
+    "--edge-talk-close-fade": "120ms",
+    "--edge-talk-close-shrink": "260ms",
+    "--edge-word-in": "360ms",
+    "--edge-receipt-in": "220ms",
+    "--edge-live-pulse": "1.2s",
+    "--edge-ask-fade": "60ms",
+    "--edge-ask-leave": "100ms",
+    "--edge-more-dots-fade": "90ms",
+    "--edge-more-items-fade": "120ms",
+    "--edge-more-items-delay": "30ms",
+    "--edge-flare-fade": "200ms",
+    "--edge-dot-scale": "320ms",
+    "--edge-dot-tint": "240ms",
+    "--edge-spinner-fade": "160ms",
+    "--edge-spinner-shrink": "200ms",
+    "--edge-spin": "900ms",
+    "--edge-spin-stagger": "170ms",
+    "--edge-breathe": "1.3s",
+    "--edge-dot-grow": "320ms",
+    "--edge-panel-fade": "110ms",
+    "--edge-panel-move": "320ms",
+    "--edge-panel-quick-fade": "60ms",
+    "--edge-panel-quick-move": "160ms",
+    "--edge-hint-fade": "90ms",
+    "--edge-notice-fade": "220ms",
+    "--edge-notice-move": "520ms",
+    "--edge-flash-halo": "900ms",
+    "--edge-row-fade": "380ms",
+    "--edge-row-hover": "80ms"
+  },
+  "keyframes": [
+    "edge-take",
+    "edge-tab-breathe",
+    "edge-ring-breathe",
+    "edge-ring-orbit",
+    "edge-halo",
+    "edge-breathe",
+    "edge-spin",
+    "edge-word-in",
+    "edge-live",
+    "edge-receipt-in"
+  ],
+  "used_length_contract": {
+    "scale": 2,
+    "quantization": "truncate toward zero to 1/64 of the zoomed layout pixel; observed grid 1/128 CSS px at scale 2",
+    "primary_source": "https://raw.githubusercontent.com/chromium/chromium/main/third_party/blink/renderer/platform/geometry/layout_unit.h",
+    "dot_growth": [
+      {
+        "surface": "dark/collapsed-to-grow-collapsed",
+        "animated_pitch": 15,
+        "underlying_pitch": 15,
+        "samples": [
+          {
+            "fraction": 0,
+            "height": 0
+          },
+          {
+            "fraction": 0.25,
+            "height": 11.46875
+          },
+          {
+            "fraction": 0.5,
+            "height": 14.4140625
+          },
+          {
+            "fraction": 0.75,
+            "height": 14.953125
+          },
+          {
+            "fraction": 1,
+            "height": 15
+          }
+        ]
+      },
+      {
+        "surface": "dark/tiles-to-grow-tiles",
+        "animated_pitch": 32,
+        "underlying_pitch": 34,
+        "samples": [
+          {
+            "fraction": 0,
+            "height": 0
+          },
+          {
+            "fraction": 0.25,
+            "height": 24.46875
+          },
+          {
+            "fraction": 0.5,
+            "height": 30.7578125
+          },
+          {
+            "fraction": 0.75,
+            "height": 31.8984375
+          },
+          {
+            "fraction": 1,
+            "height": 34
+          }
+        ]
+      }
+    ]
+  },
+  "inherited_timings": {
+    "source": "apps/desktop/src/app/globals.css:602-605",
+    "ui-color": "150ms",
+    "easing": "cubic-bezier(0.4, 0, 0.2, 1)"
+  }
+}

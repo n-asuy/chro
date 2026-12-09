@@ -6,7 +6,7 @@
 //! "me" without knowing its own id and cannot claim to be someone else.
 
 use db::models::{ProjectRecord, TaskContextRef, TaskRecord};
-use server_contract::ErrorCode;
+use server_contract::operator::ErrorCode;
 use sqlx::{Pool, Sqlite};
 use uuid::Uuid;
 
@@ -202,8 +202,8 @@ pub(crate) fn queued_message(queue: &[Uuid], selector: &str) -> Result<Uuid, V1E
     match matches.as_slice() {
         [] => Err(not_found()),
         [id] => Ok(*id),
-        many => Err(V1Error(
-            server_contract::ErrorBody::new(
+        many => Err(V1Error::from(
+            server_contract::operator::ErrorBody::new(
                 ErrorCode::Ambiguous,
                 format!("{selector} matches more than one queued message"),
             )
@@ -241,8 +241,8 @@ async fn by_slug(
     match matches.as_slice() {
         [] => Err(V1Error::not_found(format!("{noun} {slug}"))),
         [(id, _)] => Ok(*id),
-        many => Err(V1Error(
-            server_contract::ErrorBody::new(
+        many => Err(V1Error::from(
+            server_contract::operator::ErrorBody::new(
                 ErrorCode::Ambiguous,
                 format!("{slug} matches more than one {noun}"),
             )

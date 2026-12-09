@@ -18,6 +18,9 @@ final class FakeDesktop: @unchecked Sendable {
 
     let tokens = FakeTokenBook([FakeDesktop.token, FakeResponder.ticket])
     let clock = ManualClock()
+    /// What conversations measure silence and retries by; apart from the link's, so a
+    /// test that lets a stream go silent does not also probe the connection.
+    let historyClock = ManualClock()
     private let lock = NSLock()
     private var connector: FakeConnector!
 
@@ -27,11 +30,15 @@ final class FakeDesktop: @unchecked Sendable {
     var tasks: [String: [String: Any]] = [:]
     var profile: [String: Any] = ["executor": "CLAUDE_CODE"]
     var piModels: [[String: Any]] = []
+    var antigravityModels: [[String: Any]] = []
     var branches: [[String: Any]] = []
+    var isRepository = true
     var skills: [[String: Any]] = []
     var searchResults: [[String: Any]] = []
     var directories: [String: [String: Any]] = [:]
     var installStatus: [String: Any] = [:]
+    /// `GET /rpc/tasks/:id/delete-plan` by task id (runtime `SessionDeletePlan`).
+    var deletePlans: [String: [String: Any]] = [:]
     /// New `/streams/tasks` subscriptions get no snapshot (a host still building it).
     var holdsTaskSnapshot = false
     /// The host advertises and serves the session list window (architecture doc §27).
@@ -47,6 +54,7 @@ final class FakeDesktop: @unchecked Sendable {
     var rpcErrors: [String: (code: String, message: String)] = [:]
     private var log: [FakeResponder.HTTPRequest] = []
     private var createdCount = 0
+    private var dropped: Set<ObjectIdentifier> = []
 
     init() {
         // Weak: a link the test let go of may still be reconnecting after the desktop is gone.
@@ -81,8 +89,9 @@ final class FakeDesktop: @unchecked Sendable {
         }
         let connector = self.connector!
         let clock = self.clock
+        let historyClock = self.historyClock
         let pairing = PairingCoordinator(hosts: hosts, tokens: store, connector: connector, clock: clock, random: CountingRandom(), now: now)
-        let workspace = LiveWorkspace(hosts: hosts, tokens: store, defaults: defaults, pairing: pairing, now: now) { host, token in
+        let workspace = LiveWorkspace(hosts: hosts, tokens: store, defaults: defaults, pairing: pairing, now: now, historyClock: historyClock) { host, token in
             ChroLink(host: host, deviceToken: token, connector: connector, clock: clock, random: CountingRandom())
         }
         return Phone(workspace: workspace, hosts: hosts, tokens: store, defaults: defaults)
@@ -266,14 +275,30 @@ final class FakeDesktop: @unchecked Sendable {
 
     static func streamKey(_ stream: String, id: String) -> String { "\(stream)|\(id)" }
 
-    /// Sends one message to the subscribers of `stream` for `id`.
+    /// Sends one message to the subscribers of `stream` for `id` on the connections that are up.
     func push(_ stream: String, id: String, _ message: Any) async throws {
         let text = Self.text(message)
-        for responder in responders {
+        for responder in responders where !dropped.contains(ObjectIdentifier(responder)) {
             for subscription in responder.subscriptions where Self.streamKey(subscription.stream, subscription.params) == Self.streamKey(stream, id: id) {
                 try await responder.push(text, to: subscription.subscriptionId)
             }
         }
+    }
+
+    /// Drops the phone's connection and lets it reconnect.
+    func dropLink() async throws {
+        let before = responders.count
+        guard let up = responders.last else { return }
+        lock.withLock { _ = dropped.insert(ObjectIdentifier(up)) }
+        up.close(code: 1006, reason: "")
+        try await clock.waitForSleep(.milliseconds(500))
+        clock.advance(by: .milliseconds(500))
+        try await eventually("reconnected") { self.responders.count > before }
+    }
+
+    /// How many subscriptions to `stream` for `id` the phone holds now.
+    func subscriptions(_ stream: String, id: String) -> Int {
+        responders.last?.subscriptions.filter { Self.streamKey($0.stream, $0.params) == Self.streamKey(stream, id: id) }.count ?? 0
     }
 
     static func text(_ value: Any) -> String {
@@ -334,10 +359,12 @@ final class FakeDesktop: @unchecked Sendable {
             return ok(["profile": profile, "profiles": ["executors": [:]]])
         case let r where r.matches("GET", "/rpc/executor/pi/models"):
             return ok(piModels)
+        case let r where r.matches("GET", "/rpc/executor/antigravity/models"):
+            return ok(antigravityModels)
         case let r where r.matches("GET", "/rpc/executor/install-status"):
             return ok(installStatus)
         case let r where r.matches("GET", "/rpc/projects/*/git/branches"):
-            return ok(["branches": branches, "isRepository": true])
+            return ok(["branches": branches, "isRepository": isRepository])
         case let r where r.matches("GET", "/rpc/skills"):
             return ok(["skills": skills])
         case let r where r.matches("GET", "/rpc/projects/*/search"):
@@ -350,6 +377,24 @@ final class FakeDesktop: @unchecked Sendable {
             tasks[id] = task
             announce(["op": "replace", "path": "/tasks/\(id)", "value": task])
             return ok(["task": task])
+        case let r where r.matches("GET", "/rpc/tasks/*/delete-plan"):
+            return deletePlans[r.captures("/rpc/tasks/*/delete-plan")[0]].map(ok) ?? .text(status: 404, contentType: "text/plain", "Not found")
+        case let r where r.matches("DELETE", "/rpc/tasks/*"):
+            let id = r.captures("/rpc/tasks/*")[0]
+            guard tasks.removeValue(forKey: id) != nil else { return .text(status: 404, contentType: "text/plain", "Not found") }
+            announce(["op": "remove", "path": "/tasks/\(id)"])
+            return .empty(status: 204)
+        case let r where r.matches("GET", "/v1/sessions/*"):
+            guard let task = tasks[r.captures("/v1/sessions/*")[0]] else {
+                return .json(status: 404, Self.text(["ok": false, "error": ["code": "not_found", "message": "Session not found"], "meta": ["runtime_id": "rt-1", "contract_rev": "0.1.0"]]))
+            }
+            let project = projects.first { $0["id"] as? String == task["project_id"] as? String } ?? Self.project("?", name: "?", path: "/")
+            return ok(["ok": true, "result": [
+                "id": task["id"]!, "slug": NSNull(), "title": task["title"]!, "state": task["active_session_id"] is NSNull ? "idle" : "running",
+                "project": ["id": "00000000-0000-4000-8000-000000000000", "slug": NSNull(), "name": project["name"]!, "path": project["git_repo_path"]!],
+                "status": task["status"]!, "agent": NSNull(), "branch": NSNull(), "worktree": NSNull(), "note": NSNull(), "summary": NSNull(), "turn": NSNull(),
+                "queue": [], "parent": NSNull(), "children": [], "created_at": Self.createdAt, "updated_at": task["updated_at"]!,
+            ], "meta": ["runtime_id": "rt-1", "contract_rev": "0.1.0"]])
         case let r where r.matches("POST", "/rpc/tasks/*/cancel"):
             return .empty(status: 204)
         case let r where r.matches("POST", "/rpc/tasks/*/fork"):

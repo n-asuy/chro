@@ -1,0 +1,190 @@
+//! Native profile layout: the data directory, its isolation overrides, the
+//! shared server database location and one-time legacy layout migration.
+//! Requires a real filesystem and process environment, so it is compiled only
+//! with the `native` feature.
+
+use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
+
+use crate::{legacy_data, USER_DATA_DIR_ENV};
+
+/// Where the app keeps its config, database and discovery files.
+pub fn app_data_dir() -> PathBuf {
+    if let Some(path) = APP_DATA_DIR_OVERRIDE.get() {
+        return path.clone();
+    }
+    app_data_dir_with_override(std::env::var_os("CHRO_GPUI_DATA_DIR"))
+}
+
+static APP_DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set an isolated profile before any settings, database or backend service is
+/// initialized. Packaged-app regression runs use this instead of touching the
+/// user's normal Chro data.
+pub fn set_app_data_dir_override(path: PathBuf) -> Result<(), PathBuf> {
+    APP_DATA_DIR_OVERRIDE.set(path)
+}
+
+fn app_data_dir_with_override(override_dir: Option<OsString>) -> PathBuf {
+    if let Some(path) = override_dir.filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    directories::ProjectDirs::from("ai", "Chro", "chro-gpui")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".chro-gpui"))
+}
+
+pub fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+/// Migrate only the normal profile. An isolated launch or an explicitly
+/// configured data directory must never touch the user's shared data.
+pub fn migrate_legacy_server_data() -> anyhow::Result<()> {
+    if !isolated_profile_requested()
+        && !std::env::var(USER_DATA_DIR_ENV).is_ok_and(|value| !value.trim().is_empty())
+    {
+        if let Some(base) = platform_app_data_base() {
+            legacy_data::migrate(&base)?;
+        }
+    }
+    Ok(())
+}
+
+/// Path used by the pinned server/CLI domain database. Explicit GPUI profiles
+/// remain fully isolated; normal production launches share the original
+/// `chro/db.sqlite` location so upgrade installs retain all task/run state.
+pub fn server_database_path() -> PathBuf {
+    if isolated_profile_requested() {
+        return app_data_dir().join("backend/db.sqlite");
+    }
+    if let Ok(value) = std::env::var(USER_DATA_DIR_ENV) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return PathBuf::from(value).join("db.sqlite");
+        }
+    }
+    platform_app_data_base().map_or_else(
+        || app_data_dir().join("backend/db.sqlite"),
+        |base| base.join("chro/db.sqlite"),
+    )
+}
+
+/// Server-owned preferences must follow an explicitly isolated GPUI profile.
+/// Normal launches leave this unset so upgrades continue sharing the original
+/// Chro configuration path selected by the pinned sidecar.
+pub fn isolated_server_config_path() -> Option<PathBuf> {
+    isolated_profile_requested().then(|| app_data_dir().join("backend/config.json"))
+}
+
+/// Explicit profile selection, also forwarded to the embedded server. Even an
+/// override pointing at the normal directory must use isolated credentials.
+pub fn isolated_app_data_dir() -> Option<PathBuf> {
+    isolated_app_data_dir_with_override(
+        APP_DATA_DIR_OVERRIDE.get().cloned(),
+        std::env::var_os("CHRO_GPUI_DATA_DIR"),
+    )
+}
+
+fn isolated_app_data_dir_with_override(
+    cli: Option<PathBuf>,
+    env: Option<OsString>,
+) -> Option<PathBuf> {
+    cli.or_else(|| env.filter(|value| !value.is_empty()).map(PathBuf::from))
+}
+
+/// Cloud's opt-in survives a restart, but a fresh profile never checks the
+/// keychain just to discover whether the person is signed in.
+pub fn cloud_sessions_beta_enabled() -> bool {
+    beta_opted_in_at(&beta_features_path(), "cloud_sessions")
+}
+
+/// Whether this profile opted into remote hosts: running sessions on a
+/// machine whose agent chro drives over its HTTP API.
+pub fn remote_hosts_beta_enabled() -> bool {
+    beta_opted_in_at(&beta_features_path(), "remote_hosts")
+}
+
+fn beta_features_path() -> PathBuf {
+    app_data_dir().join("beta-features.json")
+}
+
+/// Whether the desktop's beta switches list `key` among the opt-ins.
+fn beta_opted_in_at(path: &std::path::Path, key: &str) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("chro:beta-features-on")?.as_array().cloned())
+        .is_some_and(|keys| keys.iter().any(|stored| stored.as_str() == Some(key)))
+}
+
+fn isolated_profile_requested() -> bool {
+    APP_DATA_DIR_OVERRIDE.get().is_some()
+        || std::env::var_os("CHRO_GPUI_DATA_DIR").is_some_and(|value| !value.is_empty())
+}
+
+fn platform_app_data_base() -> Option<PathBuf> {
+    let directories = directories::BaseDirs::new()?;
+    #[cfg(target_os = "linux")]
+    return Some(directories.config_dir().to_path_buf());
+    #[cfg(not(target_os = "linux"))]
+    Some(directories.data_dir().to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_profile_selection_matches_cli_and_environment_precedence() {
+        assert_eq!(isolated_app_data_dir_with_override(None, None), None);
+        assert_eq!(
+            isolated_app_data_dir_with_override(None, Some(OsString::new())),
+            None
+        );
+        let cli = PathBuf::from("/tmp/cli-profile");
+        let env = OsString::from("/tmp/env-profile");
+        assert_eq!(
+            isolated_app_data_dir_with_override(None, Some(env.clone())),
+            Some(PathBuf::from(&env))
+        );
+        assert_eq!(
+            isolated_app_data_dir_with_override(Some(cli.clone()), Some(env)),
+            Some(cli)
+        );
+    }
+
+    #[test]
+    fn opt_in_betas_require_a_persisted_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beta-features.json");
+        for key in ["cloud_sessions", "remote_hosts"] {
+            assert!(!beta_opted_in_at(&path, key));
+            for (contents, enabled) in [
+                (format!(r#"{{"chro:beta-features-on":["{key}"]}}"#), true),
+                (
+                    r#"{"chro:beta-features-on":["edge_toolbar"]}"#.to_string(),
+                    false,
+                ),
+                (r#"{"chro:beta-features-off":[]}"#.to_string(), false),
+                (format!(r#"{{"chro:beta-features-on":"{key}"}}"#), false),
+                (format!(r#"{{"chro:beta-features-off":["{key}"]}}"#), false),
+                ("invalid".to_string(), false),
+            ] {
+                std::fs::write(&path, contents).unwrap();
+                assert_eq!(beta_opted_in_at(&path, key), enabled, "{key}");
+            }
+        }
+        std::fs::write(&path, r#"{"chro:beta-features-on":["remote_hosts"]}"#).unwrap();
+        assert!(!beta_opted_in_at(&path, "cloud_sessions"));
+    }
+
+    #[test]
+    fn explicit_data_directory_override_is_isolated_and_empty_is_ignored() {
+        let isolated = app_data_dir_with_override(Some(OsString::from("/tmp/chro-isolated")));
+        assert_eq!(isolated, PathBuf::from("/tmp/chro-isolated"));
+        assert_eq!(
+            app_data_dir_with_override(Some(OsString::new())),
+            app_data_dir_with_override(None)
+        );
+    }
+}

@@ -19,14 +19,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use command_group::AsyncCommandGroup;
 use derivative::Derivative;
 use events::MsgStore;
 use log_types::LogEntry;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum_macros::AsRefStr;
-use tokio::process::Command;
 use ts_rs::TS;
 
 use self::{
@@ -165,7 +163,7 @@ impl Pi {
             args,
         } = command_parts.into_resolved().await?;
 
-        let mut process = Command::new(&program_path);
+        let mut process = process::tokio_command(&program_path);
         process
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
@@ -177,7 +175,7 @@ impl Pi {
             .env("NO_COLOR", "1");
         env.apply_to_command(&mut process);
 
-        let mut child = process.group_spawn()?;
+        let mut child = process::group(&mut process).spawn()?;
 
         let child_stdout =
             child.inner().stdout.take().ok_or_else(|| {
@@ -235,6 +233,7 @@ impl Pi {
             child: child.into(),
             exit_signal: Some(exit_rx),
             cancel: Some(cancel),
+            stop_grace: None,
         })
     }
 }

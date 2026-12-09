@@ -172,7 +172,7 @@ impl AppServerClient {
             "initialize",
             InitializeParams {
                 client_info: ClientInfo {
-                    name: "vibe-codex-executor".to_string(),
+                    name: "chro-codex-executor".to_string(),
                     title: None,
                     version: env!("CARGO_PKG_VERSION").to_string(),
                 },
@@ -185,6 +185,15 @@ impl AppServerClient {
 
         self.send_request::<InitializeResponse, _>(request).await?;
         self.send_message(&ClientNotification::Initialized).await
+    }
+
+    /// Raw, forward-compatible model page; newer effort values must survive.
+    pub async fn list_models(&self, cursor: Option<String>) -> Result<Value, ExecutorError> {
+        self.send_request(self.request(
+            "model/list",
+            serde_json::json!({"includeHidden": false, "cursor": cursor}),
+        ))
+        .await
     }
 
     pub async fn new_conversation(

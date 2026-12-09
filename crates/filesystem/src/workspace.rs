@@ -98,9 +98,6 @@ pub fn classify_media(extension: Option<&str>) -> Option<MediaKind> {
     }
 }
 
-/// The name an entry is listed under. Delegates to the shared rule so the
-/// tree, the view engine, and the name index all agree on what a file is
-/// called (see `document::name`).
 fn get_display_name(name: &str, entry_type: WorkspaceEntryType) -> String {
     match entry_type {
         WorkspaceEntryType::File => document::name::display_name(name),
@@ -463,6 +460,19 @@ impl FilesystemService {
         relative_path: &str,
         content: &str,
     ) -> Result<WorkspaceFile, FilesystemError> {
+        self.write_workspace_file_with_revision(workspace_root, relative_path, content, None)
+    }
+
+    /// Save with a full-content SHA-256 guard, checked again after staging the
+    /// replacement. Existing symlinks are followed within the workspace; the
+    /// link itself is retained. Dangling symlinks are rejected.
+    pub fn write_workspace_file_with_revision(
+        &self,
+        workspace_root: impl AsRef<Path>,
+        relative_path: &str,
+        content: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<WorkspaceFile, FilesystemError> {
         let root = workspace_root.as_ref();
         ensure_workspace_dir(root)?;
         let normalized_relative = normalize_relative_path(Some(relative_path))?;
@@ -471,15 +481,13 @@ impl FilesystemService {
         }
         let target = resolve_within_root(root, &normalized_relative)?;
 
-        if let Some(parent) = target.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-
-        fs::write(&target, content)?;
-
-        let metadata = fs::metadata(&target)?;
+        let metadata =
+            crate::atomic_save::save(&target, content.as_bytes(), expected_revision, || {
+                if resolve_within_root(root, &normalized_relative)? != target {
+                    return Err(FilesystemError::RevisionConflict);
+                }
+                Ok(())
+            })?;
         Ok(WorkspaceFile {
             relative_path: relative_path_string(&normalized_relative),
             content: content.to_string(),
@@ -506,15 +514,12 @@ impl FilesystemService {
         }
         let target = resolve_within_root(root, &normalized_relative)?;
 
-        if let Some(parent) = target.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
+        let metadata = crate::atomic_save::save(&target, data, None, || {
+            if resolve_within_root(root, &normalized_relative)? != target {
+                return Err(FilesystemError::RevisionConflict);
             }
-        }
-
-        fs::write(&target, data)?;
-
-        let metadata = fs::metadata(&target)?;
+            Ok(())
+        })?;
         let mime_type = infer_mime_type(&target);
 
         Ok(WorkspaceBinaryFile {
@@ -780,7 +785,12 @@ fn resolve_within_root(
     let canon_existing = loop {
         match fs::canonicalize(&probe) {
             Ok(canonical) => break canonical,
-            Err(_) => {
+            Err(err) => {
+                if fs::symlink_metadata(&probe)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(err.into());
+                }
                 let name = probe
                     .file_name()
                     .ok_or(FilesystemError::InvalidRelativePath)?
@@ -976,6 +986,242 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_saves_do_not_add_inherited_access_control_entries() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        // POSIX ACL xattr format: version 2, then tag/permissions/id entries.
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        let other_user = fs::metadata(&protected).unwrap().uid() + 1;
+        for (tag, permissions, id) in [
+            (1_u16, 6_u16, u32::MAX),
+            (2, 4, other_user),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permissions.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        xattr::set(&protected, "system.posix_acl_default", &acl).unwrap();
+        let original = dir.path().join("original.md");
+        fs::write(&original, b"original").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).unwrap();
+        let target = protected.join("note.md");
+        fs::rename(original, &target).unwrap();
+        assert_eq!(
+            xattr::get(&target, "system.posix_acl_access").unwrap(),
+            None
+        );
+        let service = FilesystemService::new();
+        service
+            .write_workspace_file(dir.path(), "protected/note.md", "text")
+            .unwrap();
+        assert_eq!(
+            xattr::get(&target, "system.posix_acl_access").unwrap(),
+            None
+        );
+        xattr::set(&target, "system.posix_acl_access", &acl).unwrap();
+        service
+            .write_workspace_binary_file(dir.path(), "protected/note.md", b"binary")
+            .unwrap();
+        assert_eq!(
+            xattr::get(&target, "system.posix_acl_access").unwrap(),
+            Some(acl)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn atomic_saves_preserve_access_control_lists() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("note.md");
+        fs::write(&target, b"original").unwrap();
+        assert!(process::std_command("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success());
+        let acl = |target: &Path| {
+            let output = process::std_command("/bin/ls")
+                .arg("-le")
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let original = acl(&target);
+        assert!(!original.is_empty());
+        let service = FilesystemService::new();
+        service
+            .write_workspace_file(dir.path(), "note.md", "text")
+            .unwrap();
+        assert_eq!(acl(&target), original);
+        service
+            .write_workspace_binary_file(dir.path(), "note.md", b"binary")
+            .unwrap();
+        assert_eq!(acl(&target), original);
+        // A replacement must also retain the absence of an ACL, even when
+        // new children of the containing directory inherit one.
+        let protected = dir.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        assert!(process::std_command("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(&protected)
+            .status()
+            .unwrap()
+            .success());
+        assert!(process::std_command("/bin/chmod")
+            .arg("-N")
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success());
+        let moved = protected.join("note.md");
+        fs::rename(&target, &moved).unwrap();
+        assert!(acl(&moved).is_empty());
+        service
+            .write_workspace_file(dir.path(), "protected/note.md", "text")
+            .unwrap();
+        assert!(acl(&moved).is_empty());
+        service
+            .write_workspace_binary_file(dir.path(), "protected/note.md", b"binary")
+            .unwrap();
+        assert!(acl(&moved).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_atomic_saves_keep_normal_creation_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let control = dir.path().join("control");
+        fs::write(&control, b"control").unwrap();
+        let expected = fs::metadata(control).unwrap().permissions().mode();
+        let service = FilesystemService::new();
+        service
+            .write_workspace_file(dir.path(), "nested/text.md", "text")
+            .unwrap();
+        service
+            .write_workspace_binary_file(dir.path(), "nested/binary.bin", b"binary")
+            .unwrap();
+        for name in ["nested/text.md", "nested/binary.bin"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_text_and_binary_saves_preserve_permissions_and_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.md");
+        let link = dir.path().join("link.md");
+        fs::write(&target, b"original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o751)).unwrap();
+        let original = fs::metadata(&target).unwrap();
+        symlink("target.md", &link).unwrap();
+        let service = FilesystemService::new();
+        service
+            .write_workspace_file(dir.path(), "link.md", "text")
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"text");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o751
+        );
+        service
+            .write_workspace_binary_file(dir.path(), "link.md", b"\0binary\xff")
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"\0binary\xff");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o751
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("target.md"));
+        let saved = fs::metadata(&target).unwrap();
+        assert_eq!((saved.uid(), saved.gid()), (original.uid(), original.gid()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_saves_preserve_extended_attributes() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("note.md");
+        fs::write(&target, b"original").unwrap();
+        let name = "user.chro-save-test";
+        xattr::set(&target, name, b"metadata\0\xff").unwrap();
+        let service = FilesystemService::new();
+        service
+            .write_workspace_file(dir.path(), "note.md", "text")
+            .unwrap();
+        assert_eq!(
+            xattr::get(&target, name).unwrap().unwrap(),
+            b"metadata\0\xff"
+        );
+        service
+            .write_workspace_binary_file(dir.path(), "note.md", b"binary")
+            .unwrap();
+        assert_eq!(
+            xattr::get(&target, name).unwrap().unwrap(),
+            b"metadata\0\xff"
+        );
+    }
+
+    #[test]
+    fn checked_saves_use_the_full_file_revision() {
+        use sha2::{Digest, Sha256};
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("note.md");
+        let original = "x".repeat(MAX_INLINE_TEXT_FILE_BYTES as usize + 1);
+        fs::write(&target, &original).unwrap();
+        let service = FilesystemService::new();
+        let stale = service.write_workspace_file_with_revision(
+            dir.path(),
+            "note.md",
+            "editor",
+            Some("sha256:stale"),
+        );
+        assert!(matches!(stale, Err(FilesystemError::RevisionConflict)));
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+        let expected = format!("sha256:{:x}", Sha256::digest(original.as_bytes()));
+        service
+            .write_workspace_file_with_revision(dir.path(), "note.md", "editor", Some(&expected))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "editor");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_reject_dangling_symlinks_without_replacing_them() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("link.md");
+        symlink("missing.md", &link).unwrap();
+        assert!(FilesystemService::new()
+            .write_workspace_file(dir.path(), "link.md", "editor")
+            .is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing.md"));
+        assert!(!dir.path().join("missing.md").exists());
+    }
+
     #[test]
     fn lists_files_and_non_hidden_directories() {
         let dir = tempdir().unwrap();
@@ -1053,7 +1299,7 @@ mod tests {
             "build dir leaked: {paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| *p == "ignored.png"),
+            !paths.contains(&"ignored.png"),
             "gitignored leaked: {paths:?}"
         );
         assert_eq!(items.len(), 2);

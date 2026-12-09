@@ -169,6 +169,21 @@ extension SettingsRow where Extra == EmptyView {
     }
 }
 
+/// A failure above a pane's sections (ui/alert.tsx `destructive`).
+struct SettingsAlert: View {
+    var title: String?
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let title { Text(title).textStyle(TextStyle(size: 13, weight: 600)) }
+            Text(text).textStyle(TextStyle(size: 12.5))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(Palette.destructive)
+    }
+}
+
 /// A padded line inside a card that is not a settings row (a status line, a hint).
 struct SettingsCardLine<Content: View>: View {
     var isFirst = true
@@ -321,7 +336,7 @@ struct CommandSnippet: View {
     var body: some View {
         let label = HStack(spacing: 6) {
             Text(command).textStyle(.code(11.5)).foregroundStyle(Palette.fg)
-                .lineLimit(1).truncationMode(.tail)
+                .lineLimit(1, accessibility: nil).truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if onCopy != nil {
                 Icon(copied ? .check : .copy, size: 12).foregroundStyle(copied ? Palette.emerald500 : Palette.t300)

@@ -1,0 +1,465 @@
+//! The session-list driver against a live loopback server.
+
+use super::*;
+
+#[test]
+fn initial_ui_state_and_projects_requests_do_not_wait_for_each_other() {
+    block_on_services(async {
+        use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, mut requests) = crate::services::rt::sync::mpsc::unbounded_channel();
+        let server = ::tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                ::tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let count = socket.read(&mut buffer).await.unwrap();
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                        assert!(bytes.len() <= 64 * 1024);
+                    }
+                    let header = String::from_utf8(bytes).unwrap();
+                    let route = header.lines().next().unwrap();
+                    let initial = if route == "GET /rpc/ui-state HTTP/1.1" {
+                        Some("ui-state")
+                    } else if route == "GET /rpc/projects HTTP/1.1" {
+                        Some("projects")
+                    } else {
+                        None
+                    };
+                    if let Some(initial) = initial {
+                        let _ = seen.send(initial);
+                        // Hold both responses: the other request must start
+                        // without using the first response as a prerequisite.
+                        std::future::pending::<()>().await;
+                    } else {
+                        let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let driver = ::tokio::task::spawn_local(session_driver::drive_session_list(
+            crate::services::suites::http_backend(format!("http://{address}")),
+            unused_host(),
+            SharedApiState::new(),
+        ));
+        let observed = ::tokio::time::timeout(Duration::from_secs(5), async {
+            let mut observed = std::collections::HashSet::new();
+            while observed.len() < 2 {
+                observed.insert(requests.recv().await.unwrap());
+            }
+            observed
+        })
+        .await;
+        driver.abort();
+        let _ = driver.await;
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            observed
+                .expect("Independent startup RPCs must overlap before either response completes"),
+            std::collections::HashSet::from(["ui-state", "projects"])
+        );
+    });
+}
+
+#[test]
+fn stop_during_atomic_creation_cancels_the_created_run_without_a_second_send() {
+    block_on_services(async {
+        use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task_id = TaskId::from_uuid(Uuid::from_u128(101));
+        let run_id = RunId::from_uuid(Uuid::from_u128(102));
+        let (seen_tx, seen_rx) = ::tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = ::tokio::sync::oneshot::channel();
+        let server = ::tokio::spawn(async move {
+            let mut release = Some(release_rx);
+            let mut seen = Some(seen_tx);
+            let mut paths = Vec::new();
+            for index in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 1024];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                let path = headers.lines().next().unwrap().to_string();
+                paths.push(path);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|n| n.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let mut buffer = [0; 1024];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                let (status, body) = match index {
+                    0 => {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[header_end..header_end + length])
+                                .unwrap();
+                        assert_eq!(body["prompt"], "first turn");
+                        assert!(body["task_id"].is_null());
+                        seen.take().unwrap().send(()).unwrap();
+                        release.take().unwrap().await.unwrap();
+                        ("200 OK", serde_json::json!({"execution_id": Uuid::nil(), "task_run_id": run_id, "task_id": task_id, "project_id": Uuid::nil(), "executor_session_id": Uuid::nil()}).to_string())
+                    }
+                    1 => ("204 No Content", String::new()),
+                    _ => ("404 Not Found", String::new()),
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        let api = SharedApiState::new();
+        let tab = Uuid::new_v4();
+        let creation = crate::services::conversation_driver::create_prompt(
+            crate::services::suites::http_backend(format!("http://{address}")),
+            api.clone(),
+            Some(tab),
+            "/tmp/project".into(),
+            RunPromptRequest {
+                prompt: "first turn".into(),
+                context_refs: vec![],
+                selected_skill_ids: vec![],
+                image_ids: None,
+                mode: backend_protocol::TaskMessageMode::New,
+                executor_profile_id: None,
+                use_worktree: Some(false),
+                target_branch: None,
+                execution_location: None,
+            },
+        );
+        ::tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        api.request_prompt_cancel(PromptCancelRequest {
+            origin_tab: tab,
+            task_id: None,
+            run_id: None,
+        });
+        release_tx.send(()).unwrap();
+        ::tokio::time::timeout(Duration::from_secs(5), creation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "POST /rpc/executions/claude HTTP/1.1".to_string(),
+                format!("POST /rpc/task-runs/{run_id}/cancel HTTP/1.1"),
+                format!("GET /rpc/task-runs/{run_id}/with-task HTTP/1.1"),
+            ]
+        );
+        let feed = api.ui_feed_if_newer(0).unwrap();
+        assert!(
+            matches!(feed.prompt_dispatch_results[0].status, PromptDispatchStatus::Cancelled { task_id: Some(id), run_id: Some(run) } if id == task_id && run == run_id)
+        );
+        assert_eq!(api.drain_open_tasks(), [task_id]);
+    });
+}
+
+#[test]
+fn stop_before_the_first_prompt_queue_drains_still_creates_and_cancels_its_run() {
+    assert_queued_first_prompt_survives_stop(false);
+}
+
+#[test]
+fn stop_while_resolving_the_first_prompts_project_still_creates_and_cancels_its_run() {
+    assert_queued_first_prompt_survives_stop(true);
+}
+
+fn assert_queued_first_prompt_survives_stop(during_project_resolution: bool) {
+    block_on_services(async {
+        use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task_id = TaskId::from_uuid(Uuid::from_u128(201));
+        let run_id = RunId::from_uuid(Uuid::from_u128(202));
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(203));
+        let project = serde_json::json!({
+            "id": project_id, "name": "Queue regression", "git_repo_path": "/tmp/project",
+            "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z",
+            "is_general": false
+        });
+        let release = std::sync::Arc::new(::tokio::sync::Notify::new());
+        let server_release = release.clone();
+        let (events, mut received) = crate::services::rt::sync::mpsc::unbounded_channel();
+        let server = ::tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let header_end = loop {
+                    let mut buffer = [0; 1024];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                let route = headers.lines().next().unwrap();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let mut buffer = [0; 1024];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                let (status, body) = if route == "GET /rpc/projects HTTP/1.1" {
+                    let projects = if during_project_resolution {
+                        vec![]
+                    } else {
+                        vec![project.clone()]
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({"projects": projects}).to_string(),
+                    )
+                } else if route == "POST /rpc/projects/ensure HTTP/1.1" {
+                    events.send("ensure").unwrap();
+                    server_release.notified().await;
+                    (
+                        "200 OK",
+                        serde_json::json!({"project": project, "is_general": false}).to_string(),
+                    )
+                } else if route == "POST /rpc/executions/claude HTTP/1.1" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+                    assert_eq!(body["prompt"], "keep the queued first turn");
+                    assert_eq!(body["workspace_path"], "/tmp/project");
+                    events.send("create").unwrap();
+                    ("200 OK", serde_json::json!({"execution_id": Uuid::nil(), "task_run_id": run_id, "task_id": task_id, "project_id": project_id, "executor_session_id": Uuid::nil()}).to_string())
+                } else if route == format!("POST /rpc/task-runs/{run_id}/cancel HTTP/1.1") {
+                    events.send("cancel").unwrap();
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let api = SharedApiState::new();
+        let tab = Uuid::new_v4();
+        api.enqueue_prompt(QueuedPrompt {
+            origin_tab: Some(tab),
+            task_id: None,
+            project_id: (!during_project_resolution).then_some(project_id),
+            project_path: during_project_resolution.then(|| "/tmp/project".into()),
+            title: "first turn".into(),
+            prompt: "keep the queued first turn".into(),
+            context_refs: vec![],
+            selected_skill_ids: vec![],
+            image_ids: None,
+            mode: backend_protocol::TaskMessageMode::New,
+            executor_profile_id: None,
+            use_worktree: Some(false),
+            target_branch: None,
+            execution_location: None,
+        });
+        let stop = || {
+            api.request_prompt_cancel(PromptCancelRequest {
+                origin_tab: tab,
+                task_id: None,
+                run_id: None,
+            })
+        };
+        if !during_project_resolution {
+            stop();
+        }
+        let driver = ::tokio::task::spawn_local(session_driver::drive_session_list(
+            crate::services::suites::http_backend(format!("http://{address}")),
+            unused_host(),
+            api.clone(),
+        ));
+        if during_project_resolution {
+            assert_eq!(
+                ::tokio::time::timeout(Duration::from_secs(5), received.recv())
+                    .await
+                    .unwrap(),
+                Some("ensure")
+            );
+            stop();
+            release.notify_one();
+        }
+        for expected in ["create", "cancel"] {
+            assert_eq!(
+                ::tokio::time::timeout(Duration::from_secs(5), received.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        ::tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let feed = api.ui_feed_if_newer(0).unwrap();
+                if feed.prompt_dispatch_results.iter().any(|result| {
+                    result.origin_tab == tab && matches!(result.status, PromptDispatchStatus::Cancelled { task_id: Some(task), run_id: Some(run) } if task == task_id && run == run_id)
+                }) {
+                    break;
+                }
+                api.wait_for_ui_feed_change(feed.revision).await;
+            }
+        }).await.unwrap();
+        driver.abort();
+        server.abort();
+    });
+}
+
+#[test]
+fn stop_before_a_followup_is_dispatched_still_skips_the_send() {
+    block_on_services(async {
+        let api = SharedApiState::new();
+        let tab = Uuid::new_v4();
+        let task_id = TaskId::from_uuid(Uuid::new_v4());
+        api.request_prompt_cancel(PromptCancelRequest {
+            origin_tab: tab,
+            task_id: None,
+            run_id: None,
+        });
+        crate::services::conversation_driver::run_prompt(
+            crate::services::suites::http_backend("http://127.0.0.1:1"),
+            api.clone(),
+            Some(tab),
+            task_id,
+            RunPromptRequest {
+                execution_location: None,
+                prompt: "follow-up".into(),
+                context_refs: vec![],
+                selected_skill_ids: vec![],
+                image_ids: None,
+                mode: backend_protocol::TaskMessageMode::Auto,
+                executor_profile_id: None,
+                use_worktree: None,
+                target_branch: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            api.ui_feed_if_newer(0).unwrap().prompt_dispatch_results[0].status,
+            PromptDispatchStatus::Cancelled {
+                task_id: Some(task_id),
+                run_id: None
+            }
+        );
+    });
+}
+
+#[test]
+fn detail_free_session_failures_reach_the_localized_fallback() {
+    block_on_services(async {
+        use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ::tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                assert!(socket.read(&mut buffer).await.unwrap() > 0);
+                socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+        let client = crate::services::suites::http_backend(format!("http://{address}"));
+        let api = SharedApiState::new();
+        for create in [false, true] {
+            let request = RunPromptRequest {
+                prompt: "first turn".into(),
+                context_refs: vec![],
+                selected_skill_ids: vec![],
+                image_ids: None,
+                mode: backend_protocol::TaskMessageMode::New,
+                executor_profile_id: None,
+                use_worktree: Some(false),
+                target_branch: None,
+                execution_location: None,
+            };
+            let tab = Some(Uuid::new_v4());
+            let submission = if create {
+                crate::services::conversation_driver::create_prompt(
+                    client.clone(),
+                    api.clone(),
+                    tab,
+                    "/tmp/project".into(),
+                    request,
+                )
+            } else {
+                crate::services::conversation_driver::run_prompt(
+                    client.clone(),
+                    api.clone(),
+                    tab,
+                    TaskId::from_uuid(Uuid::new_v4()),
+                    request,
+                )
+            };
+            ::tokio::time::timeout(Duration::from_secs(5), submission)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        server.await.unwrap();
+        let feed = api.ui_feed_if_newer(0).unwrap();
+        assert_eq!(feed.prompt_dispatch_results.len(), 2);
+        for result in feed.prompt_dispatch_results {
+            assert_eq!(result.status, PromptDispatchStatus::Failed(String::new()));
+        }
+    });
+}
+
+#[test]
+fn restored_database_files_request_their_own_run_project() {
+    let api = SharedApiState::new();
+    let project = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(901));
+    let run = backend_protocol::RunId::from_uuid(Uuid::from_u128(902));
+    assert_eq!(
+        api.workspace_project_id(backend_protocol::WorkspaceScope::Project(project)),
+        Some(project)
+    );
+    assert_eq!(
+        api.workspace_project_id(backend_protocol::WorkspaceScope::Run(run)),
+        None
+    );
+    assert_eq!(
+        api.workspace_project_id(backend_protocol::WorkspaceScope::Run(run)),
+        None
+    );
+    assert_eq!(api.drain_run_lookups(), vec![run]);
+}

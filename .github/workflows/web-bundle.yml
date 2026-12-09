@@ -1,0 +1,129 @@
+name: Web Bundle
+
+# Builds the browser client once per release run and hands it to the callers
+# as the artifact `web-bundle` (chro-web.zip, bundle files at the zip root).
+# CLI releases upload it beside chro-server; desktop packages ship it as
+# bundle-resources/web. The server serves the directory named by
+# CHRO_WEB_BUNDLE only when build.json's protocol equals its own.
+#
+# The bundle is wasm-bindgen's `--target web` output over host-web (built
+# with apps/web's nightly toolchain and wasm cargo config), completed by
+# apps/web/bundle/assemble.mjs: index.html, build.json, fonts and surfaces.
+# Local bundle builds run the same assembler, so both produce one layout.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version stamped into build.json (the release tag)
+        required: true
+        type: string
+      ref:
+        description: Git ref to build (defaults to the calling run's ref)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  VORPAL_SSH_PRIVATE_KEY: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+  BUNDLE_VERSION: ${{ inputs.version }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Require a release version
+        run: |
+          if [ -z "$BUNDLE_VERSION" ]; then
+            echo "::error::web-bundle needs a non-empty version input for build.json"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # Stable builds the wasm-bindgen CLI; apps/web selects its own nightly.
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+
+      - name: Install the web toolchain from apps/web/rust-toolchain.toml
+        working-directory: apps/web
+        run: |
+          rustup toolchain install
+          rustc -V
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/web
+          shared-key: web-bundle
+          cache-on-failure: true
+
+      - name: Build host-web (release wasm)
+        working-directory: apps/web
+        run: cargo build --locked --release --target wasm32-unknown-unknown -p host-web
+
+      - name: Install the wasm-bindgen CLI matching apps/web/Cargo.lock
+        working-directory: ${{ runner.temp }}
+        run: |
+          versions=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$GITHUB_WORKSPACE/apps/web/Cargo.lock")
+          if [ -z "$versions" ] || [ "$(printf '%s\n' "$versions" | wc -l)" -ne 1 ]; then
+            echo "::error::apps/web/Cargo.lock must hold exactly one wasm-bindgen; it holds: ${versions:-none}"
+            exit 1
+          fi
+          cargo install wasm-bindgen-cli --version "=$versions" --locked
+          wasm-bindgen --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Assemble the bundle
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/web"
+          rm -rf "$bundle"
+
+          wasm-bindgen --target web --no-typescript --out-dir "$bundle" \
+            apps/web/target/wasm32-unknown-unknown/release/host_web.wasm
+          node apps/web/bundle/assemble.mjs --bindgen "$bundle" --out "$bundle" --version "$BUNDLE_VERSION"
+
+          for required in index.html build.json host_web.js host_web_bg.wasm \
+            fonts/index.json fonts/Inter-Regular.ttf fonts/NotoSansJP-Variable.ttf \
+            surfaces/codemirror.js surfaces/codemirror.css surfaces/excalidraw.js surfaces/excalidraw.css \
+            surfaces/pdf.js surfaces/pdf-worker.js; do
+            if [ ! -s "$bundle/$required" ]; then
+              echo "::error::bundle is missing $required"
+              exit 1
+            fi
+          done
+          stamped=$(jq -r .version "$bundle/build.json")
+          if [ "$stamped" != "$BUNDLE_VERSION" ]; then
+            echo "::error::build.json carries version $stamped, expected $BUNDLE_VERSION"
+            exit 1
+          fi
+          cat "$bundle/build.json"
+
+          (cd "$bundle" && zip -q -r -X "$RUNNER_TEMP/chro-web.zip" .)
+          unzip -l "$RUNNER_TEMP/chro-web.zip"
+
+      - name: Upload web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: ${{ runner.temp }}/chro-web.zip
+          if-no-files-found: error
+          retention-days: 1

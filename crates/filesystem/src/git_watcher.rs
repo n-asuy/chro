@@ -14,12 +14,21 @@
 //! backends that do not honour non-recursive watches.
 //!
 //! Events are scope-tagged: ref changes are `Shared` (a branch tip moving is
-//! relevant to every worktree's ahead/behind), while HEAD/index/operation
-//! changes are tagged with the owning git dir so subscribers can drop other
-//! worktrees' local churn via [`GitStateEvent::applies_to`].
+//! relevant to every worktree's branch list and ahead/behind), while
+//! HEAD/index/operation changes are tagged with the owning git dir so
+//! subscribers can drop other worktrees' local churn via
+//! [`GitStateEvent::applies_to`].
+//!
+//! A shared ref change is a [`GitStateEventKind::RefsChanged`] carrying the
+//! ref name. Each subscription additionally reports it as
+//! [`GitStateEventKind::HeadMoved`] only when the ref can change *its*
+//! worktree's HEAD commit: the ref is the branch its HEAD points to, or the
+//! change is a `packed-refs` rewrite that may hold that branch. Many agents
+//! committing on their own branches in linked worktrees therefore do not look
+//! like HEAD moves to the main checkout or to each other.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
     sync::{
@@ -29,6 +38,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+use ignore::WalkBuilder;
+#[cfg(not(target_os = "macos"))]
 use notify::{
     Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
@@ -51,8 +63,15 @@ const INGEST_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitStateEventKind {
-    /// HEAD, a ref, or packed-refs changed: commit, checkout, fetch, rebase.
+    /// This worktree's HEAD commit may have changed: its HEAD file was
+    /// rewritten (checkout, detach, rebase) or the branch it points to moved
+    /// (commit, reset, fast-forward).
     HeadMoved,
+    /// A ref changed: a branch was created, deleted or moved, a
+    /// remote-tracking ref or tag was updated, or `packed-refs` was
+    /// rewritten. Relevant to branch lists and to comparisons against a
+    /// specific ref (merge-base with a target branch, ahead/behind upstream).
+    RefsChanged,
     /// The index changed: staging, unstaging, or a checkout updating it.
     IndexChanged,
     /// An in-progress operation started or finished (`rebase-merge/`,
@@ -73,6 +92,12 @@ pub enum GitEventScope {
 pub struct GitStateEvent {
     pub kind: GitStateEventKind,
     pub scope: GitEventScope,
+    /// For [`GitStateEventKind::RefsChanged`]: the full name of the loose ref
+    /// that changed (`refs/heads/main`). `None` when the change cannot be
+    /// attributed to one ref (a `packed-refs` rewrite, a dropped-event
+    /// overflow) and for every other kind; consumers matching a specific ref
+    /// must then assume it may have changed.
+    pub ref_name: Option<String>,
 }
 
 impl GitStateEvent {
@@ -88,21 +113,95 @@ impl GitStateEvent {
 /// A batch of coalesced events emitted on one debounce tick.
 pub type GitStateEventBatch = Arc<Vec<GitStateEvent>>;
 
-/// A live subscription for one worktree: the shared receiver plus the git dir
-/// used to filter scope-tagged events (see [`GitStateEvent::applies_to`]).
+/// A live subscription for one worktree: the shared receiver plus the git
+/// dirs used to filter scope-tagged events (see [`GitStateEvent::applies_to`])
+/// and to decide which ref changes move this worktree's HEAD.
 pub struct GitStateSubscription {
     pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
     pub receiver: broadcast::Receiver<GitStateEventBatch>,
 }
 
 impl GitStateSubscription {
     /// The kinds in `batch` that are relevant to this subscription's worktree.
+    ///
+    /// A shared ref change is always reported as `RefsChanged`, and also as
+    /// `HeadMoved` when it can change this worktree's HEAD commit. That check
+    /// reads this worktree's HEAD file (a few bytes), and only for batches
+    /// that carry a ref change.
     pub fn relevant_kinds(&self, batch: &GitStateEventBatch) -> HashSet<GitStateEventKind> {
+        let mut kinds = HashSet::new();
+        let mut head: Option<HeadTarget> = None;
+        for event in batch.iter().filter(|event| event.applies_to(&self.git_dir)) {
+            kinds.insert(event.kind);
+            if event.kind == GitStateEventKind::RefsChanged
+                && !kinds.contains(&GitStateEventKind::HeadMoved)
+            {
+                let head = head.get_or_insert_with(|| HeadTarget::read(&self.git_dir));
+                if self.ref_change_moves_head(head, event.ref_name.as_deref()) {
+                    kinds.insert(GitStateEventKind::HeadMoved);
+                }
+            }
+        }
+        kinds
+    }
+
+    /// The refs named by `batch`'s relevant ref changes, or `None` when at
+    /// least one could not be attributed to a single ref (consumers must then
+    /// treat every ref as possibly changed). Empty when no ref changed.
+    pub fn changed_refs(&self, batch: &GitStateEventBatch) -> Option<BTreeSet<String>> {
         batch
             .iter()
-            .filter(|event| event.applies_to(&self.git_dir))
-            .map(|event| event.kind)
+            .filter(|event| {
+                event.kind == GitStateEventKind::RefsChanged && event.applies_to(&self.git_dir)
+            })
+            .map(|event| event.ref_name.clone())
             .collect()
+    }
+
+    /// Whether a change to `ref_name` (`None`: `packed-refs` or unknown) can
+    /// change the commit `head` resolves to.
+    fn ref_change_moves_head(&self, head: &HeadTarget, ref_name: Option<&str>) -> bool {
+        match (head, ref_name) {
+            // HEAD holds a commit id; only its own file can move it.
+            (HeadTarget::Detached, _) => false,
+            // Cannot tell where HEAD points: stay conservative.
+            (HeadTarget::Unknown, _) => true,
+            // Directory-level events (a ref namespace appearing or vanishing)
+            // name a prefix of the branch.
+            (HeadTarget::Branch(branch), Some(name)) => {
+                branch == name
+                    || branch
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+            // A loose ref takes precedence over its `packed-refs` entry, so a
+            // rewrite can only move a branch that has no loose file.
+            (HeadTarget::Branch(branch), None) => !self.common_dir.join(branch).is_file(),
+        }
+    }
+}
+
+/// Where a worktree's HEAD file points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadTarget {
+    /// A symbolic ref to this full ref name (`refs/heads/main`).
+    Branch(String),
+    /// A commit id: detached HEAD.
+    Detached,
+    /// The HEAD file could not be read.
+    Unknown,
+}
+
+impl HeadTarget {
+    fn read(git_dir: &Path) -> Self {
+        match fs::read_to_string(git_dir.join("HEAD")) {
+            Ok(content) => match content.trim().strip_prefix("ref:") {
+                Some(target) => HeadTarget::Branch(target.trim().to_string()),
+                None => HeadTarget::Detached,
+            },
+            Err(_) => HeadTarget::Unknown,
+        }
     }
 }
 
@@ -205,6 +304,7 @@ impl GitStateWatcherService {
 
         Some(GitStateSubscription {
             git_dir: dirs.git_dir,
+            common_dir: dirs.common_dir,
             receiver,
         })
     }
@@ -276,18 +376,20 @@ impl GitStateWatcherService {
                             continue;
                         }
                         if did_overflow {
-                            pending.insert(GitStateEvent {
-                                kind: GitStateEventKind::HeadMoved,
-                                scope: GitEventScope::Shared,
-                            });
-                            pending.insert(GitStateEvent {
-                                kind: GitStateEventKind::IndexChanged,
-                                scope: GitEventScope::Shared,
-                            });
-                            pending.insert(GitStateEvent {
-                                kind: GitStateEventKind::OperationChanged,
-                                scope: GitEventScope::Shared,
-                            });
+                            // Events were dropped: anything may have changed.
+                            pending.extend(
+                                [
+                                    GitStateEventKind::HeadMoved,
+                                    GitStateEventKind::RefsChanged,
+                                    GitStateEventKind::IndexChanged,
+                                    GitStateEventKind::OperationChanged,
+                                ]
+                                .map(|kind| GitStateEvent {
+                                    kind,
+                                    scope: GitEventScope::Shared,
+                                    ref_name: None,
+                                }),
+                            );
                         }
                         let batch: Vec<GitStateEvent> = pending.drain().collect();
                         let _ = sender.send(Arc::new(batch));
@@ -315,6 +417,7 @@ impl GitStateWatcherService {
 
 /// Build a recursive watcher over the common dir whose callback classifies
 /// events through the whitelist before they reach the debounce buffer.
+#[cfg(not(target_os = "macos"))]
 fn build_watcher(
     common_dir: &Path,
     ingest_tx: mpsc::Sender<GitStateEvent>,
@@ -356,6 +459,109 @@ fn build_watcher(
     Ok(watcher)
 }
 
+#[cfg(target_os = "macos")]
+fn build_watcher(
+    common_dir: &Path,
+    ingest_tx: mpsc::Sender<GitStateEvent>,
+    overflowed: Arc<AtomicBool>,
+) -> Result<crate::mac_snapshot::FilteredSnapshotWatcher, FilesystemWatcherError> {
+    use crate::mac_snapshot::FilteredSnapshotWatcher;
+
+    let root = common_dir.to_path_buf();
+    let hint_root = root.clone();
+    Ok(FilteredSnapshotWatcher::new(
+        common_dir,
+        move |path| git_snapshot_path_matters(&hint_root, path),
+        GitStateSource { root: root.clone() },
+        move |_kind, path, _fingerprint| {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                return;
+            };
+            let Some(event) = classify(&root, relative) else {
+                return;
+            };
+            if matches!(
+                ingest_tx.try_send(event),
+                Err(mpsc::error::TrySendError::Full(_))
+            ) {
+                overflowed.store(true, Ordering::Release);
+            }
+        },
+    )?)
+}
+
+/// The state-bearing files of one common dir.
+#[cfg(target_os = "macos")]
+struct GitStateSource {
+    root: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl crate::mac_snapshot::SnapshotSource for GitStateSource {
+    fn scan(&mut self, scope: &Path) -> std::io::Result<crate::mac_snapshot::Snapshot> {
+        use crate::mac_snapshot::{Fingerprint, Snapshot};
+
+        let mut snapshot = Snapshot::new();
+        if !git_snapshot_path_matters(&self.root, scope) {
+            return Ok(snapshot);
+        }
+        let mut builder = WalkBuilder::new(scope);
+        let filter_root = self.root.clone();
+        builder
+            .standard_filters(false)
+            .hidden(false)
+            .follow_links(false)
+            .filter_entry(move |entry| git_snapshot_path_matters(&filter_root, entry.path()));
+
+        for result in builder.build() {
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let error = error
+                        .into_io_error()
+                        .unwrap_or_else(|| std::io::Error::other("git-state scan failed"));
+                    // The scope or an entry vanished while it was read.
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty() || classify(&self.root, relative).is_none() {
+                continue;
+            }
+            // A ref is a file. A directory under refs/ changes whenever a ref
+            // inside it is written, and as an event it would name a prefix of
+            // every branch below it, reading as a move of the checked-out one.
+            if relative.starts_with("refs") && entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if let Ok(metadata) = entry.metadata() {
+                snapshot.insert(path.to_path_buf(), Fingerprint::from_metadata(&metadata));
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Only state-bearing paths and their ancestors can affect a git snapshot.
+/// In particular, never walk LFS payloads, submodule object stores, hooks or
+/// linked-worktree reflogs just to find HEAD/index/refs.
+#[cfg(target_os = "macos")]
+fn git_snapshot_path_matters(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    relative.as_os_str().is_empty()
+        || relative == Path::new("worktrees")
+        || relative.parent() == Some(Path::new("worktrees"))
+        || classify(root, relative).is_some()
+}
+
 /// Classify a path relative to the common dir into a scoped event, or `None`
 /// for irrelevant churn. Whitelist-based: only known git state files produce
 /// events; everything else (`objects/`, `logs/`, `*.lock`, temp files) is
@@ -382,9 +588,20 @@ fn classify(common_dir: &Path, relative: &Path) -> Option<GitStateEvent> {
     match first {
         // High-churn subtrees, dropped before anything else.
         "objects" | "logs" => None,
-        "refs" | "packed-refs" => Some(GitStateEvent {
-            kind: GitStateEventKind::HeadMoved,
+        "refs" => Some(GitStateEvent {
+            kind: GitStateEventKind::RefsChanged,
             scope: GitEventScope::Shared,
+            ref_name: Some(
+                std::iter::once(first)
+                    .chain(components)
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            ),
+        }),
+        "packed-refs" => Some(GitStateEvent {
+            kind: GitStateEventKind::RefsChanged,
+            scope: GitEventScope::Shared,
+            ref_name: None,
         }),
         "worktrees" => {
             let name = components.next()?;
@@ -393,11 +610,13 @@ fn classify(common_dir: &Path, relative: &Path) -> Option<GitStateEvent> {
             classify_local(rest).map(|kind| GitStateEvent {
                 kind,
                 scope: GitEventScope::Worktree(git_dir),
+                ref_name: None,
             })
         }
         other => classify_local(other).map(|kind| GitStateEvent {
             kind,
             scope: GitEventScope::Worktree(common_dir.to_path_buf()),
+            ref_name: None,
         }),
     }
 }
@@ -420,12 +639,11 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use tempfile::tempdir;
     use tokio::time::{sleep, timeout, Duration, Instant};
 
     fn git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = process::std_command("git")
             .arg("-c")
             .arg("user.email=test@example.com")
             .arg("-c")
@@ -481,18 +699,58 @@ mod tests {
         }
     }
 
+    /// Receive batches until one carries `kind`, then keep draining for a
+    /// settle window; no batch in that time may carry `forbidden`.
+    async fn expect_kind_without(
+        subscription: &mut GitStateSubscription,
+        kind: GitStateEventKind,
+        forbidden: GitStateEventKind,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        let mut settle_until = deadline;
+        loop {
+            let remaining = settle_until.saturating_duration_since(Instant::now());
+            let Ok(batch) = timeout(remaining, subscription.receiver.recv()).await else {
+                break;
+            };
+            let kinds = subscription.relevant_kinds(&batch.expect("receiver stays open"));
+            assert!(
+                !kinds.contains(&forbidden),
+                "unexpected {forbidden:?} in {kinds:?}"
+            );
+            if kinds.contains(&kind) && !seen {
+                seen = true;
+                settle_until = Instant::now() + Duration::from_millis(600);
+            }
+        }
+        assert!(seen, "timed out waiting for {kind:?}");
+    }
+
     #[test]
     fn classify_maps_state_files_and_drops_noise() {
         let common = Path::new("/repo/.git");
         let event = |path: &str| classify(common, Path::new(path));
 
         assert_eq!(
-            event("refs/heads/main").map(|e| (e.kind, e.scope)),
-            Some((GitStateEventKind::HeadMoved, GitEventScope::Shared))
+            event("refs/heads/main"),
+            Some(GitStateEvent {
+                kind: GitStateEventKind::RefsChanged,
+                scope: GitEventScope::Shared,
+                ref_name: Some("refs/heads/main".to_string()),
+            })
         );
         assert_eq!(
-            event("packed-refs").map(|e| e.kind),
-            Some(GitStateEventKind::HeadMoved)
+            event("refs/heads/ch/a1b2").and_then(|e| e.ref_name),
+            Some("refs/heads/ch/a1b2".to_string())
+        );
+        assert_eq!(
+            event("packed-refs"),
+            Some(GitStateEvent {
+                kind: GitStateEventKind::RefsChanged,
+                scope: GitEventScope::Shared,
+                ref_name: None,
+            })
         );
         assert_eq!(
             event("HEAD").map(|e| (e.kind, e.scope)),
@@ -524,6 +782,150 @@ mod tests {
         assert_eq!(event("config"), None);
         assert_eq!(event("FETCH_HEAD"), None);
         assert_eq!(event("worktrees/wt1"), None);
+    }
+
+    fn ref_event(ref_name: Option<&str>) -> GitStateEvent {
+        GitStateEvent {
+            kind: GitStateEventKind::RefsChanged,
+            scope: GitEventScope::Shared,
+            ref_name: ref_name.map(str::to_string),
+        }
+    }
+
+    /// A fake common dir with a main git dir on `main` and a linked
+    /// worktree's git dir on `wt1`; HEAD files only, no real repository.
+    fn fake_git_dirs(root: &Path) -> (PathBuf, PathBuf) {
+        let common = root.join(".git");
+        let linked = common.join("worktrees/wt1");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(linked.join("HEAD"), "ref: refs/heads/wt1\n").unwrap();
+        (common, linked)
+    }
+
+    fn detached_subscription(git_dir: &Path, common_dir: &Path) -> GitStateSubscription {
+        let (_sender, receiver) = broadcast::channel(1);
+        GitStateSubscription {
+            git_dir: git_dir.to_path_buf(),
+            common_dir: common_dir.to_path_buf(),
+            receiver,
+        }
+    }
+
+    #[test]
+    fn a_ref_change_moves_head_only_for_the_worktree_on_that_branch() {
+        let dir = tempdir().unwrap();
+        let (common, linked) = fake_git_dirs(dir.path());
+        let main_sub = detached_subscription(&common, &common);
+        let linked_sub = detached_subscription(&linked, &common);
+        let batch: GitStateEventBatch = Arc::new(vec![ref_event(Some("refs/heads/wt1"))]);
+
+        assert_eq!(
+            main_sub.relevant_kinds(&batch),
+            HashSet::from([GitStateEventKind::RefsChanged]),
+            "another worktree's branch moving is a ref change, not a HEAD move"
+        );
+        assert_eq!(
+            linked_sub.relevant_kinds(&batch),
+            HashSet::from([GitStateEventKind::RefsChanged, GitStateEventKind::HeadMoved]),
+        );
+
+        let main_moved: GitStateEventBatch = Arc::new(vec![ref_event(Some("refs/heads/main"))]);
+        assert!(main_sub
+            .relevant_kinds(&main_moved)
+            .contains(&GitStateEventKind::HeadMoved));
+        assert!(!linked_sub
+            .relevant_kinds(&main_moved)
+            .contains(&GitStateEventKind::HeadMoved));
+    }
+
+    #[test]
+    fn a_detached_head_ignores_every_ref_change() {
+        let dir = tempdir().unwrap();
+        let (common, linked) = fake_git_dirs(dir.path());
+        std::fs::write(
+            linked.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let linked_sub = detached_subscription(&linked, &common);
+        let batch: GitStateEventBatch = Arc::new(vec![
+            ref_event(Some("refs/heads/wt1")),
+            ref_event(Some("refs/heads/main")),
+            ref_event(None),
+        ]);
+
+        assert_eq!(
+            linked_sub.relevant_kinds(&batch),
+            HashSet::from([GitStateEventKind::RefsChanged])
+        );
+    }
+
+    #[test]
+    fn a_packed_refs_rewrite_moves_head_unless_a_loose_ref_shadows_the_branch() {
+        let dir = tempdir().unwrap();
+        let (common, _linked) = fake_git_dirs(dir.path());
+        let main_sub = detached_subscription(&common, &common);
+        let batch: GitStateEventBatch = Arc::new(vec![ref_event(None)]);
+
+        assert!(
+            main_sub
+                .relevant_kinds(&batch)
+                .contains(&GitStateEventKind::HeadMoved),
+            "a packed branch may have moved"
+        );
+
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        std::fs::write(
+            common.join("refs/heads/main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            main_sub.relevant_kinds(&batch),
+            HashSet::from([GitStateEventKind::RefsChanged]),
+            "a loose ref wins over packed-refs, so the rewrite cannot move HEAD"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_head_treats_every_ref_change_as_a_head_move() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("gone/.git");
+        let sub = detached_subscription(&missing, &missing);
+        let batch: GitStateEventBatch = Arc::new(vec![ref_event(Some("refs/heads/other"))]);
+
+        assert!(sub
+            .relevant_kinds(&batch)
+            .contains(&GitStateEventKind::HeadMoved));
+    }
+
+    #[test]
+    fn changed_refs_names_each_ref_or_none_when_unattributable() {
+        let dir = tempdir().unwrap();
+        let (common, _linked) = fake_git_dirs(dir.path());
+        let sub = detached_subscription(&common, &common);
+
+        let named: GitStateEventBatch = Arc::new(vec![
+            ref_event(Some("refs/heads/wt1")),
+            ref_event(Some("refs/remotes/origin/main")),
+            GitStateEvent {
+                kind: GitStateEventKind::IndexChanged,
+                scope: GitEventScope::Worktree(common.clone()),
+                ref_name: None,
+            },
+        ]);
+        assert_eq!(
+            sub.changed_refs(&named),
+            Some(BTreeSet::from([
+                "refs/heads/wt1".to_string(),
+                "refs/remotes/origin/main".to_string(),
+            ]))
+        );
+
+        let packed: GitStateEventBatch =
+            Arc::new(vec![ref_event(Some("refs/heads/wt1")), ref_event(None)]);
+        assert_eq!(sub.changed_refs(&packed), None);
     }
 
     #[test]
@@ -638,12 +1040,30 @@ mod tests {
         wait_for_watcher_count(&service, 1).await;
         sleep(Duration::from_millis(200)).await;
 
-        // A commit in the linked worktree moves a shared ref: both see it.
+        // A commit in the linked worktree moves its own branch: HEAD moved
+        // there, while the main worktree only sees a ref change.
         std::fs::write(wt1.join("file.txt"), "linked change").unwrap();
         git(&wt1, &["add", "."]);
         git(&wt1, &["commit", "-q", "-m", "linked commit"]);
         expect_kind(&mut linked_sub, GitStateEventKind::HeadMoved).await;
+        expect_kind_without(
+            &mut main_sub,
+            GitStateEventKind::RefsChanged,
+            GitStateEventKind::HeadMoved,
+        )
+        .await;
+
+        // A commit on main moves the main worktree's HEAD, not the linked one's.
+        std::fs::write(repo.join("file.txt"), "main change").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "main commit"]);
         expect_kind(&mut main_sub, GitStateEventKind::HeadMoved).await;
+        expect_kind_without(
+            &mut linked_sub,
+            GitStateEventKind::RefsChanged,
+            GitStateEventKind::HeadMoved,
+        )
+        .await;
 
         // Staging in the linked worktree is local: tagged with its git dir,
         // so the main worktree's filter drops it.

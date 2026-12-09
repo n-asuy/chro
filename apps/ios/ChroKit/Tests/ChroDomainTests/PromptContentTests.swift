@@ -35,13 +35,25 @@ final class PromptContentTests: XCTestCase {
         ])
     }
 
+    /// A scheduled run's instruction goes last when the prompt is a slash command.
+    func testContextBlockAfterASlashCommandIsLeftOut() {
+        let parsed = PromptContent.parse("/review the open PR\n\n<context>\nScheduled run. Do the work again now.\n</context>")
+        XCTAssertEqual(parsed.text, "/review the open PR")
+        XCTAssertEqual(parsed.attachments, [])
+    }
+
+    func testContextBlockInTheMiddleOfTheTextStays() {
+        let content = "explain\n<context>\nliteral\n</context>\nthis markup"
+        XCTAssertEqual(PromptContent.parse(content).text, content)
+    }
+
     func testXmlAttributesAreUnescaped() {
         let parsed = PromptContent.parse("<context>\n<file path=\"a &amp; b &quot;c&quot;.md\" />\n</context>\n\nRead it")
         XCTAssertEqual(parsed.attachments, [.file(path: "a & b \"c\".md", isDirectory: false)])
         XCTAssertEqual(parsed.text, "Read it")
     }
 
-    func testPageAnnotationsAreCounted() {
+    func testPageAnnotationsCarryTheirNotes() {
         let content = """
         <context>
         <page_annotations path="docs/index.html" viewport="390x844">
@@ -50,15 +62,22 @@ final class PromptContentTests: XCTestCase {
         <element>h1</element>
         <comment>Bigger</comment>
         </annotation>
-        <annotation n="2" selector="p" rect="0,20,10,10">
+        <annotation n="2" selector="main &gt; p" rect="0,20,10,10">
         <element>p</element>
-        <comment>Shorter</comment>
+        <text>Once</text>
+        <comment>Shorter &amp; plainer</comment>
+        </annotation>
+        <annotation n="3" selector="a" rect="0,0,1,1">
+        <element>a</element>
         </annotation>
         </page_annotations>
         </context>
         Apply the notes
         """
-        XCTAssertEqual(PromptContent.parse(content).attachments, [.annotations(path: "docs/index.html", noteCount: 2)])
+        XCTAssertEqual(PromptContent.parse(content).attachments, [.annotations(path: "docs/index.html", notes: [
+            PageAnnotation(selector: "h1", element: "h1", comment: "Bigger"),
+            PageAnnotation(selector: "main > p", element: "p", comment: "Shorter & plainer"),
+        ])], "a note without a comment is dropped")
     }
 
     func testMarkupNotAtTheStartStaysText() {
@@ -102,10 +121,26 @@ final class PromptContentTests: XCTestCase {
         XCTAssertEqual(PromptContent.format(text: "  ", references: [], images: []), "")
     }
 
+    /// The card follows the pills, whatever order the prompt wrote them in (UserMessageContent).
+    func testPillsAreEverythingButPageAnnotations() {
+        let note = PageAnnotation(selector: "h1", element: "h1", comment: "Bigger")
+        let content = PromptContent(attachments: [.annotations(path: "a.html", notes: [note]), .skill(name: "chro")], text: "")
+        XCTAssertEqual(content.pills, [.skill(name: "chro")])
+        XCTAssertEqual(content.annotationCards, [.init(path: "a.html", notes: [note])])
+        XCTAssertEqual(content.annotationCards.first?.heading, "1 notes on a.html")
+    }
+
+    /// The copy button's text: the prompt without its markup, or all of it when nothing else is left.
+    func testCopyText() {
+        XCTAssertEqual(PromptContent.copyText("<context>\n<file path=\"a\" />\n</context>\n\n  Ship it \n"), "Ship it")
+        XCTAssertEqual(PromptContent.copyText("<context>\n<file path=\"a\" />\n</context>"), "<context>\n<file path=\"a\" />\n</context>")
+    }
+
     func testAttachmentLabels() {
+        let note = PageAnnotation(selector: "h1", element: "h1", comment: "Bigger")
         XCTAssertEqual(PromptAttachment.file(path: "src/stock.ts", isDirectory: false).label, "stock.ts")
-        XCTAssertEqual(PromptAttachment.skill(name: "chro").label, "chro")
+        XCTAssertEqual(PromptAttachment.skill(name: "chro").label, "#chro")
         XCTAssertEqual(PromptAttachment.image(name: "shelf-photo.png", path: "/x").label, "shelf-photo.png")
-        XCTAssertEqual(PromptAttachment.annotations(path: "docs/index.html", noteCount: 2).label, "2 notes on index.html")
+        XCTAssertEqual(PromptAttachment.annotations(path: "docs/index.html", notes: [note, note]).label, "2 notes on index.html")
     }
 }

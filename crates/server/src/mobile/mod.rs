@@ -42,7 +42,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use self::{
@@ -138,9 +137,8 @@ impl MobileHub {
     }
 
     /// Start the phone listener for this server and make it reachable from
-    /// `state`: bind the first free port of the plan on loopback, remember a
-    /// fallback port, and open to the network when a phone paired from there
-    /// before.
+    /// `state`: bind the first free port of the plan on loopback, remember it,
+    /// and open to the network when a phone paired from there before.
     pub(crate) async fn start(
         state: AppState,
         link: Arc<dyn DeviceLink>,
@@ -150,8 +148,8 @@ impl MobileHub {
         let hub = Self::new(state.clone(), link, HubConfig::default());
         let socket = listener::bind_loopback(&choice.plan(data_dir)).await?;
         let port = hub.open(socket).await?;
-        if choice == PortChoice::Planned && port != listener::DEFAULT_PORT {
-            if let Err(err) = listener::save_fallback_port(data_dir, port) {
+        if choice == PortChoice::Planned {
+            if let Err(err) = listener::remember_port(data_dir, port) {
                 tracing::warn!(port, error = %err, "could not remember the phone listener port");
             }
         }
@@ -162,7 +160,10 @@ impl MobileHub {
 
     /// Serve phones on `socket` (bound to loopback), opening it to the
     /// network when a phone paired from there before. Returns the port.
-    pub(crate) async fn open(self: &Arc<Self>, socket: TcpListener) -> std::io::Result<u16> {
+    pub(crate) async fn open(
+        self: &Arc<Self>,
+        socket: listener::BoundListener,
+    ) -> std::io::Result<u16> {
         let handle = listener::spawn(Arc::clone(self), socket)?;
         let port = handle.port();
         self.listener
@@ -194,6 +195,20 @@ impl MobileHub {
     /// Terminate every connection of a device.
     pub(crate) fn disconnect(&self, device_id: Uuid) -> usize {
         self.table.disconnect(device_id)
+    }
+
+    /// Unpair a device: remove it on disk first, then cut its connections.
+    /// `Ok(false)` when there is no such device.
+    pub(crate) async fn revoke(&self, device_id: Uuid) -> Result<bool, link::LinkError> {
+        let link = self.link();
+        let removed = tokio::task::spawn_blocking(move || link.revoke(device_id))
+            .await
+            .map_err(|err| link::LinkError(err.to_string()))??;
+        if removed {
+            let cut = self.disconnect(device_id);
+            tracing::info!(device = %device_id, connections = cut, "revoked a paired device");
+        }
+        Ok(removed)
     }
 
     fn has_network_devices(&self) -> bool {

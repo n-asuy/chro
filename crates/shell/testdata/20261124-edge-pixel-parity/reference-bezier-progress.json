@@ -1,0 +1,232 @@
+{
+  "reference_sha256": "5ed25a817c216df7df41d25da95c96029d0087bd134c8a9422efe461751a37b3",
+  "reference_revision": "e3b820b7",
+  "chromium_revision": "0cefb18236a23db1ebb6b2bc040fbbaf8cbe759e",
+  "scope": "Actual WAAPI computedTiming.progress values; no synthetic expected easing values.",
+  "cases": [
+    {
+      "control_points": [
+        0.22,
+        1.0,
+        0.36,
+        1.0
+      ],
+      "phase": 0.0,
+      "reference_progress": 0,
+      "example": {
+        "group": "surfaces",
+        "key": "light/list-flash",
+        "frame": 0,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.22,
+        1.0,
+        0.36,
+        1.0
+      ],
+      "phase": 0.25,
+      "reference_progress": 0.7648647190589527,
+      "example": {
+        "group": "surfaces",
+        "key": "light/list-flash",
+        "frame": 1,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.22,
+        1.0,
+        0.36,
+        1.0
+      ],
+      "phase": 0.5,
+      "reference_progress": 0.9613825478071126,
+      "example": {
+        "group": "surfaces",
+        "key": "light/list-flash",
+        "frame": 2,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.22,
+        1.0,
+        0.36,
+        1.0
+      ],
+      "phase": 0.75,
+      "reference_progress": 0.9968942173257588,
+      "example": {
+        "group": "surfaces",
+        "key": "light/list-flash",
+        "frame": 3,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.22,
+        1.0,
+        0.36,
+        1.0
+      ],
+      "phase": 0.75,
+      "reference_progress": 0.9968942173257587,
+      "example": {
+        "group": "surfaces",
+        "key": "light/talk",
+        "frame": 3,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.25,
+        0.1,
+        0.25,
+        1
+      ],
+      "phase": 0.0,
+      "reference_progress": 0,
+      "example": {
+        "group": "transitions",
+        "key": "light/collapsed-to-tiles",
+        "frame": 0,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.25,
+        0.1,
+        0.25,
+        1
+      ],
+      "phase": 0.25,
+      "reference_progress": 0.4085105913555371,
+      "example": {
+        "group": "transitions",
+        "key": "light/collapsed-to-tiles",
+        "frame": 1,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.25,
+        0.1,
+        0.25,
+        1
+      ],
+      "phase": 0.5,
+      "reference_progress": 0.8024033910598437,
+      "example": {
+        "group": "transitions",
+        "key": "light/collapsed-to-tiles",
+        "frame": 2,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.25,
+        0.1,
+        0.25,
+        1
+      ],
+      "phase": 0.75,
+      "reference_progress": 0.9604589783649767,
+      "example": {
+        "group": "transitions",
+        "key": "light/collapsed-to-tiles",
+        "frame": 3,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.25,
+        0.1,
+        0.25,
+        1
+      ],
+      "phase": 0.75,
+      "reference_progress": 0.9604589783649768,
+      "example": {
+        "group": "transitions",
+        "key": "light/tiles-to-more",
+        "frame": 3,
+        "name": "opacity"
+      }
+    },
+    {
+      "control_points": [
+        0.4,
+        0.0,
+        0.2,
+        1.0
+      ],
+      "phase": 0.0,
+      "reference_progress": 0,
+      "example": {
+        "group": "transitions",
+        "key": "light/settings-to-settings-look",
+        "frame": 0,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.4,
+        0.0,
+        0.2,
+        1.0
+      ],
+      "phase": 0.25,
+      "reference_progress": 0.2365872285687067,
+      "example": {
+        "group": "transitions",
+        "key": "light/settings-to-settings-look",
+        "frame": 1,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.4,
+        0.0,
+        0.2,
+        1.0
+      ],
+      "phase": 0.5,
+      "reference_progress": 0.7755613111200615,
+      "example": {
+        "group": "transitions",
+        "key": "light/settings-to-settings-look",
+        "frame": 2,
+        "name": "background-color"
+      }
+    },
+    {
+      "control_points": [
+        0.4,
+        0.0,
+        0.2,
+        1.0
+      ],
+      "phase": 0.75,
+      "reference_progress": 0.9593677367990281,
+      "example": {
+        "group": "transitions",
+        "key": "light/settings-to-settings-look",
+        "frame": 3,
+        "name": "background-color"
+      }
+    }
+  ]
+}

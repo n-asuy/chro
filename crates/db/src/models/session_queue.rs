@@ -31,7 +31,7 @@ impl SessionQueueItem {
         prompt: &str,
         options: Option<&str>,
     ) -> Result<(Self, u32), sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::begin_write(pool).await?;
         let item = sqlx::query_as::<_, Self>(
             "INSERT INTO session_queue (id, task_id, prompt, options, seq) \
              VALUES (?, ?, ?, ?, \
@@ -114,7 +114,7 @@ impl SessionQueueItem {
         task_id: Uuid,
         ids: &[Uuid],
     ) -> Result<bool, sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::begin_write(pool).await?;
         let mut waiting: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM session_queue WHERE task_id = ?")
                 .bind(task_id)

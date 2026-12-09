@@ -1,0 +1,1780 @@
+{
+  "scope": "Mac preview, before/after transcript presentation notification scope. All timed phases retained. One CPU core is 100%; UI process excludes its embedded server. Debugger caller trace is separate and its performance data is excluded.",
+  "captures": {
+    "fanout-before-scroll-01": {
+      "build": {
+        "source": "d5dbf181 before transcript presentation fanout fix; production same as 7cc0f17c",
+        "sha256": "d4aace64fea15c420ed703564133c81f32f4b057ed188e09560861f7c8757200",
+        "provenance": "recorded before launching the isolated process"
+      },
+      "result": {
+        "scenario": "transcript-scroll",
+        "interaction_cases": [
+          {
+            "list_work": {
+              "scroll_events": 60,
+              "momentum_events": 0,
+              "layout_cache_hits": 2300,
+              "row_layouts": 34,
+              "repeated_row_layouts": 4,
+              "render_cpu_ms": 32.18774,
+              "layout_cpu_ms": 48.551917,
+              "prepaint_cpu_ms": 18.459765,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 347,
+              "presentations": 353,
+              "scene_cpu_ms": 877.304209,
+              "scene_wall_ms": 910.275118,
+              "renderer_cpu_ms": 375.345746,
+              "renderer_wall_ms": 876.321463,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 1109,
+                  "cpu_ms": 205.51407,
+                  "wall_ms": 205.858522
+                },
+                {
+                  "source": "new_child",
+                  "calls": 27,
+                  "cpu_ms": 2.497877,
+                  "wall_ms": 2.503585
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 58,
+                  "cpu_ms": 2.280464,
+                  "wall_ms": 2.292914
+                }
+              ],
+              "child_raster_hits": 84,
+              "child_raster_misses": 85,
+              "graphite_calls": 1194,
+              "graphite_cpu_ms": 210.292411,
+              "graphite_wall_ms": 210.655021,
+              "root_raster_frames": 346,
+              "root_full_replays": 0,
+              "root_target_pixels": 1926948736,
+              "root_damage_pixels": 225232256,
+              "root_total_commands": 986846,
+              "root_recorded_commands": 123548,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 60,
+              "accessibility_publications": 110
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 346,
+              "Composer(TabId(fixture-id))": 94,
+              "RightDock": 76,
+              "Session(TabId(fixture-id))": 346,
+              "SessionHeader(TabId(fixture-id))": 93,
+              "Sidebar": 55,
+              "Tooltip": 55,
+              "TopBar": 55,
+              "Transcript(TabId(fixture-id))": 346,
+              "TranscriptList(TabId(fixture-id))": 346
+            },
+            "input_dispatch_ms": 0.00504,
+            "max_delivery_lateness_ms": 6.995417000000001,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 247.0,
+            "phase": "wheel-scroll",
+            "delivered": 0,
+            "seconds": 2.992357542,
+            "main_thread_cpu_pct": 48.91193580502954,
+            "fps": 115.96207843801841,
+            "shell_renders_per_second": 115.6278937739319,
+            "shell_renders": 346,
+            "frames": 347,
+            "ms_per_frame": 2.622887008645533
+          },
+          {
+            "list_work": {
+              "scroll_events": 354,
+              "momentum_events": 0,
+              "layout_cache_hits": 2355,
+              "row_layouts": 29,
+              "repeated_row_layouts": 4,
+              "render_cpu_ms": 30.873186,
+              "layout_cpu_ms": 44.637384,
+              "prepaint_cpu_ms": 16.399692,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 357,
+              "presentations": 357,
+              "scene_cpu_ms": 756.553325,
+              "scene_wall_ms": 814.284115,
+              "renderer_cpu_ms": 847.045197,
+              "renderer_wall_ms": 1412.177665,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 2330,
+                  "cpu_ms": 679.231496,
+                  "wall_ms": 680.156339
+                },
+                {
+                  "source": "new_child",
+                  "calls": 36,
+                  "cpu_ms": 1.278248,
+                  "wall_ms": 1.297584
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 7,
+                  "cpu_ms": 0.243291,
+                  "wall_ms": 0.244625
+                }
+              ],
+              "child_raster_hits": 314,
+              "child_raster_misses": 43,
+              "graphite_calls": 2373,
+              "graphite_cpu_ms": 680.753035,
+              "graphite_wall_ms": 681.698548,
+              "root_raster_frames": 357,
+              "root_full_replays": 0,
+              "root_target_pixels": 1988210112,
+              "root_damage_pixels": 1011765248,
+              "root_total_commands": 1016455,
+              "root_recorded_commands": 571674,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 22,
+              "accessibility_publications": 349
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 357,
+              "Composer(TabId(fixture-id))": 42,
+              "RightDock": 22,
+              "Session(TabId(fixture-id))": 357,
+              "SessionHeader(TabId(fixture-id))": 42,
+              "Sidebar": 18,
+              "Tooltip": 18,
+              "TopBar": 18,
+              "Transcript(TabId(fixture-id))": 357,
+              "TranscriptList(TabId(fixture-id))": 357
+            },
+            "input_dispatch_ms": 0.011336,
+            "max_delivery_lateness_ms": 16.985667,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 252.0,
+            "phase": "trackpad-scroll",
+            "delivered": 0,
+            "seconds": 2.992332167,
+            "main_thread_cpu_pct": 60.72604572579193,
+            "fps": 119.30493677709411,
+            "shell_renders_per_second": 119.30493677709411,
+            "shell_renders": 357,
+            "frames": 357,
+            "ms_per_frame": 2.2806004985994397
+          },
+          {
+            "list_work": {
+              "scroll_events": 352,
+              "momentum_events": 348,
+              "layout_cache_hits": 2361,
+              "row_layouts": 16,
+              "repeated_row_layouts": 2,
+              "render_cpu_ms": 29.882636,
+              "layout_cpu_ms": 43.04244,
+              "prepaint_cpu_ms": 18.188995,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 359,
+              "presentations": 359,
+              "scene_cpu_ms": 684.046963,
+              "scene_wall_ms": 715.069002,
+              "renderer_cpu_ms": 710.245429,
+              "renderer_wall_ms": 845.462373,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 1853,
+                  "cpu_ms": 560.723409,
+                  "wall_ms": 561.160983
+                },
+                {
+                  "source": "new_child",
+                  "calls": 0,
+                  "cpu_ms": 0.0,
+                  "wall_ms": 0.0
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 6,
+                  "cpu_ms": 0.205292,
+                  "wall_ms": 0.206416
+                }
+              ],
+              "child_raster_hits": 237,
+              "child_raster_misses": 6,
+              "graphite_calls": 1859,
+              "graphite_cpu_ms": 560.928701,
+              "graphite_wall_ms": 561.367399,
+              "root_raster_frames": 359,
+              "root_full_replays": 0,
+              "root_target_pixels": 1999348544,
+              "root_damage_pixels": 827336704,
+              "root_total_commands": 1018611,
+              "root_recorded_commands": 469603,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 6,
+              "accessibility_publications": 291
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 359,
+              "Composer(TabId(fixture-id))": 12,
+              "RightDock": 6,
+              "Session(TabId(fixture-id))": 359,
+              "SessionHeader(TabId(fixture-id))": 12,
+              "Sidebar": 3,
+              "Tooltip": 3,
+              "TopBar": 3,
+              "Transcript(TabId(fixture-id))": 359,
+              "TranscriptList(TabId(fixture-id))": 359
+            },
+            "input_dispatch_ms": 0.009665,
+            "max_delivery_lateness_ms": 14.397458,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 250.0,
+            "phase": "momentum-scroll",
+            "delivered": 0,
+            "seconds": 2.994619417,
+            "main_thread_cpu_pct": 51.68897226849179,
+            "fps": 119.88167777247803,
+            "shell_renders_per_second": 119.88167777247803,
+            "shell_renders": 359,
+            "frames": 359,
+            "ms_per_frame": 1.991543417827298
+          },
+          {
+            "list_work": {
+              "scroll_events": 350,
+              "momentum_events": 5,
+              "layout_cache_hits": 2387,
+              "row_layouts": 0,
+              "repeated_row_layouts": 0,
+              "render_cpu_ms": 28.405047,
+              "layout_cpu_ms": 38.514775,
+              "prepaint_cpu_ms": 17.057048,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 357,
+              "presentations": 359,
+              "scene_cpu_ms": 692.899541,
+              "scene_wall_ms": 773.090177,
+              "renderer_cpu_ms": 811.155868,
+              "renderer_wall_ms": 811.495173,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 2227,
+                  "cpu_ms": 664.345537,
+                  "wall_ms": 665.110195
+                },
+                {
+                  "source": "new_child",
+                  "calls": 0,
+                  "cpu_ms": 0.0,
+                  "wall_ms": 0.0
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 4,
+                  "cpu_ms": 0.147041,
+                  "wall_ms": 0.147833
+                }
+              ],
+              "child_raster_hits": 312,
+              "child_raster_misses": 4,
+              "graphite_calls": 2231,
+              "graphite_cpu_ms": 664.492578,
+              "graphite_wall_ms": 665.258028,
+              "root_raster_frames": 357,
+              "root_full_replays": 0,
+              "root_target_pixels": 1988210112,
+              "root_damage_pixels": 1004283904,
+              "root_total_commands": 1013196,
+              "root_recorded_commands": 563643,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 2,
+              "accessibility_publications": 344
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 357,
+              "Composer(TabId(fixture-id))": 4,
+              "RightDock": 2,
+              "Session(TabId(fixture-id))": 357,
+              "SessionHeader(TabId(fixture-id))": 4,
+              "Sidebar": 2,
+              "Tooltip": 2,
+              "TopBar": 2,
+              "Transcript(TabId(fixture-id))": 357,
+              "TranscriptList(TabId(fixture-id))": 357
+            },
+            "input_dispatch_ms": 0.009371,
+            "max_delivery_lateness_ms": 11.041583000000001,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 3177.0,
+            "phase": "reverse-scroll",
+            "delivered": 0,
+            "seconds": 2.992204875,
+            "main_thread_cpu_pct": 54.91462211457029,
+            "fps": 119.3100121528276,
+            "shell_renders_per_second": 119.3100121528276,
+            "shell_renders": 357,
+            "frames": 357,
+            "ms_per_frame": 2.165230725490196
+          }
+        ],
+        "fixture_ready": true,
+        "error": null,
+        "seconds": 11.979069833,
+        "root_frames": 1419,
+        "region_renders": {
+          "Center": 1419,
+          "Composer(TabId(fixture-id))": 152,
+          "RightDock": 106,
+          "Session(TabId(fixture-id))": 1419,
+          "SessionHeader(TabId(fixture-id))": 151,
+          "Sidebar": 78,
+          "Tooltip": 78,
+          "TopBar": 78,
+          "Transcript(TabId(fixture-id))": 1419,
+          "TranscriptList(TabId(fixture-id))": 1419
+        },
+        "window_frames": 1420,
+        "display_callbacks": 1428,
+        "process_cpu_pct": 66.96189363470087,
+        "retained_frames": 1,
+        "window_work_ms_per_frame": 2.2621602999999997,
+        "entries_at_start": 4801,
+        "entries_at_end": 4801,
+        "idle_fps": 118.5400886543108,
+        "main_thread_cpu_pct": 54.04690088845231,
+        "native_at_start": {
+          "width": 1384.0,
+          "height": 1006.0,
+          "scale_factor": 2.0,
+          "maximum_fps": 120,
+          "native_window_id": 140822,
+          "native_is_key": true,
+          "native_app_active": true,
+          "native_key_window_id": 140822
+        },
+        "window_active": true,
+        "window_active_at_start": true,
+        "activation_changes_during_interval": 0,
+        "composer_focused_at_start": true,
+        "composer_focused_at_end": true,
+        "fixture_cardinality": {
+          "running_tasks": 0,
+          "conversation_entries": 4801,
+          "conversation_rows": 8501,
+          "backend_tasks": 2049,
+          "sidebar_rows": 2056,
+          "file_tree_rows": 8259,
+          "expanded_directories": 64
+        },
+        "invalidation": {
+          "feed_revision_before": 313,
+          "feed_revision_after": 325,
+          "model_notifications": {
+            "Center": 85,
+            "Composer(TabId(fixture-id))": 97,
+            "RightDock": 96,
+            "Session(TabId(fixture-id))": 85,
+            "SessionHeader(TabId(fixture-id))": 97,
+            "Sidebar": 85,
+            "Tooltip": 85,
+            "TopBar": 85,
+            "Transcript(TabId(fixture-id))": 96
+          }
+        },
+        "render_cpu_phases": {
+          "scenes": 1420,
+          "presentations": 1428,
+          "scene_cpu_ms": 3010.804038,
+          "scene_wall_ms": 3212.718412,
+          "renderer_cpu_ms": 2743.79224,
+          "renderer_wall_ms": 3945.456674,
+          "graphite_sources": [
+            {
+              "source": "root",
+              "calls": 7519,
+              "cpu_ms": 2109.814512,
+              "wall_ms": 2112.286039
+            },
+            {
+              "source": "new_child",
+              "calls": 63,
+              "cpu_ms": 3.776125,
+              "wall_ms": 3.801169
+            },
+            {
+              "source": "stable_child",
+              "calls": 75,
+              "cpu_ms": 2.876088,
+              "wall_ms": 2.891788
+            }
+          ],
+          "child_raster_hits": 947,
+          "child_raster_misses": 138,
+          "graphite_calls": 7657,
+          "graphite_cpu_ms": 2116.466725,
+          "graphite_wall_ms": 2118.978996,
+          "root_raster_frames": 1419,
+          "root_full_replays": 0,
+          "root_target_pixels": 7902717504,
+          "root_damage_pixels": 3068618112,
+          "root_total_commands": 4035108,
+          "root_recorded_commands": 1728468,
+          "clock_failures": 0
+        },
+        "root_work": {
+          "preparations": 90,
+          "accessibility_publications": 1094
+        }
+      },
+      "native_input": {
+        "api": "CGEventPost HID; foreground guarded per event",
+        "phases": [
+          {
+            "phase": "wheel-scroll",
+            "posted_events": 60,
+            "hz": 20,
+            "seconds": 2.95139795797877,
+            "target_pid": 10757,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "trackpad-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.9930825419723988,
+            "target_pid": 10757,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "momentum-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.9920538750011474,
+            "target_pid": 10757,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "reverse-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.9920457499683835,
+            "target_pid": 10757,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          }
+        ]
+      }
+    },
+    "fanout-after-scroll-01": {
+      "build": {
+        "source": "bd7c671f typed transcript presentation notifications; Vorpal 1abd02a9 unchanged",
+        "sha256": "f746df1a7be32633c0c8ab18d15dfd4678adbf29cf3caea8cbe1dbb58036cf70",
+        "provenance": "recorded before launching the isolated process"
+      },
+      "result": {
+        "scenario": "transcript-scroll",
+        "interaction_cases": [
+          {
+            "list_work": {
+              "scroll_events": 60,
+              "momentum_events": 0,
+              "layout_cache_hits": 2247,
+              "row_layouts": 34,
+              "repeated_row_layouts": 4,
+              "render_cpu_ms": 31.355251,
+              "layout_cpu_ms": 50.073535,
+              "prepaint_cpu_ms": 19.239198,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 339,
+              "presentations": 353,
+              "scene_cpu_ms": 772.458,
+              "scene_wall_ms": 812.273126,
+              "renderer_cpu_ms": 344.245793,
+              "renderer_wall_ms": 505.387492,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 777,
+                  "cpu_ms": 185.41279,
+                  "wall_ms": 185.65143
+                },
+                {
+                  "source": "new_child",
+                  "calls": 17,
+                  "cpu_ms": 2.112626,
+                  "wall_ms": 2.116585
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 55,
+                  "cpu_ms": 2.335713,
+                  "wall_ms": 2.348707
+                }
+              ],
+              "child_raster_hits": 22,
+              "child_raster_misses": 72,
+              "graphite_calls": 849,
+              "graphite_cpu_ms": 189.861129,
+              "graphite_wall_ms": 190.116722,
+              "root_raster_frames": 338,
+              "root_full_replays": 0,
+              "root_target_pixels": 1882395008,
+              "root_damage_pixels": 196551040,
+              "root_total_commands": 966596,
+              "root_recorded_commands": 109459,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 31,
+              "accessibility_publications": 88
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 338,
+              "Composer(TabId(fixture-id))": 31,
+              "RightDock": 23,
+              "Session(TabId(fixture-id))": 338,
+              "SessionHeader(TabId(fixture-id))": 30,
+              "Sidebar": 19,
+              "Tooltip": 19,
+              "TopBar": 19,
+              "Transcript(TabId(fixture-id))": 338,
+              "TranscriptList(TabId(fixture-id))": 338
+            },
+            "input_dispatch_ms": 0.001291,
+            "max_delivery_lateness_ms": 13.249375,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 247.0,
+            "phase": "wheel-scroll",
+            "delivered": 0,
+            "seconds": 2.992513042,
+            "main_thread_cpu_pct": 41.73993504687289,
+            "fps": 113.28271430805012,
+            "shell_renders_per_second": 112.94854700920631,
+            "shell_renders": 338,
+            "frames": 339,
+            "ms_per_frame": 2.3957582300884956
+          },
+          {
+            "list_work": {
+              "scroll_events": 356,
+              "momentum_events": 0,
+              "layout_cache_hits": 2370,
+              "row_layouts": 29,
+              "repeated_row_layouts": 4,
+              "render_cpu_ms": 30.664149,
+              "layout_cpu_ms": 44.029204,
+              "prepaint_cpu_ms": 16.381647,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 359,
+              "presentations": 359,
+              "scene_cpu_ms": 698.445621,
+              "scene_wall_ms": 757.865163,
+              "renderer_cpu_ms": 827.196427,
+              "renderer_wall_ms": 972.052246,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 2299,
+                  "cpu_ms": 669.250512,
+                  "wall_ms": 670.089961
+                },
+                {
+                  "source": "new_child",
+                  "calls": 17,
+                  "cpu_ms": 0.627624,
+                  "wall_ms": 0.631084
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 5,
+                  "cpu_ms": 0.194792,
+                  "wall_ms": 0.195752
+                }
+              ],
+              "child_raster_hits": 310,
+              "child_raster_misses": 22,
+              "graphite_calls": 2321,
+              "graphite_cpu_ms": 670.072928,
+              "graphite_wall_ms": 670.916797,
+              "root_raster_frames": 359,
+              "root_full_replays": 0,
+              "root_target_pixels": 1999348544,
+              "root_damage_pixels": 1015406592,
+              "root_total_commands": 1022215,
+              "root_recorded_commands": 572912,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 14,
+              "accessibility_publications": 349
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 359,
+              "Composer(TabId(fixture-id))": 8,
+              "RightDock": 4,
+              "Session(TabId(fixture-id))": 359,
+              "SessionHeader(TabId(fixture-id))": 8,
+              "Sidebar": 0,
+              "Tooltip": 0,
+              "TopBar": 0,
+              "Transcript(TabId(fixture-id))": 359,
+              "TranscriptList(TabId(fixture-id))": 359
+            },
+            "input_dispatch_ms": 0.009434,
+            "max_delivery_lateness_ms": 10.932292,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 252.0,
+            "phase": "trackpad-scroll",
+            "delivered": 0,
+            "seconds": 2.995506375,
+            "main_thread_cpu_pct": 57.2739892766878,
+            "fps": 119.84618126542962,
+            "shell_renders_per_second": 119.84618126542962,
+            "shell_renders": 359,
+            "frames": 359,
+            "ms_per_frame": 2.110702540389972
+          },
+          {
+            "list_work": {
+              "scroll_events": 356,
+              "momentum_events": 353,
+              "layout_cache_hits": 2355,
+              "row_layouts": 16,
+              "repeated_row_layouts": 2,
+              "render_cpu_ms": 30.354467,
+              "layout_cpu_ms": 43.458998,
+              "prepaint_cpu_ms": 18.183691,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 358,
+              "presentations": 358,
+              "scene_cpu_ms": 669.891462,
+              "scene_wall_ms": 699.140211,
+              "renderer_cpu_ms": 745.099751,
+              "renderer_wall_ms": 886.773959,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 1907,
+                  "cpu_ms": 594.281377,
+                  "wall_ms": 594.894007
+                },
+                {
+                  "source": "new_child",
+                  "calls": 0,
+                  "cpu_ms": 0.0,
+                  "wall_ms": 0.0
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 6,
+                  "cpu_ms": 0.224375,
+                  "wall_ms": 0.225582
+                }
+              ],
+              "child_raster_hits": 244,
+              "child_raster_misses": 6,
+              "graphite_calls": 1913,
+              "graphite_cpu_ms": 594.505752,
+              "graphite_wall_ms": 595.119589,
+              "root_raster_frames": 358,
+              "root_full_replays": 0,
+              "root_target_pixels": 1993779328,
+              "root_damage_pixels": 855058432,
+              "root_total_commands": 1015886,
+              "root_recorded_commands": 485863,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 6,
+              "accessibility_publications": 300
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 358,
+              "Composer(TabId(fixture-id))": 6,
+              "RightDock": 3,
+              "Session(TabId(fixture-id))": 358,
+              "SessionHeader(TabId(fixture-id))": 6,
+              "Sidebar": 0,
+              "Tooltip": 0,
+              "TopBar": 0,
+              "Transcript(TabId(fixture-id))": 358,
+              "TranscriptList(TabId(fixture-id))": 358
+            },
+            "input_dispatch_ms": 0.009121,
+            "max_delivery_lateness_ms": 16.377959,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 250.0,
+            "phase": "momentum-scroll",
+            "delivered": 0,
+            "seconds": 2.995275292,
+            "main_thread_cpu_pct": 52.403697389428466,
+            "fps": 119.52156816976807,
+            "shell_renders_per_second": 119.52156816976807,
+            "shell_renders": 358,
+            "frames": 358,
+            "ms_per_frame": 1.952618843575419
+          },
+          {
+            "list_work": {
+              "scroll_events": 357,
+              "momentum_events": 4,
+              "layout_cache_hits": 2385,
+              "row_layouts": 0,
+              "repeated_row_layouts": 0,
+              "render_cpu_ms": 29.541892,
+              "layout_cpu_ms": 38.97532,
+              "prepaint_cpu_ms": 17.049838,
+              "clock_failures": 0
+            },
+            "render_cpu_phases": {
+              "scenes": 357,
+              "presentations": 359,
+              "scene_cpu_ms": 696.232536,
+              "scene_wall_ms": 768.053787,
+              "renderer_cpu_ms": 847.710001,
+              "renderer_wall_ms": 847.954582,
+              "graphite_sources": [
+                {
+                  "source": "root",
+                  "calls": 2277,
+                  "cpu_ms": 698.648159,
+                  "wall_ms": 699.311608
+                },
+                {
+                  "source": "new_child",
+                  "calls": 0,
+                  "cpu_ms": 0.0,
+                  "wall_ms": 0.0
+                },
+                {
+                  "source": "stable_child",
+                  "calls": 4,
+                  "cpu_ms": 0.162624,
+                  "wall_ms": 0.163459
+                }
+              ],
+              "child_raster_hits": 317,
+              "child_raster_misses": 4,
+              "graphite_calls": 2281,
+              "graphite_cpu_ms": 698.810783,
+              "graphite_wall_ms": 699.475067,
+              "root_raster_frames": 357,
+              "root_full_replays": 0,
+              "root_target_pixels": 1988210112,
+              "root_damage_pixels": 1026566144,
+              "root_total_commands": 1013025,
+              "root_recorded_commands": 576075,
+              "clock_failures": 0
+            },
+            "root_work": {
+              "preparations": 2,
+              "accessibility_publications": 352
+            },
+            "window_active_at_start": true,
+            "window_active_at_end": true,
+            "activation_changes": 0,
+            "region_renders": {
+              "Center": 357,
+              "Composer(TabId(fixture-id))": 0,
+              "RightDock": 0,
+              "Session(TabId(fixture-id))": 357,
+              "SessionHeader(TabId(fixture-id))": 0,
+              "Sidebar": 0,
+              "Tooltip": 0,
+              "TopBar": 0,
+              "Transcript(TabId(fixture-id))": 357,
+              "TranscriptList(TabId(fixture-id))": 357
+            },
+            "input_dispatch_ms": 0.009501,
+            "max_delivery_lateness_ms": 8.462875,
+            "list_scroll_travel": null,
+            "transcript_scroll_travel": 3186.0,
+            "phase": "reverse-scroll",
+            "delivered": 0,
+            "seconds": 2.998389291,
+            "main_thread_cpu_pct": 56.30696471160787,
+            "fps": 119.06392577894249,
+            "shell_renders_per_second": 119.06392577894249,
+            "shell_renders": 357,
+            "frames": 357,
+            "ms_per_frame": 2.151096635854342
+          }
+        ],
+        "fixture_ready": true,
+        "error": null,
+        "seconds": 11.99362875,
+        "root_frames": 1412,
+        "region_renders": {
+          "Center": 1412,
+          "Composer(TabId(fixture-id))": 45,
+          "RightDock": 30,
+          "Session(TabId(fixture-id))": 1412,
+          "SessionHeader(TabId(fixture-id))": 44,
+          "Sidebar": 19,
+          "Tooltip": 19,
+          "TopBar": 19,
+          "Transcript(TabId(fixture-id))": 1412,
+          "TranscriptList(TabId(fixture-id))": 1412
+        },
+        "window_frames": 1413,
+        "display_callbacks": 1429,
+        "process_cpu_pct": 64.22073052744776,
+        "retained_frames": 1,
+        "window_work_ms_per_frame": 2.1492450792639772,
+        "entries_at_start": 4801,
+        "entries_at_end": 4801,
+        "idle_fps": 117.81255110135038,
+        "main_thread_cpu_pct": 51.90976917640543,
+        "native_at_start": {
+          "width": 1384.0,
+          "height": 1006.0,
+          "scale_factor": 2.0,
+          "maximum_fps": 120,
+          "native_window_id": 140833,
+          "native_is_key": true,
+          "native_app_active": true,
+          "native_key_window_id": 140833
+        },
+        "window_active": true,
+        "window_active_at_start": true,
+        "activation_changes_during_interval": 0,
+        "composer_focused_at_start": true,
+        "composer_focused_at_end": true,
+        "fixture_cardinality": {
+          "running_tasks": 0,
+          "conversation_entries": 4801,
+          "conversation_rows": 8501,
+          "backend_tasks": 2049,
+          "sidebar_rows": 2056,
+          "file_tree_rows": 8259,
+          "expanded_directories": 64
+        },
+        "invalidation": {
+          "feed_revision_before": 313,
+          "feed_revision_after": 325,
+          "model_notifications": {
+            "Center": 19,
+            "Composer(TabId(fixture-id))": 31,
+            "RightDock": 30,
+            "Session(TabId(fixture-id))": 19,
+            "SessionHeader(TabId(fixture-id))": 31,
+            "Sidebar": 19,
+            "Tooltip": 19,
+            "TopBar": 19,
+            "Transcript(TabId(fixture-id))": 63
+          }
+        },
+        "render_cpu_phases": {
+          "scenes": 1413,
+          "presentations": 1429,
+          "scene_cpu_ms": 2837.027619,
+          "scene_wall_ms": 3037.332287,
+          "renderer_cpu_ms": 2764.251972,
+          "renderer_wall_ms": 3212.168279,
+          "graphite_sources": [
+            {
+              "source": "root",
+              "calls": 7260,
+              "cpu_ms": 2147.592838,
+              "wall_ms": 2149.947006
+            },
+            {
+              "source": "new_child",
+              "calls": 34,
+              "cpu_ms": 2.74025,
+              "wall_ms": 2.747669
+            },
+            {
+              "source": "stable_child",
+              "calls": 70,
+              "cpu_ms": 2.917504,
+              "wall_ms": 2.9335
+            }
+          ],
+          "child_raster_hits": 893,
+          "child_raster_misses": 104,
+          "graphite_calls": 7364,
+          "graphite_cpu_ms": 2153.250592,
+          "graphite_wall_ms": 2155.628175,
+          "root_raster_frames": 1412,
+          "root_full_replays": 0,
+          "root_target_pixels": 7863732992,
+          "root_damage_pixels": 3093582208,
+          "root_total_commands": 4017722,
+          "root_recorded_commands": 1744309,
+          "clock_failures": 0
+        },
+        "root_work": {
+          "preparations": 53,
+          "accessibility_publications": 1089
+        }
+      },
+      "native_input": {
+        "api": "CGEventPost HID; foreground guarded per event",
+        "phases": [
+          {
+            "phase": "wheel-scroll",
+            "posted_events": 60,
+            "hz": 20,
+            "seconds": 2.955221874988638,
+            "target_pid": 12333,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "trackpad-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.9930397080024704,
+            "target_pid": 12333,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "momentum-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.992599292017985,
+            "target_pid": 12333,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          },
+          {
+            "phase": "reverse-scroll",
+            "posted_events": 360,
+            "hz": 120,
+            "seconds": 2.993375250021927,
+            "target_pid": 12333,
+            "window": {
+              "X": 172.0,
+              "Height": 1006.0,
+              "Y": 56.0,
+              "Width": 1384.0
+            }
+          }
+        ]
+      }
+    },
+    "fanout-normal-01": {
+      "build": {
+        "source": "bd7c671f transcript presentation scope; normal environment",
+        "sha256": "f746df1a7be32633c0c8ab18d15dfd4678adbf29cf3caea8cbe1dbb58036cf70",
+        "provenance": "recorded before launching the isolated process"
+      },
+      "result": [
+        {
+          "interval_index": 0,
+          "pid": 13948,
+          "ui_thread_id": 62889492,
+          "main_thread_cpu_pct": 1.47558538837935,
+          "main_thread_user_cpu_pct": 1.2494565107633568,
+          "main_thread_system_cpu_pct": 0.226128877615993,
+          "process_cpu_pct": 3.066091967357748,
+          "process_mach_calls_per_second": 711.1134450358828,
+          "process_messages_sent_per_second": 264.2934985486188,
+          "seconds": 5.0020148329786025,
+          "foreground_checks_passed": 49,
+          "window_title": "Fixture project | Long transcript performance fixture",
+          "thread_identification": "thread-identification.sample.txt",
+          "focused_role": "AXTextArea",
+          "focused_role_error": null,
+          "focus_setup": "AX Focus on loaded composer; three-second settlement",
+          "profiler_environment": "no CHRO_* or GPUI_PROFILE_RENDER_PHASES variables",
+          "profiler_variables_found": [],
+          "self_clock_calibration_error_ns": 2042,
+          "self_process_clock_calibration_error_ns": 0,
+          "process_timebase": [
+            125,
+            3
+          ],
+          "threads": [
+            {
+              "name": "main",
+              "cpu_pct": 1.4772847036120755
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.21477345347260302
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.19993943108810414
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.18952362830869185
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.1600754949227527
+            },
+            {
+              "name": "chro-single-instance",
+              "cpu_pct": 0.09552150802309385
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.08094738090948242
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.06591343908583935
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.06557357603929423
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.049380101468614865
+            },
+            {
+              "name": "chro-services",
+              "cpu_pct": 0.0403637347632119
+            },
+            {
+              "name": "chro-window-services",
+              "cpu_pct": 0.03654527347555788
+            },
+            {
+              "name": "notify-rs debouncer loop",
+              "cpu_pct": 0.0237104454825009
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.02249093690372134
+            },
+            {
+              "name": "chro-backend",
+              "cpu_pct": 0.016793232888111936
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0005197905417748933
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "com.apple.NSEventThread",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-workspace-ui-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-window-state-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "notify-rs fsevents loop",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            }
+          ]
+        },
+        {
+          "interval_index": 1,
+          "pid": 13948,
+          "ui_thread_id": 62889492,
+          "main_thread_cpu_pct": 1.392430841378508,
+          "main_thread_user_cpu_pct": 1.174887873119634,
+          "main_thread_system_cpu_pct": 0.21754296825887412,
+          "process_cpu_pct": 2.905897611263586,
+          "process_mach_calls_per_second": 735.2664614186782,
+          "process_messages_sent_per_second": 268.9317002906361,
+          "seconds": 5.004988249973394,
+          "foreground_checks_passed": 49,
+          "window_title": "Fixture project | Long transcript performance fixture",
+          "thread_identification": "thread-identification.sample.txt",
+          "focused_role": "AXTextArea",
+          "focused_role_error": null,
+          "focus_setup": "AX Focus on loaded composer; three-second settlement",
+          "profiler_environment": "no CHRO_* or GPUI_PROFILE_RENDER_PHASES variables",
+          "profiler_variables_found": [],
+          "self_clock_calibration_error_ns": 2042,
+          "self_process_clock_calibration_error_ns": 0,
+          "process_timebase": [
+            125,
+            3
+          ],
+          "threads": [
+            {
+              "name": "main",
+              "cpu_pct": 1.392430841378508
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.3290517215517449
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.28349716905080496
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.25162896236703347
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.14065967088009496
+            },
+            {
+              "name": "chro-single-instance",
+              "cpu_pct": 0.09066954353037938
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0640161343039523
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.056663469689765524
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0517883333694895
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.04547463223339433
+            },
+            {
+              "name": "chro-services",
+              "cpu_pct": 0.03886123009400351
+            },
+            {
+              "name": "chro-window-services",
+              "cpu_pct": 0.03828180815429857
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.03150856547981672
+            },
+            {
+              "name": "notify-rs debouncer loop",
+              "cpu_pct": 0.02353651879215225
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.021458591835969033
+            },
+            {
+              "name": "chro-backend",
+              "cpu_pct": 0.016683355850124898
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "com.apple.NSEventThread",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-workspace-ui-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-window-state-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "notify-rs fsevents loop",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            }
+          ]
+        },
+        {
+          "interval_index": 2,
+          "pid": 13948,
+          "ui_thread_id": 62889492,
+          "main_thread_cpu_pct": 1.4277671566210541,
+          "main_thread_user_cpu_pct": 1.2154059045863554,
+          "main_thread_system_cpu_pct": 0.21236125203469866,
+          "process_cpu_pct": 2.9441963851504305,
+          "process_mach_calls_per_second": 709.1366797356337,
+          "process_messages_sent_per_second": 263.02814840250676,
+          "seconds": 5.003266790998168,
+          "foreground_checks_passed": 49,
+          "window_title": "Fixture project | Long transcript performance fixture",
+          "thread_identification": "thread-identification.sample.txt",
+          "focused_role": "AXTextArea",
+          "focused_role_error": null,
+          "focus_setup": "AX Focus on loaded composer; three-second settlement",
+          "profiler_environment": "no CHRO_* or GPUI_PROFILE_RENDER_PHASES variables",
+          "profiler_variables_found": [],
+          "self_clock_calibration_error_ns": 2042,
+          "self_process_clock_calibration_error_ns": 0,
+          "process_timebase": [
+            125,
+            3
+          ],
+          "threads": [
+            {
+              "name": "main",
+              "cpu_pct": 1.427767156621054
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.3073791712980358
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.2912497096140827
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.2507961402853081
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.15599807737701862
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.13645084871914237
+            },
+            {
+              "name": "chro-single-instance",
+              "cpu_pct": 0.08910178461841757
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.06104011893778539
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.048588254465539056
+            },
+            {
+              "name": "chro-services",
+              "cpu_pct": 0.04147290333854115
+            },
+            {
+              "name": "chro-window-services",
+              "cpu_pct": 0.03781529306820234
+            },
+            {
+              "name": "notify-rs debouncer loop",
+              "cpu_pct": 0.021046249260474135
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.02000692830933961
+            },
+            {
+              "name": "chro-backend",
+              "cpu_pct": 0.01572972285659368
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.011752321524367323
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0004796865928313193
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-external-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-backend-io",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-gpui-http",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "com.apple.NSEventThread",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-workspace-ui-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "chro-window-state-writer",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "notify-rs fsevents loop",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            },
+            {
+              "name": "tokio-rt-worker",
+              "cpu_pct": 0.0
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

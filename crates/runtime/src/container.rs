@@ -32,14 +32,19 @@ pub enum ContainerError {
     Other(#[from] anyhow::Error),
 }
 
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait generates must_use on an already must-use boxed future"
+)]
 #[async_trait]
 pub trait ContainerService: Send + Sync {
     async fn start_execution(&self, params: ExecutionStartParams) -> Result<(), ContainerError>;
 
     async fn cancel_execution(&self, task_run_id: Uuid) -> Result<(), ContainerError>;
 
-    /// Drop the in-memory state of a run whose session was deleted. The run's
-    /// log file stays on disk.
+    /// Drop the in-memory state of a run that will not execute: its session
+    /// was deleted, or its provisioning failed. Streams following its log end;
+    /// the log file stays on disk.
     async fn release_task_run(&self, task_run_id: Uuid);
 
     async fn execution_event_stream(
@@ -48,6 +53,15 @@ pub trait ContainerService: Send + Sync {
     ) -> Result<ExecutionEventStream, ContainerError>;
 
     async fn cleanup_orphan_executions(&self) -> Result<(), ContainerError>;
+
+    async fn stream_diff_scoped(
+        &self,
+        task_run_id: Uuid,
+        stats_only: bool,
+        _scope: log_types::DiffScope,
+    ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, ContainerError> {
+        self.stream_diff(task_run_id, stats_only).await
+    }
 
     async fn stream_diff(
         &self,

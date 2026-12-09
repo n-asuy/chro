@@ -20,7 +20,7 @@ use db::models::{TaskRecord, TaskRun};
 use log_types::LogEntry;
 use runtime::Runtime;
 use serde::Deserialize;
-use server_contract::{
+use server_contract::operator::{
     api::{SessionState, SessionView, WaitFor, WaitOutcome, DEFAULT_WAIT_MS, MAX_WAIT_MS},
     Envelope, ErrorCode,
 };
@@ -90,7 +90,7 @@ pub(crate) async fn wait(
     tokio::spawn(async move {
         let envelope = match watch(&state, task.id, params.condition, deadline, &tx).await {
             Ok(outcome) => serde_json::to_vec(&Envelope::success(outcome, meta())),
-            Err(err) => serde_json::to_vec(&Envelope::<()>::failure(err.0, meta())),
+            Err(err) => serde_json::to_vec(&Envelope::<()>::failure(*err.0, meta())),
         };
         if let Ok(body) = envelope {
             let _ = tx.send(Ok(Bytes::from(body))).await;
@@ -180,8 +180,8 @@ async fn watch(
             tokio::select! {
                 _ = sleep_until(deadline) => {
                     let handle = view.handle();
-                    return Err(V1Error(
-                        server_contract::ErrorBody::new(
+                    return Err(V1Error::from(
+                        server_contract::operator::ErrorBody::new(
                             ErrorCode::Timeout,
                             format!("session {handle} is still {} after the wait ran out", view.state.as_str()),
                         )
@@ -234,7 +234,7 @@ async fn watch(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use server_contract::api::ProjectView;
+    use server_contract::operator::api::ProjectView;
 
     fn view(state: SessionState, queued: usize) -> SessionView {
         SessionView {
@@ -256,7 +256,7 @@ mod tests {
             summary: None,
             turn: None,
             queue: (0..queued)
-                .map(|_| server_contract::api::QueuedMessage {
+                .map(|_| server_contract::operator::api::QueuedMessage {
                     id: Uuid::new_v4(),
                     prompt: String::new(),
                     created_at: Utc::now(),
@@ -264,6 +264,7 @@ mod tests {
                 .collect(),
             parent: None,
             children: Vec::new(),
+            icon: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

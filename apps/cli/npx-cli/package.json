@@ -1,6 +1,6 @@
 {
   "name": "@chro-ai/cli",
-  "version": "0.1.63",
+  "version": "0.1.65",
   "description": "Chro CLI",
   "license": "Apache-2.0",
   "repository": {
@@ -14,7 +14,9 @@
   "bin": {
     "chro": "bin/cli.js"
   },
-  "scripts": {},
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "files": [
     "bin"
   ],

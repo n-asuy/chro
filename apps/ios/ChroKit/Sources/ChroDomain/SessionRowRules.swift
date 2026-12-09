@@ -21,10 +21,13 @@ public struct MarkerFields: Equatable, Sendable {
 public enum StatusMarker: Equatable, Sendable {
     case cleaned, completedUnread, failedUnread
 
-    public static func derive(_ fields: MarkerFields, lastViewedAt: Date?) -> StatusMarker? {
+    /// - Parameter quiet: an automation's session whose last run is not delivered
+    ///   to the inbox (nothing to report, skipped) reads as viewed.
+    public static func derive(_ fields: MarkerFields, lastViewedAt: Date?, quiet: Bool = false) -> StatusMarker? {
         if fields.isRunning { return nil }
         if fields.worktreeDeleted { return .cleaned }
         guard fields.status == "completed" || fields.status == "failed" else { return nil }
+        if quiet { return nil }
         if let lastViewedAt, lastViewedAt >= fields.updatedAt { return nil }
         return fields.status == "failed" ? .failedUnread : .completedUnread
     }
@@ -36,6 +39,55 @@ public enum StatusMarker: Equatable, Sendable {
         case .completedUnread: return "Completed (unread)"
         case .failedUnread: return "Failed (unread)"
         }
+    }
+}
+
+/// What leads a session row (session-leading-marker.tsx): a session an
+/// automation runs in shows a clock, else with session icons on its icon; either
+/// carries the unread result or failure on its corner. With icons off it is the
+/// status mark, and a reclaimed worktree is always its struck-through bullet.
+public enum LeadingMarker: Equatable, Sendable {
+    public enum Badge: Equatable, Sendable { case completed, failed }
+
+    case clock(badge: Badge?)
+    /// A `SessionIcon` name.
+    case icon(String, badge: Badge?)
+    case status(StatusMarker?)
+
+    public static func resolve(_ marker: StatusMarker?, icon: String?, scheduled: Bool, showsIcons: Bool) -> LeadingMarker {
+        if marker == .cleaned { return .status(.cleaned) }
+        let badge: Badge? = switch marker {
+        case .completedUnread?: .completed
+        case .failedUnread?: .failed
+        default: nil
+        }
+        if scheduled { return .clock(badge: badge) }
+        if showsIcons { return .icon(SessionIcon.resolve(icon), badge: badge) }
+        return .status(marker)
+    }
+}
+
+/// Session icons: names the server's titling call picks from and a person
+/// chooses among. Drawings come from the phone's committed path catalog
+/// (scripts/assets/session-icons.json).
+public enum SessionIcon {
+    public static let names = [
+        "agent", "search", "pencil", "shield", "flask", "book", "box", "chat", "eye", "bolt", "terminal", "globe", "code", "server",
+        "database", "cloud", "phone", "monitor", "browser", "branch", "bug", "rocket", "chart", "coin", "cart", "mail", "calendar",
+        "music", "camera", "image", "map", "home", "building", "people", "user", "heart", "star", "flag", "leaf", "sun", "moon", "key",
+        "lock", "gift", "coffee", "gamepad", "puzzle", "wrench",
+    ]
+
+    /// Drawn for a session that has no icon yet: one titled before icons existed,
+    /// or whose titling call failed or named no icon.
+    public static let fallback = "chat"
+
+    private static let known = Set(names)
+
+    /// The session's icon when it is one of the set, else the neutral default.
+    public static func resolve(_ icon: String?) -> String {
+        guard let icon, known.contains(icon) else { return fallback }
+        return icon
     }
 }
 

@@ -1,7 +1,7 @@
 name: Setup Azure Artifact Signing
 description: >
   Installs SignTool and the Azure Artifact Signing dlib, writes the signing
-  metadata, and exports the environment that apps/desktop/scripts/sign-windows.ps1
+  metadata, and exports the environment that scripts/sign-windows.ps1
   reads. Authentication is GitHub OIDC workload identity federation: the sign
   hook mints a fresh GitHub ID token for every file, so the calling job needs
   `permissions: id-token: write` and no client secret exists anywhere.

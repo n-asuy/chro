@@ -10,19 +10,19 @@ use db::{
     models::{SessionQueueItem, TaskContextRef, TaskContextRefInput, TaskRecord, TaskRun},
     types::TaskStatus,
 };
-use executors::{BaseCodingAgent, ExecutorProfileId, ReasoningEffort};
+use executors::{ExecutorProfileId, ReasoningEffort};
 use git::DiffTarget;
 use runtime::{
     ForkWorkspace, MessageOptions, Runtime, RuntimeError, SendOutcome, SendTaskMessageParams,
     TaskService, WhenBusy,
 };
 use serde::Deserialize;
-use server_contract::{
+use server_contract::operator::{
     api::{
-        AgentChoice, Delegate, DiffFile, DiffView, Fork, Forked, Merge, Merged, MessageAccepted,
-        NewSession, Rebase, Rebased, RefDirection, RefView, Refs, SendMessage, SessionList,
-        SessionListQuery, SessionStarted, SessionView, Transcript, UpdateSession,
-        DEFAULT_SESSION_LIMIT,
+        AgentChoice, Delegate, DeletePlan, DiffFile, DiffView, Fork, Forked, Merge, Merged,
+        MessageAccepted, NewSession, Rebase, Rebased, RefDirection, RefView, Refs, SendMessage,
+        SessionDeleted, SessionList, SessionListQuery, SessionStarted, SessionState, SessionView,
+        Transcript, UpdateSession, DEFAULT_SESSION_LIMIT,
     },
     ErrorCode,
 };
@@ -49,37 +49,21 @@ where
         .map_err(|err| RuntimeError::Other(anyhow::anyhow!("turn start task failed: {err}")))?
 }
 
-fn parse_agent(name: &str) -> Result<BaseCodingAgent, V1Error> {
-    match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "claude" | "claude-code" => Ok(BaseCodingAgent::ClaudeCode),
-        "codex" => Ok(BaseCodingAgent::Codex),
-        "pi" => Ok(BaseCodingAgent::Pi),
-        other => Err(V1Error::invalid(format!(
-            "unknown agent '{other}'; use claude, codex, or pi"
-        ))),
-    }
-}
-
 /// Executor profile for an explicit agent choice; `None` keeps the app's
 /// configured default untouched.
-async fn executor_profile(
+pub(crate) async fn executor_profile(
     state: &AppState,
     choice: &AgentChoice,
 ) -> Result<Option<ExecutorProfileId>, V1Error> {
     if choice.is_default() {
         return Ok(None);
     }
+    let current = state.runtime().current_config().await.executor_profile;
     let executor = match choice.agent.as_deref() {
-        Some(name) => parse_agent(name)?,
-        None => {
-            state
-                .runtime()
-                .current_config()
-                .await
-                .executor_profile
-                .executor
-        }
+        Some(name) => super::agents::executor(super::agents::parse(name)?),
+        None => current.executor,
     };
+    let same_agent = executor == current.executor;
     let reasoning_effort = match choice.effort.as_deref() {
         Some(effort) => Some(
             serde_json::from_value::<ReasoningEffort>(serde_json::Value::String(
@@ -91,14 +75,19 @@ async fn executor_profile(
                 ))
             })?,
         ),
+        None if same_agent => current.reasoning_effort,
         None => None,
     };
+    let model = choice
+        .model
+        .clone()
+        .or_else(|| same_agent.then_some(current.model).flatten());
     Ok(Some(ExecutorProfileId {
         executor,
-        variant: None,
-        model: choice.model.clone(),
+        variant: same_agent.then_some(current.variant).flatten(),
+        model,
         reasoning_effort,
-        speed: None,
+        speed: same_agent.then_some(current.speed).flatten(),
     }))
 }
 
@@ -172,7 +161,11 @@ pub(crate) async fn create(
     Extension(caller): Extension<Caller>,
     Json(body): Json<NewSession>,
 ) -> V1Result<SessionStarted> {
-    let prompt = required(&body.prompt, "prompt")?;
+    let prompt = super::images::with_images(
+        super::images::lines(&state, &body.images).await?,
+        required(&body.prompt, "prompt")?,
+    );
+    let image_ids = (!body.images.is_empty()).then(|| body.images.clone());
     let project = selectors::project_ensuring(state.pool(), &body.project).await?;
     let refs = session_refs(&state, caller, &body.refs).await?;
     let profile = executor_profile(&state, &body.agent).await?;
@@ -207,6 +200,7 @@ pub(crate) async fn create(
                 options: MessageOptions {
                     executor_profile_id: profile,
                     context_refs: refs,
+                    image_ids,
                     ..MessageOptions::default()
                 },
             })
@@ -246,6 +240,16 @@ pub(crate) async fn update(
         let note = note.trim();
         TaskRecord::set_note(state.pool(), task.id, (!note.is_empty()).then_some(note)).await?;
     }
+    if let Some(icon) = body.icon.as_deref() {
+        let icon = icon.trim();
+        if !icon.is_empty() && !executors::session_title::is_task_icon(icon) {
+            return Err(V1Error::invalid(format!(
+                "unknown icon '{icon}'; use one of: {}",
+                executors::session_title::TASK_ICONS.join(", ")
+            )));
+        }
+        TaskRecord::set_icon(state.pool(), task.id, (!icon.is_empty()).then_some(icon)).await?;
+    }
     Ok(V1(fresh_session_view(&state, task.id).await?))
 }
 
@@ -258,10 +262,16 @@ pub(crate) async fn delegate(
     let prompt = required(&body.prompt, "prompt")?;
     let source = selectors::session(state.pool(), caller, &selector).await?;
     let profile = executor_profile(&state, &body.agent).await?;
+    let location = body
+        .location
+        .as_deref()
+        .map(|name| crate::routes::rpc::named_location(state.runtime(), name))
+        .transpose()
+        .map_err(V1Error::invalid)?;
     let runtime = state.runtime().clone();
     let child = detached(async move {
         TaskService::new(&runtime)
-            .delegate_task(source.id, prompt, profile)
+            .delegate_task(source.id, prompt, profile, location)
             .await
     })
     .await?;
@@ -321,16 +331,26 @@ pub(crate) async fn send(
     Path(selector): Path<String>,
     Json(body): Json<SendMessage>,
 ) -> V1Result<MessageAccepted> {
-    let prompt = required(&body.prompt, "prompt")?;
+    let prompt = super::images::with_images(
+        super::images::lines(&state, &body.images).await?,
+        required(&body.prompt, "prompt")?,
+    );
     let task = selectors::session(state.pool(), caller, &selector).await?;
+    let refs = session_refs(&state, caller, &body.refs).await?;
     let handle = views::session_ref(&task).handle();
+    let params = SendTaskMessageParams {
+        task_id: task.id,
+        prompt,
+        options: MessageOptions {
+            context_refs: refs,
+            image_ids: (!body.images.is_empty()).then_some(body.images),
+            ..MessageOptions::default()
+        },
+    };
     let runtime = state.runtime().clone();
     let outcome = detached(async move {
         TaskService::new(&runtime)
-            .deliver(
-                SendTaskMessageParams::text(task.id, prompt),
-                when_busy(body.when_busy),
-            )
+            .deliver(params, when_busy(body.when_busy))
             .await
     })
     .await
@@ -358,8 +378,8 @@ pub(crate) async fn send(
     }))
 }
 
-fn when_busy(wire: server_contract::api::WhenBusy) -> WhenBusy {
-    use server_contract::api::WhenBusy as Wire;
+fn when_busy(wire: server_contract::operator::api::WhenBusy) -> WhenBusy {
+    use server_contract::operator::api::WhenBusy as Wire;
     match wire {
         Wire::Queue => WhenBusy::Queue,
         Wire::Refuse => WhenBusy::Refuse,
@@ -562,6 +582,65 @@ pub(crate) async fn rebase(
     }))
 }
 
+async fn plan_for(state: &AppState, task: &TaskRecord) -> Result<DeletePlan, V1Error> {
+    let plan = TaskService::new(state.runtime())
+        .delete_plan(task.id)
+        .await?;
+    Ok(DeletePlan {
+        session: session_ref(task),
+        branch: plan.branch,
+        worktrees: plan.worktrees,
+        uncommitted_files: plan.uncommitted_files.map(|n| n as u64),
+    })
+}
+
+/// What deleting the session would remove; `session delete --dry-run`.
+pub(crate) async fn delete_plan(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(selector): Path<String>,
+) -> V1Result<DeletePlan> {
+    let task = selectors::session(state.pool(), caller, &selector).await?;
+    Ok(V1(plan_for(&state, &task).await?))
+}
+
+/// Delete a session that is not working: its worktrees that no other session
+/// uses go with it; its branch and run logs stay. A running session must be
+/// cancelled first, which also keeps an agent from deleting itself.
+pub(crate) async fn delete(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(selector): Path<String>,
+) -> V1Result<SessionDeleted> {
+    let task = selectors::session(state.pool(), caller, &selector).await?;
+    let view = session_view(&state, &task).await?;
+    if view.state != SessionState::Idle || !view.queue.is_empty() {
+        let handle = view.handle();
+        return Err(V1Error::new(
+            ErrorCode::SessionBusy,
+            "the session is working; cancel it before deleting it",
+        )
+        .with_next(format!("chro session cancel {handle}")));
+    }
+    let plan = plan_for(&state, &task).await?;
+    let runtime = state.runtime().clone();
+    detached(async move { TaskService::new(&runtime).delete_task(task.id).await }).await?;
+    Ok(V1(SessionDeleted { plan }))
+}
+
+/// Give up a rebase that stopped on conflicts, restoring the branch.
+pub(crate) async fn rebase_abort(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(selector): Path<String>,
+) -> V1Result<SessionView> {
+    let task = selectors::session(state.pool(), caller, &selector).await?;
+    let run = latest_run(&state, &task).await?;
+    let runtime = state.runtime().clone();
+    detached(async move { TaskService::new(&runtime).abort_conflicts(run.id).await }).await?;
+    Ok(V1(fresh_session_view(&state, task.id).await?))
+}
+
 pub(crate) async fn transcript(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -577,21 +656,216 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_names_accept_the_spellings_people_use() {
-        for name in ["claude", "Claude-Code", "claude_code"] {
-            assert!(matches!(parse_agent(name), Ok(BaseCodingAgent::ClaudeCode)));
-        }
-        assert!(matches!(parse_agent("codex"), Ok(BaseCodingAgent::Codex)));
-        assert!(matches!(parse_agent("pi"), Ok(BaseCodingAgent::Pi)));
-        assert_eq!(
-            parse_agent("gpt").unwrap_err().0.code,
-            ErrorCode::InvalidRequest
-        );
-    }
-
-    #[test]
     fn blank_text_is_refused() {
         assert!(required("  ", "prompt").is_err());
         assert_eq!(required(" go ", "prompt").unwrap(), " go ");
+    }
+
+    #[tokio::test]
+    async fn a_session_with_work_waiting_is_not_deleted_and_an_idle_one_is() {
+        use crate::test_support;
+        let app = test_support::app().await;
+        let project = app.project("deleting").await;
+        let task = app.task(&project, "doomed").await;
+        let handle = task.id.to_string();
+        SessionQueueItem::enqueue(app.pool(), task.id, "later", None)
+            .await
+            .unwrap();
+        let busy = delete(
+            State(app.state.clone()),
+            Extension(Caller::User),
+            Path(handle.clone()),
+        )
+        .await
+        .err()
+        .expect("refused while a message waits");
+        assert_eq!(busy.0.code, ErrorCode::SessionBusy);
+        assert!(busy.0.next[0].starts_with("chro session cancel"));
+
+        TaskService::new(app.state.runtime())
+            .clear_session_queue(task.id)
+            .await
+            .unwrap();
+        let V1(plan) = delete_plan(
+            State(app.state.clone()),
+            Extension(Caller::User),
+            Path(handle.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.session.id, task.id);
+        assert!(
+            TaskRecord::find_by_id(app.pool(), task.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a plan deletes nothing"
+        );
+
+        let V1(deleted) = delete(
+            State(app.state.clone()),
+            Extension(Caller::User),
+            Path(handle),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.plan, plan);
+        assert!(TaskRecord::find_by_id(app.pool(), task.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn icons_are_checked_set_and_cleared() {
+        use crate::test_support;
+        let app = test_support::app().await;
+        let project = app.project("icons").await;
+        let task = app.task(&project, "pretty").await;
+        let set = |icon: &str| {
+            update(
+                State(app.state.clone()),
+                Extension(Caller::User),
+                Path(task.id.to_string()),
+                Json(UpdateSession {
+                    icon: Some(icon.into()),
+                    ..UpdateSession::default()
+                }),
+            )
+        };
+        let V1(view) = set("bug").await.unwrap();
+        assert_eq!(view.icon.as_deref(), Some("bug"));
+        let unknown = set("unicorn").await.err().unwrap();
+        assert_eq!(unknown.0.code, ErrorCode::InvalidRequest);
+        assert!(
+            unknown.0.message.contains("rocket"),
+            "{}",
+            unknown.0.message
+        );
+        let V1(view) = set("").await.unwrap();
+        assert_eq!(view.icon, None);
+    }
+
+    #[tokio::test]
+    async fn a_message_naming_an_unknown_image_or_session_starts_nothing() {
+        use crate::test_support;
+        let app = test_support::app().await;
+        let project = app.project("attach").await;
+        let task = app.task(&project, "quiet").await;
+        let send_with = |images: Vec<Uuid>, refs: Vec<String>| {
+            send(
+                State(app.state.clone()),
+                Extension(Caller::User),
+                Path(task.id.to_string()),
+                Json(SendMessage {
+                    prompt: "look".into(),
+                    when_busy: server_contract::operator::api::WhenBusy::Queue,
+                    refs,
+                    images,
+                }),
+            )
+        };
+        let image = send_with(vec![Uuid::new_v4()], vec![]).await.err().unwrap();
+        assert_eq!(image.0.code, ErrorCode::NotFound);
+        let reference = send_with(vec![], vec![test_support::missing_id()])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(reference.0.code, ErrorCode::NotFound);
+        assert!(TaskRun::latest_for_task(app.pool(), task.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    fn delegate_body(location: Option<&str>) -> Delegate {
+        Delegate {
+            prompt: "Summarize the ops logs".into(),
+            agent: AgentChoice::default(),
+            location: location.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_with_a_host_location_starts_the_child_on_that_host() {
+        use crate::test_support;
+        let _beta = test_support::remote_hosts_beta(true).await;
+        let app = test_support::app().await;
+        app.isolate_remote_hosts();
+        let url = test_support::fake_remote_host("sk-delegate", "Logs are quiet.").await;
+        let host = app
+            .state
+            .runtime()
+            .remote_hosts()
+            .add("ops-box", &url, "sk-delegate")
+            .await
+            .unwrap();
+        let project = app.project("delegating").await;
+        let parent = app.task(&project, "parent").await;
+        let call = |location: Option<&'static str>| {
+            delegate(
+                State(app.state.clone()),
+                Extension(Caller::User),
+                Path(parent.id.to_string()),
+                Json(delegate_body(location)),
+            )
+        };
+
+        let unknown = call(Some("nowhere")).await.err().expect("an unknown host");
+        assert_eq!(unknown.0.code, ErrorCode::InvalidRequest);
+        assert!(
+            unknown.0.message.contains("nowhere"),
+            "{}",
+            unknown.0.message
+        );
+
+        let V1(started) = call(Some("OPS-BOX")).await.unwrap();
+        let child = started.session.id;
+        assert_eq!(
+            db::models::SessionLocation::get(app.pool(), child)
+                .await
+                .unwrap(),
+            Some(server_contract::ExecutionLocation::RemoteHost(host.id))
+        );
+        let turn = started.turn.expect("the child starts at once");
+        for _ in 0..500 {
+            let run = TaskRun::get(app.pool(), turn.id).await.unwrap();
+            if run.status == db::types::RunStatus::Completed {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the child's turn on the host never completed");
+    }
+
+    #[tokio::test]
+    async fn delegate_with_a_host_location_needs_the_beta() {
+        use crate::test_support;
+        let _beta = test_support::remote_hosts_beta(false).await;
+        let app = test_support::app().await;
+        app.isolate_remote_hosts();
+        let url = test_support::fake_remote_host("sk-beta", "done").await;
+        app.state
+            .runtime()
+            .remote_hosts()
+            .add("box", &url, "sk-beta")
+            .await
+            .unwrap();
+        let project = app.project("no-beta").await;
+        let parent = app.task(&project, "parent").await;
+        let refused = delegate(
+            State(app.state.clone()),
+            Extension(Caller::User),
+            Path(parent.id.to_string()),
+            Json(delegate_body(Some("box"))),
+        )
+        .await
+        .err()
+        .expect("refused without the beta");
+        assert!(
+            refused.0.message.contains("Beta features"),
+            "{}",
+            refused.0.message
+        );
     }
 }

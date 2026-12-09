@@ -57,6 +57,22 @@ pub fn is_snapshot_complete(entry: &LogEntry) -> bool {
     matches!(entry, LogEntry::JsonPatch(value) if value.as_array().is_some_and(Vec::is_empty))
 }
 
+/// Pure session baseline policy, separate from revision and ancestry I/O.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffBase<'a> {
+    Session(&'a str),
+    Branch,
+}
+pub fn resolve_session_base(
+    first_run_before_head: Option<&str>,
+    is_ancestor: bool,
+) -> DiffBase<'_> {
+    match first_run_before_head.filter(|value| !value.is_empty()) {
+        Some(value) if is_ancestor => DiffBase::Session(value),
+        _ => DiffBase::Branch,
+    }
+}
+
 /// Where a diff stream's base commit comes from. The base is resolved on every
 /// recompute (not frozen at stream creation) so that history rewrites in the
 /// worktree — most importantly a rebase onto a moved target — re-anchor the
@@ -66,6 +82,12 @@ pub enum BaseSource {
     /// A fixed commit, used for runs with no branch/target (e.g. non-git
     /// projects): the worktree HEAD captured once at stream creation.
     Fixed(CommitId),
+    /// A session baseline is revalidated after history rewrites.
+    Session {
+        worktree: PathBuf,
+        before: String,
+        branch: Box<BaseSource>,
+    },
     /// The live merge-base of `branch` against `target`, recomputed each pass
     /// from the project repo. Mirrors three-dot `target...branch` semantics and
     /// follows the branch tip after a rebase.
@@ -80,6 +102,17 @@ impl BaseSource {
     fn resolve(&self, git_service: &GitService) -> Result<CommitId, GitServiceError> {
         match self {
             BaseSource::Fixed(commit) => Ok(*commit),
+            BaseSource::Session {
+                worktree,
+                before,
+                branch,
+            } => {
+                let commit = git_service.ancestor_commit(worktree, before);
+                match resolve_session_base(Some(before), commit.is_some()) {
+                    DiffBase::Session(_) => Ok(commit.expect("validated ancestor")),
+                    DiffBase::Branch => branch.resolve(git_service),
+                }
+            }
             BaseSource::MergeBase {
                 repo_path,
                 branch,
@@ -91,13 +124,18 @@ impl BaseSource {
     /// Only a live merge-base can be contaminated by a mid-rebase tree, so the
     /// rebase gate is scoped to that variant.
     fn is_merge_base(&self) -> bool {
-        matches!(self, BaseSource::MergeBase { .. })
+        matches!(
+            self,
+            BaseSource::MergeBase { .. } | BaseSource::Session { .. }
+        )
     }
 }
 
 pub struct DiffStreamHandle {
     stream: futures::stream::BoxStream<'static, Result<LogEntry, io::Error>>,
     watcher_task: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    completed_passes: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl futures::Stream for DiffStreamHandle {
@@ -127,7 +165,25 @@ impl DiffStreamHandle {
         Self {
             stream,
             watcher_task,
+            #[cfg(test)]
+            completed_passes: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_completed_passes(mut self, passes: mpsc::UnboundedReceiver<()>) -> Self {
+        self.completed_passes = Some(passes);
+        self
+    }
+}
+
+#[cfg(test)]
+struct PassCompletion(mpsc::UnboundedSender<()>);
+
+#[cfg(test)]
+impl Drop for PassCompletion {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
     }
 }
 
@@ -149,6 +205,8 @@ struct DiffWatcherContext {
     /// Guards against spawning more than one rebase-settle poller at a time.
     rebase_poll_active: AtomicBool,
     tx: mpsc::Sender<Result<LogEntry, io::Error>>,
+    #[cfg(test)]
+    completed_passes: mpsc::UnboundedSender<()>,
 }
 
 impl DiffWatcherContext {
@@ -157,6 +215,8 @@ impl DiffWatcherContext {
     /// moved). Returns false when the receiver is gone and the watcher should
     /// stop.
     async fn handle_change(self: &Arc<Self>, changed_paths: Vec<String>) -> bool {
+        #[cfg(test)]
+        let _completion = PassCompletion(self.completed_passes.clone());
         // A live merge-base recomputed against a half-rebased worktree would
         // momentarily show the base branch's commits as the run's changes. Skip
         // while a rebase is in progress and arrange a recompute once it settles
@@ -333,6 +393,10 @@ pub async fn create(
         return Ok(DiffStreamHandle::new(ReceiverStream::new(rx).boxed(), None));
     }
 
+    #[cfg(test)]
+    let (completed_passes, passes) = mpsc::unbounded_channel();
+    #[cfg(test)]
+    let _ = completed_passes.send(()); // Initial snapshot is already queued.
     let ctx = Arc::new(DiffWatcherContext {
         git_service: git_service.clone(),
         worktree_path: worktree_path.clone(),
@@ -344,6 +408,8 @@ pub async fn create(
         stats_only,
         rebase_poll_active: AtomicBool::new(false),
         tx: tx.clone(),
+        #[cfg(test)]
+        completed_passes,
     });
 
     let watcher_task = tokio::spawn(async move {
@@ -384,10 +450,10 @@ pub async fn create(
 
     drop(tx);
 
-    Ok(DiffStreamHandle::new(
-        ReceiverStream::new(rx).boxed(),
-        Some(watcher_task),
-    ))
+    let handle = DiffStreamHandle::new(ReceiverStream::new(rx).boxed(), Some(watcher_task));
+    #[cfg(test)]
+    let handle = handle.with_completed_passes(passes);
+    Ok(handle)
 }
 
 async fn send_messages(
@@ -451,11 +517,20 @@ pub fn apply_stream_omit_policy(diff: &mut Diff, sent_bytes: &Arc<AtomicUsize>, 
         return;
     }
 
-    let reserved = sent_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        current
+    let mut current = sent_bytes.load(Ordering::Relaxed);
+    let reserved = loop {
+        let Some(next) = current
             .checked_add(size)
             .filter(|next| *next <= MAX_CUMULATIVE_DIFF_BYTES)
-    });
+        else {
+            break Err(current);
+        };
+        match sent_bytes.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(previous) => break Ok(previous),
+            Err(observed) => current = observed,
+        }
+    };
     if reserved.is_err() {
         diff.old_content = None;
         diff.new_content = None;
@@ -541,8 +616,24 @@ fn process_file_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use std::sync::Arc as StdArc;
+
+    #[test]
+    fn session_baseline_policy() {
+        assert_eq!(
+            resolve_session_base(Some("first"), true),
+            DiffBase::Session("first")
+        );
+        assert_eq!(resolve_session_base(None, true), DiffBase::Branch);
+        assert_eq!(
+            resolve_session_base(Some("not-ancestor"), false),
+            DiffBase::Branch
+        );
+        assert_eq!(
+            resolve_session_base(Some("missing"), false),
+            DiffBase::Branch
+        );
+    }
 
     fn inline_diff(content: &str) -> Diff {
         Diff {
@@ -555,6 +646,7 @@ mod tests {
             additions: None,
             deletions: None,
             is_binary: false,
+            content_signature: None,
         }
     }
 
@@ -565,14 +657,36 @@ mod tests {
         apply_stream_omit_policy(&mut diff, &sent, false);
         assert!(diff.content_omitted);
         assert!(diff.old_content.is_none());
-        assert_eq!(
-            sent.load(Ordering::Relaxed),
-            MAX_CUMULATIVE_DIFF_BYTES - 2
-        );
+        assert_eq!(sent.load(Ordering::Relaxed), MAX_CUMULATIVE_DIFF_BYTES - 2);
+    }
+
+    #[test]
+    fn concurrent_stream_reservations_do_not_overrun_the_budget() {
+        let sent = Arc::new(AtomicUsize::new(MAX_CUMULATIVE_DIFF_BYTES - 7));
+        std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..16)
+                .map(|_| {
+                    let sent = sent.clone();
+                    scope.spawn(move || {
+                        let mut diff = inline_diff("x");
+                        apply_stream_omit_policy(&mut diff, &sent, false);
+                        usize::from(!diff.content_omitted)
+                    })
+                })
+                .collect();
+            assert_eq!(
+                attempts
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .sum::<usize>(),
+                7
+            );
+        });
+        assert_eq!(sent.load(Ordering::Relaxed), MAX_CUMULATIVE_DIFF_BYTES);
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = process::std_command("git")
             .current_dir(dir)
             .args(args)
             .status()
@@ -745,38 +859,24 @@ mod tests {
     /// Fold a stream of add/remove patches into the current set of diff keys.
     async fn collect_diff_set(handle: &mut DiffStreamHandle) -> HashSet<String> {
         let mut set = HashSet::new();
-        // Drain everything available within a short window; the watcher runs on
-        // spawn_blocking so results arrive slightly after the triggering event.
-        loop {
-            match tokio::time::timeout(Duration::from_millis(400), handle.next()).await {
-                Ok(Some(Ok(LogEntry::JsonPatch(value)))) => {
-                    if let Some(ops) = value.as_array() {
-                        for op in ops {
-                            let (Some(kind), Some(path)) = (
-                                op.get("op").and_then(|v| v.as_str()),
-                                op.get("path").and_then(|v| v.as_str()),
-                            ) else {
-                                continue;
-                            };
-                            if let Some(key) = path.strip_prefix("/diffs/") {
-                                match kind {
-                                    "add" | "replace" => {
-                                        set.insert(key.to_string());
-                                    }
-                                    "remove" => {
-                                        set.remove(key);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
-            }
+        for entry in collect_messages(handle).await {
+            apply_diff_entry(&mut set, entry);
         }
         set
+    }
+
+    fn apply_diff_entry(set: &mut HashSet<String>, entry: LogEntry) {
+        for (kind, key) in diff_keys(&[entry]) {
+            match kind.as_str() {
+                "add" | "replace" => {
+                    set.insert(key);
+                }
+                "remove" => {
+                    set.remove(&key);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The headline regression: after a rebase onto a moved target, the run's
@@ -887,27 +987,37 @@ mod tests {
         // Rebase finishes; no further file events arrive. The settle poller
         // (500ms cadence) must force the full recompute on its own.
         std::fs::remove_dir(dir.join(".git/rebase-merge")).unwrap();
-        let mut settled = HashSet::new();
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            settled = collect_diff_set(&mut handle).await;
-            if !settled.is_empty() {
-                break;
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut settled = HashSet::new();
+            while let Some(entry) = handle.next().await {
+                apply_diff_entry(&mut settled, entry.expect("settled diff entry"));
+                if settled.contains("gated.txt") {
+                    return settled;
+                }
             }
-        }
+            panic!("diff stream closed before the rebase settled");
+        })
+        .await
+        .expect("settle poller must publish a diff without another file event");
         assert!(
             settled.contains("gated.txt"),
             "settle poller must deliver the post-rebase diff, got {settled:?}"
         );
     }
 
-    /// Drain every message that arrives within a short idle window.
+    /// A pass publishes its completion only after every message is queued.
     async fn collect_messages(handle: &mut DiffStreamHandle) -> Vec<LogEntry> {
+        use futures::FutureExt as _;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.completed_passes.as_mut().unwrap().recv(),
+        )
+        .await
+        .expect("diff pass must finish")
+        .expect("diff pass observer must remain open");
         let mut out = Vec::new();
-        while let Ok(Some(Ok(entry))) =
-            tokio::time::timeout(Duration::from_millis(400), handle.next()).await
-        {
-            out.push(entry);
+        while let Some(Some(entry)) = handle.next().now_or_never() {
+            out.push(entry.expect("diff pass must not fail"));
         }
         out
     }

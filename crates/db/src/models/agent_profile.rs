@@ -60,9 +60,48 @@ impl AgentProfile {
         }
     }
 
+    /// The profile every desktop session runs under, created at `at`.
+    pub fn default_desktop(at: DateTime<Utc>) -> Self {
+        Self {
+            id: Self::DEFAULT_DESKTOP_ID,
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-desktop".to_string()),
+            agent_type: "llm".to_string(),
+            capabilities: None,
+            owner_user_id: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    /// Id of [`AgentProfile::default_desktop`].
+    pub const DEFAULT_DESKTOP_ID: Uuid = Uuid::from_u128(0x42);
+
+    /// Persist the profile row with every column as given.
+    pub async fn insert<'e, E>(&self, executor: E) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
+        sqlx::query(
+            "INSERT INTO agent_profiles (id, provider, model, type, capabilities, owner_user_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(self.id)
+        .bind(&self.provider)
+        .bind(&self.model)
+        .bind(&self.agent_type)
+        .bind(&self.capabilities)
+        .bind(&self.owner_user_id)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
     /// Ensure the default desktop agent profile exists and return its id.
     pub async fn ensure_default_desktop_profile(pool: &Pool<Sqlite>) -> Result<Uuid, sqlx::Error> {
-        let id = Uuid::from_u128(0x42);
+        let id = Self::DEFAULT_DESKTOP_ID;
         let exists =
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM agent_profiles WHERE id = ? LIMIT 1")
                 .bind(id)
@@ -71,21 +110,7 @@ impl AgentProfile {
                 .is_some();
 
         if !exists {
-            sqlx::query("DELETE FROM agent_profiles WHERE id = ?")
-                .bind(id)
-                .execute(pool)
-                .await?;
-
-            let now = Utc::now();
-            sqlx::query(
-                "INSERT INTO agent_profiles (id, provider, model, type, capabilities, owner_user_id, created_at, updated_at)
-                 VALUES (?, 'anthropic', 'claude-desktop', 'llm', NULL, NULL, ?, ?)",
-            )
-            .bind(id)
-            .bind(now)
-            .bind(now)
-            .execute(pool)
-            .await?;
+            Self::default_desktop(Utc::now()).insert(pool).await?;
         }
 
         Ok(id)

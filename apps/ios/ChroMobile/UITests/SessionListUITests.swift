@@ -69,7 +69,7 @@ final class SessionListUITests: XCTestCase {
         XCTAssertTrue(archive.waitForExistence(timeout: 2), "the project offers its archive")
         archive.tap()
         XCTAssertTrue(text("Add stock report images").waitForExistence(timeout: 2))
-        button("Restore session").tap()
+        button("Restore").tap()
         XCTAssertTrue(text("Add stock report images").waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons.matching(identifier: "Archive").firstMatch.waitForExistence(timeout: 1))
     }
@@ -154,9 +154,9 @@ final class SessionListUITests: XCTestCase {
         XCTAssertTrue(text("current").waitForExistence(timeout: 2))
         button("ch/e7a6-add-removestock-to-stock").tap()
         XCTAssertTrue(button("From: ch/e7a6-add-removestock-to-stock").waitForExistence(timeout: 2))
-        button("Checkout: Worktree").tap()
-        button("Local").tap()
-        XCTAssertTrue(button("Checkout: Local").waitForExistence(timeout: 2))
+        button("Worktree").tap()
+        button("Current checkout").tap()
+        XCTAssertTrue(button("Current checkout").waitForExistence(timeout: 2))
 
         button("Switch project").tap()
         button("Chats").tap()
@@ -217,5 +217,16 @@ final class SessionListUITests: XCTestCase {
         again.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + "chro://pair?code=\(code)")
         button("Pair").tap()
         XCTAssertTrue(text("Projects").waitForExistence(timeout: 6), "paired: the workspace opens")
+    }
+
+    /// An unreachable desktop shows that it is connecting: never a blank screen,
+    /// and never the first-launch screen of a host with nothing open.
+    func testAnUnreachableDesktopShowsConnecting() {
+        launch("offline-host")
+        XCTAssertTrue(text("Connecting to Host 1…").waitForExistence(timeout: 5))
+        XCTAssertFalse(text("Open a workspace").exists)
+        button("Retry").tap()
+        XCTAssertTrue(text("Projects").waitForExistence(timeout: 5), "connected: the workspace opens")
+        XCTAssertFalse(text("Open a workspace").exists)
     }
 }

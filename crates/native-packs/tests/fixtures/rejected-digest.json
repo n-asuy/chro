@@ -1,0 +1,1 @@
+{"schema":1,"version":"0.1.65","target":"aarch64-apple-darwin","abi":1,"artifacts":[{"id":"fixture","kind":"syntax","file":"syntax-fixture.dylib","bytes":30,"sha256":"000000000000000000000000000000000000000000000000000000000000000Z"}]}

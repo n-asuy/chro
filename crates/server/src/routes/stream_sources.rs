@@ -89,6 +89,7 @@ pub(crate) enum StreamSource {
     TaskRunDiff {
         task_run_id: Uuid,
         stats_only: bool,
+        scope: log_types::DiffScope,
     },
 }
 
@@ -119,7 +120,7 @@ pub(crate) const STREAM_TEMPLATES: &[&str] = &[
     "/streams/task-runs/:id/logs",
     "/streams/task-runs/:id/repo-events",
     "/streams/projects/:project_id/repo-events",
-    "/rpc/task-runs/:id/diff?stats_only",
+    "/rpc/task-runs/:id/diff?stats_only,scope",
 ];
 
 impl StreamSource {
@@ -197,10 +198,12 @@ impl StreamSource {
         state: &AppState,
         id: &str,
         stats_only: bool,
+        scope: log_types::DiffScope,
     ) -> Result<Self, ApiError> {
         Ok(Self::TaskRunDiff {
             task_run_id: identifiers::resolve_task_run_id(state.pool(), id).await?,
             stats_only,
+            scope,
         })
     }
 
@@ -248,7 +251,16 @@ impl StreamSource {
                         )))
                     }
                 };
-                Self::task_run_diff(state, param("id")?, stats_only).await?
+                let scope = match params.get("scope").map(String::as_str) {
+                    None | Some("branch") => log_types::DiffScope::Branch,
+                    Some("session") => log_types::DiffScope::Session,
+                    Some(other) => {
+                        return Err(ApiError::BadRequest(format!(
+                            "unknown diff scope {other:?}"
+                        )))
+                    }
+                };
+                Self::task_run_diff(state, param("id")?, stats_only, scope).await?
             }
             _ => return Ok(None),
         };
@@ -337,7 +349,8 @@ impl StreamSource {
             Self::TaskRunDiff {
                 task_run_id,
                 stats_only,
-            } => task_run_diff(state, task_run_id, stats_only),
+                scope,
+            } => task_run_diff(state, task_run_id, stats_only, scope),
         }
     }
 }
@@ -772,8 +785,13 @@ fn parse_patch_stats(value: &Value) -> (usize, bool) {
 }
 
 /// A run's diff against its base, live until the run is merged.
-fn task_run_diff(state: AppState, task_run_id: Uuid, stats_only: bool) -> MessageStream {
-    stream::once(async move { state.runtime().stream_diff(task_run_id, stats_only).await })
+fn task_run_diff(
+    state: AppState,
+    task_run_id: Uuid,
+    stats_only: bool,
+    scope: log_types::DiffScope,
+) -> MessageStream {
+    stream::once(async move { state.runtime().stream_diff_scoped(task_run_id, stats_only, scope).await })
         .flat_map(move |result| match result {
             Ok(entries) => entries
                 .map(|item| match item {
@@ -797,7 +815,12 @@ fn task_run_diff(state: AppState, task_run_id: Uuid, stats_only: bool) -> Messag
 /// - `{"type":"repo_event","payload":{"channel":"files","paths":[...]}}`:
 ///   `paths` is omitted when a batch is too large to enumerate; consumers
 ///   must then treat the event as matching any path filter.
-/// - `{"type":"repo_event","payload":{"channel":"git","kinds":["headMoved"]}}`
+/// - `{"type":"repo_event","payload":{"channel":"git","kinds":["headMoved","refsChanged"],"refs":[...]}}`:
+///   `headMoved` means this worktree's HEAD commit may have changed;
+///   `refsChanged` means some ref changed, and `refs` lists the full ref names
+///   (`refs/heads/main`). `refs` is omitted when the change cannot be
+///   attributed to single refs (a `packed-refs` rewrite); consumers matching a
+///   specific ref must then treat it as changed.
 /// - `{"type":"repo_event","payload":{"channel":"resync"}}`: the broadcast
 ///   lagged and notifications were lost; consumers refresh unconditionally.
 fn repo_events(state: AppState, worktree: PathBuf) -> MessageStream {
@@ -889,7 +912,13 @@ fn git_message(subscription: &GitStateSubscription, batch: &GitStateEventBatch) 
         return None;
     }
     kinds.sort_unstable();
-    Some(repo_envelope(json!({ "channel": "git", "kinds": kinds })))
+    let payload = match subscription.changed_refs(batch) {
+        Some(refs) if !refs.is_empty() => {
+            json!({ "channel": "git", "kinds": kinds, "refs": refs })
+        }
+        _ => json!({ "channel": "git", "kinds": kinds }),
+    };
+    Some(repo_envelope(payload))
 }
 
 fn resync_message() -> String {
@@ -903,6 +932,7 @@ fn repo_envelope(payload: Value) -> String {
 fn kind_label(kind: GitStateEventKind) -> &'static str {
     match kind {
         GitStateEventKind::HeadMoved => "headMoved",
+        GitStateEventKind::RefsChanged => "refsChanged",
         GitStateEventKind::IndexChanged => "indexChanged",
         GitStateEventKind::OperationChanged => "operationChanged",
     }
@@ -998,6 +1028,7 @@ mod tests {
         let (_sender, receiver) = broadcast::channel(1);
         GitStateSubscription {
             git_dir: PathBuf::from(git_dir),
+            common_dir: PathBuf::from("/repo/.git"),
             receiver,
         }
     }
@@ -1042,10 +1073,12 @@ mod tests {
             GitStateEvent {
                 kind: GitStateEventKind::HeadMoved,
                 scope: GitEventScope::Shared,
+                ref_name: None,
             },
             GitStateEvent {
                 kind: GitStateEventKind::IndexChanged,
                 scope: GitEventScope::Worktree(PathBuf::from("/repo/.git")),
+                ref_name: None,
             },
         ]);
 
@@ -1060,8 +1093,72 @@ mod tests {
         let only_foreign: GitStateEventBatch = Arc::new(vec![GitStateEvent {
             kind: GitStateEventKind::OperationChanged,
             scope: GitEventScope::Worktree(PathBuf::from("/repo/.git")),
+            ref_name: None,
         }]);
         assert!(git_message(&subscription, &only_foreign).is_none());
+    }
+
+    fn ref_change(ref_name: Option<&str>) -> GitStateEvent {
+        GitStateEvent {
+            kind: GitStateEventKind::RefsChanged,
+            scope: GitEventScope::Shared,
+            ref_name: ref_name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn git_message_names_changed_refs_and_omits_them_when_unattributable() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let (_sender, receiver) = broadcast::channel(1);
+        let subscription = GitStateSubscription {
+            git_dir: git_dir.clone(),
+            common_dir: git_dir.clone(),
+            receiver,
+        };
+
+        let other_branch: GitStateEventBatch = Arc::new(vec![
+            ref_change(Some("refs/heads/ch/a1")),
+            ref_change(Some("refs/remotes/origin/main")),
+        ]);
+        let value = parsed(git_message(&subscription, &other_branch).unwrap());
+        assert_eq!(
+            value["payload"]["kinds"],
+            json!(["refsChanged"]),
+            "another branch moving is not a HEAD move for this worktree"
+        );
+        assert_eq!(
+            value["payload"]["refs"],
+            json!(["refs/heads/ch/a1", "refs/remotes/origin/main"])
+        );
+
+        let own_branch: GitStateEventBatch = Arc::new(vec![ref_change(Some("refs/heads/main"))]);
+        let value = parsed(git_message(&subscription, &own_branch).unwrap());
+        assert_eq!(
+            value["payload"]["kinds"],
+            json!(["headMoved", "refsChanged"])
+        );
+
+        let packed: GitStateEventBatch =
+            Arc::new(vec![ref_change(Some("refs/heads/ch/a1")), ref_change(None)]);
+        let value = parsed(git_message(&subscription, &packed).unwrap());
+        assert!(
+            value["payload"].get("refs").is_none(),
+            "an unattributable ref change must omit refs (match-any semantics)"
+        );
+
+        let index_only: GitStateEventBatch = Arc::new(vec![GitStateEvent {
+            kind: GitStateEventKind::IndexChanged,
+            scope: GitEventScope::Worktree(git_dir),
+            ref_name: None,
+        }]);
+        let value = parsed(git_message(&subscription, &index_only).unwrap());
+        assert!(
+            value["payload"].get("refs").is_none(),
+            "no ref changed, so no refs field"
+        );
     }
 
     #[tokio::test]
@@ -1119,12 +1216,83 @@ mod tests {
             Some(StreamSource::AllTasks),
             "no project means every project"
         );
+        for (case, stats_only, expected) in
+            [("full diff", "false", false), ("stats diff", "true", true)]
+        {
+            let params = HashMap::from([
+                ("id".to_owned(), run.id.to_string()),
+                ("stats_only".to_owned(), stats_only.to_owned()),
+            ]);
+            let source = StreamSource::resolve(&app.state, "/rpc/task-runs/:id/diff", &params)
+                .await
+                .unwrap();
+            assert_eq!(
+                source,
+                Some(StreamSource::TaskRunDiff {
+                    task_run_id: run.id,
+                    stats_only: expected,
+                    scope: log_types::DiffScope::Branch,
+                }),
+                "{case}"
+            );
+        }
+        let params = HashMap::from([
+            ("id".to_owned(), run.id.to_string()),
+            ("stats_only".to_owned(), "invalid".to_owned()),
+        ]);
+        assert!(
+            matches!(
+                StreamSource::resolve(&app.state, "/rpc/task-runs/:id/diff", &params).await,
+                Err(ApiError::BadRequest(_))
+            ),
+            "invalid stats_only must be rejected"
+        );
         assert_eq!(
             StreamSource::resolve(&app.state, "/streams/browser", &HashMap::new())
                 .await
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn diff_stream_scope_is_branch_unless_asked_for_the_session() {
+        let app = crate::test_support::app().await;
+        let project = app.project("repo").await;
+        let task = app.task(&project, "Scoped diff").await;
+        let run = TaskRun::new_local(task.id, None);
+        run.insert(app.pool()).await.unwrap();
+        let id = run.id.to_string();
+
+        let scope_of = |source: Option<StreamSource>| match source {
+            Some(StreamSource::TaskRunDiff { scope, .. }) => scope,
+            other => panic!("not a diff stream: {other:?}"),
+        };
+        let resolve = |scope: Option<&str>| {
+            let mut params = HashMap::from([("id".to_string(), id.clone())]);
+            if let Some(scope) = scope {
+                params.insert("scope".to_string(), scope.to_string());
+            }
+            let state = app.state.clone();
+            async move { StreamSource::resolve(&state, "/rpc/task-runs/:id/diff", &params).await }
+        };
+
+        assert_eq!(
+            scope_of(resolve(None).await.unwrap()),
+            log_types::DiffScope::Branch
+        );
+        assert_eq!(
+            scope_of(resolve(Some("branch")).await.unwrap()),
+            log_types::DiffScope::Branch
+        );
+        assert_eq!(
+            scope_of(resolve(Some("session")).await.unwrap()),
+            log_types::DiffScope::Session
+        );
+        assert!(matches!(
+            resolve(Some("turn")).await,
+            Err(ApiError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -1149,7 +1317,8 @@ mod tests {
         assert_eq!(
             StreamSource::TaskRunDiff {
                 task_run_id: id,
-                stats_only: false
+                stats_only: false,
+                scope: log_types::DiffScope::Branch,
             }
             .ws_end(),
             StreamEnd::CloseWith {

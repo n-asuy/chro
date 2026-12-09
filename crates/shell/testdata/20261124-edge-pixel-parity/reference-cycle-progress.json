@@ -1,0 +1,210 @@
+{
+  "source_reference_sha256": "5ed25a817c216df7df41d25da95c96029d0087bd134c8a9422efe461751a37b3",
+  "scope": "Distinct measured infinite linear iteration clocks from the immutable WAAPI reference. No values rounded.",
+  "samples": [
+    {
+      "age_ms": 0.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1800.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 450.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1800.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 900.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1800.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 1350.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1800.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 1800.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1800.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 0.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1600.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 400.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1600.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 800.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1600.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 1200.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1600.0,
+      "reference_progress": 0.7499999999999999
+    },
+    {
+      "age_ms": 1600.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1600.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 0.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1300.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 325.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1300.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 650.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1300.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 975.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1300.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 1300.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1300.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 0.0,
+      "delay_ms": -0.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 225.0,
+      "delay_ms": -0.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 450.0,
+      "delay_ms": -0.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 675.0,
+      "delay_ms": -0.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 900.0,
+      "delay_ms": -0.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 55.0,
+      "delay_ms": -170.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 280.0,
+      "delay_ms": -170.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.5000000000000001
+    },
+    {
+      "age_ms": 505.0,
+      "delay_ms": -170.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 730.0,
+      "delay_ms": -170.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 110.0,
+      "delay_ms": -340.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 335.0,
+      "delay_ms": -340.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 560.0,
+      "delay_ms": -340.0,
+      "duration_ms": 900.0,
+      "reference_progress": 2.220446049250313e-16
+    },
+    {
+      "age_ms": 165.0,
+      "delay_ms": -510.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 390.0,
+      "delay_ms": -510.0,
+      "duration_ms": 900.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 0.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1200.0,
+      "reference_progress": 0
+    },
+    {
+      "age_ms": 300.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1200.0,
+      "reference_progress": 0.25
+    },
+    {
+      "age_ms": 600.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1200.0,
+      "reference_progress": 0.5
+    },
+    {
+      "age_ms": 900.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1200.0,
+      "reference_progress": 0.75
+    },
+    {
+      "age_ms": 1200.0,
+      "delay_ms": 0.0,
+      "duration_ms": 1200.0,
+      "reference_progress": 0
+    }
+  ]
+}

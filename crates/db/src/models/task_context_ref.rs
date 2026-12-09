@@ -247,7 +247,7 @@ impl TaskContextRef {
         task_run_id: Option<Uuid>,
         refs: &[TaskContextRefInput],
     ) -> Result<Vec<Self>, sqlx::Error> {
-        let mut transaction = pool.begin().await?;
+        let mut transaction = crate::begin_write(pool).await?;
         match (task_session_id, task_run_id) {
             (Some(session_id), _) => {
                 sqlx::query(&format!(
@@ -581,7 +581,9 @@ mod tests {
         .await
         .unwrap();
 
-        let stored = TaskContextRef::list_by_task_id(pool, task_id).await.unwrap();
+        let stored = TaskContextRef::list_by_task_id(pool, task_id)
+            .await
+            .unwrap();
         let kinds: Vec<&str> = stored.iter().map(|r| r.kind.as_str()).collect();
         assert!(
             kinds.contains(&"fork"),
@@ -655,7 +657,11 @@ mod tests {
             parent_task_id,
             None,
             None,
-            &TaskContextRefInput::handoff(child_task_id, info, Some("schema migration".to_string())),
+            &TaskContextRefInput::handoff(
+                child_task_id,
+                info,
+                Some("schema migration".to_string()),
+            ),
             0,
         )
         .await

@@ -60,7 +60,7 @@ public struct ToolUse: Equatable, Sendable, Hashable {
 }
 
 public enum ToolAction: Equatable, Sendable, Hashable {
-    case commandRun(command: String, result: CommandResult?)
+    case commandRun(command: String, result: CommandResult?, description: String? = nil)
     case fileRead(path: String)
     case fileEdit(path: String, changes: [ToolFileChange])
     case search(query: String)

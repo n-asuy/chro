@@ -20,3 +20,6 @@ allow = [
   "Unlicense",
   "Zlib",
 ]
+
+# Bundled libFuzzer code in the native image dependency graph.
+exceptions = [{ name = "libfuzzer-sys", allow = ["NCSA"] }]

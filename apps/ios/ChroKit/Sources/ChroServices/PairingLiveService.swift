@@ -96,7 +96,8 @@ extension ChroServiceContainer {
     /// Every service over the paired desktop's link (one shared `LiveWorkspace`).
     public static func live(_ workspace: LiveWorkspace = LiveWorkspace()) -> ChroServiceContainer {
         ChroServiceContainer(sessions: workspace, projects: workspace, uiState: workspace, composer: workspace,
-                             onboarding: workspace, pairing: workspace, conversation: workspace)
+                             onboarding: workspace, pairing: workspace, conversation: workspace,
+                             cloud: workspace, flags: workspace, automations: workspace)
     }
 }
 

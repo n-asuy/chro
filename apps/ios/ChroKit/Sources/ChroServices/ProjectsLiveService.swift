@@ -16,8 +16,8 @@ extension LiveWorkspace {
     }
 
     func publishProjects() {
-        let (tabs, recents, rows, revision) = locked {
-            (uiState[ProjectKey.openTabs], uiState[ProjectKey.recentWorkspaces], projectRows, nextSnapshotRevision())
+        let (tabs, recents, rows, loaded, revision) = locked {
+            (uiState[ProjectKey.openTabs], uiState[ProjectKey.recentWorkspaces], projectRows, uiStateLoaded, nextSnapshotRevision())
         }
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var open: [ProjectSummary] = []
@@ -50,7 +50,7 @@ extension LiveWorkspace {
             }
         }
         let scratch = Set(rows.filter(\.isGeneral).map(\.id))
-        projectState.publish(ProjectsState(openProjects: open, recents: recent, scratchProjectIDs: scratch), revision: revision)
+        projectState.publish(ProjectsState(openProjects: open, recents: recent, scratchProjectIDs: scratch, isLoaded: loaded), revision: revision)
     }
 
     /// normalizePathForCompare of workspace-history.ts.

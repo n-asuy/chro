@@ -1,7 +1,6 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -9,7 +8,10 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use thiserror::Error;
 
+mod atomic_save;
 pub mod git_watcher;
+#[cfg(target_os = "macos")]
+mod mac_snapshot;
 pub mod watcher;
 pub mod workspace;
 
@@ -66,6 +68,8 @@ pub enum FilesystemError {
     DirectoryDoesNotExist,
     #[error("destination already exists")]
     AlreadyExists,
+    #[error("file revision conflict; reload before saving")]
+    RevisionConflict,
 }
 
 /// Entry in a directory listing.
@@ -263,7 +267,7 @@ impl FilesystemService {
 
         #[cfg(target_os = "macos")]
         {
-            Command::new("open").arg("-R").arg(path).spawn()?;
+            process::std_command("open").arg("-R").arg(path).spawn()?;
         }
 
         #[cfg(target_os = "linux")]
@@ -273,12 +277,12 @@ impl FilesystemService {
             } else {
                 path.parent().unwrap_or(path)
             };
-            Command::new("xdg-open").arg(dir).spawn()?;
+            process::std_command("xdg-open").arg(dir).spawn()?;
         }
 
         #[cfg(target_os = "windows")]
         {
-            Command::new("explorer")
+            process::std_command("explorer")
                 .arg(format!("/select,{}", path.display()))
                 .spawn()?;
         }
@@ -336,7 +340,10 @@ mod tests {
     #[test]
     fn expands_bare_tilde_to_home() {
         let home = Path::new("/Users/alice");
-        assert_eq!(expand_tilde_with("~", home).as_deref(), Some("/Users/alice"));
+        assert_eq!(
+            expand_tilde_with("~", home).as_deref(),
+            Some("/Users/alice")
+        );
     }
 
     #[test]

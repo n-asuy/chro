@@ -189,8 +189,7 @@ pub fn parse_to_definition(
         // walking + parsing the whole vault only to drop non-matching rows in
         // the filter stage. The equivalent filter is still emitted, so the
         // result set is unchanged — this only shrinks the walk.
-        Some(source) => source_include_globs(source)
-            .unwrap_or_else(|| vec!["**/*.md".to_string()]),
+        Some(source) => source_include_globs(source).unwrap_or_else(|| vec!["**/*.md".to_string()]),
         None => resolve_default_dataset_include(base_path),
     };
 

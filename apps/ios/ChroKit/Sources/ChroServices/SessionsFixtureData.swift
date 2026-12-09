@@ -6,12 +6,21 @@ import Foundation
 public enum FixtureScenario: String, Sendable, CaseIterable {
     /// Paired, set up, the inventory-service project with the captured sessions.
     case standard
+    /// `standard`, with "Add stock report images" showing every element a conversation can hold.
+    case replies
+    /// `standard`, with the same session's replies drawing Mermaid diagrams; a sent turn streams one (`-ChroReplyPace`).
+    case diagrams
+    /// `standard`, with two pinned sessions automations run in (`AutomationCapture`): runs that reported,
+    /// came to nothing, were skipped and failed, and a paused automation.
+    case automations
     /// Paired with a fresh host: onboarding not done, nothing open (mock slot 13).
     case freshHost = "fresh-host"
     /// A fresh host without Claude Code on its PATH (mock slot 14).
     case bareHost = "bare-host"
     /// No desktop paired yet.
     case unpaired
+    /// `standard`, with the desktop unreachable until Retry.
+    case offlineHost = "offline-host"
 }
 
 /// The data of the HTML mock (`.claude/mocks/mobile-companion`), captured
@@ -21,7 +30,8 @@ enum MockCapture {
     static let general = ProjectSummary(id: "general", name: "Chats", path: "/private/tmp/mm/iso/chats", isGitRepository: false)
     static let inventory = ProjectSummary(id: "inv", name: "inventory-service", path: "/private/tmp/mm/iso/inventory-service")
     static let pricing = ProjectSummary(id: "pricing", name: "pricing-notes", path: "/private/tmp/mm/iso2/repo/pricing-notes", isGitRepository: false)
-    static let worktree = "/private/tmp/mm/iso/worktrees/ch/e7a6-add-removestock-to-stock"
+    static let worktreesRoot = "/private/tmp/mm/iso/worktrees"
+    static let worktree = "\(worktreesRoot)/ch/e7a6-add-removestock-to-stock"
 
     static func sessions(now: Date) -> [SessionSummary] {
         func ago(minutes: Double, seconds: Double = 0) -> Date { now.addingTimeInterval(-(minutes * 60 + seconds)) }
@@ -62,6 +72,8 @@ enum MockCapture {
 
     /// Sessions the user had already opened (the rest show the unread marker).
     static let viewedIDs: Set<String> = ["bd50a1e2-img", "7a3f5d10-add", "4a53c7f9-sum"]
+    /// Uncommitted files in the captured sessions' own worktrees; the rest have none.
+    static let uncommittedFiles = ["c4534455-rw": 1]
     static let pinnedIDs: Set<String> = ["4a53c7f9-sum"]
 
     /// lib/agent-runtime-options.ts as of the capture.

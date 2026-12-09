@@ -23,9 +23,8 @@ use tracing::{debug, warn};
 
 use super::types::{
     API_ERROR_MESSAGE, API_ERROR_SUBTYPE, AmpBashResult, ApprovalStatus, ClaudeContentBlockDelta,
-    ClaudeContentItem, ClaudeJson, ClaudeMessage, ClaudeStreamEvent, ClaudeToolData,
-    ClaudeToolResultTextItem, ClaudeToolWithInput, MALFORMED_TOOL_CALL_MESSAGE,
-    MALFORMED_TOOL_CALL_SUBTYPE,
+    ClaudeContentItem, ClaudeJson, ClaudeStreamEvent, ClaudeToolData, ClaudeToolResultTextItem,
+    ClaudeToolWithInput, GrokShellResult, MALFORMED_TOOL_CALL_MESSAGE, MALFORMED_TOOL_CALL_SUBTYPE,
 };
 
 /// Strategy for handling history and user messages.
@@ -143,11 +142,11 @@ impl ClaudeLogProcessor {
 
                     match serde_json::from_str::<ClaudeJson>(trimmed) {
                         Ok(claude_json) => {
-                            if !session_id_extracted {
-                                if let Some(session_id) = claude_json.session_id() {
-                                    msg_store.push_session_id(session_id);
-                                    session_id_extracted = true;
-                                }
+                            if !session_id_extracted
+                                && let Some(session_id) = claude_json.session_id()
+                            {
+                                msg_store.push_session_id(session_id);
+                                session_id_extracted = true;
                             }
                             if claude_json.is_synthetic_no_response() {
                                 continue;
@@ -236,11 +235,11 @@ impl ClaudeLogProcessor {
 
                         match serde_json::from_str::<ClaudeJson>(trimmed) {
                             Ok(claude_json) => {
-                                if !session_id_emitted {
-                                    if let Some(session_id) = claude_json.session_id() {
-                                        result.push(LogEntry::SessionId(session_id.to_string()));
-                                        session_id_emitted = true;
-                                    }
+                                if !session_id_emitted
+                                    && let Some(session_id) = claude_json.session_id()
+                                {
+                                    result.push(LogEntry::SessionId(session_id.to_string()));
+                                    session_id_emitted = true;
                                 }
                                 if claude_json.is_synthetic_no_response() {
                                     continue;
@@ -331,18 +330,17 @@ impl ClaudeLogProcessor {
         }
 
         if let Ok(items) = serde_json::from_value::<Vec<ClaudeToolResultTextItem>>(content.clone())
+            && !items.is_empty()
         {
-            if !items.is_empty() {
-                let joined = items
-                    .into_iter()
-                    .map(|i| i.text)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if let Ok(parsed) = serde_json::from_str::<Value>(&joined) {
-                    return (ToolResultValueType::Json, parsed);
-                }
-                return (ToolResultValueType::Markdown, Value::String(joined));
+            let joined = items
+                .into_iter()
+                .map(|i| i.text)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Ok(parsed) = serde_json::from_str::<Value>(&joined) {
+                return (ToolResultValueType::Json, parsed);
             }
+            return (ToolResultValueType::Markdown, Value::String(joined));
         }
 
         (ToolResultValueType::Json, content.clone())
@@ -388,7 +386,7 @@ impl ClaudeLogProcessor {
                     timestamp: None,
                     entry_type: NormalizedEntryType::ToolUse {
                         tool_name: name.to_string(),
-                        action_type,
+                        action_type: Box::new(action_type),
                         status: ToolStatus::Created,
                     },
                     content,
@@ -465,8 +463,12 @@ impl ClaudeLogProcessor {
                     content: content.clone(),
                 }],
             },
-            ClaudeToolData::Bash { command, .. } => ActionType::CommandRun {
+            ClaudeToolData::Bash {
+                command,
+                description,
+            } => ActionType::CommandRun {
                 command: command.clone(),
+                description: description.clone(),
                 result: None,
             },
             ClaudeToolData::Grep { pattern, .. } => ActionType::Search {
@@ -649,14 +651,28 @@ impl ClaudeLogProcessor {
         let mut patches = Vec::new();
 
         match claude_json {
-            ClaudeJson::System { api_key_source, .. } => {
+            ClaudeJson::System {
+                subtype,
+                model,
+                api_key_source,
+                ..
+            } => {
+                // Init resolves CLI aliases. Display the actual model even if
+                // the run fails before the first assistant message arrives.
+                if subtype.as_deref() == Some("init")
+                    && let Some(patch) =
+                        self.extract_model_name(model.as_deref(), entry_index_provider)
+                {
+                    patches.push(patch);
+                }
                 // System events (`init`, `status`, `thinking_tokens`, …) are
                 // Claude Code protocol/status signals, not user-facing
-                // conversation content. We never surface them as SystemMessage
-                // entries: doing so leaks every new subtype Claude Code adds
+                // conversation content. We suppress their raw status text:
+                // surfacing it leaks every new subtype Claude Code adds
                 // into the UI as a bare "System: <subtype>" line.
                 //
-                // The sole exception is the billing warning. An
+                // Resolved model metadata above and the billing warning below
+                // are explicit annotations, rather than raw status text. An
                 // ANTHROPIC_API_KEY on the init event means usage is billed
                 // pay-as-you-go instead of via the Claude subscription, which
                 // the user must see.
@@ -675,7 +691,9 @@ impl ClaudeLogProcessor {
                 }
             }
             ClaudeJson::Assistant { message, .. } => {
-                if let Some(patch) = self.extract_model_name(message, entry_index_provider) {
+                if let Some(patch) =
+                    self.extract_model_name(message.model.as_deref(), entry_index_provider)
+                {
                     patches.push(patch);
                 }
 
@@ -708,7 +726,7 @@ impl ClaudeLogProcessor {
                                 timestamp: None,
                                 entry_type: NormalizedEntryType::ToolUse {
                                     tool_name: tool_name.clone(),
-                                    action_type,
+                                    action_type: Box::new(action_type),
                                     status: ToolStatus::Created,
                                 },
                                 content: content_text.clone(),
@@ -798,168 +816,185 @@ impl ClaudeLogProcessor {
                         content,
                         is_error,
                     } = item
+                        && let Some(info) = self.tool_map.get(tool_use_id).cloned()
                     {
-                        if let Some(info) = self.tool_map.get(tool_use_id).cloned() {
-                            let is_command = matches!(info.tool_data, ClaudeToolData::Bash { .. });
+                        // The concise content is display markup (the command
+                        // wrapped in backticks). Re-read the invocation from
+                        // the recorded tool input so the replacement entry
+                        // still carries a runnable command line.
+                        let command_invocation = match &info.tool_data {
+                            ClaudeToolData::Bash {
+                                command,
+                                description,
+                            } => Some((command.clone(), description.clone())),
+                            _ => None,
+                        };
 
-                            if is_command {
-                                let content_str = if let Some(s) = content.as_str() {
-                                    s.to_string()
-                                } else {
-                                    content.to_string()
-                                };
+                        if let Some((command, description)) = command_invocation {
+                            let content_str = if let Some(s) = content.as_str() {
+                                s.to_string()
+                            } else {
+                                content.to_string()
+                            };
 
-                                let result = if let Ok(result) =
-                                    serde_json::from_str::<AmpBashResult>(&content_str)
-                                {
-                                    Some(CommandRunResult::new(
-                                        Some(CommandExitStatus::ExitCode {
-                                            code: result.exit_code,
-                                        }),
-                                        Some(result.output),
-                                    ))
-                                } else {
-                                    Some(CommandRunResult::new(
-                                        is_error.map(|is_err| CommandExitStatus::Success {
-                                            success: !is_err,
-                                        }),
-                                        Some(content_str),
-                                    ))
-                                };
+                            let result = if let Ok(result) =
+                                serde_json::from_str::<AmpBashResult>(&content_str)
+                            {
+                                Some(CommandRunResult::new(
+                                    Some(CommandExitStatus::ExitCode {
+                                        code: result.exit_code,
+                                    }),
+                                    Some(result.output),
+                                ))
+                            } else if let Ok(result) =
+                                serde_json::from_str::<GrokShellResult>(&content_str)
+                            {
+                                Some(CommandRunResult::new(
+                                    Some(CommandExitStatus::ExitCode {
+                                        code: result.exit_code,
+                                    }),
+                                    Some(result.output()),
+                                ))
+                            } else {
+                                Some(CommandRunResult::new(
+                                    is_error.map(|is_err| CommandExitStatus::Success {
+                                        success: !is_err,
+                                    }),
+                                    Some(content_str),
+                                ))
+                            };
 
-                                let status = if is_error.unwrap_or(false) {
-                                    ToolStatus::Failed
-                                } else {
-                                    ToolStatus::Success
-                                };
+                            let status = if is_error.unwrap_or(false) {
+                                ToolStatus::Failed
+                            } else {
+                                ToolStatus::Success
+                            };
 
-                                let entry = NormalizedEntry {
-                                    timestamp: None,
-                                    entry_type: NormalizedEntryType::ToolUse {
-                                        tool_name: info.tool_name.clone(),
-                                        action_type: ActionType::CommandRun {
-                                            command: info.content.clone(),
-                                            result,
-                                        },
-                                        status,
-                                    },
-                                    content: info.content.clone(),
-                                    metadata: None,
-                                };
-                                patches.push(ConversationPatch::replace(info.entry_index, entry));
-                            } else if matches!(info.tool_data, ClaudeToolData::Read { .. }) {
-                                let status = if is_error.unwrap_or(false) {
-                                    ToolStatus::Failed
-                                } else {
-                                    ToolStatus::Success
-                                };
+                            let entry = NormalizedEntry {
+                                timestamp: None,
+                                entry_type: NormalizedEntryType::ToolUse {
+                                    tool_name: info.tool_name.clone(),
+                                    action_type: Box::new(ActionType::CommandRun {
+                                        command,
+                                        description,
+                                        result,
+                                    }),
+                                    status,
+                                },
+                                content: info.content.clone(),
+                                metadata: None,
+                            };
+                            patches.push(ConversationPatch::replace(info.entry_index, entry));
+                        } else if matches!(
+                            info.tool_data,
+                            ClaudeToolData::Read { .. }
+                                | ClaudeToolData::Edit { .. }
+                                | ClaudeToolData::MultiEdit { .. }
+                                | ClaudeToolData::Write { .. }
+                        ) {
+                            let status = if is_error.unwrap_or(false) {
+                                ToolStatus::Failed
+                            } else {
+                                ToolStatus::Success
+                            };
 
-                                let entry = NormalizedEntry {
-                                    timestamp: None,
-                                    entry_type: NormalizedEntryType::ToolUse {
-                                        tool_name: info.tool_name.clone(),
-                                        action_type: Self::extract_action_type(
-                                            &info.tool_data,
-                                            worktree_path,
-                                        ),
-                                        status,
-                                    },
-                                    content: info.content.clone(),
-                                    metadata: None,
-                                };
-                                patches.push(ConversationPatch::replace(info.entry_index, entry));
-                            } else if matches!(
-                                info.tool_data,
-                                ClaudeToolData::AskUserQuestion { .. }
-                            ) {
-                                // Answered: the structured `{questions, answers}`
-                                // the history card renders. Refused (skipped,
-                                // timed out): the CLI's message, as an error.
-                                let failed = is_error.unwrap_or(false);
-                                let result = match tool_use_result {
-                                    Some(structured) if !failed => ToolResult {
-                                        result_type: ToolResultValueType::Json,
-                                        value: structured.clone(),
-                                    },
-                                    _ => {
-                                        let (result_type, value) =
-                                            Self::normalize_claude_tool_result_value(content);
-                                        ToolResult { result_type, value }
-                                    }
-                                };
-                                let mut action_type =
-                                    Self::extract_action_type(&info.tool_data, worktree_path);
-                                if let ActionType::Tool { result: slot, .. } = &mut action_type {
-                                    *slot = Some(result);
+                            let entry = NormalizedEntry {
+                                timestamp: None,
+                                entry_type: NormalizedEntryType::ToolUse {
+                                    tool_name: info.tool_name.clone(),
+                                    action_type: Box::new(Self::extract_action_type(
+                                        &info.tool_data,
+                                        worktree_path,
+                                    )),
+                                    status,
+                                },
+                                content: info.content.clone(),
+                                metadata: None,
+                            };
+                            patches.push(ConversationPatch::replace(info.entry_index, entry));
+                        } else if matches!(info.tool_data, ClaudeToolData::AskUserQuestion { .. }) {
+                            // Structured answers are kept for question history cards.
+                            let failed = is_error.unwrap_or(false);
+                            let result = match tool_use_result {
+                                Some(structured) if !failed => ToolResult {
+                                    result_type: ToolResultValueType::Json,
+                                    value: structured.clone(),
+                                },
+                                _ => {
+                                    let (result_type, value) =
+                                        Self::normalize_claude_tool_result_value(content);
+                                    ToolResult { result_type, value }
                                 }
-                                let entry = NormalizedEntry {
-                                    timestamp: None,
-                                    entry_type: NormalizedEntryType::ToolUse {
-                                        tool_name: info.tool_name.clone(),
-                                        action_type,
-                                        status: if failed {
-                                            ToolStatus::Failed
-                                        } else {
-                                            ToolStatus::Success
-                                        },
-                                    },
-                                    content: info.content.clone(),
-                                    metadata: None,
-                                };
-                                patches.push(ConversationPatch::replace(info.entry_index, entry));
-                            } else if matches!(
-                                info.tool_data,
-                                ClaudeToolData::Unknown { .. }
-                                    | ClaudeToolData::NotebookEdit { .. }
-                            ) {
-                                let (res_type, res_value) =
-                                    Self::normalize_claude_tool_result_value(content);
-
-                                let args_to_show = serde_json::to_value(&info.tool_data)
-                                    .ok()
-                                    .and_then(|v| {
-                                        serde_json::from_value::<ClaudeToolWithInput>(v).ok()
-                                    })
-                                    .map(|w| w.input)
-                                    .unwrap_or(Value::Null);
-
-                                let tool_name = info.tool_data.name().to_string();
-                                let label = if tool_name.starts_with("mcp__") {
-                                    let parts: Vec<&str> = tool_name.split("__").collect();
-                                    if parts.len() >= 3 {
-                                        format!("mcp:{}:{}", parts[1], parts[2])
+                            };
+                            let mut action_type =
+                                Self::extract_action_type(&info.tool_data, worktree_path);
+                            if let ActionType::Tool { result: slot, .. } = &mut action_type {
+                                *slot = Some(result);
+                            }
+                            let entry = NormalizedEntry {
+                                timestamp: None,
+                                entry_type: NormalizedEntryType::ToolUse {
+                                    tool_name: info.tool_name.clone(),
+                                    action_type: Box::new(action_type),
+                                    status: if failed {
+                                        ToolStatus::Failed
                                     } else {
-                                        tool_name.clone()
-                                    }
+                                        ToolStatus::Success
+                                    },
+                                },
+                                content: info.content.clone(),
+                                metadata: None,
+                            };
+                            patches.push(ConversationPatch::replace(info.entry_index, entry));
+                        } else if matches!(
+                            info.tool_data,
+                            ClaudeToolData::Unknown { .. } | ClaudeToolData::NotebookEdit { .. }
+                        ) {
+                            let (res_type, res_value) =
+                                Self::normalize_claude_tool_result_value(content);
+
+                            let args_to_show = serde_json::to_value(&info.tool_data)
+                                .ok()
+                                .and_then(|v| serde_json::from_value::<ClaudeToolWithInput>(v).ok())
+                                .map(|w| w.input)
+                                .unwrap_or(Value::Null);
+
+                            let tool_name = info.tool_data.name().to_string();
+                            let label = if tool_name.starts_with("mcp__") {
+                                let parts: Vec<&str> = tool_name.split("__").collect();
+                                if parts.len() >= 3 {
+                                    format!("mcp:{}:{}", parts[1], parts[2])
                                 } else {
                                     tool_name.clone()
-                                };
+                                }
+                            } else {
+                                tool_name.clone()
+                            };
 
-                                let status = if is_error.unwrap_or(false) {
-                                    ToolStatus::Failed
-                                } else {
-                                    ToolStatus::Success
-                                };
+                            let status = if is_error.unwrap_or(false) {
+                                ToolStatus::Failed
+                            } else {
+                                ToolStatus::Success
+                            };
 
-                                let entry = NormalizedEntry {
-                                    timestamp: None,
-                                    entry_type: NormalizedEntryType::ToolUse {
-                                        tool_name: label.clone(),
-                                        action_type: ActionType::Tool {
-                                            tool_name: label,
-                                            arguments: Some(args_to_show),
-                                            result: Some(ToolResult {
-                                                result_type: res_type,
-                                                value: res_value,
-                                            }),
-                                        },
-                                        status,
-                                    },
-                                    content: info.content.clone(),
-                                    metadata: None,
-                                };
-                                patches.push(ConversationPatch::replace(info.entry_index, entry));
-                            }
+                            let entry = NormalizedEntry {
+                                timestamp: None,
+                                entry_type: NormalizedEntryType::ToolUse {
+                                    tool_name: label.clone(),
+                                    action_type: Box::new(ActionType::Tool {
+                                        tool_name: label,
+                                        arguments: Some(args_to_show),
+                                        result: Some(ToolResult {
+                                            result_type: res_type,
+                                            value: res_value,
+                                        }),
+                                    }),
+                                    status,
+                                },
+                                content: info.content.clone(),
+                                metadata: None,
+                            };
+                            patches.push(ConversationPatch::replace(info.entry_index, entry));
                         }
                     }
                 }
@@ -974,7 +1009,7 @@ impl ClaudeLogProcessor {
                     timestamp: None,
                     entry_type: NormalizedEntryType::ToolUse {
                         tool_name: tool_name.to_string(),
-                        action_type,
+                        action_type: Box::new(action_type),
                         status: ToolStatus::Created,
                     },
                     content,
@@ -987,7 +1022,8 @@ impl ClaudeLogProcessor {
             ClaudeJson::StreamEvent { event, .. } => match event {
                 ClaudeStreamEvent::MessageStart { message } => {
                     if message.role == "assistant" {
-                        if let Some(patch) = self.extract_model_name(message, entry_index_provider)
+                        if let Some(patch) =
+                            self.extract_model_name(message.model.as_deref(), entry_index_provider)
                         {
                             patches.push(patch);
                         }
@@ -1022,15 +1058,14 @@ impl ClaudeLogProcessor {
                         .streaming_message_id
                         .as_ref()
                         .and_then(|id| self.streaming_messages.get_mut(id))
-                    {
-                        if let Some(patch) = state.apply_content_block_delta(
+                        && let Some(patch) = state.apply_content_block_delta(
                             *index,
                             delta,
                             worktree_path,
                             entry_index_provider,
-                        ) {
-                            patches.push(patch);
-                        }
+                        )
+                    {
+                        patches.push(patch);
                     }
                 }
                 ClaudeStreamEvent::ContentBlockStop { .. } => {}
@@ -1046,14 +1081,15 @@ impl ClaudeLogProcessor {
                 is_error,
                 subtype,
                 error,
+                errors,
                 ..
             } => {
                 if is_error.unwrap_or(false) {
                     // A malformed-tool-call abort or a server-side API-error
                     // abort each carry a clean, user-facing explanation and a
                     // dedicated error type the UI renders with a retry button;
-                    // every other error falls back to the raw result JSON so
-                    // nothing is silently swallowed.
+                    // every other error shows the CLI's own explanation, or
+                    // the raw result JSON so nothing is silently swallowed.
                     let (error_type, content) =
                         if subtype.as_deref() == Some(MALFORMED_TOOL_CALL_SUBTYPE) {
                             (
@@ -1069,6 +1105,11 @@ impl ClaudeLogProcessor {
                                     .clone()
                                     .unwrap_or_else(|| API_ERROR_MESSAGE.to_string()),
                             )
+                        } else if let Some(message) = error
+                            .clone()
+                            .or_else(|| (!errors.is_empty()).then(|| errors.join("\n")))
+                        {
+                            (NormalizedEntryError::Other, message)
                         } else {
                             (
                                 NormalizedEntryError::Other,
@@ -1140,22 +1181,22 @@ impl ClaudeLogProcessor {
 
     fn extract_model_name(
         &mut self,
-        message: &ClaudeMessage,
+        model: Option<&str>,
         entry_index_provider: &EntryIndexProvider,
     ) -> Option<Patch> {
-        if self.model_name.is_none() {
-            if let Some(model) = message.model.as_ref() {
-                self.model_name = Some(model.clone());
-                let display_name = format_model_display_name(model);
-                let entry = NormalizedEntry {
-                    timestamp: None,
-                    entry_type: NormalizedEntryType::SystemMessage,
-                    content: format!("Run with {display_name}"),
-                    metadata: None,
-                };
-                let id = entry_index_provider.next();
-                return Some(ConversationPatch::add_normalized_entry(id, entry));
-            }
+        if self.model_name.is_none()
+            && let Some(model) = model.filter(|model| !model.trim().is_empty())
+        {
+            self.model_name = Some(model.to_owned());
+            let display_name = format_model_display_name(model);
+            let entry = NormalizedEntry {
+                timestamp: None,
+                entry_type: NormalizedEntryType::SystemMessage,
+                content: format!("Run with {display_name}"),
+                metadata: None,
+            };
+            let id = entry_index_provider.next();
+            return Some(ConversationPatch::add_normalized_entry(id, entry));
         }
         None
     }
@@ -1210,12 +1251,11 @@ fn extract_version_from_model_id(model_id: &str) -> Option<String> {
             // Treat the next segment as a minor version only when it looks like
             // one (1-2 digits, e.g. "4-8" -> "4.8"), not a YYYYMMDD date
             // snapshot on a single-major id (e.g. "opus-5-20260724" -> "5").
-            if let Some(next) = parts.get(i + 1) {
-                if next.len() <= 2 {
-                    if let Ok(minor) = next.parse::<u32>() {
-                        return Some(format!("{major}.{minor}"));
-                    }
-                }
+            if let Some(next) = parts.get(i + 1)
+                && next.len() <= 2
+                && let Ok(minor) = next.parse::<u32>()
+            {
+                return Some(format!("{major}.{minor}"));
             }
             return Some(format!("{major}"));
         }
@@ -1400,20 +1440,20 @@ fn make_path_relative(path: &str, worktree_path: &str) -> String {
 
 fn normalize_macos_private_alias<P: AsRef<Path>>(p: P) -> PathBuf {
     let path = p.as_ref();
-    if cfg!(target_os = "macos") {
-        if let Some(s) = path.to_str() {
-            if s == "/private/var" {
-                return PathBuf::from("/var");
-            }
-            if let Some(rest) = s.strip_prefix("/private/var/") {
-                return PathBuf::from(format!("/var/{rest}"));
-            }
-            if s == "/private/tmp" {
-                return PathBuf::from("/tmp");
-            }
-            if let Some(rest) = s.strip_prefix("/private/tmp/") {
-                return PathBuf::from(format!("/tmp/{rest}"));
-            }
+    if cfg!(target_os = "macos")
+        && let Some(s) = path.to_str()
+    {
+        if s == "/private/var" {
+            return PathBuf::from("/var");
+        }
+        if let Some(rest) = s.strip_prefix("/private/var/") {
+            return PathBuf::from(format!("/var/{rest}"));
+        }
+        if s == "/private/tmp" {
+            return PathBuf::from("/tmp");
+        }
+        if let Some(rest) = s.strip_prefix("/private/tmp/") {
+            return PathBuf::from(format!("/tmp/{rest}"));
         }
     }
     path.to_path_buf()
@@ -1430,6 +1470,61 @@ mod tests {
             .filter_map(extract_normalized_entry_from_patch)
             .map(|(_, e)| e)
             .collect()
+    }
+
+    #[test]
+    fn alias_resolution_uses_init_before_any_assistant_output_and_deduplicates() {
+        for (id, name) in [
+            ("claude-fable-5-1", "Fable 5.1"),
+            ("claude-fable-5-2", "Fable 5.2"),
+        ] {
+            let mut processor = ClaudeLogProcessor::new();
+            let provider = EntryIndexProvider::new();
+            let init: ClaudeJson = serde_json::from_value(serde_json::json!({
+                "type":"system", "subtype":"init", "session_id":"s", "model":id
+            }))
+            .unwrap();
+            let entries =
+                patches_to_entries(&processor.normalize_entries(&init, "/tmp", &provider));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entry_type, NormalizedEntryType::SystemMessage);
+            assert_eq!(entries[0].content, format!("Run with {name}"));
+            assert!(
+                processor
+                    .normalize_entries(&init, "/tmp", &provider)
+                    .is_empty()
+            );
+            let assistant: ClaudeJson = serde_json::from_value(serde_json::json!({
+                "type":"assistant", "message":{"role":"assistant","model":id,"content":[]}
+            }))
+            .unwrap();
+            assert!(
+                processor
+                    .normalize_entries(&assistant, "/tmp", &provider)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn alias_resolution_replay_displays_the_init_model_without_assistant_output() {
+        let logs = vec![LogEntry::Stdout(
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-fable-5-2"}"#
+                .into(),
+        )];
+        let replay = ClaudeLogProcessor::normalize_log_entries(&logs, "/tmp");
+        let entries: Vec<_> = replay
+            .iter()
+            .filter_map(|entry| match entry {
+                LogEntry::JsonPatch(patch) => {
+                    let patch: Patch = serde_json::from_value(patch.clone()).unwrap();
+                    log_types::extract_normalized_entry_from_patch(&patch).map(|(_, e)| e)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "Run with Fable 5.2");
     }
 
     fn ask_user_question_entries(result_line: &str) -> Vec<NormalizedEntry> {
@@ -1526,6 +1621,30 @@ mod tests {
         assert_eq!(entries[0].content, "boom");
     }
 
+    /// A CLI that stops before its first turn (Grok when signed out) puts the
+    /// reason in `errors`; that text is what the person needs to read.
+    #[test]
+    fn failed_result_shows_the_cli_reported_errors() {
+        let mut processor = ClaudeLogProcessor::new();
+        let provider = EntryIndexProvider::new();
+        let json: ClaudeJson = serde_json::from_str(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":0,"result":null,"num_turns":0,"session_id":"","errors":["Not signed in. To authenticate without a browser, run:\n  grok login --device-code"]}"#,
+        )
+        .unwrap();
+        let entries = patches_to_entries(&processor.normalize_entries(&json, "/tmp", &provider));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].entry_type,
+            NormalizedEntryType::ErrorMessage {
+                error_type: NormalizedEntryError::Other,
+            }
+        );
+        assert_eq!(
+            entries[0].content,
+            "Not signed in. To authenticate without a browser, run:\n  grok login --device-code"
+        );
+    }
+
     #[test]
     fn malformed_tool_call_result_falls_back_to_default_message() {
         let mut processor = ClaudeLogProcessor::new();
@@ -1588,6 +1707,24 @@ mod tests {
             NormalizedEntryType::ErrorMessage {
                 error_type: NormalizedEntryError::Other,
             }
+        );
+        assert_eq!(entries[0].content, "died");
+    }
+
+    #[test]
+    fn unexplained_error_result_keeps_the_raw_result() {
+        let mut processor = ClaudeLogProcessor::new();
+        let provider = EntryIndexProvider::new();
+        let json: ClaudeJson = serde_json::from_str(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+        )
+        .unwrap();
+        let entries = patches_to_entries(&processor.normalize_entries(&json, "/tmp", &provider));
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].content.contains("error_during_execution"),
+            "{}",
+            entries[0].content
         );
     }
 
@@ -1770,6 +1907,174 @@ mod tests {
     }
 
     #[test]
+    fn grok_shell_tool_result_renders_exit_code_and_output() {
+        let mut processor = ClaudeLogProcessor::new();
+        let provider = EntryIndexProvider::new();
+        let call: ClaudeJson = serde_json::from_str(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"run_terminal_command","input":{"command":"ls","description":"List files"}}]}}"#,
+        )
+        .unwrap();
+        let _ = processor.normalize_entries(&call, "/tmp", &provider);
+
+        let content = r#"{\"type\":\"Bash\",\"output\":[104,10],\"output_for_prompt\":\"exit: 0\\nhello.txt\\n\",\"exit_code\":0,\"command\":\"ls\"}"#;
+        let result: ClaudeJson = serde_json::from_str(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c1","content":"{content}","is_error":false}}]}}}}"#
+        ))
+        .unwrap();
+        let patches = processor.normalize_entries(&result, "/tmp", &provider);
+        let entries = patches_to_entries(&patches);
+        assert_eq!(entries.len(), 1);
+        match &entries[0].entry_type {
+            NormalizedEntryType::ToolUse {
+                tool_name,
+                action_type,
+                status,
+            } => {
+                assert_eq!(tool_name, "Bash");
+                assert_eq!(status, &ToolStatus::Success);
+                let ActionType::CommandRun {
+                    command,
+                    result: Some(run),
+                    ..
+                } = action_type.as_ref()
+                else {
+                    panic!("expected a command run with a result: {action_type:?}");
+                };
+                assert_eq!(command, "ls");
+                assert_eq!(
+                    run.exit_status,
+                    Some(CommandExitStatus::ExitCode { code: 0 })
+                );
+                assert_eq!(run.output.as_deref(), Some("hello.txt\n"));
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_shell_result_keeps_a_bounded_marked_tail() {
+        let mut processor = ClaudeLogProcessor::new();
+        let provider = EntryIndexProvider::new();
+        let call = serde_json::from_value(serde_json::json!({
+            "type": "assistant", "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "c1", "name": "run_terminal_command",
+                "input": {"command": "ls"}
+            }]}
+        }))
+        .unwrap();
+        processor.normalize_entries(&call, "/tmp", &provider);
+        let output = "x".repeat(log_types::COMMAND_OUTPUT_LIMIT * 3) + "tail";
+        let content = serde_json::json!({
+            "type": "Bash", "output": [], "output_for_prompt": format!("exit: 0\n{output}"),
+            "exit_code": 0, "command": "ls"
+        })
+        .to_string();
+        let result = serde_json::from_value(serde_json::json!({
+            "type": "user", "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "c1", "content": content, "is_error": false
+            }]}
+        }))
+        .unwrap();
+        let entries = patches_to_entries(&processor.normalize_entries(&result, "/tmp", &provider));
+        let NormalizedEntryType::ToolUse { action_type, .. } = &entries[0].entry_type else {
+            panic!("expected tool use")
+        };
+        let ActionType::CommandRun {
+            result: Some(result),
+            ..
+        } = action_type.as_ref()
+        else {
+            panic!("expected command result")
+        };
+        let output = result.output.as_deref().unwrap();
+        assert!(output.starts_with(log_types::TRUNCATED_OUTPUT_MARKER));
+        assert!(output.ends_with("tail"));
+        assert!(
+            output.len()
+                <= log_types::COMMAND_OUTPUT_LIMIT + log_types::TRUNCATED_OUTPUT_MARKER.len() + 1
+        );
+    }
+
+    #[test]
+    fn smoke_edit_and_write_results_settle_the_original_diff_entry() {
+        for (name, input) in [
+            (
+                "Edit",
+                serde_json::json!({"file_path":"/tmp/project/main.rs","old_string":"old","new_string":"new"}),
+            ),
+            (
+                "MultiEdit",
+                serde_json::json!({"file_path":"/tmp/project/main.rs","edits":[{"old_string":"old","new_string":"new"}]}),
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path":"/tmp/project/main.rs","content":"new"}),
+            ),
+        ] {
+            for is_error in [false, true] {
+                let mut processor = ClaudeLogProcessor::new();
+                let provider = EntryIndexProvider::new();
+                let call: ClaudeJson = serde_json::from_value(serde_json::json!({
+                    "type":"assistant", "message":{"role":"assistant","content":[{
+                        "type":"tool_use","id":"edit-1","name":name,"input":input
+                    }]}
+                }))
+                .unwrap();
+                let initial = patches_to_entries(&processor.normalize_entries(
+                    &call,
+                    "/tmp/project",
+                    &provider,
+                ));
+                assert!(
+                    matches!(&initial[0].entry_type, NormalizedEntryType::ToolUse {
+                    action_type, status: ToolStatus::Created, ..
+                } if matches!(action_type.as_ref(), ActionType::FileEdit { .. }))
+                );
+                let result: ClaudeJson = serde_json::from_value(serde_json::json!({
+                    "type":"user","message":{"role":"user","content":[{
+                        "type":"tool_result","tool_use_id":"edit-1","content":"done","is_error":is_error
+                    }]}
+                })).unwrap();
+                let patches = processor.normalize_entries(&result, "/tmp/project", &provider);
+                let settled = patches_to_entries(&patches);
+                assert_eq!(
+                    settled.len(),
+                    1,
+                    "{name} result must replace the pending entry"
+                );
+                assert_eq!(settled[0].content, initial[0].content);
+                let NormalizedEntryType::ToolUse {
+                    action_type,
+                    status,
+                    ..
+                } = &settled[0].entry_type
+                else {
+                    panic!("expected tool")
+                };
+                let NormalizedEntryType::ToolUse {
+                    action_type: original,
+                    ..
+                } = &initial[0].entry_type
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    serde_json::to_value(action_type).unwrap(),
+                    serde_json::to_value(original).unwrap()
+                );
+                assert_eq!(
+                    *status,
+                    if is_error {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Success
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_read_tool_result_keeps_concise_path() {
         let mut processor = ClaudeLogProcessor::new();
         let provider = EntryIndexProvider::new();
@@ -1829,10 +2134,17 @@ mod tests {
     #[test]
     fn test_format_model_display_name() {
         assert_eq!(format_model_display_name("claude-fable-5-1"), "Fable 5.1");
+        assert_eq!(format_model_display_name("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(format_model_display_name("claude-fable-5"), "Fable 5");
         assert_eq!(format_model_display_name("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(format_model_display_name("claude-opus-5"), "Opus 5");
         assert_eq!(format_model_display_name("claude-sonnet-5"), "Sonnet 5");
+        assert_eq!(format_model_display_name("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(format_model_display_name("claude-haiku-5-5"), "Haiku 5.5");
+        assert_eq!(
+            format_model_display_name("claude-haiku-5-5-20261101"),
+            "Haiku 5.5"
+        );
         assert_eq!(format_model_display_name("claude-opus-4-8"), "Opus 4.8");
         // Dated single-major snapshots: the YYYYMMDD suffix must not be read as
         // a minor version.

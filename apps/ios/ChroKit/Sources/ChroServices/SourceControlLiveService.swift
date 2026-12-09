@@ -53,7 +53,8 @@ final class SourceControlLiveService: SourceControlService, @unchecked Sendable 
     func branchStatus(sessionID: String) async throws -> BranchStatus {
         let run = try await calls.run(sessionID: sessionID)
         let wire = try calls.decode(BranchStatusWire.self, try await calls.body(.get, ["rpc", "task-runs", run.id, "branch-status"], failure: .git))
-        return BranchStatus(commitsAhead: wire.commitsAhead, commitsBehind: wire.commitsBehind, targetBranch: wire.targetBranch,
+        return BranchStatus(commitsAhead: wire.commitsAhead, commitsBehind: wire.commitsBehind,
+                            hasChangesToMerge: wire.hasChangesToMerge, targetBranch: wire.targetBranch,
                             isRebaseInProgress: wire.isRebaseInProgress, conflictedFiles: wire.conflictedFiles ?? [],
                             mergeCount: wire.merges?.count ?? 0)
     }
@@ -121,6 +122,7 @@ final class SourceControlLiveService: SourceControlService, @unchecked Sendable 
     private struct BranchStatusWire: Decodable {
         let commitsAhead: Int?
         let commitsBehind: Int?
+        let hasChangesToMerge: Bool?
         let targetBranch: String?
         let isRebaseInProgress: Bool
         let conflictedFiles: [String]?
@@ -129,7 +131,8 @@ final class SourceControlLiveService: SourceControlService, @unchecked Sendable 
         struct Merge: Decodable { let id: String }
 
         enum CodingKeys: String, CodingKey {
-            case commitsAhead = "commits_ahead", commitsBehind = "commits_behind", targetBranch = "target_branch"
+            case commitsAhead = "commits_ahead", commitsBehind = "commits_behind", hasChangesToMerge = "has_changes_to_merge"
+            case targetBranch = "target_branch"
             case isRebaseInProgress = "is_rebase_in_progress", conflictedFiles = "conflicted_files", merges
         }
     }

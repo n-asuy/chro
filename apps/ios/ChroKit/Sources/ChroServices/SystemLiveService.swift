@@ -23,45 +23,8 @@ final class SystemLiveService: SystemService, @unchecked Sendable {
         )
     }
 
-    func agentUsage() async throws -> [AgentUsage] {
-        try calls.decode(UsageWire.self, try await calls.body(.get, ["rpc", "agent-usage"])).providers.map {
-            AgentUsage(provider: $0.provider, isAvailable: $0.status == "ok", windowMinutes: $0.windowMinutes,
-                       tokens: .init(input: $0.tokens.input, output: $0.tokens.output, cacheRead: $0.tokens.cacheRead,
-                                     cacheCreation: $0.tokens.cacheCreation, total: $0.tokens.total),
-                       costUSD: $0.costUsd, sessionCount: $0.sessionCount)
-        }
-    }
-
     func submitFeedback(category: FeedbackCategory, message: String) async throws {
         try await feedback.send(category: category, message: message)
-    }
-
-    /// `AgentUsageResponse` (usage.rs).
-    private struct UsageWire: Decodable {
-        struct Provider: Decodable {
-            struct Tokens: Decodable {
-                let input: Int
-                let output: Int
-                let cacheRead: Int
-                let cacheCreation: Int
-                let total: Int
-
-                enum CodingKeys: String, CodingKey { case input, output, total, cacheRead = "cache_read", cacheCreation = "cache_creation" }
-            }
-
-            let provider: String
-            let status: String
-            let windowMinutes: Int
-            let tokens: Tokens
-            let costUsd: Double?
-            let sessionCount: Int
-
-            enum CodingKeys: String, CodingKey {
-                case provider, status, tokens, windowMinutes = "window_minutes", costUsd = "cost_usd", sessionCount = "session_count"
-            }
-        }
-
-        let providers: [Provider]
     }
 
     /// `CliStatusResponse`.

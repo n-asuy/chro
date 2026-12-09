@@ -31,6 +31,7 @@ impl QuiesceOutcome {
 pub struct QuiesceRequest {
     base_url: String,
     client: reqwest::Client,
+    token: Option<String>,
 }
 
 impl QuiesceRequest {
@@ -41,6 +42,18 @@ impl QuiesceRequest {
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
+            token: std::env::var("CHRO_API_TOKEN")
+                .ok()
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
+        }
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        let request = self.client.post(format!("{}{path}", self.base_url));
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
         }
     }
 
@@ -57,11 +70,7 @@ impl QuiesceRequest {
         // that proceeds while the server is still writing is not.
         quiesced.set(true);
 
-        let response = self
-            .client
-            .post(format!("{}/rpc/quiesce", self.base_url))
-            .send()
-            .await;
+        let response = self.post("/rpc/quiesce").send().await;
 
         match response {
             Ok(response) if response.status().is_success() => {
@@ -83,11 +92,7 @@ impl QuiesceRequest {
     /// Lets the machine take work again after a stop was abandoned.
     pub async fn resume(&self, quiesced: &Quiesced) {
         quiesced.set(false);
-        let _ = self
-            .client
-            .post(format!("{}/rpc/resume", self.base_url))
-            .send()
-            .await;
+        let _ = self.post("/rpc/resume").send().await;
     }
 }
 

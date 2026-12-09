@@ -1,0 +1,246 @@
+{
+  "en": [
+    {
+      "code": "ar",
+      "label": "Arabic"
+    },
+    {
+      "code": "yue",
+      "label": "Cantonese"
+    },
+    {
+      "code": "zh",
+      "label": "Chinese"
+    },
+    {
+      "code": "cs",
+      "label": "Czech"
+    },
+    {
+      "code": "da",
+      "label": "Danish"
+    },
+    {
+      "code": "nl",
+      "label": "Dutch"
+    },
+    {
+      "code": "en",
+      "label": "English"
+    },
+    {
+      "code": "fil",
+      "label": "Filipino"
+    },
+    {
+      "code": "fi",
+      "label": "Finnish"
+    },
+    {
+      "code": "fr",
+      "label": "French"
+    },
+    {
+      "code": "de",
+      "label": "German"
+    },
+    {
+      "code": "el",
+      "label": "Greek"
+    },
+    {
+      "code": "hi",
+      "label": "Hindi"
+    },
+    {
+      "code": "hu",
+      "label": "Hungarian"
+    },
+    {
+      "code": "id",
+      "label": "Indonesian"
+    },
+    {
+      "code": "it",
+      "label": "Italian"
+    },
+    {
+      "code": "ja",
+      "label": "Japanese"
+    },
+    {
+      "code": "ko",
+      "label": "Korean"
+    },
+    {
+      "code": "mk",
+      "label": "Macedonian"
+    },
+    {
+      "code": "ms",
+      "label": "Malay"
+    },
+    {
+      "code": "fa",
+      "label": "Persian"
+    },
+    {
+      "code": "pl",
+      "label": "Polish"
+    },
+    {
+      "code": "pt",
+      "label": "Portuguese"
+    },
+    {
+      "code": "ro",
+      "label": "Romanian"
+    },
+    {
+      "code": "ru",
+      "label": "Russian"
+    },
+    {
+      "code": "es",
+      "label": "Spanish"
+    },
+    {
+      "code": "sv",
+      "label": "Swedish"
+    },
+    {
+      "code": "th",
+      "label": "Thai"
+    },
+    {
+      "code": "tr",
+      "label": "Turkish"
+    },
+    {
+      "code": "vi",
+      "label": "Vietnamese"
+    }
+  ],
+  "ja": [
+    {
+      "code": "ar",
+      "label": "アラビア語"
+    },
+    {
+      "code": "it",
+      "label": "イタリア語"
+    },
+    {
+      "code": "id",
+      "label": "インドネシア語"
+    },
+    {
+      "code": "nl",
+      "label": "オランダ語"
+    },
+    {
+      "code": "el",
+      "label": "ギリシャ語"
+    },
+    {
+      "code": "sv",
+      "label": "スウェーデン語"
+    },
+    {
+      "code": "es",
+      "label": "スペイン語"
+    },
+    {
+      "code": "th",
+      "label": "タイ語"
+    },
+    {
+      "code": "cs",
+      "label": "チェコ語"
+    },
+    {
+      "code": "da",
+      "label": "デンマーク語"
+    },
+    {
+      "code": "de",
+      "label": "ドイツ語"
+    },
+    {
+      "code": "tr",
+      "label": "トルコ語"
+    },
+    {
+      "code": "hu",
+      "label": "ハンガリー語"
+    },
+    {
+      "code": "hi",
+      "label": "ヒンディー語"
+    },
+    {
+      "code": "fil",
+      "label": "フィリピノ語"
+    },
+    {
+      "code": "fi",
+      "label": "フィンランド語"
+    },
+    {
+      "code": "fr",
+      "label": "フランス語"
+    },
+    {
+      "code": "vi",
+      "label": "ベトナム語"
+    },
+    {
+      "code": "fa",
+      "label": "ペルシア語"
+    },
+    {
+      "code": "pl",
+      "label": "ポーランド語"
+    },
+    {
+      "code": "pt",
+      "label": "ポルトガル語"
+    },
+    {
+      "code": "mk",
+      "label": "マケドニア語"
+    },
+    {
+      "code": "ms",
+      "label": "マレー語"
+    },
+    {
+      "code": "ro",
+      "label": "ルーマニア語"
+    },
+    {
+      "code": "ru",
+      "label": "ロシア語"
+    },
+    {
+      "code": "en",
+      "label": "英語"
+    },
+    {
+      "code": "ko",
+      "label": "韓国語"
+    },
+    {
+      "code": "yue",
+      "label": "広東語"
+    },
+    {
+      "code": "zh",
+      "label": "中国語"
+    },
+    {
+      "code": "ja",
+      "label": "日本語"
+    }
+  ]
+}

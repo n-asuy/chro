@@ -89,21 +89,54 @@ pub fn nonce(s: &[u8; 32], d: u8, k: Kind, c: u64) -> [u8; 24] {
 fn header(s: &[u8; 32], d: u8, k: Kind, c: u64) -> Vec<u8> {
     [s.as_slice(), &[d, k as u8], &c.to_be_bytes()].concat()
 }
+/// Direction byte of frames the phone sends.
+const MOBILE_TO_DESKTOP: u8 = 0;
+/// Direction byte of frames the desktop sends.
+const DESKTOP_TO_MOBILE: u8 = 1;
+/// One side's frame counters. Only the exact expected counter opens, and it
+/// advances only when a frame opens, which rejects replays, gaps, reflected
+/// frames and kind confusion; sealing consumes one counter per frame, so frames
+/// must reach the socket in the order they were sealed.
 pub struct Framer {
     keys: SessionKeys,
+    rx_direction: u8,
+    tx_direction: u8,
     rx: u64,
     tx: u64,
 }
+/// Counters only: the keys stay out of logs.
+impl std::fmt::Debug for Framer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Framer")
+            .field("rx", &self.rx)
+            .field("tx", &self.tx)
+            .finish_non_exhaustive()
+    }
+}
 impl Framer {
+    /// The desktop's side: opens the phone's frames, seals its own.
     pub fn responder(keys: SessionKeys) -> Self {
-        Self { keys, rx: 0, tx: 0 }
+        Self::new(keys, MOBILE_TO_DESKTOP, DESKTOP_TO_MOBILE)
+    }
+    /// The phone's side: opens the desktop's frames, seals its own.
+    pub fn initiator(keys: SessionKeys) -> Self {
+        Self::new(keys, DESKTOP_TO_MOBILE, MOBILE_TO_DESKTOP)
+    }
+    fn new(keys: SessionKeys, rx_direction: u8, tx_direction: u8) -> Self {
+        Self {
+            keys,
+            rx_direction,
+            tx_direction,
+            rx: 0,
+            tx: 0,
+        }
     }
     pub fn open(&mut self, k: Kind, f: &[u8]) -> Result<Vec<u8>> {
         let next = self
             .rx
             .checked_add(1)
             .ok_or(Error::Invalid("counter exhausted"))?;
-        let p = self.keys.open_at(0, k, self.rx, f)?;
+        let p = self.keys.open_at(self.rx_direction, k, self.rx, f)?;
         self.rx = next;
         Ok(p)
     }
@@ -112,7 +145,7 @@ impl Framer {
             .tx
             .checked_add(1)
             .ok_or(Error::Invalid("counter exhausted"))?;
-        let f = self.keys.seal_at(1, k, self.tx, p)?;
+        let f = self.keys.seal_at(self.tx_direction, k, self.tx, p)?;
         self.tx = next;
         Ok(f)
     }

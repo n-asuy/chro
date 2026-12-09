@@ -52,6 +52,19 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         &self.project_path
     }
 
+    /// Refuses a write into a checkout that a cloud turn holds.
+    fn writable(&self, relative_path: &str) -> Result<(), RuntimeError> {
+        if self
+            .runtime
+            .held_by_cloud_turn(&self.project_path.join(relative_path))
+        {
+            return Err(RuntimeError::BadRequest(
+                "This session's files are with its cloud turn. Edit them when the turn ends.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn run_blocking<T, F>(&self, job: F) -> Result<T, RuntimeError>
     where
         T: Send + 'static,
@@ -122,6 +135,8 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
             .await
     }
 
+    /// Contained asset routes deliberately hide both missing paths and containment
+    /// denials. Keep explicit bearer-only absolute reads on their separate reader.
     pub async fn read_binary_file(
         &self,
         relative_path: &str,
@@ -131,6 +146,20 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         let relative = relative_path.to_string();
         self.run_blocking(move || fs_service.read_workspace_binary_file(&project_path, &relative))
             .await
+            .map_err(|error| match error {
+                RuntimeError::Filesystem(
+                    FilesystemError::InvalidRelativePath
+                    | FilesystemError::OutsideWorkspace
+                    | FilesystemError::NotFound
+                    | FilesystemError::NotFile,
+                ) => RuntimeError::NotFound("asset not found"),
+                RuntimeError::Filesystem(FilesystemError::Io(ref io))
+                    if io.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    RuntimeError::NotFound("asset not found")
+                }
+                error => error,
+            })
     }
 
     /// Read a text file under an explicit root other than this service's own
@@ -190,12 +219,31 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         relative_path: &str,
         content: &str,
     ) -> Result<WorkspaceFile, RuntimeError> {
+        self.write_file_with_revision(relative_path, content, None)
+            .await
+    }
+
+    pub async fn write_file_with_revision(
+        &self,
+        relative_path: &str,
+        content: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<WorkspaceFile, RuntimeError> {
+        self.writable(relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let relative = relative_path.to_string();
         let body = content.to_string();
-        self.run_blocking(move || fs_service.write_workspace_file(&project_path, &relative, &body))
-            .await
+        let expected = expected_revision.map(str::to_owned);
+        self.run_blocking(move || {
+            fs_service.write_workspace_file_with_revision(
+                &project_path,
+                &relative,
+                &body,
+                expected.as_deref(),
+            )
+        })
+        .await
     }
 
     pub async fn write_binary_file(
@@ -203,6 +251,7 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         relative_path: &str,
         data: Vec<u8>,
     ) -> Result<WorkspaceBinaryFile, RuntimeError> {
+        self.writable(relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let relative = relative_path.to_string();
@@ -213,6 +262,7 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
     }
 
     pub async fn delete_entry(&self, relative_path: &str) -> Result<String, RuntimeError> {
+        self.writable(relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let relative = relative_path.to_string();
@@ -224,6 +274,7 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         &self,
         relative_path: &str,
     ) -> Result<WorkspaceEntry, RuntimeError> {
+        self.writable(relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let relative = relative_path.to_string();
@@ -236,6 +287,8 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<String, RuntimeError> {
+        self.writable(old_relative_path)?;
+        self.writable(new_relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let old_path = old_relative_path.to_string();
@@ -251,6 +304,7 @@ impl<'a, R: Runtime> ProjectFileService<'a, R> {
         source_relative_path: &str,
         dest_relative_path: &str,
     ) -> Result<WorkspaceEntry, RuntimeError> {
+        self.writable(dest_relative_path)?;
         let project_path = self.project_root().clone();
         let fs_service = self.runtime.filesystem().clone();
         let source_path = source_relative_path.to_string();

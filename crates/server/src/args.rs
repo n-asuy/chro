@@ -76,6 +76,12 @@ pub struct GlobalArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Open the browser client using a one-time authentication handoff
+    Web {
+        /// Print the short-lived URL instead of opening a browser
+        #[arg(long)]
+        print_url: bool,
+    },
     /// Show which chro server this command talks to and who it acts as
     Status,
     /// Start the desktop app and wait until it accepts commands
@@ -97,10 +103,47 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::cli::ApprovalCommand,
     },
+    /// Schedule prompts that run as turns in a session
+    Automation {
+        #[command(subcommand)]
+        command: crate::cli::AutomationCommand,
+    },
+    /// The agents chro runs, their models, usage, and MCP servers
+    Agent {
+        #[command(subcommand)]
+        command: crate::cli::AgentCommand,
+    },
+    /// The app's settings by name
+    Settings {
+        #[command(subcommand)]
+        command: crate::cli::SettingsCommand,
+    },
+    /// The worktrees chro made for sessions
+    Worktree {
+        #[command(subcommand)]
+        command: crate::cli::WorktreeCommand,
+    },
+    /// Remote hosts sessions can be delegated to
+    Host {
+        #[command(subcommand)]
+        command: crate::cli::HostCommand,
+    },
+    /// Phones paired with this computer
+    Device {
+        #[command(subcommand)]
+        command: crate::cli::DeviceCommand,
+    },
     /// Install the chro skill that teaches agents this command line
     Skill {
         #[command(subcommand)]
         command: crate::cli::SkillCommand,
+    },
+    /// Read one desktop window's state through the app's local API
+    Desktop {
+        #[command(flatten)]
+        selector: crate::cli::DesktopSelector,
+        #[command(subcommand)]
+        command: crate::cli::DesktopCommand,
     },
     /// Run chro on a machine managed by a control plane
     #[cfg(feature = "cloud")]

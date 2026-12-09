@@ -100,7 +100,7 @@ struct FilesPanel: View {
             let selectedPath = state.selected(scope)
             LazyVStack(alignment: .leading, spacing: 0) {
                 TreeRow(name: rootName, depth: 0, isDirectory: true, isExpanded: rootOpen, isSelected: false,
-                        onTap: { if !showsChanged { state.toggle(FilesDockState.rootKey, in: scope) }; state.agentTargets[context.projectID] = "" },
+                        onTap: { if !showsChanged { state.toggle(FilesDockState.rootKey, in: scope) } },
                         onLongPress: isRun ? nil : { openMenu(path: "", isDirectory: true) })
                 ForEach(rows) { row in
                     // One identity per path (ForEach), whichever form the row takes.
@@ -135,7 +135,6 @@ struct FilesPanel: View {
     private func tap(_ row: FileTree.Row, expandsAll: Bool) {
         if row.isDirectory {
             if !expandsAll { state.toggle(row.path, in: scope) }
-            state.agentTargets[context.projectID] = row.path
             return
         }
         state.select(row.path, in: scope)

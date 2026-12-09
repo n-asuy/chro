@@ -11,7 +11,7 @@ use db::types::RunStatus;
 use db::DBService;
 use events::MsgStore;
 use events::{EventResources, EventService};
-use executors::{ExecutorConfigs, StandardCodingAgentExecutor};
+use executors::ExecutorConfigs;
 use file_search_cache::FileSearchCache;
 use filesystem::FilesystemService;
 use futures::stream::BoxStream;
@@ -26,15 +26,29 @@ use tracing::info;
 use uuid::Uuid;
 use worktree::WorktreeManager;
 
+mod archived_worktree_limit;
+mod automation_scheduler;
 pub mod cloud;
 mod container;
+pub use container::{CloudResolution, CloudResultChanges, CloudResultChoice};
+pub mod credentials;
 mod housekeeping;
 pub(crate) mod log_writer;
+mod merge_auto_archive;
+pub mod remote_host;
+mod run_replay;
 mod session_processes;
 pub mod session_tokens;
 mod transcript;
+mod worktree_reclaim;
+pub use archived_worktree_limit::{
+    ArchivedWorktreeLimit, ArchivedWorktreeReport, ArchivedWorktreeUsage, KeepReason, KeptWorktree,
+};
 use container::LocalContainerService;
 use housekeeping::spawn_housekeeping_tasks;
+pub use merge_auto_archive::{
+    GhCli, MergeArchiveOutcome, MergeAutoArchive, PullRequestSource, PullRequestState,
+};
 
 /// Event emitted when a file or directory in the workspace changes.
 #[derive(Debug, Clone)]
@@ -143,21 +157,47 @@ pub struct LocalRuntime {
     /// Repos whose search cache is already invalidated by a git-state
     /// subscription; guards against spawning duplicate listeners.
     search_cache_watches: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    /// Directory holding the resolved database. Roots that must stay stable
+    /// for every process sharing this database (like the chats root) are
+    /// derived from it rather than from build-time paths.
+    data_dir: PathBuf,
+    session_sweeper: session_processes::SessionSweeper,
+    archived_worktree_limit: ArchivedWorktreeLimit,
+    merge_auto_archive: MergeAutoArchive,
 }
 
 impl LocalRuntime {
-    pub async fn cloud_log_page(
+    /// Persistent root for general-purpose ("scratch") chats, next to the
+    /// database so every build sharing that database agrees on it. Each chat
+    /// runs in a per-task subfolder underneath.
+    pub fn chats_root(&self) -> PathBuf {
+        self.data_dir.join("chats")
+    }
+    /// Whether any of the runs' logs holds any of `texts` (newest run first).
+    pub async fn run_logs_mention(
+        &self,
+        run_ids: &[Uuid],
+        texts: &[&str],
+    ) -> std::io::Result<bool> {
+        self.container.run_logs_mention(run_ids, texts).await
+    }
+    /// Whether `path` lies in a checkout a cloud turn holds: its state was sent
+    /// to the machine and the result comes back into it, so it takes no writes.
+    pub fn cloud_holds(&self, path: &std::path::Path) -> bool {
+        self.container.cloud_holds(path)
+    }
+    pub async fn resolve_cloud_result(
         &self,
         run_id: Uuid,
-        cursor: u64,
-    ) -> std::io::Result<(Vec<LogEntry>, u64, bool)> {
-        self.container.cloud_log_page(run_id, cursor).await
+        choice: CloudResultChoice,
+    ) -> Result<CloudResolution, runtime::container::ContainerError> {
+        self.container.resolve_cloud_result(run_id, choice).await
     }
-    pub fn cloud_repository_root(&self) -> PathBuf {
-        self.container.cloud_repository_root()
-    }
-    pub async fn cloud_run_active(&self, run_id: Uuid) -> bool {
-        self.container.cloud_run_active(run_id).await
+    pub async fn cloud_result_changes(
+        &self,
+        run_id: Uuid,
+    ) -> Result<CloudResultChanges, runtime::container::ContainerError> {
+        self.container.cloud_result_changes(run_id).await
     }
 
     fn resolve_config_path() -> PathBuf {
@@ -180,57 +220,59 @@ impl LocalRuntime {
         base.push("config.json");
         base
     }
-
-    fn infer_executor_kind(executor_label: Option<&str>) -> Option<executors::BaseCodingAgent> {
-        use std::borrow::Cow;
-
-        let raw = executor_label?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-
-        let label: Cow<'_, str> = if raw.starts_with('"') {
-            match serde_json::from_str::<String>(raw) {
-                Ok(decoded) => Cow::Owned(decoded),
-                Err(_) => Cow::Borrowed(raw),
-            }
-        } else {
-            Cow::Borrowed(raw)
-        };
-
-        let label = label.trim();
-        if label.is_empty() {
-            return None;
-        }
-
-        if label.starts_with('{') {
-            if let Ok(profile) = serde_json::from_str::<executors::ExecutorProfileId>(label) {
-                return Some(profile.executor);
-            }
-        }
-
-        let base = label
-            .split(':')
-            .next()
-            .unwrap_or(label)
-            .replace('-', "_")
-            .to_ascii_lowercase();
-
-        match base.as_str() {
-            "claude" | "claude_code" => Some(executors::BaseCodingAgent::ClaudeCode),
-            "codex" => Some(executors::BaseCodingAgent::Codex),
-            "pi" => Some(executors::BaseCodingAgent::Pi),
-            _ => None,
-        }
+    pub async fn cloud_log_page(
+        &self,
+        run_id: Uuid,
+        cursor: u64,
+    ) -> std::io::Result<(Vec<LogEntry>, u64, bool)> {
+        self.container.cloud_log_page(run_id, cursor).await
+    }
+    pub fn cloud_repository_root(&self) -> PathBuf {
+        self.container.cloud_repository_root()
+    }
+    /// Keep `run_id` open with no agent: a live log store that starts with
+    /// the run's logged conversation, replayed as for a finished run, and the
+    /// orphan sweep treats it as running. Only a parity fixture's server
+    /// holds runs.
+    pub async fn hold_run(&self, run_id: Uuid) -> Result<(), RuntimeError> {
+        let raw = self.container.fetch_logs(run_id).await?;
+        let run = db::models::TaskRun::find_by_id(self.db.pool(), run_id).await?;
+        let history =
+            tokio::task::spawn_blocking(move || run_replay::replay_run(run.as_ref(), &raw))
+                .await
+                .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
+        self.container.hold_run(run_id, history).await;
+        Ok(())
     }
 
-    fn infer_executor_kind_from_logs(entries: &[LogEntry]) -> Option<executors::BaseCodingAgent> {
-        let has_codex_marker = entries.iter().any(|entry| match entry {
-            LogEntry::Stdout(line) => line.contains("codex/event"),
-            _ => false,
-        });
-
-        has_codex_marker.then_some(executors::BaseCodingAgent::Codex)
+    pub async fn cloud_run_active(&self, run_id: Uuid) -> bool {
+        self.container.cloud_run_active(run_id).await
+    }
+    /// The remote host registry.
+    pub fn remote_hosts(&self) -> Arc<remote_host::RemoteHosts> {
+        self.container.remote_hosts()
+    }
+    /// Replaces where remote hosts and their keys are kept (tests point it at
+    /// their own file, credential store and timing).
+    pub fn use_remote_hosts(&self, hosts: remote_host::RemoteHosts) {
+        self.container.use_remote_hosts(hosts);
+    }
+    /// The connection of a running remote turn: `None` when the run is not
+    /// one, `Some(None)` while its event stream is up, and `Some(Some(since))`
+    /// after the stream dropped and the turn is polling the host.
+    pub async fn remote_turn_disconnected_since(
+        &self,
+        run_id: Uuid,
+    ) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+        self.container
+            .remote_turn_link(run_id)
+            .await
+            .map(|link| link.disconnected_since())
+    }
+    /// Polls a disconnected remote turn's host now; `false` when the run is
+    /// not a running remote turn.
+    pub async fn reconnect_remote_turn(&self, run_id: Uuid) -> bool {
+        self.container.reconnect_remote_turn(run_id).await
     }
 }
 
@@ -240,23 +282,27 @@ impl Runtime for LocalRuntime {
         let RuntimeOptions { user_id, db_path } = options;
         let event_resources = EventResources::new();
 
-        let resolved_db_path = db_path.clone().unwrap_or_else(|| DBService::default_path());
+        let resolved_db_path = db_path.clone().unwrap_or_else(DBService::default_path);
         let logs_dir = resolved_db_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("logs");
 
+        analytics::dev::record_startup("db_hook_pool_open_started");
         let hook_service = if let Some(ref path) = db_path {
             DBService::new_with_path(path).await?
         } else {
             DBService::new().await?
         };
+        analytics::dev::record_startup("db_hook_pool_open_finished");
         let hook = EventService::create_hook(&event_resources, hook_service.clone());
+        analytics::dev::record_startup("db_primary_pool_open_started");
         let db = if let Some(ref path) = db_path {
             DBService::new_with_path_and_hook(path, hook).await?
         } else {
             DBService::new_with_hook(hook).await?
         };
+        analytics::dev::record_startup("db_primary_pool_open_finished");
 
         let git = GitService::new();
         let worktree = WorktreeManager::new(None);
@@ -264,31 +310,15 @@ impl Runtime for LocalRuntime {
         let filesystem = FilesystemService::new();
         let config_path = Self::resolve_config_path();
         let config_service = ConfigService::new(config_path);
-        let mut config = config_service.load()?;
-        let mut config_dirty = false;
-        let configs = ExecutorConfigs::get_cached();
-        if let Ok(recommended) = configs.get_recommended_executor_profile().await {
-            if config.executor_profile != recommended {
-                info!(
-                    executor = %recommended,
-                    "applying recommended executor profile"
-                );
-                config.executor_profile = recommended;
-                config_dirty = true;
-            }
-        }
-        if config_dirty {
-            config_service
-                .save(config.clone())
-                .map_err(RuntimeError::from)?;
-        }
-        let config = Arc::new(RwLock::new(config));
+        let config = Arc::new(RwLock::new(config_service.load()?));
         let msg_stores = Arc::new(RwLock::new(HashMap::new()));
         let approvals = Approvals::new(msg_stores.clone());
         let file_search_cache = Arc::new(FileSearchCache::new());
         let normalized_log_cache = Arc::new(RwLock::new(NormalizedLogReplayCache::default()));
         let events = EventService::new(db.clone(), event_resources);
+        analytics::dev::record_startup("event_hydrate_started");
         events.hydrate().await?;
+        analytics::dev::record_startup("event_hydrate_finished");
         let worktree_watchers = filesystem::WorktreeWatcherService::default();
         let git_state_watchers = filesystem::GitStateWatcherService::default();
         let container = LocalContainerService::new(
@@ -318,6 +348,13 @@ impl Runtime for LocalRuntime {
             worktree_watchers,
             git_state_watchers,
             search_cache_watches: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            session_sweeper: session_processes::SessionSweeper::default(),
+            archived_worktree_limit: ArchivedWorktreeLimit::default(),
+            merge_auto_archive: MergeAutoArchive::default(),
+            data_dir: resolved_db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
         };
 
         runtime.start_background_housekeeping();
@@ -342,6 +379,20 @@ impl Runtime for LocalRuntime {
                                 %run_id,
                                 error = %err,
                                 "post-run settlement failed"
+                            );
+                        }
+                        // The agent may have opened a pull request (`gh pr
+                        // create`): track it so its mark and the archive
+                        // after its merge work.
+                        if let Err(err) = hook_runtime
+                            .merge_auto_archive
+                            .discover_pull_request(&hook_runtime, run_id, &GhCli::default())
+                            .await
+                        {
+                            tracing::warn!(
+                                %run_id,
+                                error = %err,
+                                "pull request discovery failed"
                             );
                         }
                     });
@@ -430,6 +481,45 @@ impl Runtime for LocalRuntime {
         &self.container
     }
 
+    fn held_by_cloud_turn(&self, path: &std::path::Path) -> bool {
+        self.container.cloud_holds(path)
+    }
+
+    fn check_remote_host(&self, host: server_contract::RemoteHostId) -> Result<(), RuntimeError> {
+        let record = self
+            .remote_hosts()
+            .get(host)
+            .map_err(RuntimeError::Other)?
+            .ok_or(RuntimeError::BadRequest("The remote host does not exist"))?;
+        if !record.enabled {
+            return Err(RuntimeError::BadRequest(
+                "The remote host is turned off in Settings",
+            ));
+        }
+        Ok(())
+    }
+
+    fn session_archived(&self, task_id: Uuid) {
+        tracing::debug!(%task_id, "session archived; sweeping its processes");
+        self.session_sweeper.wake();
+    }
+
+    fn session_merged(&self, task_id: Uuid) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            match runtime
+                .merge_auto_archive
+                .archive_merged(&runtime, task_id)
+                .await
+            {
+                Ok(outcome) => tracing::debug!(%task_id, ?outcome, "session merged"),
+                Err(err) => {
+                    tracing::warn!(%task_id, error = %err, "archive after a merge failed")
+                }
+            }
+        });
+    }
+
     async fn search_repository(
         &self,
         repo_path: &Path,
@@ -493,7 +583,7 @@ impl Runtime for LocalRuntime {
                         LogEntry::JsonPatch(_) | LogEntry::Finished
                     ))
                 })
-                .map(|entry| Ok(entry))
+                .map(Ok)
                 .boxed());
         }
 
@@ -518,72 +608,22 @@ impl Runtime for LocalRuntime {
         }
 
         let raw_entries = self.container.fetch_logs(task_run_id).await?;
-        if raw_entries.is_empty() {
-            // Authoritative "no replayable history": end the replay with the
-            // protocol's `finished` marker instead of a bare close, so clients
-            // can distinguish a genuinely empty run from a stream that died.
+        let failed_by_chro = run.as_ref().is_some_and(|run| run.failure.is_some());
+        if raw_entries.is_empty() && !failed_by_chro {
+            // An empty persisted replay is still authoritative. Ending with
+            // the protocol marker lets clients distinguish it from a socket
+            // that disappeared before history could be reconstructed.
             return Ok(stream::iter([Ok(LogEntry::Finished)]).boxed());
         }
 
-        let executor_kind_from_logs = Self::infer_executor_kind_from_logs(&raw_entries);
-
-        let worktree_path = run
-            .as_ref()
-            .and_then(|task_run| task_run.workspace_path.clone())
-            .unwrap_or_else(|| ".".to_string());
-        let executor_profile_id_from_label = run
-            .as_ref()
-            .and_then(|task_run| task_run.executor_label.as_deref())
-            .and_then(|label| serde_json::from_str::<executors::ExecutorProfileId>(label).ok());
-        let executor_label = run
-            .as_ref()
-            .and_then(|task_run| task_run.executor_label.as_deref());
-
-        let mut executor_kind = executor_profile_id_from_label
-            .as_ref()
-            .map(|profile| profile.executor)
-            .or_else(|| Self::infer_executor_kind(executor_label))
-            .unwrap_or(executors::BaseCodingAgent::ClaudeCode);
-
-        if matches!(
-            executor_kind_from_logs,
-            Some(executors::BaseCodingAgent::Codex)
-        ) {
-            executor_kind = executors::BaseCodingAgent::Codex;
-        }
-
-        let executor_profile_id = executor_profile_id_from_label
-            .filter(|profile| profile.executor == executor_kind)
-            .unwrap_or_else(|| executors::ExecutorProfileId::new(executor_kind));
-        let executor =
-            ExecutorConfigs::get_cached().get_coding_agent_or_default(&executor_profile_id);
-
-        // Use synchronous replay to avoid race condition between async normalize
-        // task and the stream consumer. The previous approach spawned an async
-        // normalize task that raced with push_finished(), causing the normalizer
-        // to terminate before producing JsonPatch entries.
-        //
         // Normalization is CPU-bound and proportional to the log size (up to
         // MAX_RUN_LOG_BYTES), so it runs on the blocking pool: on the async
         // workers, concurrent replays starved live log streams and each other,
         // delaying a replay's first byte by tens of seconds under load.
-        let entries = tokio::task::spawn_blocking(move || {
-            let mut normalized =
-                executor.replay_log_entries(&raw_entries, Path::new(&worktree_path));
-            if !normalized
-                .last()
-                .is_some_and(|e| matches!(e, LogEntry::Finished))
-            {
-                normalized.push(LogEntry::Finished);
-            }
-
-            normalized
-                .into_iter()
-                .filter(|entry| matches!(entry, LogEntry::JsonPatch(_) | LogEntry::Finished))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|join_error| RuntimeError::Io(std::io::Error::other(join_error)))?;
+        let entries =
+            tokio::task::spawn_blocking(move || run_replay::replay_run(run.as_ref(), &raw_entries))
+                .await
+                .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
 
         // Shared, never copied: a replay can be hundreds of MB, and the cache
         // and the stream must not each hold their own copy.
@@ -619,15 +659,80 @@ impl Runtime for LocalRuntime {
 }
 
 impl LocalRuntime {
+    /// Fall back to the recommended agent when the default one is not
+    /// installed on this machine (a fresh profile, or the agent was removed),
+    /// and persist it. A default that runs here is the person's choice, from
+    /// the app or `chro settings`, and is kept. Detection looks agents up on
+    /// `PATH`, so a server runs this only after merging the login-shell
+    /// `PATH`; it is kept out of [`Runtime::bootstrap`] for that reason.
+    pub async fn apply_recommended_executor_profile(&self) -> Result<(), RuntimeError> {
+        analytics::dev::record_startup("executor_profile_detect_started");
+        let configs = ExecutorConfigs::get_cached();
+        let current = self.config.read().await.executor_profile.clone();
+        let recommended = if configs.is_available(&current).await {
+            None
+        } else {
+            configs.get_recommended_executor_profile().await.ok()
+        };
+        analytics::dev::record_startup("executor_profile_detect_finished");
+        let Some(recommended) = recommended else {
+            return Ok(());
+        };
+        let mut config = self.config.write().await;
+        // The default may have been chosen while detection ran.
+        if config.executor_profile != current || config.executor_profile == recommended {
+            return Ok(());
+        }
+        info!(executor = %recommended, "applying recommended executor profile");
+        let mut updated = config.clone();
+        updated.executor_profile = recommended;
+        self.config_service
+            .save(updated.clone())
+            .map_err(RuntimeError::from)?;
+        *config = updated;
+        Ok(())
+    }
+
     /// Credentials of the turns currently running. The operator API resolves
     /// an agent's bearer token through this.
     pub fn session_tokens(&self) -> &session_tokens::SessionTokens {
         self.container.session_tokens()
     }
 
+    /// Start once from the server with its fresh identity, after bootstrap.
+    /// Library users do not sweep using a parent server's inherited markers.
+    pub fn start_session_process_sweeper(&self, runtime_file: &Path, instance: &str) {
+        self.session_sweeper
+            .spawn(self.db().clone(), runtime_file, instance);
+    }
+
+    /// Complete a sweep using this runtime's explicitly registered server identity.
+    /// Returns `None` for library runtimes that have not started a sweeper.
+    pub async fn sweep_session_processes(&self) -> anyhow::Result<Option<usize>> {
+        self.session_sweeper.sweep_now().await
+    }
+
+    /// Start firing scheduled automations. The server calls this once, after
+    /// [`Runtime::cleanup_orphan_executions`]: a run started before it would
+    /// be taken for an orphan and failed.
+    pub fn start_automations(&self) {
+        automation_scheduler::spawn_automation_scheduler(self.clone());
+    }
+
+    /// The limit on the disk archived sessions' worktrees take.
+    pub fn archived_worktree_limit(&self) -> &ArchivedWorktreeLimit {
+        &self.archived_worktree_limit
+    }
+
+    /// The archive after a merge and its pull request poller.
+    pub fn merge_auto_archive(&self) -> &MergeAutoArchive {
+        &self.merge_auto_archive
+    }
+
     fn start_background_housekeeping(&self) {
         spawn_housekeeping_tasks(self.clone());
-        session_processes::spawn_session_process_sweeper(self.db().clone());
+        self.archived_worktree_limit.spawn(self.clone());
+        self.merge_auto_archive.spawn(self.clone());
     }
 }
 
@@ -689,22 +794,25 @@ impl LocalRuntime {
 
     /// Keep `repo_path`'s file-search index fresh. On the first call per repo,
     /// spawn two listeners:
-    /// - a git-state listener that refreshes the git-history ranking whenever
-    ///   HEAD moves (branch switch, commit); the files a switch changes reach
-    ///   the index through the worktree listener, so this never walks, and
+    /// - a git-state listener that refreshes the git-history ranking when this
+    ///   worktree's HEAD moves (branch switch, commit; other worktrees' branch
+    ///   moves are not HEAD moves here), deferred by the cache until HEAD
+    ///   settles; the files a switch changes reach the index through the
+    ///   worktree listener, so this never walks, and
     /// - a worktree file listener that queues a rebuild when uncommitted
     ///   creates/deletes/renames (or `.gitignore` edits) change the set of
     ///   file names, so a file an agent just wrote is searchable immediately
     ///   instead of after the next commit or cache TTL.
-    ///
-    /// Exposed on the `Runtime` trait as `ensure_search_cache_watch`; this is
-    /// the inherent implementation so internal callers skip dynamic dispatch.
     fn ensure_search_cache_watch_inner(&self, repo_path: &Path) {
         {
             let mut watched = self.search_cache_watches.lock().unwrap();
             if !watched.insert(repo_path.to_path_buf()) {
                 return;
             }
+            analytics::dev::record(analytics::dev::DevEvent::backend(
+                "search_cache_watch_started",
+                serde_json::json!({"root": repo_path, "roots": watched.len()}),
+            ));
         }
 
         use tokio::sync::broadcast::error::RecvError;
@@ -735,8 +843,10 @@ impl LocalRuntime {
                             cache.invalidate_history(&repo);
                         }
                     }
-                    // Events were dropped; assume HEAD may have moved.
-                    Err(RecvError::Lagged(_)) => cache.invalidate(&repo),
+                    // Events were dropped; assume HEAD may have moved. File
+                    // changes reach the index through the worktree listener,
+                    // so only the history side needs refreshing.
+                    Err(RecvError::Lagged(_)) => cache.invalidate_history(&repo),
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -750,7 +860,7 @@ impl LocalRuntime {
             loop {
                 match receiver.recv().await {
                     Ok(batch) => {
-                        let changes: Vec<file_search_cache::WorktreeChange> = batch
+                        let changes = batch
                             .iter()
                             .map(|event| file_search_cache::WorktreeChange {
                                 kind: match event.kind {
@@ -766,10 +876,9 @@ impl LocalRuntime {
                                 },
                                 relative_path: event.relative_path.clone(),
                             })
-                            .collect();
+                            .collect::<Vec<_>>();
                         cache.note_worktree_changes(&repo, &changes);
                     }
-                    // Events were dropped; the index may be stale either way.
                     Err(RecvError::Lagged(_)) => cache.invalidate(&repo),
                     Err(RecvError::Closed) => break,
                 }
@@ -843,6 +952,16 @@ mod load_guard_tests {
         assert!(cache.get(ids.last().unwrap()).is_some());
         assert_eq!(cache.entries.len(), NORMALIZED_LOG_CACHE_CAPACITY);
         assert!(cache.total_bytes <= NORMALIZED_LOG_CACHE_BYTES);
+    }
+
+    #[test]
+    fn normalized_log_cache_shares_the_replay_allocation() {
+        let mut cache = NormalizedLogReplayCache::default();
+        let id = Uuid::new_v4();
+        let entries = Arc::new(vec![LogEntry::Finished]);
+        cache.insert(id, Arc::clone(&entries));
+        let cached = cache.get(&id).unwrap();
+        assert!(Arc::ptr_eq(&entries, &cached));
     }
 
     #[test]

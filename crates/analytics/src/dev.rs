@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -32,13 +33,14 @@ const MAX_LINES_PER_FILE: u64 = 200_000;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WRITER_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
 static SESSION_ID: OnceLock<String> = OnceLock::new();
+static STARTUP_CLOCK: OnceLock<(Instant, u64)> = OnceLock::new();
 
 /// Which side of the app produced an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// Emitted by the server process.
     Backend,
-    /// Reported by the renderer through the dev-events ingest endpoint.
+    /// Emitted by a renderer, either directly or through the ingest endpoint.
     Frontend,
 }
 
@@ -53,8 +55,8 @@ impl Source {
 }
 
 /// One recorded activity. `ts` and `session` are filled in by the sink when
-/// absent, which is the normal case for backend events; the renderer supplies
-/// its own so batched events keep the time and page they happened on.
+/// absent. Renderer batches may supply their own so buffered events keep the
+/// time and page they happened on; native renderer events use sink defaults.
 #[derive(Debug, Clone)]
 pub struct DevEvent {
     pub source: Source,
@@ -65,6 +67,31 @@ pub struct DevEvent {
 }
 
 impl DevEvent {
+    /// A process-local monotonic timeline with one wall-clock anchor lets an
+    /// isolated harness align backend phases with its frontend spawn clock.
+    pub fn backend_startup(phase: &'static str) -> Self {
+        let (origin, unix_ns) = STARTUP_CLOCK.get_or_init(|| {
+            (
+                Instant::now(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64,
+            )
+        });
+        let elapsed_ns = origin.elapsed().as_nanos() as u64;
+        Self::backend(
+            "startup_phase",
+            json!({
+                "phase": phase,
+                "pid": std::process::id(),
+                "origin_unix_ns": unix_ns,
+                "elapsed_ns": elapsed_ns,
+                "observed_unix_ns": unix_ns.saturating_add(elapsed_ns),
+            }),
+        )
+    }
+
     #[must_use]
     pub fn backend(event: impl Into<String>, props: Value) -> Self {
         Self {
@@ -158,12 +185,19 @@ fn encode(event: &DevEvent) -> String {
     .to_string()
 }
 
-fn send_line(line: String) {
-    if let Some(tx) = WRITER_TX.get() {
-        if tx.try_send(line).is_err() {
+fn send_line(line: String) -> bool {
+    WRITER_TX.get().is_some_and(|tx| {
+        let accepted = tx.try_send(line).is_ok();
+        if !accepted {
             debug!("dev events: writer channel full, dropping entry");
         }
-    }
+        accepted
+    })
+}
+
+/// Nonblocking enqueue result for producers that report their own bounded drops.
+pub fn try_record(event: DevEvent) -> bool {
+    is_active() && send_line(encode(&event))
 }
 
 /// Record one event. No-op when the sink is inactive.
@@ -171,7 +205,14 @@ pub fn record(event: DevEvent) {
     if !is_active() {
         return;
     }
-    send_line(encode(&event));
+    let _ = send_line(encode(&event));
+}
+
+/// Avoid event allocation and clock reads when local recording is disabled.
+pub fn record_startup(phase: &'static str) {
+    if is_active() {
+        record(DevEvent::backend_startup(phase));
+    }
 }
 
 /// Record a batch of events, e.g. one flush from the renderer.
@@ -180,7 +221,7 @@ pub fn record_all(events: impl IntoIterator<Item = DevEvent>) {
         return;
     }
     for event in events {
-        send_line(encode(&event));
+        let _ = send_line(encode(&event));
     }
 }
 
@@ -347,6 +388,28 @@ mod tests {
         assert!(parsed["ts"].as_str().unwrap().ends_with('Z'));
         assert!(!parsed["session"].as_str().unwrap().is_empty());
         assert_eq!(parsed["source"], "backend");
+    }
+
+    #[test]
+    fn startup_phases_share_one_monotonic_clock_even_when_encoded_later() {
+        let first = DevEvent::backend_startup("db_open_started");
+        let second = DevEvent::backend_startup("db_open_finished");
+        assert_eq!(
+            first.props["origin_unix_ns"],
+            second.props["origin_unix_ns"]
+        );
+        let elapsed = |event: &DevEvent| event.props["elapsed_ns"].as_u64().unwrap();
+        assert!(elapsed(&second) >= elapsed(&first));
+        for event in [&first, &second] {
+            let encoded: Value = serde_json::from_str(&encode(event)).unwrap();
+            let props = &encoded["props"];
+            assert_eq!(encoded["source"], "backend");
+            assert_eq!(props["pid"], std::process::id());
+            assert_eq!(
+                props["observed_unix_ns"].as_u64().unwrap(),
+                props["origin_unix_ns"].as_u64().unwrap() + elapsed(event)
+            );
+        }
     }
 
     #[test]

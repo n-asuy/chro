@@ -4,8 +4,7 @@ import SwiftUI
 import UIKit
 
 /// workspace-layout/components/agent-status-menu.tsx as a sheet: chro's
-/// server and release, the agent skill, and each agent CLI with its usage over
-/// the rolling window (loaded beside the status, never blocking it). Registering the
+/// server and release, the agent skill, and each agent CLI. Registering the
 /// command and installing the skill write to the desktop computer, so the
 /// phone shows the commands the desktop's web build shows.
 struct AgentStatusSheet: View {
@@ -16,7 +15,6 @@ struct AgentStatusSheet: View {
     @Environment(\.panelServices) private var services
     @Environment(SheetPresenter.self) private var presenter
     @State private var status: CliStatus?
-    @State private var usage: [String: AgentUsage] = [:]
     @State private var probing = false
     @State private var copied: String?
 
@@ -49,7 +47,6 @@ struct AgentStatusSheet: View {
 
     private func refresh() {
         Task { await load() }
-        Task { await loadUsage() }
     }
 
     private func load() async {
@@ -57,12 +54,6 @@ struct AgentStatusSheet: View {
         defer { probing = false }
         // A probe failure leaves what was shown before.
         if let next = try? await services.system.cliStatus() { status = next }
-    }
-
-    /// Usage is auxiliary: a failure leaves the rows as they were.
-    private func loadUsage() async {
-        guard let reports = try? await services.system.agentUsage() else { return }
-        usage = Dictionary(reports.map { ($0.provider, $0) }, uniquingKeysWith: { $1 })
     }
 
     private func chroRow(_ status: CliStatus) -> some View {
@@ -115,7 +106,6 @@ struct AgentStatusSheet: View {
             } else {
                 MetaText(text: agent.installHint, wraps: true)
             }
-            if agent.found, let meter = UsageMeter(usage[agent.name]) { UsageMeterView(meter: meter) }
         }
     }
 
@@ -154,35 +144,6 @@ private struct StatusRow<Status: View, Title: View, Meta: View>: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) { if !isFirst { Rectangle().fill(Palette.muted).frame(height: 1) } }
-    }
-}
-
-/// `UsageMeter`: the window, fresh against cached prompt tokens, the total, and the summary line.
-private struct UsageMeterView: View {
-    let meter: UsageMeter
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(meter.windowLabel).textStyle(TextStyle(size: 11.5)).foregroundStyle(Palette.t300)
-                    .frame(width: 22, alignment: .leading)
-                GeometryReader { proxy in
-                    HStack(spacing: 0) {
-                        Rectangle().fill(Palette.emerald500).frame(width: proxy.size.width * CGFloat(100 - meter.cachedPercent) / 100)
-                        Rectangle().fill(Palette.fg.opacity(0.25))
-                    }
-                }
-                .frame(height: 4)
-                .background(Palette.muted)
-                .clipShape(Capsule())
-                .accessibilityHidden(true)
-                Text(meter.total).textStyle(TextStyle(size: 11.5, tabular: true)).foregroundStyle(Palette.fg.opacity(0.8))
-                    .frame(width: 60, alignment: .trailing)
-            }
-            // Read, not decoration: the tertiary text colour without a further fade.
-            Text(meter.summary).textStyle(TextStyle(size: 12.5)).foregroundStyle(Palette.t300)
-        }
-        .padding(.top, 2)
     }
 }
 

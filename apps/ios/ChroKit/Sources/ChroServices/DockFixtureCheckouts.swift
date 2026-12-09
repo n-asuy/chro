@@ -98,6 +98,9 @@ final class DockFixtureCheckouts: @unchecked Sendable {
                 "src/stock.ts": Content.stockTSMain,
             ], directories: [])
         )
+        // In the base as well: the session changed neither.
+        images.nodes[DiagramReplies.notePath] = .text(DiagramReplies.note)
+        images.base[DiagramReplies.notePath] = .text(DiagramReplies.note)
         // Gallery order as captured: newest modified first.
         let media: [(String, Data)] = [
             ("docs/images/sku-heatmap.png", DockFixtureMedia.skuHeatmap),

@@ -13,11 +13,25 @@ final class ComposerModel {
     let services: ChroServiceContainer
 
     var text = ""
+    /// Where the caret was last in `text` (character offsets), for dictated
+    /// words; nil before the field reports one (iOS 17 has no caret to read).
+    var caret: Range<Int>?
+    /// Bumped when `caret` was moved here and the field should show it.
+    private(set) var caretMoves = 0
     var references: [ComposerReference] = []
     var runtime = RuntimeChoice(agent: .claudeCode)
-    /// "From": the branch a worktree starts from.
-    var baseBranch = "main"
+    /// "From": the branch a worktree starts from; nil leaves it to the desktop.
+    var baseBranch: String?
+    private(set) var branches: [BranchOption] = []
     var useWorktree = true
+    /// Until the desktop says otherwise, a project's folder is a Git repository.
+    private(set) var isRepository = true
+    /// Where the session runs; it counts as Cloud only while Cloud is available.
+    var executionLocation = ExecutionLocation.computer
+    /// The desktop's sign-in is being checked before Cloud is chosen; nothing is sent meanwhile.
+    private(set) var isChoosingCloud = false
+    /// Why Cloud could not be chosen.
+    private(set) var locationError: String?
     private(set) var models: [ModelOption] = []
     private(set) var isSending = false
     /// A session that has run keeps its runtime: models of other runtimes are offered disabled.
@@ -40,10 +54,48 @@ final class ComposerModel {
         if !followsSession, text.isEmpty, references.isEmpty, runtime.model == nil, let runtime = try? await services.composer.defaultRuntime() {
             self.runtime = runtime
         }
+        if !followsSession, !isScratch { await loadBranches() }
+    }
+
+    /// use-session-execution-options.ts: the project's local branches; the
+    /// base branch follows the checked-out one until another is picked. A
+    /// folder without Git has no branches and no worktrees to choose.
+    func loadBranches() async {
+        guard let loaded = try? await services.composer.branches(projectID: projectID) else { return }
+        isRepository = loaded.isRepository
+        branches = loaded.branches
+        guard loaded.isRepository else {
+            useWorktree = false
+            baseBranch = nil
+            resetExecutionLocation()
+            return
+        }
+        baseBranch = BaseBranch.resolve(previous: baseBranch, branches: loaded.branches.map(\.name), current: loaded.branches.first(where: \.isCurrent)?.name)
+    }
+
+    /// Every new session starts on this computer (single-agent-session.tsx).
+    func resetExecutionLocation() {
+        executionLocation = .computer
+        locationError = nil
+    }
+
+    /// Cloud is chosen only once the desktop confirms it is signed in.
+    func chooseCloud(_ access: CloudAccess) async {
+        locationError = nil
+        isChoosingCloud = true
+        defer { isChoosingCloud = false }
+        if let refusal = await access.refusalToRunInCloud() {
+            locationError = refusal
+        } else {
+            executionLocation = .cloud
+        }
     }
 
     var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && references.isEmpty }
-    var canSend: Bool { !isEmpty && !isSending }
+    var canSend: Bool { !isEmpty && !isSending && !isChoosingCloud }
+
+    /// The models the model sheet offers: Cloud keeps the runtimes it can run.
+    var offeredModels: [ModelOption] { executionLocation.offered(models) }
 
     var efforts: [Effort] { runtime.efforts(in: models) }
     var supportsFastSpeed: Bool { runtime.supportsFastSpeed(in: models) }
@@ -60,18 +112,29 @@ final class ComposerModel {
 
     func detach(_ reference: ComposerReference) { references.removeAll { $0.id == reference.id } }
 
+    /// Dictated words at the caret (or at the end), spaced like typed ones.
+    func insertDictated(_ words: String) {
+        let inserted = TranscriptText.insert(words, into: text, replacing: caret)
+        text = inserted.text
+        // Without a caret from the field (iOS 17) the words keep going at the end.
+        guard caret != nil else { return }
+        caret = inserted.caret..<inserted.caret
+        caretMoves += 1
+    }
+
     /// The `@`/`/` the user typed to open the picker is replaced by the pill.
     func consumeTrigger() {
         if text.hasSuffix("@") || text.hasSuffix("/") { text.removeLast() }
     }
 
     /// Start the session; on success the draft is cleared.
-    func send() async throws -> SessionSummary {
+    func send(cloudEnabled: Bool) async throws -> SessionSummary {
         guard canSend else { throw ServiceError.invalid("A prompt is required.") }
         isSending = true
         defer { isSending = false }
         let request = NewSessionRequest(projectID: projectID, prompt: text.trimmingCharacters(in: .whitespacesAndNewlines), runtime: runtime,
-                                        baseBranch: isScratch ? nil : baseBranch, useWorktree: !isScratch && useWorktree, references: references)
+                                        baseBranch: isScratch ? nil : baseBranch, useWorktree: !isScratch && useWorktree,
+                                        executionLocation: executionLocation.effective(cloudEnabled: cloudEnabled && !isScratch), references: references)
         let session = try await services.sessions.startSession(request)
         text = ""
         references = []

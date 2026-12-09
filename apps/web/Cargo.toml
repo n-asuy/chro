@@ -1,0 +1,142 @@
+# The browser host. A workspace of its own: it builds only for
+# wasm32-unknown-unknown with the nightly toolchain and std rebuilt for
+# shared-memory threads (rust-toolchain.toml, .cargo/config.toml), which the
+# native root workspace must never pick up.
+[workspace]
+
+[package]
+name = "host-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Chro"]
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The parity probe and its page sink (plan W5, E5); never in release bundles.
+parity-probe = ["shell/parity-probe"]
+
+[dependencies]
+# The version ui-core's host contract is written against.
+accesskit = "=0.24.1"
+anyhow = "1"
+# Without its native webview: the web client shows surfaces as DOM frames.
+browser-view = { path = "../../crates/browser-view", default-features = false }
+futures = "0.3"
+# The UI framework revision the root workspace pins.
+gpui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+gpui_web = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+# The panic hook and logging GPUI's web platform expects first.
+gpui_platform = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+# GPUI's HTTP client trait, which the web client's resource loader implements.
+gpui_http_client = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634", package = "http_client" }
+js-sys = "0.3"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+server-contract = { path = "../../crates/server-contract" }
+# The shared UI this crate hosts.
+settings = { path = "../../crates/settings", default-features = false }
+shell = { path = "../../crates/shell" }
+ui-core = { path = "../../crates/ui-core" }
+wasm-bindgen = "0.2.120"
+wasm-bindgen-futures = "0.4"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+    "AbortController",
+    "AbortSignal",
+    "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "Clipboard",
+    "ClipboardItem",
+    "CloseEvent",
+    "Document",
+    "DomException",
+    "DomStringList",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "Headers",
+    "HtmlAnchorElement",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlDialogElement",
+    "HtmlElement",
+    "HtmlIFrameElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "KeyboardEvent",
+    "Location",
+    "MediaQueryList",
+    "MessageEvent",
+    "Navigator",
+    "Node",
+    "Notification",
+    "NotificationOptions",
+    "NotificationPermission",
+    "Performance",
+    "Request",
+    "RequestCache",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestRedirect",
+    "Response",
+    "Screen",
+    "Url",
+    "WebSocket",
+    "Window",
+    "WorkerGlobalScope",
+    "console",
+]
+
+[dev-dependencies]
+ui-core = { path = "../../crates/ui-core", features = ["contract-tests"] }
+wasm-bindgen-test = "0.3"
+
+[dev-dependencies.web-sys]
+version = "0.3"
+features = [
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "DataTransferItem",
+    "DataTransferItemList",
+    "FilePropertyBag",
+    "HtmlCanvasElement",
+    "NodeList",
+]
+
+# Cargo honours [patch] only from the top-level workspace, so this one
+# repeats the root workspace's entries that this graph uses (keep them equal):
+# crates of the gpui family depend on `gpui = "0.2"` and on the patched async
+# and platform crates.
+[patch.crates-io]
+gpui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+# The shipped bundle: smallest wasm, one optimization unit, no symbol names.
+[profile.release]
+lto = true
+opt-level = "z"
+codegen-units = 1
+strip = true

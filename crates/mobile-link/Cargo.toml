@@ -1,10 +1,9 @@
 [package]
+autotests = false
 name = "mobile-link"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-
-[workspace]
 
 [dependencies]
 crypto_box = { version = "0.9", features = ["salsa20"] }
@@ -18,3 +17,20 @@ serde_json = "1"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 thiserror = "2"
+# The phone's async link (feature `client`): sockets, RPC, subscriptions.
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"], optional = true }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"], optional = true }
+futures = { version = "0.3", optional = true }
+tracing = { version = "0.1", optional = true }
+
+[features]
+client = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures", "dep:tracing"]
+# The fake desktop (`client::testing`) for tests of the phone.
+testing = ["client"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

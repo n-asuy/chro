@@ -1,0 +1,16 @@
+#!/bin/sh
+# C compiler for wasm32-unknown-unknown: the build image's zig. cc-rs passes
+# clang's target triple; zig names the same target wasm32-wasi, whose libc
+# headers the grammar sources include.
+first=1
+for arg do
+  if [ "$first" = 1 ]; then
+    set --
+    first=0
+  fi
+  case $arg in
+    --target=wasm32-unknown-unknown) set -- "$@" -target wasm32-wasi ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc "$@"

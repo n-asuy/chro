@@ -56,15 +56,19 @@ public struct GitStatusSnapshot: Equatable, Sendable {
 public struct BranchStatus: Equatable, Sendable {
     public var commitsAhead: Int?
     public var commitsBehind: Int?
+    /// Whether merging would change the target (`has_changes_to_merge`); nil while unknown.
+    public var hasChangesToMerge: Bool?
     public var targetBranch: String?
     public var isRebaseInProgress: Bool
     public var conflictedFiles: [String]
     /// How many merges of this run landed (`merges`).
     public var mergeCount: Int
 
-    public init(commitsAhead: Int?, commitsBehind: Int?, targetBranch: String?, isRebaseInProgress: Bool, conflictedFiles: [String], mergeCount: Int) {
+    public init(commitsAhead: Int?, commitsBehind: Int?, hasChangesToMerge: Bool? = nil, targetBranch: String?, isRebaseInProgress: Bool,
+                conflictedFiles: [String], mergeCount: Int) {
         self.commitsAhead = commitsAhead
         self.commitsBehind = commitsBehind
+        self.hasChangesToMerge = hasChangesToMerge
         self.targetBranch = targetBranch
         self.isRebaseInProgress = isRebaseInProgress
         self.conflictedFiles = conflictedFiles

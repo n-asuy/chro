@@ -1,0 +1,18 @@
+#!/bin/sh
+# C compiler for wasm32-unknown-unknown: the build image's zig, for the
+# wasm32-wasi target whose libc headers the grammar sources include (cc-rs
+# does not always pass a target, so this sets it and drops cc-rs's). The
+# objects join a shared memory, so they are built with atomics and bulk
+# memory like the Rust code.
+first=1
+for arg do
+  if [ "$first" = 1 ]; then
+    set --
+    first=0
+  fi
+  case $arg in
+    --target=*) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target wasm32-wasi -matomics -mbulk-memory "$@"

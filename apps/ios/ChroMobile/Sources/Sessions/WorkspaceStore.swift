@@ -10,13 +10,22 @@ import Observation
 final class WorkspaceStore {
     let services: ChroServiceContainer
 
+    /// Archive and delete, with their confirmations and the sessions a delete hides.
+    let removal: SessionRemoval
+    /// The desktop's automations: which sessions they run in, which are quiet, their runs.
+    let automations: AutomationsModel
+
     /// The sessions the phone holds: on a host with the session list window, a window of its live sessions.
-    private(set) var sessions: [SessionSummary] = []
+    private var held: [SessionSummary] = []
+    /// The held sessions as every screen shows them: one whose delete is confirmed
+    /// leaves before the desktop finishes removing it.
+    var sessions: [SessionSummary] { held.filter { !removal.isDeleting($0.id) } }
     /// Live and archived sessions per project on the host, held or not.
     private(set) var counts: [String: SessionCounts] = [:]
-    private(set) var projects = ProjectsState(openProjects: [], recents: [], scratchProjectIDs: [])
+    private(set) var projects = ProjectsState.unloaded
     private(set) var preferences = SessionListPreferences()
-    private(set) var isLoaded = false
+    /// The host's projects arrived, and each stream sent its first value.
+    var isLoaded: Bool { projects.isLoaded && received.isSuperset(of: ["sessions", "preferences"]) }
 
     /// The session last opened from the list: highlighted, with its relations drawn.
     var focusedSessionID: String?
@@ -29,6 +38,8 @@ final class WorkspaceStore {
 
     init(services: ChroServiceContainer) {
         self.services = services
+        removal = SessionRemoval(sessions: services.sessions)
+        automations = AutomationsModel(service: services.automations)
     }
 
     func start() {
@@ -44,31 +55,37 @@ final class WorkspaceStore {
                 for await value in services.uiState.preferences() { self?.receive(preferences: value) }
             },
             Task { [weak self, services] in
-                for await value in services.sessions.sessionCounts() { self?.counts = value }
+                for await value in services.sessions.sessionCounts() { self?.receive(counts: value) }
             },
         ]
     }
 
-    @ObservationIgnored private var received: Set<String> = []
+    private var received: Set<String> = []
 
     private func receive(sessions value: [SessionSummary]) {
-        sessions = value
+        held = value
+        // A run starting or ending anywhere changes an automation's last result and next run.
+        automations.follow(sessions: value)
         markReceived("sessions")
+    }
+
+    private func receive(counts value: [String: SessionCounts]) {
+        removal.receive(counts: value, replacing: counts)
+        counts = value
     }
 
     private func receive(projects value: ProjectsState) {
         projects = value
-        markReceived("projects")
     }
 
     private func receive(preferences value: SessionListPreferences) {
         preferences = value
+        automations.noteViews(value.viewedAt)
         markReceived("preferences")
     }
 
     private func markReceived(_ part: String) {
-        received.insert(part)
-        if !isLoaded, received.count == 3 { isLoaded = true }
+        if !received.contains(part) { received.insert(part) }
     }
 
     func stop() {
@@ -86,21 +103,21 @@ final class WorkspaceStore {
 
     var relatedSessionIDs: Set<String> { Set(RelatedSessions.ids(focus: focusedSessionID, in: sessions)) }
 
-    func session(_ id: String) -> SessionSummary? { sessions.first { $0.id == id } }
+    func session(_ id: String) -> SessionSummary? { removal.isDeleting(id) ? nil : held.first { $0.id == id } }
 
     /// Live sessions of these projects the host has not sent yet.
     func unheld(in projectIDs: [String]) -> Int {
         projectIDs.reduce(0) { total, projectID in
-            let held = sessions.lazy.filter { $0.projectID == projectID }.count
+            let held = held.lazy.filter { $0.projectID == projectID }.count
             return total + max(0, (counts[projectID]?.live ?? 0) - held)
         }
     }
 
-    func hasArchived(_ projectID: String) -> Bool { (counts[projectID]?.archived ?? 0) > 0 }
+    func hasArchived(_ projectID: String) -> Bool { removal.visibleArchived(counted: counts[projectID]?.archived ?? 0, in: projectID) > 0 }
 
     /// Live sessions of any project matching `query`, searched on the host.
     func searchSessions(_ query: String) async -> [SessionSummary] {
-        (try? await services.sessions.searchSessions(matching: query)) ?? []
+        ((try? await services.sessions.searchSessions(matching: query)) ?? []).filter { !removal.isDeleting($0.id) }
     }
 
     func project(_ id: String) -> ProjectSummary? { projects.project(id) }
@@ -126,8 +143,17 @@ final class WorkspaceStore {
         }
     }
 
+    /// The unread mark (use-session-read-state.ts): a session whose last automation run stays out of the inbox reads as viewed.
     func marker(for session: SessionSummary) -> StatusMarker? {
-        session.marker(lastViewedAt: preferences.viewedAt[session.id])
+        session.marker(lastViewedAt: preferences.viewedAt[session.id], quiet: automations.isQuiet(session.id))
+    }
+
+    /// What leads the session's row. Only the session list tells scheduled sessions apart
+    /// by their clock (session-row.tsx); the palette and References show the icon.
+    func leadingMarker(for session: SessionSummary, showsSchedule: Bool) -> LeadingMarker {
+        LeadingMarker.resolve(marker(for: session), icon: session.icon,
+                              scheduled: showsSchedule && automations.automation(forSession: session.id) != nil,
+                              showsIcons: preferences.sessionIcons)
     }
 
     func isPinned(_ id: String) -> Bool { preferences.pins[id] != nil }
@@ -192,10 +218,5 @@ final class WorkspaceStore {
 
     func toggleUnfolded(_ groupKey: String) {
         if unfoldedGroups.contains(groupKey) { unfoldedGroups.remove(groupKey) } else { unfoldedGroups.insert(groupKey) }
-    }
-
-    func archive(_ sessionID: String) async throws {
-        try await services.sessions.archive(sessionID: sessionID)
-        if focusedSessionID == sessionID { focusedSessionID = nil }
     }
 }

@@ -92,8 +92,10 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     pub fn new() -> Self {
         let home_dir = dirs::home_dir();
-        let codex_home =
-            resolve_codex_home(home_dir.as_deref(), std::env::var("CODEX_HOME").ok().as_deref());
+        let codex_home = resolve_codex_home(
+            home_dir.as_deref(),
+            std::env::var("CODEX_HOME").ok().as_deref(),
+        );
         Self {
             home_dir,
             codex_home,
@@ -551,27 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn discovers_codex_user_skills() {
-        let home = TempDir::new().unwrap();
-        write_skill(
-            home.path(),
-            ".codex/skills/reviewer",
-            "---\nname: codex-reviewer\ndescription: Review with Codex\n---\n# Body\nReview.",
-        );
-
-        let registry = SkillRegistry::with_home_dir(Some(home.path().to_path_buf()));
-        let skills = registry.list(None).unwrap();
-
-        let codex = skills
-            .iter()
-            .find(|skill| skill.id.contains("user:.codex/skills"))
-            .expect("codex skill discovered under ~/.codex/skills");
-        assert_eq!(codex.name, "codex-reviewer");
-        assert_eq!(codex.description, "Review with Codex");
-        assert_eq!(codex.base_dir, ".codex/skills/reviewer");
-    }
-
-    #[test]
     fn materializes_selected_skills_in_requested_order() {
         let workspace = TempDir::new().unwrap();
         write_skill(workspace.path(), ".claude/skills/a", "# A\nFirst skill.");
@@ -582,7 +563,10 @@ mod tests {
         let b = skills.iter().find(|skill| skill.name == "B").unwrap();
         let a = skills.iter().find(|skill| skill.name == "A").unwrap();
         let materialized = registry
-            .materialize(Some(workspace.path()), &[b.id.clone(), a.id.clone()])
+            .materialize(
+                Some(workspace.path()),
+                &[b.id.clone(), String::new(), a.id.clone(), b.id.clone()],
+            )
             .unwrap()
             .unwrap();
 
@@ -590,6 +574,7 @@ mod tests {
             materialized.prompt_block.find("name=\"B\"").unwrap()
                 < materialized.prompt_block.find("name=\"A\"").unwrap()
         );
+        assert_eq!(materialized.prompt_block.matches("name=\"B\"").count(), 1);
         let prompt = apply_materialized_skills("Do it", Some(&materialized));
         assert!(prompt.starts_with("<skills>"));
         assert!(prompt.ends_with("Do it"));
@@ -622,24 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn discovers_skills_under_relocated_codex_home() {
-        let codex = TempDir::new().unwrap();
-        write_skill(codex.path(), "skills/auditor", "# Auditor\nAudit the change.");
-
-        // Simulate `$CODEX_HOME` pointing outside the user's home directory.
-        let registry = SkillRegistry {
-            home_dir: None,
-            codex_home: Some(codex.path().to_path_buf()),
-        };
-        let skills = registry.list(None).unwrap();
-
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].source, SkillSource::UserCodex);
-        assert_eq!(skills[0].name, "Auditor");
-        assert!(skills[0].id.contains("user:.codex/skills"));
-    }
-
-    #[test]
     fn rejects_missing_skill_ids() {
         let workspace = TempDir::new().unwrap();
         let registry = SkillRegistry::with_home_dir(None);
@@ -647,5 +614,52 @@ mod tests {
             .materialize(Some(workspace.path()), &["missing".to_string()])
             .unwrap_err();
         assert!(matches!(err, SkillError::SkillNotFound(_)));
+    }
+    #[test]
+    fn discovers_codex_skills_in_default_and_relocated_homes() {
+        for (case, relative, content, name, description, base_dir) in [
+            (
+                "default",
+                ".codex/skills/reviewer",
+                "---\nname: codex-reviewer\ndescription: Review with Codex\n---\n# Body\nReview.",
+                "codex-reviewer",
+                "Review with Codex",
+                ".codex/skills/reviewer",
+            ),
+            (
+                "relocated",
+                "skills/auditor",
+                "# Auditor\nAudit the change.",
+                "Auditor",
+                "Audit the change.",
+                "skills/auditor",
+            ),
+        ] {
+            let home = TempDir::new().unwrap();
+            write_skill(home.path(), relative, content);
+            let registry = if case == "default" {
+                SkillRegistry::with_home_dir(Some(home.path().to_path_buf()))
+            } else {
+                SkillRegistry {
+                    home_dir: None,
+                    codex_home: Some(home.path().to_path_buf()),
+                }
+            };
+            let skills = registry.list(None).unwrap();
+            assert_eq!(skills.len(), 1, "{case}");
+            let skill = &skills[0];
+            assert_eq!(skill.source, SkillSource::UserCodex, "{case}");
+            assert!(
+                skill.id.contains("user:.codex/skills"),
+                "{case}: {}",
+                skill.id
+            );
+            assert_eq!(skill.name, name, "{case}");
+            assert_eq!(skill.description, description, "{case}");
+            assert!(skill.base_dir.ends_with(base_dir), "{case}");
+            if case == "default" {
+                assert_eq!(skill.base_dir, base_dir, "{case}");
+            }
+        }
     }
 }

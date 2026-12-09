@@ -51,23 +51,23 @@ impl Context {
         self.relay_host_id.as_deref()
     }
 }
-fn exact(v: &Value, keys: &[&str]) -> Result<()> {
+pub(crate) fn exact(v: &Value, keys: &[&str]) -> Result<()> {
     let m = v.as_object().ok_or(Error::Invalid("object"))?;
     if m.len() != keys.len() || keys.iter().any(|k| !m.contains_key(*k)) {
         return Err(Error::Invalid("key set"));
     }
     Ok(())
 }
-fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+pub(crate) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or(Error::Invalid("string"))
 }
-fn version(v: &Value) -> Result<()> {
+pub(crate) fn version(v: &Value) -> Result<()> {
     if v["v"].as_u64() != Some(2) {
         return Err(Error::Invalid("version"));
     }
     Ok(())
 }
-fn capabilities(v: &Value, selection: bool) -> Result<()> {
+pub(crate) fn capabilities(v: &Value, selection: bool) -> Result<()> {
     exact(v, &["framing", "payloadKinds"])?;
     if v["payloadKinds"] != json!(["text", "binary"])
         || if selection {
@@ -83,7 +83,7 @@ fn capabilities(v: &Value, selection: bool) -> Result<()> {
     Ok(())
 }
 // Preserve exact-key validation even when a sender repeats the same JSON key.
-fn strict_json(s: &str) -> Result<Value> {
+pub(crate) fn strict_json(s: &str) -> Result<Value> {
     struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {

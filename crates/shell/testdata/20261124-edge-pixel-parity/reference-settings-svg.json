@@ -1,0 +1,129 @@
+{
+  "reference_sha256": "5ed25a817c216df7df41d25da95c96029d0087bd134c8a9422efe461751a37b3",
+  "scope": "Measured browser SVG styles; no native values inferred.",
+  "cases": [
+    {
+      "key": "dark/settings",
+      "element": 5,
+      "tag": "svg",
+      "class": "edge-glyph",
+      "box": {
+        "x": 600.5,
+        "y": 791.5,
+        "width": 16,
+        "height": 16
+      },
+      "attributes": {
+        "viewBox": "0 0 24 24",
+        "fill": "none",
+        "stroke": "currentColor"
+      },
+      "styles": {
+        "color": "rgb(252, 252, 248)",
+        "stroke": "rgb(252, 252, 248)",
+        "stroke-width": "1.7px",
+        "width": "16px",
+        "height": "16px"
+      }
+    },
+    {
+      "key": "dark/settings",
+      "element": 12,
+      "tag": "svg",
+      "class": "edge-glyph",
+      "box": {
+        "x": 607.5,
+        "y": 830.5,
+        "width": 16,
+        "height": 16
+      },
+      "attributes": {
+        "viewBox": "0 0 24 24",
+        "fill": "none",
+        "stroke": "currentColor"
+      },
+      "styles": {
+        "color": "rgb(252, 252, 248)",
+        "stroke": "rgb(252, 252, 248)",
+        "stroke-width": "1.6px",
+        "width": "16px",
+        "height": "16px"
+      }
+    },
+    {
+      "key": "dark/settings",
+      "element": 20,
+      "tag": "svg",
+      "class": "edge-glyph",
+      "box": {
+        "x": 850.5,
+        "y": 833,
+        "width": 11,
+        "height": 11
+      },
+      "attributes": {
+        "viewBox": "0 0 24 24",
+        "fill": "none",
+        "stroke": "currentColor"
+      },
+      "styles": {
+        "color": "rgb(129, 129, 121)",
+        "stroke": "rgb(129, 129, 121)",
+        "stroke-width": "2px",
+        "width": "11px",
+        "height": "11px"
+      }
+    },
+    {
+      "key": "dark/session",
+      "element": 27,
+      "tag": "svg",
+      "class": "lucide lucide-git-branch size-3 shrink-0",
+      "box": {
+        "x": 508.5,
+        "y": 471.5,
+        "width": 12,
+        "height": 12
+      },
+      "attributes": {
+        "width": "24",
+        "height": "24",
+        "viewBox": "0 0 24 24",
+        "fill": "none",
+        "stroke": "currentColor",
+        "stroke-width": "2"
+      },
+      "styles": {
+        "color": "rgb(129, 129, 121)",
+        "stroke": "rgb(129, 129, 121)",
+        "stroke-width": "2px",
+        "width": "12px",
+        "height": "12px"
+      }
+    },
+    {
+      "key": "dark/receipt",
+      "element": 91,
+      "tag": "svg",
+      "class": "edge-glyph",
+      "box": {
+        "x": 590.5,
+        "y": 651.5,
+        "width": 15,
+        "height": 15
+      },
+      "attributes": {
+        "viewBox": "0 0 24 24",
+        "fill": "none",
+        "stroke": "currentColor"
+      },
+      "styles": {
+        "color": "rgb(217, 217, 217)",
+        "stroke": "rgb(217, 217, 217)",
+        "stroke-width": "2.2px",
+        "width": "15px",
+        "height": "15px"
+      }
+    }
+  ]
+}

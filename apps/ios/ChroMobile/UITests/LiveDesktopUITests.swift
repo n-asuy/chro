@@ -445,15 +445,15 @@ final class LiveDesktopUITests: XCTestCase {
         shot("phone-revoke-repaired", settle: 2)
     }
 
-    /// Agent status with the host's usage, and Settings > MCP on a throwaway config whose
+    /// Agent status with the host's CLIs, and Settings > MCP on a throwaway config whose
     /// credentials are fake: the phone sees only `__chro_hidden__`, and saving an edit made
     /// around them leaves the host's values in place (checked on the host afterwards).
-    func test14AgentStatusUsageAndHiddenMcpCredentials() {
+    func test14AgentStatusAndHiddenMcpCredentials() {
         launch()
         expect(button("Agent status"), "the list's top bar", timeout: 20)
         button("Agent status").tap()
-        expect(containing("% cached"), "the usage meter")
-        shot("phone-agent-status-usage")
+        expect(containing("path: "), "the agent CLI rows")
+        shot("phone-agent-status")
         button("Done").tap()
 
         button("Settings").tap()
@@ -711,5 +711,57 @@ final class LiveDesktopUITests: XCTestCase {
         page.links["Supplier form"].tap()
         XCTAssertTrue(XCUIApplication(bundleIdentifier: "com.apple.mobilesafari").wait(for: .runningForeground, timeout: 15))
         app.activate()
+    }
+
+    /// Two idle sessions titled `CHRO_LIVE_ARCHIVE` and `CHRO_LIVE_DELETE` in `CHRO_LIVE_PROJECT`:
+    /// archive with Undo, then a delete whose plan the host wrote. The host's side is checked afterwards.
+    func test20ArchiveUndoAndDeleteOnTheHost() throws {
+        guard let archived = env["CHRO_LIVE_ARCHIVE"], let deleted = env["CHRO_LIVE_DELETE"] else {
+            throw XCTSkip("Needs TEST_RUNNER_CHRO_LIVE_ARCHIVE and TEST_RUNNER_CHRO_LIVE_DELETE")
+        }
+        launch()
+        XCTAssertTrue(text(archived).waitForExistence(timeout: 20))
+        text(archived).press(forDuration: 0.8)
+        button("Archive").tap()
+        XCTAssertTrue(text(archived).waitForNonExistence(timeout: 10))
+        shot("phone-20-archived")
+        button("Undo").tap()
+        XCTAssertTrue(text(archived).waitForExistence(timeout: 10))
+        text(deleted).press(forDuration: 0.8)
+        button("Delete").tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "This cannot be undone.")).firstMatch.waitForExistence(timeout: 10))
+        shot("phone-20-delete-confirm")
+        alert.buttons["Delete"].tap()
+        XCTAssertTrue(text(deleted).waitForNonExistence(timeout: 10))
+        XCTAssertTrue(text("Deleted \u{201C}\(deleted)\u{201D}").waitForExistence(timeout: 20))
+        shot("phone-20-deleted")
+        shot("phone-20-deleted-later", settle: 6)
+    }
+
+    /// Settings against the host's own answers: the shared preferences decode, Beta features
+    /// shows the host's cloud state, and Ask questions reaches the host (it is checked afterwards).
+    func test21PreferencesBetaFeaturesAndAskQuestions() {
+        launch()
+        XCTAssertTrue(text(project).waitForExistence(timeout: 20))
+        button("Settings").tap()
+        button("General").tap()
+        XCTAssertTrue(text("Beta features").waitForExistence(timeout: 5))
+        XCTAssertTrue(text("Cloud sessions are not available in this build.").waitForExistence(timeout: 10))
+        shot("phone-21-general")
+        button("Back").tap()
+        button("Workspace").tap()
+        XCTAssertTrue(app.switches["Hidden directories"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.switches["Hidden directories"].firstMatch.isEnabled, "the host's preferences were read")
+        shot("phone-21-workspace")
+        button("Back").tap()
+        button("Agents").tap()
+        XCTAssertTrue(text("Installed").waitForExistence(timeout: 30))
+        app.buttons.matching(identifier: "Show launch settings").firstMatch.tap()
+        let ask = app.switches["Ask questions"].firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 10))
+        ask.tap()
+        shot("phone-21-ask-questions", settle: 2)
     }
 }

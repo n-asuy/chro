@@ -10,6 +10,7 @@
       "ref",
       ".claude",
       "apps/lp",
+      "apps/ios/ChroKit/Sources/ChroDiagrams/Resources/mermaid.min.js",
       "apps/*/convex/_generated",
       "apps/*/convex/_generated/**",
       "**/*.generated.ts",

@@ -41,3 +41,31 @@ struct StartedConversationTests {
         #expect(loaded.superseded(by: started) == started)
     }
 }
+
+/// A follow-up is shown from the send until its run arrives.
+@Suite struct PendingFollowUpTests {
+    private func conversation(_ runs: String...) -> SessionConversation {
+        SessionConversation(sessionID: "s", entries: runs.map { ConversationEntry(id: "\($0):0", runID: $0, kind: .userMessage("from \($0)")) },
+                            runtime: RuntimeChoice(agent: .claudeCode), hasRun: true)
+    }
+
+    @Test func thePromptAndTheWorkingSentinelTrailTheConversation() {
+        let pending = PendingFollowUp(prompt: "Again", in: conversation("r1"))
+        #expect(pending.shown(in: conversation("r1")).entries.map(\.kind) == [.userMessage("from r1"), .userMessage("Again"), .loading("")])
+        #expect(!pending.isAnswered(by: conversation("r1")))
+    }
+
+    @Test func itsRunReplacesIt() {
+        let pending = PendingFollowUp(prompt: "Again", in: conversation("r1"))
+        #expect(pending.isAnswered(by: conversation("r1", "r2")))
+    }
+
+    /// Earlier history arriving meanwhile is not the answer.
+    @Test func earlierRunsAreNotTheAnswer() {
+        var sent = conversation("r2")
+        sent.hasEarlierHistory = true
+        let pending = PendingFollowUp(prompt: "Again", in: sent)
+        #expect(!pending.isAnswered(by: conversation("r1", "r2")))
+        #expect(pending.isAnswered(by: conversation("r1", "r2", "r3")))
+    }
+}

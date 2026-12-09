@@ -75,8 +75,9 @@ impl ToNormalizedEntry for CommandState {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: "bash".to_string(),
-                action_type: ActionType::CommandRun {
+                action_type: Box::new(ActionType::CommandRun {
                     command: self.command.clone(),
+                    description: None,
                     result: Some(CommandRunResult::new(
                         self.exit_code
                             .map(|code| CommandExitStatus::ExitCode { code }),
@@ -89,7 +90,7 @@ impl ToNormalizedEntry for CommandState {
                             )
                         },
                     )),
-                },
+                }),
                 status: self.status.clone(),
             },
             content,
@@ -112,11 +113,11 @@ impl ToNormalizedEntry for McpToolState {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: tool_name.clone(),
-                action_type: ActionType::Tool {
+                action_type: Box::new(ActionType::Tool {
                     tool_name,
                     arguments: self.invocation.arguments.clone(),
                     result: self.result.clone(),
-                },
+                }),
                 status: self.status.clone(),
             },
             content: self.invocation.tool.clone(),
@@ -154,10 +155,10 @@ impl ToNormalizedEntry for FileChangeEntryState {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: "edit".to_string(),
-                action_type: ActionType::FileEdit {
+                action_type: Box::new(ActionType::FileEdit {
                     path: self.path.clone(),
                     changes: self.changes.clone(),
-                },
+                }),
                 status: self.status.clone(),
             },
             content: format!("`{}`", self.path),
@@ -182,11 +183,11 @@ impl PendingApprovalState {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: self.normalized_tool_name.clone(),
-                action_type: ActionType::Tool {
+                action_type: Box::new(ActionType::Tool {
                     tool_name: self.normalized_tool_name.clone(),
                     arguments: None,
                     result: None,
-                },
+                }),
                 status,
             },
             content: if pending {
@@ -213,9 +214,9 @@ impl ToNormalizedEntry for WebSearchState {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: "web_search".to_string(),
-                action_type: ActionType::WebFetch {
+                action_type: Box::new(ActionType::WebFetch {
                     url: self.query.clone().unwrap_or_else(|| "...".to_string()),
-                },
+                }),
                 status: self.status.clone(),
             },
             content: self
@@ -804,7 +805,7 @@ pub fn replay_log_entries(
                                     result_type: ToolResultValueType::Json,
                                     value: value
                                         .structured_content
-                                        .unwrap_or_else(|| serde_json::Value::Array(value.content)),
+                                        .unwrap_or(serde_json::Value::Array(value.content)),
                                 });
                             }
                         }
@@ -1298,7 +1299,7 @@ pub fn normalize_logs(msg_store: Arc<MsgStore>, _worktree_path: &Path) {
                                         result_type: ToolResultValueType::Json,
                                         value: value
                                             .structured_content
-                                            .unwrap_or_else(|| Value::Array(value.content)),
+                                            .unwrap_or(Value::Array(value.content)),
                                     });
                                 }
                             }
@@ -2018,7 +2019,7 @@ fn app_mcp_result_to_tool_result(
             result_type: ToolResultValueType::Json,
             value: result
                 .structured_content
-                .unwrap_or_else(|| Value::Array(result.content)),
+                .unwrap_or(Value::Array(result.content)),
         }
     }
 }

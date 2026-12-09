@@ -116,9 +116,8 @@ impl McpApprovalPrompt {
 
         Some(Self {
             server: params.server_name.clone(),
-            title: string_field(meta, CONNECTOR_NAME_KEY).or_else(|| {
-                string_field(meta, TOOL_TITLE_KEY)
-            }),
+            title: string_field(meta, CONNECTOR_NAME_KEY)
+                .or_else(|| string_field(meta, TOOL_TITLE_KEY)),
             message: message.clone(),
             risk_level: string_field(meta, RISK_LEVEL_KEY),
             params: approval_params(meta),
@@ -144,8 +143,8 @@ fn approval_params(meta: &Map<String, Value>) -> Vec<McpApprovalParam> {
             .iter()
             .filter_map(|entry| {
                 let entry = entry.as_object()?;
-                let label = string_field(entry, "display_name")
-                    .or_else(|| string_field(entry, "name"))?;
+                let label =
+                    string_field(entry, "display_name").or_else(|| string_field(entry, "name"))?;
                 Some(McpApprovalParam {
                     label,
                     value: value_to_display(entry.get("value")?),
@@ -398,7 +397,10 @@ mod tests {
 
         let always = elicitation_response(McpApprovalDecision::AllowAlways);
         assert_eq!(always.action, McpServerElicitationAction::Accept);
-        assert_eq!(always.meta, Some(serde_json::json!({ "persist": "always" })));
+        assert_eq!(
+            always.meta,
+            Some(serde_json::json!({ "persist": "always" }))
+        );
 
         let deny = elicitation_response(McpApprovalDecision::Deny);
         assert_eq!(deny.action, McpServerElicitationAction::Decline);

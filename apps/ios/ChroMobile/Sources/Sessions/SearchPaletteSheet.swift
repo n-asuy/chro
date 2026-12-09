@@ -74,7 +74,7 @@ struct SearchPaletteSheet: View {
             }
         case .session(let session, _):
             SheetMenuRow(isHighlighted: highlighted, action: { open(session.id) }) {
-                StatusMarkerGlyph(marker: store.marker(for: session)).frame(width: 18)
+                LeadingMarkerGlyph(marker: store.leadingMarker(for: session, showsSchedule: false)).frame(width: 18)
                 (Text(session.displayTitle).foregroundStyle(Palette.fg)
                     + Text(" · \(store.projectName(session.projectID) ?? "")").foregroundStyle(Palette.t300))
                     .lineLimit(1)

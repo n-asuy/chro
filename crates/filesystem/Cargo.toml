@@ -5,20 +5,31 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+process = { workspace = true }
 document = { path = "../document" }
 ignore = "0.4"
 rayon = "1.10"
 thiserror = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 dunce = "1.0"
+# macOS uses FSEvents to request bounded, filtered snapshots. Kqueue keeps
+# one descriptor per descendant (including ignored build trees), so it must
+# not be used as the recursive backend. Other platforms use notify directly.
 notify = "6"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 dirs = "5.0"
+sha2.workspace = true
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+xattr = "1.6.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [features]
 default = []
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

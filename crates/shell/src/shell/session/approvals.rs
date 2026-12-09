@@ -1,0 +1,1543 @@
+//! Focus-scoped approval interaction orchestration.
+use super::super::*;
+
+fn question_continue_shortcut(
+    key: &str,
+    modifiers: gpui::Modifiers,
+    multi_select: bool,
+    composing: bool,
+) -> bool {
+    !composing
+        && multi_select
+        && (modifiers.platform || modifiers.control)
+        && !modifiers.alt
+        && !modifiers.shift
+        && matches!(key, "enter" | "return")
+}
+
+impl ChroShell {
+    pub(in crate::shell) fn approval_prompt_by_id(
+        &self,
+        approval_id: &str,
+    ) -> Option<(TaskId, ApprovalPrompt)> {
+        if self.session_state.approval_completed.contains(approval_id) {
+            return None;
+        }
+        self.session_state
+            .approvals
+            .iter()
+            .find_map(|(task_id, approvals)| {
+                approvals.iter().find_map(|approval| {
+                    let prompt = pending_approval_prompt(approval, approval.task_run_id)?;
+                    (prompt.approval_id() == approval_id).then_some((*task_id, prompt))
+                })
+            })
+    }
+
+    pub(in crate::shell) fn approvals_for_tab(&self, tab_id: TabId) -> Vec<ApprovalPrompt> {
+        let Some(task_id) = self.task_id_for_tab(tab_id) else {
+            return Vec::new();
+        };
+        let Some(run_id) = self.selected_run_id_for_tab(tab_id) else {
+            return Vec::new();
+        };
+        crate::approval_ui::pending_prompts(
+            self.session_state
+                .approvals
+                .get(&task_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            run_id,
+            &self.session_state.approval_completed,
+        )
+    }
+
+    pub(in crate::shell) fn active_approval_for_tab(
+        &self,
+        tab_id: TabId,
+    ) -> Option<ApprovalPrompt> {
+        self.approvals_for_tab(tab_id).into_iter().next()
+    }
+
+    pub(in crate::shell) fn approval_focused_control(
+        &self,
+        approval_id: &str,
+        window: &Window,
+    ) -> Option<String> {
+        let prefix = format!("approval:{approval_id}:");
+        self.header_focus.borrow().iter().find_map(|(key, focus)| {
+            (key.starts_with(&prefix) && focus.is_focused(window))
+                .then(|| key[prefix.len()..].to_string())
+        })
+    }
+
+    pub(in crate::shell) fn ensure_approval_focus_notifications(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut handles = self
+            .header_focus
+            .borrow()
+            .iter()
+            .filter(|(key, _)| {
+                key.strip_prefix("approval:")
+                    .and_then(|key| key.split_once(':'))
+                    .is_some_and(|(id, _)| self.approval_prompt_by_id(id).is_some())
+            })
+            .map(|(key, focus)| (key.clone(), focus.clone()))
+            .collect::<Vec<_>>();
+        handles.extend(
+            self.session_state
+                .approval_other_inputs
+                .iter()
+                .map(|(id, input)| {
+                    (
+                        format!("approval:{id}:other"),
+                        input.read(cx).focus_handle(),
+                    )
+                }),
+        );
+        let keys = handles
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<HashSet<_>>();
+        self.session_state
+            .approval_focus_subscriptions
+            .retain(|key, _| keys.contains(key));
+        for (key, focus) in handles {
+            if self
+                .session_state
+                .approval_focus_subscriptions
+                .get(&key)
+                .is_some_and(|(observed, _)| observed == &focus)
+            {
+                continue;
+            }
+            let subscriptions = vec![
+                cx.on_focus(&focus, window, |_shell, _window, cx| cx.notify()),
+                cx.on_focus_out(&focus, window, |_shell, _event, _window, cx| cx.notify()),
+            ];
+            self.session_state
+                .approval_focus_subscriptions
+                .insert(key, (focus, subscriptions));
+        }
+    }
+
+    fn focus_approval_row(
+        &self,
+        approval_id: &str,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_focus_handle(format!("approval:{approval_id}:row:{row}"), cx)
+            .focus(window, cx);
+    }
+
+    pub(in crate::shell) fn approval_control_measurement(
+        &self,
+        control: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shell = cx.entity();
+        canvas(
+            move |bounds, _, cx| {
+                let rect = ApprovalRowGeometry {
+                    left: f32::from(bounds.origin.x),
+                    top: f32::from(bounds.origin.y),
+                    width: f32::from(bounds.size.width),
+                    height: f32::from(bounds.size.height),
+                };
+                let shell = shell.clone();
+                let control = control.clone();
+                cx.defer(move |cx| {
+                    shell.update(cx, |shell, cx| {
+                        if shell
+                            .session_state
+                            .approval_control_geometries
+                            .get(&control)
+                            != Some(&rect)
+                        {
+                            shell
+                                .session_state
+                                .approval_control_geometries
+                                .insert(control, rect);
+                            cx.notify();
+                        }
+                    })
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    pub(in crate::shell) fn sync_approval_state(&mut self, cx: &mut Context<Self>) {
+        let pending = self
+            .session_state
+            .approvals
+            .values()
+            .flat_map(|approvals| {
+                approvals.iter().filter_map(|approval| {
+                    let prompt = pending_approval_prompt(approval, approval.task_run_id)?;
+                    Some((prompt.approval_id().to_string(), prompt))
+                })
+            })
+            .collect::<Vec<_>>();
+        let pending_ids = pending
+            .iter()
+            .map(|(approval_id, _)| approval_id.clone())
+            .collect::<HashSet<_>>();
+        self.session_state
+            .approval_completed
+            .retain(|id| pending_ids.contains(id));
+        self.session_state
+            .approval_control_geometries
+            .retain(|control, _| {
+                control
+                    .split(':')
+                    .nth(1)
+                    .is_some_and(|id| pending_ids.contains(id))
+            });
+        let other_placeholder = self.text(T::QuestionOtherPlaceholder);
+        for (approval_id, prompt) in pending {
+            if let ApprovalPrompt::Questions { questions, .. } = prompt {
+                self.session_state
+                    .approval_flows
+                    .entry(approval_id.clone())
+                    .or_insert_with(|| QuestionFlow::new(approval_id.clone()));
+                if let std::collections::hash_map::Entry::Vacant(entry) = self
+                    .session_state
+                    .approval_other_inputs
+                    .entry(approval_id.clone())
+                {
+                    let input = Self::build_approval_other_input(
+                        approval_id,
+                        other_placeholder,
+                        cx.entity(),
+                        cx,
+                    );
+                    entry.insert(input.clone());
+                    let submit_on_plain_enter = questions
+                        .first()
+                        .is_some_and(|question| !question.multi_select);
+                    cx.defer(move |cx| {
+                        input.update(cx, |input, _cx| {
+                            input.set_submit_on_plain_enter(submit_on_plain_enter);
+                        });
+                    });
+                }
+            }
+        }
+        self.session_state
+            .approval_flows
+            .retain(|approval_id, _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_other_inputs
+            .retain(|approval_id, _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_submitting
+            .retain(|approval_id| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_errors
+            .retain(|approval_id, _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_question_heights
+            .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_question_transitions
+            .retain(|approval_id, _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_selection_transitions
+            .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_row_geometries
+            .retain(|(approval_id, _, _), _| pending_ids.contains(approval_id));
+        self.session_state
+            .approval_hover_transitions
+            .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
+    }
+
+    pub(in crate::shell) fn submit_approval_response(
+        &mut self,
+        approval_id: String,
+        task_id: TaskId,
+        response: backend_protocol::ApprovalResponse,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_state.approval_completed.contains(&approval_id)
+            || !self
+                .session_state
+                .approval_submitting
+                .insert(approval_id.clone())
+        {
+            return;
+        }
+        if let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) {
+            flow.submitting = true;
+            flow.error = None;
+        }
+        let Some(tab_id) = self.surface_tabs().into_iter().find_map(|tab| {
+            matches!(
+                tab.kind,
+                TabKind::Session {
+                    task_id: Some(candidate),
+                    ..
+                } if candidate == task_id
+            )
+            .then_some(tab.id)
+        }) else {
+            self.session_state.approval_submitting.remove(&approval_id);
+            return;
+        };
+        self.session_state.approval_errors.remove(&approval_id);
+        if let Some(input) = self
+            .session_state
+            .approval_other_inputs
+            .get(&approval_id)
+            .cloned()
+        {
+            cx.defer(move |cx| input.update(cx, |input, cx| input.set_disabled(true, cx)));
+        }
+        self.api.request_approval_response(PendingApprovalResponse {
+            tab_id: tab_id.as_uuid(),
+            task_id,
+            approval_id,
+            response,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn sync_approval_other_content(
+        &self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .session_state
+            .approval_other_inputs
+            .get(approval_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+            return;
+        };
+        let content = flow
+            .answers
+            .get(&flow.index)
+            .map(|answer| answer.other.clone())
+            .unwrap_or_default();
+        let submit_on_plain_enter = self
+            .approval_prompt_by_id(approval_id)
+            .and_then(|(_, prompt)| match prompt {
+                ApprovalPrompt::Questions { questions, .. } => questions
+                    .get(flow.index)
+                    .map(|question| !question.multi_select),
+                _ => None,
+            })
+            .unwrap_or(false);
+        cx.defer(move |cx| {
+            input.update(cx, |input, cx| {
+                input.set_submit_on_plain_enter(submit_on_plain_enter);
+                input.set_content(content, cx);
+            });
+        });
+    }
+
+    pub(in crate::shell) fn begin_approval_question_transition(
+        &mut self,
+        approval_id: &str,
+        from_index: usize,
+        to_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let from_height = self
+            .session_state
+            .approval_question_transitions
+            .get(approval_id)
+            .and_then(|transition| transition.to_height)
+            .or_else(|| {
+                self.session_state
+                    .approval_question_heights
+                    .get(&(approval_id.to_string(), from_index))
+                    .copied()
+            });
+        let Some(from_height) = from_height else {
+            return;
+        };
+        let to_height = self
+            .session_state
+            .approval_question_heights
+            .get(&(approval_id.to_string(), to_index))
+            .copied();
+        self.session_state.approval_question_transition_generation = self
+            .session_state
+            .approval_question_transition_generation
+            .wrapping_add(1);
+        let generation = self.session_state.approval_question_transition_generation;
+        self.session_state.approval_question_transitions.insert(
+            approval_id.to_string(),
+            ApprovalQuestionTransition {
+                from_height,
+                to_index,
+                to_height,
+                generation,
+                started: false,
+            },
+        );
+        if to_height.is_some() {
+            self.start_approval_question_transition(approval_id, cx);
+        } else {
+            // Hold the old natural height for one layout pass while the new
+            // question is measured inside the clipped region.
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn record_approval_question_height(
+        &mut self,
+        approval_id: String,
+        question_index: usize,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !height.is_finite() || height <= 0.0 {
+            return;
+        }
+        let cache_key = (approval_id.clone(), question_index);
+        let changed = self
+            .session_state
+            .approval_question_heights
+            .get(&cache_key)
+            .is_none_or(|previous| (previous - height).abs() > 0.5);
+        if changed {
+            self.session_state
+                .approval_question_heights
+                .insert(cache_key, height);
+        }
+        let transition_waiting = self
+            .session_state
+            .approval_question_transitions
+            .get(&approval_id)
+            .is_some_and(|transition| {
+                transition.to_index == question_index && transition.to_height.is_none()
+            });
+        if transition_waiting {
+            if let Some(transition) = self
+                .session_state
+                .approval_question_transitions
+                .get_mut(&approval_id)
+            {
+                transition.to_height = Some(height);
+            }
+            self.start_approval_question_transition(&approval_id, cx);
+        } else if changed {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn start_approval_question_transition(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(transition) = self
+            .session_state
+            .approval_question_transitions
+            .get_mut(approval_id)
+        else {
+            return;
+        };
+        if transition.started || transition.to_height.is_none() {
+            return;
+        }
+        transition.started = true;
+        let generation = transition.generation;
+        let approval_id = approval_id.to_string();
+        cx.notify();
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell
+                    .session_state
+                    .approval_question_transitions
+                    .get(&approval_id)
+                    .is_some_and(|transition| transition.generation == generation)
+                {
+                    shell
+                        .session_state
+                        .approval_question_transitions
+                        .remove(&approval_id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::shell) fn record_approval_row_geometry(
+        &mut self,
+        approval_id: String,
+        question_index: usize,
+        row_index: usize,
+        geometry: ApprovalRowGeometry,
+        cx: &mut Context<Self>,
+    ) {
+        if !geometry.top.is_finite()
+            || !geometry.left.is_finite()
+            || !geometry.width.is_finite()
+            || !geometry.height.is_finite()
+            || geometry.width <= 0.0
+            || geometry.height <= 0.0
+        {
+            return;
+        }
+        let key = (approval_id, question_index, row_index);
+        let changed = self
+            .session_state
+            .approval_row_geometries
+            .get(&key)
+            .is_none_or(|previous| {
+                (previous.top - geometry.top).abs() > 0.5
+                    || (previous.left - geometry.left).abs() > 0.5
+                    || (previous.width - geometry.width).abs() > 0.5
+                    || (previous.height - geometry.height).abs() > 0.5
+            });
+        if changed {
+            self.session_state
+                .approval_row_geometries
+                .insert(key, geometry);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn begin_approval_hover_transition(
+        &mut self,
+        approval_id: &str,
+        question_index: usize,
+        from_row: Option<usize>,
+        to_row: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = ShellHost::now(cx);
+        let key = (approval_id.to_string(), question_index);
+        if from_row == to_row {
+            return;
+        }
+        if from_row.is_none() && to_row.is_none() {
+            self.session_state.approval_hover_transitions.remove(&key);
+            return;
+        }
+        let previous_transition = self
+            .session_state
+            .approval_hover_transitions
+            .get(&key)
+            .copied();
+        let geometry_for = |row: usize| {
+            self.session_state
+                .approval_row_geometries
+                .get(&(approval_id.to_string(), question_index, row))
+                .copied()
+        };
+        let (from_geometry, from_opacity) = previous_transition.map_or(
+            (
+                from_row.and_then(geometry_for),
+                from_row.map_or(0.0, |_| 1.0),
+            ),
+            |previous| {
+                let duration_ms = if previous.to_row.is_some() {
+                    80.0
+                } else {
+                    60.0
+                };
+                let progress = (now
+                    .saturating_duration_since(previous.started_at)
+                    .as_secs_f32()
+                    * 1_000.0
+                    / duration_ms)
+                    .clamp(0.0, 1.0);
+                let from = previous
+                    .from_geometry
+                    .or_else(|| previous.from_row.and_then(geometry_for));
+                let to = previous
+                    .to_row
+                    .and_then(geometry_for)
+                    .or_else(|| previous.from_row.and_then(geometry_for));
+                let geometry = match (from, to, previous.to_row) {
+                    (Some(from), Some(to), Some(_)) => {
+                        Some(approval_hover_geometry(from, to, progress))
+                    }
+                    (Some(from), _, _) => Some(from),
+                    (_, Some(to), _) => Some(to),
+                    _ => None,
+                };
+                (
+                    geometry,
+                    approval_hover_opacity(
+                        previous.from_opacity,
+                        previous.to_row.is_some(),
+                        progress,
+                    ),
+                )
+            },
+        );
+        self.session_state.approval_hover_transition_generation = self
+            .session_state
+            .approval_hover_transition_generation
+            .wrapping_add(1);
+        let generation = self.session_state.approval_hover_transition_generation;
+        self.session_state.approval_hover_transitions.insert(
+            key.clone(),
+            ApprovalHoverTransition {
+                from_row,
+                to_row,
+                generation,
+                started_at: now,
+                from_geometry,
+                from_opacity,
+            },
+        );
+        cx.notify();
+        let duration = if to_row.is_some() { 80 } else { 60 };
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(duration))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell
+                    .session_state
+                    .approval_hover_transitions
+                    .get(&key)
+                    .is_some_and(|transition| transition.generation == generation)
+                {
+                    shell.session_state.approval_hover_transitions.remove(&key);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::shell) fn set_approval_active_row(
+        &mut self,
+        approval_id: &str,
+        question_index: usize,
+        row: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+            return;
+        };
+        let cleared_focus = flow.focused_row.take().is_some();
+        let previous = flow.active_row;
+        if previous == row {
+            if cleared_focus {
+                cx.notify();
+            }
+            return;
+        }
+        flow.active_row = row;
+        self.begin_approval_hover_transition(approval_id, question_index, previous, row, cx);
+    }
+
+    pub(in crate::shell) fn approval_hover_background(
+        &self,
+        approval_id: &str,
+        question_index: usize,
+        active_row: Option<usize>,
+    ) -> Option<AnyElement> {
+        let key = (approval_id.to_string(), question_index);
+        let transition = self
+            .session_state
+            .approval_hover_transitions
+            .get(&key)
+            .copied();
+        let origin = self.session_state.approval_row_geometries.get(&(
+            approval_id.to_string(),
+            question_index,
+            0,
+        ))?;
+        let geometry_for = |row: usize| {
+            self.session_state
+                .approval_row_geometries
+                .get(&(approval_id.to_string(), question_index, row))
+                .copied()
+        };
+        let relative_geometry = |geometry: ApprovalRowGeometry| ApprovalRowGeometry {
+            top: geometry.top - origin.top,
+            left: geometry.left - origin.left,
+            width: geometry.width,
+            height: geometry.height,
+        };
+        let target_row = transition
+            .and_then(|transition| transition.to_row.or(transition.from_row))
+            .or(active_row)?;
+        let target = relative_geometry(geometry_for(target_row)?);
+
+        let Some(transition) = transition else {
+            return Some(
+                div()
+                    .absolute()
+                    .top(px(target.top))
+                    .left(px(target.left))
+                    .w(px(target.width))
+                    .h(px(target.height))
+                    .rounded(px(6.0))
+                    .bg(p::hover())
+                    .into_any_element(),
+            );
+        };
+        let from = transition
+            .from_geometry
+            .map(relative_geometry)
+            .or_else(|| {
+                transition
+                    .from_row
+                    .and_then(geometry_for)
+                    .map(relative_geometry)
+            })
+            .unwrap_or(target);
+        let to = transition
+            .to_row
+            .and_then(geometry_for)
+            .map(relative_geometry)
+            .unwrap_or(target);
+        let duration_ms = if transition.to_row.is_some() { 80 } else { 60 };
+        Some(
+            div()
+                .absolute()
+                .with_animation(
+                    SharedString::from(format!(
+                        "approval-proximity-hover-{approval_id}-{question_index}-{}",
+                        transition.generation
+                    )),
+                    Animation::new(Duration::from_millis(duration_ms)),
+                    move |indicator, progress| {
+                        let geometry = if transition.to_row.is_some() {
+                            approval_hover_geometry(from, to, progress)
+                        } else {
+                            to
+                        };
+                        let alpha = approval_hover_opacity(
+                            transition.from_opacity,
+                            transition.to_row.is_some(),
+                            progress,
+                        );
+                        indicator
+                            .top(px(geometry.top))
+                            .left(px(geometry.left))
+                            .w(px(geometry.width))
+                            .h(px(geometry.height))
+                            .rounded(px(6.0))
+                            .bg(p::hover())
+                            .opacity(alpha)
+                    },
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::shell) fn finish_or_advance_question_approval(
+        &mut self,
+        approval_id: &str,
+        task_id: TaskId,
+        questions: &[crate::approval_ui::UserQuestion],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+            return;
+        };
+        if flow.submitting {
+            return;
+        }
+        if flow.index + 1 < questions.len() {
+            let from_index = flow.index;
+            let to_index = from_index + 1;
+            self.begin_approval_question_transition(approval_id, from_index, to_index, cx);
+            if let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) {
+                flow.change_question(to_index);
+            }
+            self.sync_approval_other_content(approval_id, cx);
+            cx.notify();
+            return;
+        }
+        let answers = flow.formatted_answers(questions);
+        let response = if answers.is_empty() {
+            denied_response(QUESTIONS_SKIPPED_MESSAGE)
+        } else {
+            approved_response(answers)
+        };
+        self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
+    }
+
+    pub(in crate::shell) fn begin_approval_selection_transition(
+        &mut self,
+        approval_id: &str,
+        question_index: usize,
+        before: &[bool],
+        after: &[bool],
+        cx: &mut Context<Self>,
+    ) {
+        let now = ShellHost::now(cx);
+        let key = (approval_id.to_string(), question_index);
+        let Some((kind, gap_index)) = approval_selection_boundary(before, after) else {
+            self.session_state
+                .approval_selection_transitions
+                .remove(&key);
+            return;
+        };
+        let (default_coverage, default_radius) = match kind {
+            ApprovalSelectionBoundaryKind::Merge => (0.0, 6.0),
+            ApprovalSelectionBoundaryKind::Split => (1.0, 0.0),
+        };
+        let (from_coverage, from_inner_radius) = self
+            .session_state
+            .approval_selection_transitions
+            .get(&key)
+            .filter(|transition| transition.gap_index == gap_index)
+            .map(|transition| {
+                approval_selection_boundary_values(
+                    transition.kind,
+                    transition.from_coverage,
+                    transition.from_inner_radius,
+                    now.saturating_duration_since(transition.started_at)
+                        .as_secs_f32()
+                        * 1_000.0,
+                )
+            })
+            .unwrap_or((default_coverage, default_radius));
+        self.session_state.approval_selection_transition_generation = self
+            .session_state
+            .approval_selection_transition_generation
+            .wrapping_add(1);
+        let generation = self.session_state.approval_selection_transition_generation;
+        self.session_state.approval_selection_transitions.insert(
+            key.clone(),
+            ApprovalSelectionBoundaryTransition {
+                kind,
+                gap_index,
+                generation,
+                started_at: now,
+                from_coverage,
+                from_inner_radius,
+            },
+        );
+        cx.notify();
+        let settle_ms = match kind {
+            // Mirrors use-merge-split.tsx: 160ms edge + 70ms corner delay,
+            // then an 80ms late commit buffer.
+            ApprovalSelectionBoundaryKind::Merge => 310,
+            ApprovalSelectionBoundaryKind::Split => 240,
+        };
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(settle_ms))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell
+                    .session_state
+                    .approval_selection_transitions
+                    .get(&key)
+                    .is_some_and(|transition| transition.generation == generation)
+                {
+                    shell
+                        .session_state
+                        .approval_selection_transitions
+                        .remove(&key);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::shell) fn set_question_approval_other(
+        &mut self,
+        approval_id: &str,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_task_id, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+            return;
+        };
+        if flow.submitting {
+            return;
+        }
+        let index = flow.index;
+        let Some(question) = questions.get(index) else {
+            return;
+        };
+        let before = flow.answers.get(&index).cloned().unwrap_or_default();
+        flow.set_other(value);
+        let after = flow.answers.get(&index).cloned().unwrap_or_default();
+        let before = approval_selected_row_flags(question, &before.selected, &before.other);
+        let after = approval_selected_row_flags(question, &after.selected, &after.other);
+        self.begin_approval_selection_transition(approval_id, index, &before, &after, cx);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn select_question_approval_option(
+        &mut self,
+        approval_id: &str,
+        option: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+            return;
+        };
+        if flow.submitting {
+            return;
+        }
+        let Some(question) = questions.get(flow.index) else {
+            return;
+        };
+        let multi_select = question.multi_select;
+        let question_index = flow.index;
+        let before = flow
+            .answers
+            .get(&question_index)
+            .cloned()
+            .unwrap_or_default();
+        flow.active_row = question
+            .options
+            .iter()
+            .position(|candidate| candidate.label == option);
+        flow.select(question, &option);
+        let after = flow
+            .answers
+            .get(&question_index)
+            .cloned()
+            .unwrap_or_default();
+        let before = approval_selected_row_flags(question, &before.selected, &before.other);
+        let after = approval_selected_row_flags(question, &after.selected, &after.other);
+        self.begin_approval_selection_transition(approval_id, question_index, &before, &after, cx);
+        if multi_select {
+            cx.notify();
+        } else {
+            self.finish_or_advance_question_approval(approval_id, task_id, &questions, cx);
+        }
+    }
+
+    pub(in crate::shell) fn move_from_approval_other(
+        &mut self,
+        approval_id: &str,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return false;
+        };
+        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+            return false;
+        };
+        if flow.submitting {
+            return false;
+        }
+        let Some(question) = questions.get(flow.index) else {
+            return false;
+        };
+        let count = question.options.len() + 1;
+        let Some(next) = crate::approval_ui::move_approval_row(Some(count - 1), count, delta)
+        else {
+            return false;
+        };
+        if next == count - 1 {
+            return false;
+        }
+        let index = flow.index;
+        let previous = flow.active_row;
+        flow.active_row = Some(next);
+        flow.focused_row = Some(next);
+        self.begin_approval_hover_transition(approval_id, index, previous, Some(next), cx);
+        self.focus_approval_row(approval_id, next, window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::shell) fn submit_question_other(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let multi = self
+            .approval_prompt_by_id(approval_id)
+            .and_then(|(_, prompt)| match prompt {
+                ApprovalPrompt::Questions { questions, .. } => self
+                    .session_state
+                    .approval_flows
+                    .get(approval_id)
+                    .and_then(|flow| questions.get(flow.index))
+                    .map(|question| question.multi_select),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if multi
+            || self
+                .session_state
+                .approval_flows
+                .get(approval_id)
+                .is_some_and(QuestionFlow::can_submit_other)
+        {
+            self.continue_question_approval(approval_id, cx);
+        }
+    }
+
+    pub(in crate::shell) fn continue_question_approval(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+            return;
+        };
+        let has_answer = flow
+            .answers
+            .get(&flow.index)
+            .is_some_and(|answer| !answer.selected.is_empty() || !answer.other.trim().is_empty());
+        if !has_answer || flow.submitting {
+            return;
+        }
+        self.finish_or_advance_question_approval(approval_id, task_id, &questions, cx);
+    }
+
+    pub(in crate::shell) fn skip_question_approval(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+            return;
+        };
+        if flow.submitting {
+            return;
+        }
+        flow.skip();
+        self.finish_or_advance_question_approval(approval_id, task_id, &questions, cx);
+    }
+
+    pub(in crate::shell) fn back_question_approval(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+            return;
+        };
+        if flow.index > 0 && !flow.submitting {
+            let from_index = flow.index;
+            let to_index = from_index - 1;
+            self.begin_approval_question_transition(approval_id, from_index, to_index, cx);
+            if let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) {
+                flow.change_question(to_index);
+            }
+            self.sync_approval_other_content(approval_id, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::shell) fn handle_active_approval_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        let Some(tab_id) = self
+            .inbox_panel
+            .open
+            .then(|| {
+                self.inbox_question_keys_enabled(window, cx)
+                    .then(|| self.inbox_card_tab())
+                    .flatten()
+            })
+            .flatten()
+            .or_else(|| {
+                self.session_cards.active_card.filter(|id| {
+                    self.is_edge()
+                        && self
+                            .card_surface(*id)
+                            .is_some_and(|surface| surface.cover.is_none())
+                })
+            })
+            .or_else(|| self.active_surface_tab().map(|tab| tab.id))
+        else {
+            return false;
+        };
+        let prompts = self.approvals_for_tab(tab_id);
+        let prompt = prompts
+            .iter()
+            .find(|prompt| {
+                self.approval_focused_control(prompt.approval_id(), window)
+                    .is_some()
+            })
+            .or_else(|| prompts.first())
+            .cloned();
+        let Some(prompt) = prompt else {
+            return false;
+        };
+        let approval_id = prompt.approval_id().to_string();
+        let focused = self.approval_focused_control(&approval_id, window);
+        if !crate::approval_ui::approval_shortcuts_enabled(
+            self.native_text_input_focused(window, cx)
+                || self.fluid_text_input_focused(window, cx)
+                || (focused.is_none()
+                    && !(self.focus.is_focused(window)
+                        || self.inbox_question_keys_enabled(window, cx))),
+            modifiers.modified(),
+        ) || self
+            .session_state
+            .approval_submitting
+            .contains(&approval_id)
+        {
+            return false;
+        }
+        let key = event.keystroke.key.to_lowercase();
+        match prompt {
+            ApprovalPrompt::Questions { .. } => false,
+            ApprovalPrompt::Mcp { prompt, .. } => {
+                let row = focused
+                    .as_deref()
+                    .and_then(|control| control.strip_prefix("row:"))
+                    .and_then(|row| row.parse::<usize>().ok());
+                let next = match key.as_str() {
+                    "up" | "arrowup" if focused.is_some() => {
+                        crate::approval_ui::move_approval_row(row, prompt.options.len(), -1)
+                    }
+                    "down" | "arrowdown" if focused.is_some() => {
+                        crate::approval_ui::move_approval_row(row, prompt.options.len(), 1)
+                    }
+                    "home" if focused.is_some() => Some(0),
+                    "end" if focused.is_some() => prompt.options.len().checked_sub(1),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    self.focus_approval_row(&approval_id, next, window, cx);
+                    cx.notify();
+                    return true;
+                }
+                let index = if matches!(key.as_str(), "enter" | "return" | "space") {
+                    row
+                } else {
+                    key.strip_prefix("digit")
+                        .unwrap_or(&key)
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=9).contains(n))
+                        .map(|n| n - 1)
+                };
+                let Some(decision) = index.and_then(|index| prompt.options.get(index)).copied()
+                else {
+                    return false;
+                };
+                self.decide_mcp_approval(&approval_id, decision, cx);
+                true
+            }
+            ApprovalPrompt::Guarded { .. } => match key.as_str() {
+                "enter" | "return" | "space"
+                    if focused.as_deref() == Some("allow")
+                        || focused.as_deref() == Some("deny") =>
+                {
+                    self.decide_guarded_approval(
+                        &approval_id,
+                        focused.as_deref() == Some("allow"),
+                        cx,
+                    );
+                    true
+                }
+                "y" => {
+                    self.decide_guarded_approval(&approval_id, true, cx);
+                    true
+                }
+                "n" => {
+                    self.decide_guarded_approval(&approval_id, false, cx);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    pub(in crate::shell) fn handle_question_approval_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab_id) = self
+            .inbox_panel
+            .open
+            .then(|| {
+                self.inbox_question_keys_enabled(window, cx)
+                    .then(|| self.inbox_card_tab())
+                    .flatten()
+            })
+            .flatten()
+            .or_else(|| {
+                self.session_cards.active_card.filter(|id| {
+                    self.is_edge()
+                        && self
+                            .card_surface(*id)
+                            .is_some_and(|surface| surface.cover.is_none())
+                })
+            })
+            .or_else(|| self.active_surface_tab().map(|tab| tab.id))
+        else {
+            return false;
+        };
+        let Some(ApprovalPrompt::Questions {
+            approval_id,
+            questions,
+            ..
+        }) = self.active_approval_for_tab(tab_id)
+        else {
+            return false;
+        };
+        let Some(flow) = self.session_state.approval_flows.get(&approval_id) else {
+            return false;
+        };
+        let question_index = flow.index.min(questions.len().saturating_sub(1));
+        let Some(question) = questions.get(question_index) else {
+            return false;
+        };
+        if flow.submitting {
+            return false;
+        }
+
+        let key = event.keystroke.key.to_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        let option_count = question.options.len();
+        // The original always enables a free-text Other row for agent
+        // questions, so it participates in the same row cursor.
+        let row_count = option_count + 1;
+        let other_input = self
+            .session_state
+            .approval_other_inputs
+            .get(&approval_id)
+            .cloned();
+        let other_focused = other_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle().is_focused(window));
+        let composing = other_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).is_composing());
+        let text_input_focused =
+            self.native_text_input_focused(window, cx) || self.fluid_text_input_focused(window, cx);
+        let focused_control = self.approval_focused_control(&approval_id, window);
+        let panel_focused = focused_control.is_some() || other_focused;
+        let focused_row = focused_control
+            .as_deref()
+            .and_then(|control| control.strip_prefix("row:"))
+            .and_then(|row| row.parse::<usize>().ok());
+
+        // 1–9 is document-wide in the original, but never steals input from a
+        // text field or a modifier chord.
+        if !text_input_focused
+            && (panel_focused
+                || self.focus.is_focused(window)
+                || self.inbox_question_keys_enabled(window, cx))
+            && !modifiers.modified()
+        {
+            if let Some(number) = key
+                .strip_prefix("digit")
+                .unwrap_or(&key)
+                .parse::<usize>()
+                .ok()
+                .filter(|number| (1..=9).contains(number))
+            {
+                let row = number - 1;
+                if row < option_count {
+                    self.set_approval_active_row(&approval_id, question_index, Some(row), cx);
+                    self.select_question_approval_option(
+                        &approval_id,
+                        question.options[row].label.clone(),
+                        cx,
+                    );
+                    if !self
+                        .session_state
+                        .approval_submitting
+                        .contains(&approval_id)
+                    {
+                        self.focus_approval_row(&approval_id, row, window, cx);
+                    }
+                    return true;
+                }
+                if row == option_count {
+                    self.set_approval_active_row(&approval_id, question_index, Some(row), cx);
+                    if let Some(input) = other_input {
+                        input.read(cx).focus_handle().focus(window, cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+
+        if panel_focused
+            && !text_input_focused
+            && !modifiers.modified()
+            && matches!(key.as_str(), "enter" | "return" | "space")
+        {
+            match focused_control.as_deref() {
+                Some("back") => {
+                    self.back_question_approval(&approval_id, cx);
+                    return true;
+                }
+                Some("skip") => {
+                    self.skip_question_approval(&approval_id, cx);
+                    return true;
+                }
+                Some("continue") => {
+                    self.continue_question_approval(&approval_id, cx);
+                    return true;
+                }
+                Some("other-submit") => {
+                    self.submit_question_other(&approval_id, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if panel_focused
+            && question_continue_shortcut(&key, modifiers, question.multi_select, composing)
+        {
+            self.continue_question_approval(&approval_id, cx);
+            return true;
+        }
+        if modifiers.modified() {
+            return false;
+        }
+
+        // Caret movement remains native inside Other. Up/Down cross into the
+        // option rows only at the document boundary.
+        if other_focused {
+            match key.as_str() {
+                "up" | "arrowup"
+                    if other_input
+                        .as_ref()
+                        .is_some_and(|input| !input.read(cx).caret_at_start()) =>
+                {
+                    return false;
+                }
+                "down" | "arrowdown"
+                    if other_input
+                        .as_ref()
+                        .is_some_and(|input| !input.read(cx).caret_at_end()) =>
+                {
+                    return false;
+                }
+                "up" | "arrowup" | "down" | "arrowdown" => {}
+                // Enter remains a newline. Secondary+Enter is already routed
+                // by PromptInput to the same Continue command.
+                _ => return false,
+            }
+            // The DOM original treats a focused textarea as the Other row
+            // even when pointer hover never initialized the shared cursor.
+            self.set_approval_active_row(&approval_id, question_index, Some(option_count), cx);
+        } else if !crate::approval_ui::panel_navigation_enabled(
+            focused_row.is_some(),
+            text_input_focused,
+            modifiers.alt || modifiers.shift,
+        ) {
+            return false;
+        }
+        if !other_focused
+            && (modifiers.platform || modifiers.control)
+            && !matches!(key.as_str(), "enter" | "return")
+        {
+            return false;
+        }
+
+        match key.as_str() {
+            "left" | "arrowleft" if !other_focused => {
+                if question_index > 0 {
+                    self.back_question_approval(&approval_id, cx);
+                    return true;
+                }
+            }
+            "right" | "arrowright" if !other_focused => {
+                self.skip_question_approval(&approval_id, cx);
+                return true;
+            }
+            "up" | "arrowup" | "down" | "arrowdown" | "home" | "end" => {
+                let (previous, next) = {
+                    let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) else {
+                        return false;
+                    };
+                    let previous = flow.active_row;
+                    flow.active_row = if other_focused {
+                        Some(option_count)
+                    } else {
+                        focused_row
+                    };
+                    let next = match key.as_str() {
+                        "up" | "arrowup" => flow.move_active_row(row_count, -1),
+                        "down" | "arrowdown" => flow.move_active_row(row_count, 1),
+                        "home" => flow.set_active_edge(row_count, false),
+                        "end" => flow.set_active_edge(row_count, true),
+                        _ => None,
+                    };
+                    flow.focused_row = next;
+                    (previous, next)
+                };
+                self.begin_approval_hover_transition(
+                    &approval_id,
+                    question_index,
+                    previous,
+                    next,
+                    cx,
+                );
+                if next == Some(option_count) {
+                    if let Some(input) = other_input {
+                        input.read(cx).focus_handle().focus(window, cx);
+                    }
+                } else if let Some(next) = next {
+                    self.focus_approval_row(&approval_id, next, window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            "enter" | "return"
+                if question_continue_shortcut(
+                    &key,
+                    modifiers,
+                    question.multi_select,
+                    composing,
+                ) =>
+            {
+                self.continue_question_approval(&approval_id, cx);
+                return true;
+            }
+            "enter" | "return" | "space" if !modifiers.modified() => {
+                match focused_control.as_deref() {
+                    Some("back") => {
+                        self.back_question_approval(&approval_id, cx);
+                        return true;
+                    }
+                    Some("skip") => {
+                        self.skip_question_approval(&approval_id, cx);
+                        return true;
+                    }
+                    Some("other-submit") => {
+                        self.submit_question_other(&approval_id, cx);
+                        return true;
+                    }
+                    Some("continue") => {
+                        self.continue_question_approval(&approval_id, cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+                let active = focused_row;
+                if let Some(row) = active.filter(|row| *row < option_count) {
+                    self.select_question_approval_option(
+                        &approval_id,
+                        question.options[row].label.clone(),
+                        cx,
+                    );
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(in crate::shell) fn decide_mcp_approval(
+        &mut self,
+        approval_id: &str,
+        decision: McpDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, ApprovalPrompt::Mcp { .. })) = self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        self.submit_approval_response(approval_id.to_string(), task_id, mcp_response(decision), cx);
+    }
+
+    pub(in crate::shell) fn decide_guarded_approval(
+        &mut self,
+        approval_id: &str,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((task_id, ApprovalPrompt::Guarded { .. })) =
+            self.approval_prompt_by_id(approval_id)
+        else {
+            return;
+        };
+        let response = crate::approval_ui::tool_response(allow);
+        self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn question_continue_waits_for_ime_confirmation() {
+        for modifiers in [
+            gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(question_continue_shortcut("enter", modifiers, true, false));
+            assert!(!question_continue_shortcut("enter", modifiers, true, true));
+            assert!(!question_continue_shortcut(
+                "enter", modifiers, false, false
+            ));
+            assert!(!question_continue_shortcut("space", modifiers, true, false));
+            assert!(!question_continue_shortcut(
+                "enter",
+                gpui::Modifiers {
+                    shift: true,
+                    ..modifiers
+                },
+                true,
+                false
+            ));
+        }
+        assert!(!question_continue_shortcut(
+            "enter",
+            gpui::Modifiers::default(),
+            true,
+            false
+        ));
+    }
+}

@@ -9,12 +9,19 @@ public struct ProjectsState: Equatable, Sendable {
     public var recents: [ProjectSummary]
     /// The hidden General project(s) that hold scratch chats.
     public var scratchProjectIDs: Set<String>
+    /// The lists are the active host's. Before it answers they are empty, which
+    /// is not a host with nothing open.
+    public var isLoaded: Bool
 
-    public init(openProjects: [ProjectSummary], recents: [ProjectSummary], scratchProjectIDs: Set<String>) {
+    public init(openProjects: [ProjectSummary], recents: [ProjectSummary], scratchProjectIDs: Set<String>, isLoaded: Bool = true) {
         self.openProjects = openProjects
         self.recents = recents
         self.scratchProjectIDs = scratchProjectIDs
+        self.isLoaded = isLoaded
     }
+
+    /// Nothing heard from a host yet.
+    public static let unloaded = ProjectsState(openProjects: [], recents: [], scratchProjectIDs: [], isLoaded: false)
 
     public func project(_ id: String) -> ProjectSummary? {
         openProjects.first { $0.id == id } ?? recents.first { $0.id == id }

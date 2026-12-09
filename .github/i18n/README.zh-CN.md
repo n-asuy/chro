@@ -86,20 +86,21 @@ IDE 把文件树放在第一位，因为文件是你直接操作的对象。而�
 | macOS (Intel) | [下载 .dmg](https://github.com/n-asuy/chro/releases/latest) |
 | Windows | [下载 .exe](https://github.com/n-asuy/chro/releases/latest) |
 
-### CLI（浏览器 + 本地服务器）
+### CLI (headless local server)
 
-无需桌面应用，也能在浏览器中运行 Chro，同时还提供任务管理命令。
+The npm CLI runs the local server and provides operator commands. Use the
+native GPUI desktop for the workspace UI.
 
 ```bash
-npx @chro-ai/cli                # 启动 Chro（浏览器 + 本地服务器）
+npx @chro-ai/cli                # Start the headless local server
 ```
 
 ```bash
-npx @chro-ai/cli task list                              # 列出任务
-npx @chro-ai/cli task create "为认证模块添加单元测试"      # 创建任务
-npx @chro-ai/cli task run <id>                          # 用代理运行任务
-npx @chro-ai/cli task logs <id>                         # 流式查看执行日志
-npx @chro-ai/cli task merge <id>                        # 合并代理更改
+npx @chro-ai/cli session list
+npx @chro-ai/cli session new --prompt "Add unit tests for auth"
+npx @chro-ai/cli session show <id>
+npx @chro-ai/cli session read <id>
+npx @chro-ai/cli session merge <id>
 ```
 
 运行 `npx @chro-ai/cli --help` 查看完整命令参考。
@@ -126,65 +127,35 @@ npx @chro-ai/cli task merge <id>                        # 合并代理更改
 
 ```
 apps/
-  desktop/   → Electron + Vite + React + Markdown-first workspace UI
-  api/       → Cloudflare Workers (Rust → WASM, D1)
-  cli/       → CLI for browser mode + task management (Rust)
-packages/
-  ui/        → Shared UI components (Radix UI, Tailwind CSS)
-crates/      → Rust backend (17 crates)
-  server/    → Axum web server (JSON-RPC, WebSocket, worktrees, local DB)
-  db/        → SQLx + SQLite persistence layer
-  ...        → worktree, git, executors, events, etc.
-tooling/     → Build scripts, TS config, licenses
+  desktop/   → Native Rust + GPUI desktop (Cargo package: app)
+    packaging/ → Icons, entitlements, installer and updater public key
+  api/       → Independent Cloudflare Worker (excluded from Cargo workspace)
+  cli/       → npm distribution and operator command wrapper
+  ios/       → Native iOS client
+crates/      → Shared Rust services, views, embedded server, CLI and parity harness
 ```
 
-```
-┌──────────────────┐
-│  Electron Shell  │──────────┐
-│  (main process)  │   IPC    │
-└──────────────────┘          │
-                         ┌────▼─────────────┐
-┌──────────────────┐     │                  │
-│  CLI / Browser   │────>│    React SPA     │
-│  (npx @chro-ai)  │     │                  │
-└──────────────────┘     └────────┬─────────┘
-                                  │ JSON-RPC / WebSocket
-                         ┌────────▼─────────┐
-                         │  Rust Backend    │
-                         │   (Axum RPC)     │
-                         └───────┬────┬─────┘
-                                 │    │
-                  ┌──────────────▼────────┐  ┌▼───────────────┐
-                  │    Git Worktrees      │  │  SQLite / D1   │
-                  │   (agent sandboxes)   │  │ tasks, state,  │
-                  └───────────────────────┘  │  metadata      │
-                                             └────────────────┘
-```
-
-| 层 | 技术栈 |
-|----|--------|
-| 桌面 | Electron 38 |
-| 前端 | React 19, TanStack Router, Vite 7, Tailwind CSS, Zustand |
-| 内容 | Markdown 优先的文件, frontmatter, CodeMirror 6 WYSIWYG, Monaco Editor |
-| 数据 | 本地 SQLite + SQLx，云端 D1 |
-| 后端 | Rust, Axum 0.7, Tokio, JSON-RPC, WebSocket |
-| 构建 | Bun, Turborepo, Biome |
+The GPUI desktop re-executes its own executable in an authenticated headless
+mode for the embedded backend. The desktop and backend share the root Cargo
+workspace and lockfile. Native editor, chat, terminal and browser views use
+GPUI; SQLite and SQLx persist local data.
 
 ## 开发
 
-**前置条件：** [Bun](https://bun.sh) v1.1+, [Rust](https://rustup.rs), [Git](https://git-scm.com)
+The Rust workspace uses the pinned toolchain in `rust-toolchain.toml`.
+See [the desktop guide](../../apps/desktop/README.md) for startup and
+[AGENTS.md](../../AGENTS.md) for the Spark build and test workflow.
 
 ```bash
-bun install          # 安装依赖
-bun dev:desktop      # 启动完整桌面应用（Rust + Vite + Electron）
-bun dev:cli          # 启动 CLI 流程（浏览器 UI + 本地服务器）
+opdev ~/.claude/skills/macos-cross/build.sh build -p app --profile preview --locked
+opdev bash scripts/speech-cross-build.sh test --workspace --all-targets --locked
+opdev bash scripts/speech-cross-build.sh clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-```bash
-bun test             # 运行测试
-bun lint             # Biome 代码检查
-bun typecheck        # TypeScript 类型检查
-```
+Full workspace tests include the speech engine and require the CMake-enabled
+speech cross-build wrapper described in AGENTS.md. Commit before each build.
+The root workspace excludes `apps/api`; JavaScript tooling and iOS retain
+separate checks.
 
 ## 安全与隐私
 

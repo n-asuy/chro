@@ -71,7 +71,8 @@ async fn run_cycle(runtime: &LocalRuntime) -> Result<()> {
     Ok(())
 }
 
-async fn reconcile_db_flags(db: &DBService) -> Result<(u64, u64)> {
+/// Flag every run and session whose recorded worktree is gone from disk.
+pub(crate) async fn reconcile_db_flags(db: &DBService) -> Result<(u64, u64)> {
     let runs = mark_missing_task_runs(db).await?;
     let tasks = mark_missing_task_records(db).await?;
     Ok((runs, tasks))

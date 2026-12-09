@@ -48,6 +48,18 @@ struct NetworkSocketTests {
         await #expect(throws: SocketClosed(code: 4001, reason: "Unauthorized", remote: true)) { try await socket.receive() }
     }
 
+    @Test func aCloseThatArrivesWhileNothingReceivesKeepsItsCode() async throws {
+        let server = try await LoopbackWebSocketServer.echo()
+        defer { server.stop() }
+        let socket = try await NetworkLinkSocketConnector().connect(to: server.url)
+        try await socket.send(.text("ping"))
+        _ = try await socket.receive()
+        try #require(server.sockets.first).close(code: 4001, reason: "Unauthorized")
+        // The reader is still busy with the last message when the connection goes away.
+        try await Task.sleep(for: .milliseconds(1500))
+        await #expect(throws: SocketClosed(code: 4001, reason: "Unauthorized", remote: true)) { try await socket.receive() }
+    }
+
     @Test func aRefusedPortFailsTheConnectAtOnce() async throws {
         let server = try await LoopbackWebSocketServer.echo()
         let url = server.url

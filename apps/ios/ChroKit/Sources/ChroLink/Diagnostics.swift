@@ -8,4 +8,6 @@ public enum Diagnostics {
     public static let link = Logger(subsystem: subsystem, category: "link")
     /// Stream messages a live service could not read.
     public static let streams = Logger(subsystem: subsystem, category: "streams")
+    /// Responses that broke a contract the phone parses strictly (the field and what it should be).
+    public static let contract = Logger(subsystem: subsystem, category: "contract")
 }

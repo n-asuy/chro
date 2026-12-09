@@ -1,0 +1,208 @@
+{
+  "viewport": [
+    1440,
+    900
+  ],
+  "scale": 2.0,
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "locales": [
+    "en",
+    "ja"
+  ],
+  "pixel_tolerance": {
+    "linux": 3
+  },
+  "geometry_tolerance": {
+    "mac": 0.05
+  },
+  "scenes": [
+    {
+      "id": "session-transcript",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000101",
+      "regions": [
+        "top-bar",
+        "sidebar",
+        "session-header",
+        "conversation",
+        "composer"
+      ],
+      "gate": "pixels"
+    },
+    {
+      "id": "editor-review",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000102&reveal=file&path=src%2Fgreeting.ts",
+      "regions": [
+        "top-bar",
+        "sidebar",
+        "conversation",
+        "right-dock"
+      ],
+      "gate": "pixels",
+      "steps": [
+        {
+          "action": "route",
+          "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000102&reveal=file&path=src%2Fformat.ts"
+        },
+        {
+          "action": "route",
+          "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000102&reveal=changes"
+        }
+      ]
+    },
+    {
+      "id": "prompt-approval",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000103",
+      "regions": [
+        "session-header",
+        "conversation",
+        "composer",
+        "approval-card"
+      ],
+      "gate": "pixels",
+      "steps": [
+        {
+          "action": "click",
+          "region": "composer"
+        },
+        {
+          "action": "type",
+          "text": "Summarize the greeting module"
+        },
+        {
+          "action": "key",
+          "key": "a",
+          "modifiers": [
+            "primary"
+          ]
+        },
+        {
+          "action": "create_approval",
+          "task_run_id": "00000000-0000-4000-8000-000000000203",
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "git status"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ime-marked",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000101",
+      "regions": [
+        "composer"
+      ],
+      "gate": "geometry_and_web_repeat",
+      "steps": [
+        {
+          "action": "click",
+          "region": "composer"
+        },
+        {
+          "action": "ime_compose",
+          "text": "にほんご"
+        }
+      ]
+    },
+    {
+      "id": "ime-committed",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000101",
+      "regions": [
+        "composer"
+      ],
+      "gate": "geometry_and_web_repeat",
+      "steps": [
+        {
+          "action": "click",
+          "region": "composer"
+        },
+        {
+          "action": "ime_compose",
+          "text": "にほんご"
+        },
+        {
+          "action": "ime_commit",
+          "text": "日本語"
+        }
+      ]
+    },
+    {
+      "id": "settings",
+      "route": "/view/settings",
+      "regions": [
+        "top-bar",
+        "settings-modal"
+      ],
+      "gate": "pixels"
+    },
+    {
+      "id": "onboarding",
+      "client": "first_run",
+      "route": "/",
+      "regions": [
+        "top-bar",
+        "onboarding-dialog"
+      ],
+      "gate": "pixels"
+    },
+    {
+      "id": "surface-under-popup",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000102&reveal=file&path=src%2Fgreeting.ts",
+      "regions": [
+        "top-bar",
+        "sidebar",
+        "file-editor"
+      ],
+      "surfaces": [
+        "file-surface"
+      ],
+      "gate": "pixels",
+      "steps": [
+        {
+          "action": "key",
+          "key": "k",
+          "modifiers": [
+            "primary"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "surface-focus-return",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000102&reveal=file&path=src%2Fgreeting.ts",
+      "regions": [
+        "top-bar",
+        "sidebar",
+        "file-editor"
+      ],
+      "surfaces": [
+        "file-surface"
+      ],
+      "gate": "pixels",
+      "steps": [
+        {
+          "action": "key",
+          "key": "k",
+          "modifiers": [
+            "primary"
+          ]
+        },
+        {
+          "action": "key",
+          "key": "Escape"
+        }
+      ]
+    },
+    {
+      "id": "webgpu-smoke",
+      "route": "/session?project=00000000-0000-4000-8000-000000000001&task=00000000-0000-4000-8000-000000000101",
+      "regions": [
+        "sidebar"
+      ],
+      "gate": "smoke",
+      "renderer": "webgpu"
+    }
+  ]
+}

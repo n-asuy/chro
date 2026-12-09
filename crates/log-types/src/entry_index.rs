@@ -42,18 +42,18 @@ impl EntryIndexProvider {
         let max_index: Option<usize> = history
             .iter()
             .filter_map(|entry| {
-                if let LogEntry::JsonPatch(patch_value) = entry {
-                    if let Ok(patch) = serde_json::from_value::<Patch>(patch_value.clone()) {
-                        return patch.0.iter().find_map(|op| {
-                            if let PatchOperation::Add(add) = op {
-                                add.path
-                                    .strip_prefix("/entries/")
-                                    .and_then(|n_str| n_str.parse::<usize>().ok())
-                            } else {
-                                None
-                            }
-                        });
-                    }
+                if let LogEntry::JsonPatch(patch_value) = entry
+                    && let Ok(patch) = serde_json::from_value::<Patch>(patch_value.clone())
+                {
+                    return patch.0.iter().find_map(|op| {
+                        if let PatchOperation::Add(add) = op {
+                            add.path
+                                .strip_prefix("/entries/")
+                                .and_then(|n_str| n_str.parse::<usize>().ok())
+                        } else {
+                            None
+                        }
+                    });
                 }
                 None
             })
@@ -114,5 +114,43 @@ mod tests {
 
         provider.reset();
         assert_eq!(provider.current(), 0);
+    }
+    #[test]
+    fn resumed_history_allocates_after_the_largest_entry_index() {
+        use serde_json::json;
+        let patch = |operation, path: &str| {
+            LogEntry::JsonPatch(json!([
+                {"op":operation, "path":path, "value":{}}
+            ]))
+        };
+        for (name, history, expected) in [
+            ("empty", vec![], 0),
+            (
+                "unordered entries",
+                vec![patch("add", "/entries/8"), patch("add", "/entries/2")],
+                9,
+            ),
+            (
+                "ignore other records",
+                vec![
+                    LogEntry::Stdout("boot".into()),
+                    LogEntry::JsonPatch(json!(null)),
+                    patch("replace", "/entries/99"),
+                    patch("add", "/tasks/42"),
+                    patch("add", "/entries/not-an-index"),
+                    patch("add", "/entries/3"),
+                ],
+                4,
+            ),
+            (
+                "index limit",
+                vec![patch("add", &format!("/entries/{}", usize::MAX))],
+                usize::MAX,
+            ),
+        ] {
+            let provider = EntryIndexProvider::start_from_history(&history);
+            assert_eq!(provider.current(), expected, "{name}: current index");
+            assert_eq!(provider.next(), expected, "{name}: next index");
+        }
     }
 }

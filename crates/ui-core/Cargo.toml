@@ -1,0 +1,25 @@
+[package]
+name = "ui-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes `ui_core::host::contract_tests`, the generic checks every host
+# adapter runs in its own test suite.
+contract-tests = []
+
+[dependencies]
+accesskit.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

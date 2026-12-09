@@ -1,0 +1,225 @@
+[workspace]
+resolver = "2"
+exclude = ["apps/api"]
+members = [
+    # headless cores (no UI framework)
+    "crates/ui-core",
+    "crates/speech-to-text",
+    "crates/speech-engine",
+    "crates/native-packs",
+    "crates/workspace",
+    "crates/settings",
+    "crates/terminal-core",
+    "crates/file-index",
+    "crates/chat-core",
+    "crates/knowledge-view",
+    "crates/agent",
+    "crates/local-api",
+    "crates/server-contract",
+    "crates/backend-client",
+    "crates/backend-protocol",
+    # Embedded backend imported from the pinned reference baseline. Keeping
+    # these crates in the workspace makes both `cargo run` and release builds
+    # self-contained; the GUI re-executes itself in a hidden server mode.
+    "crates/analytics",
+    "crates/approvals",
+    "crates/browser",
+    "crates/cbase",
+    "crates/config",
+    "crates/db",
+    "crates/diff-stream",
+    "crates/document",
+    "crates/events",
+    "crates/executors",
+    "crates/file-search-cache",
+    "crates/filesystem",
+    "crates/git",
+    "crates/image",
+    "crates/instance-ops",
+    "crates/local-runtime",
+    "crates/mobile-link",
+    "crates/log-types",
+    "crates/process",
+    "crates/runtime",
+    "crates/server",
+    "crates/skills",
+    "crates/worktree",
+    # views (gpui + fluid-ui)
+    "crates/editor-view",
+    "crates/syntax-tables",
+    "crates/chat-view",
+    "crates/terminal-view",
+    "crates/browser-view",
+    # development-only parity inventory and evidence validator
+    "crates/parity-harness",
+    # shell + cli
+    "crates/shell",
+    "apps/desktop",
+    "apps/ios",
+    "crates/cli",
+]
+# `cargo run` (no -p) at the workspace root launches the GUI shell.
+default-members = ["apps/desktop"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Chro"]
+rust-version = "1.100"
+
+[workspace.dependencies]
+# Internal crates.
+ui-core = { path = "crates/ui-core" }
+workspace = { path = "crates/workspace" }
+settings = { path = "crates/settings", default-features = false }
+terminal-core = { path = "crates/terminal-core", default-features = false }
+file-index = { path = "crates/file-index" }
+chat-core = { path = "crates/chat-core" }
+knowledge-view = { path = "crates/knowledge-view" }
+indexmap = "2"
+agent = { path = "crates/agent" }
+local-api = { path = "crates/local-api" }
+server-contract = { path = "crates/server-contract" }
+backend-client = { path = "crates/backend-client" }
+backend-protocol = { path = "crates/backend-protocol" }
+process = { path = "crates/process" }
+chro-server = { path = "crates/server" }
+editor-view = { path = "crates/editor-view", default-features = false }
+chat-view = { path = "crates/chat-view" }
+terminal-view = { path = "crates/terminal-view" }
+browser-view = { path = "crates/browser-view", default-features = false }
+shell = { path = "crates/shell" }
+
+# The native editor and shell share one immutable UI framework revision.
+# `gpui_platform` picks the platform backend; runtime shaders keep cross builds
+# independent of a Metal or fxc compiler, and font-kit is the macOS text system.
+gpui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+gpui_platform = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634", features = ["runtime_shaders", "font-kit"] }
+gpui_http_client = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634", package = "http_client" }
+
+# Reused from the vorpal workspace. The exact revision is shared by local,
+# worktree, CI, and release builds so a clean checkout never depends on a
+# sibling directory or a developer-created symlink.
+render-gpui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+parser = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+scene = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+fluid-ui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+text = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+engine = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+editor-native = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+layout = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+editor-api = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+
+# Async + services.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "net", "time", "io-util"] }
+futures = "0.3"
+axum = "0.7"
+tower = "0.4"
+# Loopback-only HTTP client for the backend bridge (no TLS features on purpose).
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
+chrono = { version = "0.4", features = ["serde"] }
+# WebSocket streams + RFC 6902 patch application for the backend bridge.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+json-patch = "2"
+
+# Persistence / indexing.
+crossbeam-channel = "0.5"
+notify = "6"
+notify-debouncer-full = "0.3"
+
+# Plumbing.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml = "0.9"
+uuid = { version = "1", features = ["v4", "serde"] }
+anyhow = "1"
+thiserror = "1"
+ropey = "1.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "5"
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+# The terminal stack uses a real TTY plus a VT state machine. Keep those
+# responsibilities explicit instead of treating stdout pipes as a terminal.
+portable-pty = "0.9"
+vte = "0.15"
+# Native Mermaid parser/layout/SVG pipeline. Library-only mode avoids the CLI
+# and raster stack while covering the full set of diagrams rendered by the
+# original Mermaid.js surface.
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "avif"] }
+accesskit = "=0.24.1"
+raw-window-handle = "0.6"
+
+# vorpal vendors the gpui crate family: upstream gpui merged with this
+# product's renderer, layout, text and scroll changes. Crates depend on
+# `gpui = "0.2"`; the patch points that at the vendored copy. The other entries
+# repeat the patches the gpui crates need, because Cargo honours [patch] only
+# from the top-level workspace (keep them equal to vorpal's root Cargo.toml).
+[patch.crates-io]
+gpui = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+
+tree-sitter = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a992da715eb8579a565ef1cb1b48b9634" }
+async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+[profile.dev]
+# Preserve useful backtraces while avoiding the very large full-debuginfo
+# artifacts produced by parallel worktree builds. UI code stays at opt-level 1
+# in development: GPUI layout and Markdown projection are hot enough that
+# completely unoptimized workspace crates distort local UX.
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+# Dependencies change rarely and benefit from being built once with modest
+# optimization while workspace crates retain a faster opt-level 1 build.
+opt-level = 2
+
+# The server runs git in-process for hours (history ranking, working-tree
+# diffs). The C code behind it (libgit2's SHA-1 collision detection, zlib
+# inflate) is many times slower below full optimization.
+[profile.dev.package.libgit2-sys]
+opt-level = 3
+
+[profile.dev.package.libz-sys]
+opt-level = 3
+
+# CI exercises every target with assertions and overflow checks, without paying
+# for the interactive dev profile's dependency optimization on hosted runners.
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Keep exception/unwind data for panic recovery, but omit shipping-only symbol
+# tables. Release debuginfo is already disabled; CI does not archive dSYMs.
+strip = "symbols"
+
+# The binary for on-screen checks: release behaviour (no debug assertions, the
+# real data directory, optimized code) without the shipping-only whole-program
+# optimization. Fat LTO and a single codegen unit make every release link
+# re-optimize the entire program; here only changed crates rebuild, in
+# parallel, and the link stays short.
+[profile.preview]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
+# Keep the symbol table so a crash report of this binary symbolicates with
+# `atos`. A Metal abort is not a Rust panic and leaves no trace of its own.
+strip = "none"

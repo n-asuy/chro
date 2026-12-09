@@ -66,19 +66,7 @@ async fn create_executor_session(
     let mut session = TaskSession::new(run.task_id, agent_id, payload.prompt.clone());
     session.task_run_id = Some(payload.execution_process_id);
 
-    sqlx::query(
-        "INSERT INTO task_sessions (id, task_id, task_run_id, agent_profile_id, external_session_id, prompt, summary, handoff_from_session_id, worktree_commit, state_snapshot, created_at, updated_at)
-         VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)",
-    )
-    .bind(session.id)
-    .bind(session.task_id)
-    .bind(session.task_run_id)
-    .bind(session.agent_profile_id)
-    .bind(session.prompt.clone())
-    .bind(session.created_at)
-    .bind(session.updated_at)
-    .execute(state.pool())
-    .await?;
+    session.insert(state.pool()).await?;
 
     Ok(Json(SessionEnvelope {
         session: ExecutorSessionRecord::from_session(

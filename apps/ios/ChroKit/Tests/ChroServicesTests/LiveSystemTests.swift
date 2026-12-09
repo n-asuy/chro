@@ -23,29 +23,6 @@ struct LiveSystemTests {
         ], serverVersion: "0.1.57", latestRelease: "v0.1.58", updateAvailable: true))
     }
 
-    static func usage(_ provider: String, status: String = "ok", window: Int = 300, input: Int = 0, output: Int = 0, cacheRead: Int = 0,
-                      cacheCreation: Int = 0, cost: Any = NSNull(), sessions: Int = 0) -> [String: Any] {
-        ["provider": provider, "status": status, "window_minutes": window, "cost_usd": cost, "session_count": sessions, "updated_at_ms": 1_763_110_800_000,
-         "tokens": ["input": input, "output": output, "cache_read": cacheRead, "cache_creation": cacheCreation,
-                    "total": input + output + cacheRead + cacheCreation]]
-    }
-
-    @Test func agentUsageDecodesTheServersReport() async throws {
-        desktop.reply("GET /rpc/agent-usage", ["providers": [
-            Self.usage("claude", input: 120_000, output: 45_000, cacheRead: 1_000_000, cacheCreation: 35_000, cost: 1.234, sessions: 3),
-            Self.usage("codex", status: "unavailable"),
-        ]])
-        let system = SystemLiveService(calls: try await desktop.panelPhone().calls, feedback: CloudFeedbackSender(appVersion: nil))
-        #expect(try await system.agentUsage() == [
-            AgentUsage(provider: "claude", isAvailable: true, windowMinutes: 300,
-                       tokens: .init(input: 120_000, output: 45_000, cacheRead: 1_000_000, cacheCreation: 35_000, total: 1_200_000),
-                       costUSD: 1.234, sessionCount: 3),
-            AgentUsage(provider: "codex", isAvailable: false, windowMinutes: 300, tokens: .init(input: 0, output: 0, cacheRead: 0, cacheCreation: 0, total: 0),
-                       costUSD: nil, sessionCount: 0),
-        ])
-        #expect(desktop.requests("GET", "/rpc/agent-usage").count == 1)
-    }
-
     @Test func feedbackPostsToTheCloudAPIAsTheDesktopDoes() async throws {
         FeedbackStub.respond(status: 201, body: "")
         let system = SystemLiveService(calls: try await desktop.panelPhone().calls,

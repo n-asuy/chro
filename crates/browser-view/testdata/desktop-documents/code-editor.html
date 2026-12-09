@@ -1,0 +1,32 @@
+<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>
+:root{--chro-focus-color:12 108 190;--primary:200 82% 49%;--destructive:0 72% 51%;--color-text-100:31 35 42;--color-text-300:75 85 99;--color-text-400:107 114 128;--color-border-200:229 231 235;--color-background-100:255 255 255;--color-background-90:243 244 246;--color-background-80:229 231 235;--color-primary-100:14 134 212;--font-inter:Inter}
+[data-theme="dark"]{--chro-focus-color:75 168 235;--primary:199 89% 58%;--destructive:0 84% 60%;--color-text-100:229 231 235;--color-text-300:176 183 195;--color-text-400:156 163 175;--color-border-200:58 58 58;--color-background-100:30 30 30;--color-background-90:38 38 38;--color-background-80:50 50 50;--color-primary-100:77 184 241}
+html,body,#editor{margin:0;width:100%;height:100%;overflow:hidden;background:rgb(var(--color-background-100));color:rgb(var(--color-text-100))}
+body{font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+#editor.cm-editor-container{box-sizing:border-box;padding:22px 28px 48px;height:100%;overflow:hidden}
+#editor.cm-code-mode{padding:0}
+#editor .cm-editor{height:100%}
+#editor .cm-scroller{height:100%;overflow:auto}
+#editor.cm-code-mode .cm-content{padding:14px 18px 120px}
+#editor.merge-diff-editor{overflow-y:auto}
+#editor.merge-diff-editor .cm-editor{height:auto}
+#editor.merge-diff-editor .cm-scroller{height:auto;overflow:visible}
+#editor.merge-diff-editor .cm-content{max-width:none;margin:0}
+#editor.chro-csv{display:flex;flex-direction:column;font-size:12px;outline:0}
+.chro-csv nav{display:flex;gap:4px;min-height:32px;padding:4px 8px;box-sizing:border-box;border-bottom:1px solid rgb(var(--color-border-200))}
+.chro-csv button{font:inherit;color:inherit;background:transparent;border:0;border-radius:4px;padding:4px 8px;cursor:pointer}
+.chro-csv button:hover{background:rgb(var(--color-background-90))}
+.chro-csv-scroll{flex:1;min-height:0;overflow:auto}
+.chro-csv table{border-collapse:separate;border-spacing:0;table-layout:fixed;user-select:none}
+.chro-csv td,.chro-csv th{position:relative;box-sizing:border-box;height:32px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding:6px 9px;text-align:left;border-right:1px solid rgb(var(--color-border-200));border-bottom:1px solid rgb(var(--color-border-200));font-weight:400}
+.chro-csv thead{position:sticky;top:0;z-index:2;background:rgb(var(--color-background-90))}
+.chro-csv th{font-weight:600}
+.chro-csv .chro-csv-number{color:rgb(var(--color-text-400));text-align:center;background:rgb(var(--color-background-90))}
+.chro-csv [data-selected=true]{background:rgb(var(--color-primary-100)/.12)}
+.chro-csv [data-active=true]{box-shadow:inset 0 0 0 1px rgb(var(--color-primary-100))}
+.chro-csv input{position:absolute;inset:0;width:100%;height:100%;box-sizing:border-box;border:0;outline:0;padding:6px 9px;font:inherit;color:inherit;background:transparent}
+.chro-csv td:focus-within,.chro-csv th:focus-within{background:rgb(var(--color-background-100));box-shadow:none;outline:2px solid rgb(var(--chro-focus-color)/0.55);outline-offset:-2px}
+.chro-csv-resize{position:absolute;right:0;top:0;width:6px;height:100%;cursor:col-resize;touch-action:none}
+.chro-csv footer{padding:8px 12px;color:rgb(var(--color-text-400));border-top:1px solid rgb(var(--color-border-200))}
+@@bundle:raw:codemirror.css@@
+</style></head><body><script id="chro-editor-config" type="application/json">{"content":"\u003c/script\u003e","filePath":"src/main.rs"}</script><div id="editor" class="cm-editor-container"></div><script>@@bundle:raw:codemirror.js@@</script></body></html>

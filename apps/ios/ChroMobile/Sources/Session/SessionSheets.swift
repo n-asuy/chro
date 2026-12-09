@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The Refs popover as a sheet (session-references-popover.tsx).
 struct ReferencesSheet: View {
-    let references: [SessionReference]
+    let model: SessionModel
     /// Where file references resolve (sheets do not inherit the session's environment).
     let pathScope: PathLinks.Scope?
     let openSession: (String) -> Void
@@ -14,8 +14,10 @@ struct ReferencesSheet: View {
     @Environment(\.externalScreens) private var external
 
     private var pathLinks: PathLinkContext { PathLinkContext(links: external.pathLinks, scope: pathScope) }
+    private var references: [SessionReference] { model.conversation?.references ?? [] }
 
     var body: some View {
+        let state = model.conversation?.referencesState ?? .loading
         let rows = references.filter { reference in
             if case .session(let id) = reference.target { return store.session(id) != nil }
             return true
@@ -24,14 +26,25 @@ struct ReferencesSheet: View {
             SheetHeader(title: "References", count: rows.count)
             ScrollView {
                 SheetMenu {
-                    if rows.isEmpty { SheetHint(text: "No references yet") }
-                    ForEach(rows) { reference in row(reference) }
+                    switch state {
+                    case .failed:
+                        Text("Failed to load references").textStyle(.hint).foregroundStyle(Palette.destructive)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
+                    case .loading where rows.isEmpty:
+                        LoaderCircle(size: 14).frame(maxWidth: .infinity).padding(.vertical, 14)
+                    case .loaded where rows.isEmpty:
+                        SheetHint(text: "No references yet")
+                    case .loading, .loaded:
+                        EmptyView()
+                    }
+                    ForEach(state == .failed ? [] : rows) { reference in row(reference) }
                 }
             }
             .frame(maxHeight: 460)
             .fixedSize(horizontal: false, vertical: true)
         }
-        .task {
+        .task { await model.services.conversation.reloadReferences(sessionID: model.sessionID) }
+        .task(id: references) {
             await pathLinks.resolve(references.compactMap { if case .path(let path, _) = $0.target { path } else { nil } })
         }
     }
@@ -44,7 +57,7 @@ struct ReferencesSheet: View {
                     sheets.dismiss()
                     openSession(id)
                 }) {
-                    StatusMarkerGlyph(marker: store.marker(for: session)).frame(width: 18)
+                    LeadingMarkerGlyph(marker: store.leadingMarker(for: session, showsSchedule: false)).frame(width: 18)
                     Text(session.shortID).textStyle(.code(12)).foregroundStyle(Palette.t300).frame(width: 36, alignment: .leading)
                     Text(session.displayTitle).foregroundStyle(Palette.fg).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     trailing(reference.relation, session)

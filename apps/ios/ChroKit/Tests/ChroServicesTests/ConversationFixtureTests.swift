@@ -256,12 +256,71 @@ struct FixtureReplyTests {
         try await eventuallyTrue { !summary(w, id).isRunning }
     }
 
+    /// `FixtureScenario.diagrams`: one message grows a line at a time, as a reply streams.
+    @Test func aDiagramReplyStreamsLineByLine() async throws {
+        let w = FixtureWorkspace(scenario: .diagrams, now: { fixedNow }, titleDelay: .milliseconds(10), replyPace: .milliseconds(5))
+        let id = "bd50a1e2-img"
+        let reader = Task { () -> [String] in
+            var written: [String] = []
+            for await value in w.conversation(sessionID: id) {
+                guard let entry = value.entries.last(where: { $0.id.hasSuffix(":streamed") }), case .assistantMessage(let text) = entry.kind else { continue }
+                if written.last != text { written.append(text) }
+                if !value.entries.contains(where: { if case .loading = $0.kind { true } else { false } }) { break }
+            }
+            return written
+        }
+        try await w.send(sessionID: id, prompt: "Show the flow", runtime: RuntimeChoice(agent: .claudeCode), imageIDs: [])
+        let written = await reader.value
+        #expect(written.contains { MarkdownDocument.endsInOpenFence($0) }, "the diagram is seen half written")
+        #expect(written.last.map { !MarkdownDocument.endsInOpenFence($0) } == true)
+        #expect(zip(written, written.dropFirst()).allSatisfy { $1.hasPrefix($0) })
+        try await eventuallyTrue { !summary(w, id).isRunning }
+    }
+
     @Test func withoutAPaceTheTurnStaysAtWork() async throws {
         let w = workspace()
         try await w.send(sessionID: "c4534455-rw", prompt: "Hold", runtime: RuntimeChoice(agent: .claudeCode), imageIDs: [])
         try await Task.sleep(for: .milliseconds(50))
         #expect(await current(w, "c4534455-rw").entries.last?.kind == .loading(""))
         #expect(summary(w, "c4534455-rw").isRunning)
+    }
+}
+
+/// `-ChroHistory`: the ways a history loads that the screen's tests drive.
+struct FixtureHistoryTests {
+    private let id = "7a3f5d10-add"
+    private func workspace(_ history: FixtureHistory) -> FixtureWorkspace { FixtureWorkspace(scenario: .standard, now: { fixedNow }, history: history) }
+
+    @Test func anUnreadableHistoryLoadsWithTheSecondRetry() async throws {
+        let w = workspace(.unreadable)
+        let reader = Task { () -> SessionConversation? in
+            for await value in w.conversation(sessionID: id) where value.history != .loading { return value }
+            return nil
+        }
+        let failed = try #require(await reader.value)
+        #expect(failed.history == .failed("Couldn't load conversation history"))
+        #expect(failed.entries.isEmpty && failed.hasEarlierHistory && failed.isLoaded)
+        await w.loadEarlierHistory(sessionID: id)
+        #expect(await current(w, id).entries.isEmpty)
+        await w.loadEarlierHistory(sessionID: id)
+        let loaded = await current(w, id)
+        #expect(loaded.history == .loaded && !loaded.hasEarlierHistory)
+        #expect(loaded.entries == FixtureWorkspace(scenario: .standard, now: { fixedNow }).conversationBroadcast(id).value.entries)
+    }
+
+    @Test func anEmptyHistoryIsLoaded() async {
+        let c = await current(workspace(.empty), id)
+        #expect(c.entries.isEmpty && c.history == .loaded && !c.hasEarlierHistory)
+    }
+
+    @Test func aPagedHistoryLoadsItsEarlierTurns() async {
+        let w = workspace(.paged)
+        let newest = await current(w, id)
+        #expect(newest.hasEarlierHistory && Set(newest.entries.map(\.runID)).count == 1)
+        await w.loadEarlierHistory(sessionID: id)
+        let all = await current(w, id)
+        #expect(!all.hasEarlierHistory && all.entries.count > newest.entries.count)
+        #expect(Array(all.entries.suffix(newest.entries.count)) == newest.entries)
     }
 }
 

@@ -1,0 +1,26 @@
+{
+  "device_scale": 2,
+  "source": {
+    "path": "/tmp/edge-parity/evidence/reference-opening-source-v1/reference-transition-light-collapsed-to-tiles-0.png.layers.json",
+    "sha256": "adc8851cdaaa45f598cb37510e89411cff0a58aa2eef7ab850e24b573f3696b6"
+  },
+  "scope": "Exact same-cohort original LayerTree viewports while opacity is actively accelerated. OriginalPNG matches entire frozen primary. Both flare source boxes12x12device pixels; inferred14x14SVG ink boxes are not authored backings.",
+  "rows": [
+    {
+      "side": "top",
+      "width": 12,
+      "height": 12,
+      "reason_ids": [
+        "ActiveOpacityAnimation"
+      ]
+    },
+    {
+      "side": "bottom",
+      "width": 12,
+      "height": 12,
+      "reason_ids": [
+        "ActiveOpacityAnimation"
+      ]
+    }
+  ]
+}

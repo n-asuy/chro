@@ -12,14 +12,6 @@ pub enum WaitlistStatus {
 }
 
 impl WaitlistStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Invited => "invited",
-            Self::Joined => "joined",
-        }
-    }
-
     fn from_db(value: &str) -> Self {
         match value.to_ascii_lowercase().as_str() {
             "invited" => Self::Invited,
@@ -41,14 +33,6 @@ pub struct WaitlistInput {
     pub invite_code: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WaitlistUpdateInput {
-    pub status: WaitlistStatus,
-    #[serde(default)]
-    pub invite_code: Option<String>,
-}
-
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitlistEntry {
@@ -65,15 +49,6 @@ pub struct WaitlistEntry {
     pub updated_at: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WaitlistSummary {
-    pub total: i64,
-    pub pending: i64,
-    pub invited: i64,
-    pub joined: i64,
-}
-
 #[derive(Deserialize)]
 struct WaitlistRow {
     id: String,
@@ -84,12 +59,6 @@ struct WaitlistRow {
     status: String,
     created_at: String,
     updated_at: String,
-}
-
-#[derive(Deserialize)]
-struct SummaryRow {
-    status: String,
-    total: i64,
 }
 
 pub async fn join_waitlist(db: &D1Database, payload: WaitlistInput) -> ApiResult<WaitlistEntry> {
@@ -123,85 +92,6 @@ pub async fn join_waitlist(db: &D1Database, payload: WaitlistInput) -> ApiResult
         .ok_or_else(|| ApiError::internal("Failed to upsert waitlist entry"))?;
 
     Ok(map_row(row))
-}
-
-pub async fn list_waitlist_entries(db: &D1Database, limit: i32) -> ApiResult<Vec<WaitlistEntry>> {
-    let stmt = db.prepare(
-        "SELECT id, email, name, use_case, invite_code, status, created_at, updated_at
-         FROM waitlist_entries
-         ORDER BY created_at DESC
-         LIMIT ?1",
-    );
-
-    let rows: Vec<WaitlistRow> = stmt
-        .bind(&[JsValue::from_f64(limit as f64)])?
-        .all()
-        .await
-        .map_err(ApiError::from)?
-        .results()
-        .map_err(ApiError::from)?;
-
-    Ok(rows.into_iter().map(map_row).collect())
-}
-
-pub async fn update_waitlist_entry(
-    db: &D1Database,
-    id: &str,
-    update: WaitlistUpdateInput,
-) -> ApiResult<WaitlistEntry> {
-    let mut sql = String::from(
-        "UPDATE waitlist_entries
-         SET status = ?1, updated_at = datetime('now')",
-    );
-    let mut params: Vec<JsValue> = vec![JsValue::from_str(update.status.as_str())];
-
-    if let Some(invite_code_raw) = update.invite_code {
-        let normalized = normalize_optional(Some(invite_code_raw));
-        sql.push_str(", invite_code = ?2 WHERE id = ?3 RETURNING id, email, name, use_case, invite_code, status, created_at, updated_at");
-        params.push(bind_text(normalized.as_deref()));
-        params.push(JsValue::from_str(id));
-    } else {
-        sql.push_str(" WHERE id = ?2 RETURNING id, email, name, use_case, invite_code, status, created_at, updated_at");
-        params.push(JsValue::from_str(id));
-    }
-
-    let stmt = db.prepare(&sql);
-    let row = stmt
-        .bind(&params)?
-        .first::<WaitlistRow>(None)
-        .await?
-        .ok_or_else(|| ApiError::bad_request("Waitlist entry not found"))?;
-
-    Ok(map_row(row))
-}
-
-pub async fn waitlist_summary(db: &D1Database) -> ApiResult<WaitlistSummary> {
-    let stmt = db.prepare("SELECT status, COUNT(*) AS total FROM waitlist_entries GROUP BY status");
-
-    let rows: Vec<SummaryRow> = stmt
-        .all()
-        .await
-        .map_err(ApiError::from)?
-        .results()
-        .map_err(ApiError::from)?;
-
-    let mut summary = WaitlistSummary {
-        total: 0,
-        pending: 0,
-        invited: 0,
-        joined: 0,
-    };
-
-    for row in rows {
-        summary.total += row.total;
-        match WaitlistStatus::from_db(&row.status) {
-            WaitlistStatus::Pending => summary.pending += row.total,
-            WaitlistStatus::Invited => summary.invited += row.total,
-            WaitlistStatus::Joined => summary.joined += row.total,
-        }
-    }
-
-    Ok(summary)
 }
 
 fn normalize_email(input: &str) -> ApiResult<String> {

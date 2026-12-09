@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#27272a;color:#aaa;font:12px system-ui}
+#viewport{height:100%;box-sizing:border-box;overflow:auto;text-align:center;padding:20px}
+canvas{display:block;margin:16px auto;background:white;box-shadow:0 1px 5px #0008;max-width:none}
+#status{position:sticky;top:0;background:#27272a;padding:8px}
+</style></head><body><main id="viewport"><div id="status">Loading PDF…</div></main>
+<script id="chro-media-config" type="application/json">{"url":"http://x/a.pdf?_r=1","labels":{"error":"Failed to load PDF","pages":"{count} pages"}}</script><script id="chro-media-worker" type="application/json">@@bundle:json-element:pdf-worker.js@@</script><script>@@bundle:raw:pdf.js@@</script></body></html>

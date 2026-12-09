@@ -1,0 +1,6 @@
+#!/bin/sh
+CAPTURE_PROBE=from-login-shell
+export CAPTURE_PROBE
+printf '\036CHRO_ENV_START\036\000'
+env -0
+printf '\036CHRO_ENV_END\036\000'

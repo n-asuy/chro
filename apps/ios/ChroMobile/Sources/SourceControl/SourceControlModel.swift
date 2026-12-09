@@ -55,6 +55,7 @@ final class SourceControlModel {
 
     var integration: IntegrationState {
         IntegrationState(targetBranch: branch?.targetBranch, commitsAhead: branch?.commitsAhead ?? 0, commitsBehind: branch?.commitsBehind ?? 0,
+                         hasChangesToMerge: branch?.hasChangesToMerge,
                          conflictedFileCount: branch?.conflictedFiles.count ?? 0, isRebaseInProgress: branch?.isRebaseInProgress ?? false,
                          isRebasing: isRebasing, isMerging: isMerging, didMerge: didMerge)
     }

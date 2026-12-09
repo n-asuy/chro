@@ -379,4 +379,16 @@ struct LiveConversationTests {
         #expect(bytes == Data([0x89, 0x50, 0x4E]))
         #expect(desktop.requests("GET", "/rpc/images/metadata").last?.query == ["path": ".chro-context/9.png"])
     }
+
+    /// References that could not be read are not "No references yet" (session-references-popover.tsx).
+    @Test func referencesSayWhetherTheyCouldBeRead() async throws {
+        desktop.edit { $0.failures["/rpc/tasks/\(Self.task)/referenced-by"] = (503, "restarting") }
+        let phone = try desktop.phone()
+        let failed = try await values(phone.workspace, "failed") { $0.referencesState == .failed }
+        #expect(failed.first { $0.isLoaded }?.referencesState == .loading || failed.first?.referencesState == .loading)
+        desktop.edit { $0.failures = [:] }
+        await phone.workspace.reloadReferences(sessionID: Self.task)
+        let loaded = try await conversation(phone.workspace, "loaded") { $0.referencesState == .loaded }
+        #expect(loaded.references.count == 2)
+    }
 }

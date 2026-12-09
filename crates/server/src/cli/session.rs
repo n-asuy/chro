@@ -1,9 +1,14 @@
 //! `chro session ...`
 
-use std::{io::Read, process::ExitCode, time::Duration};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use clap::{Subcommand, ValueEnum};
-use server_contract::{
+use server_contract::operator::{
     api::*,
     routes::{self, NoBody},
     ErrorBody, ErrorCode,
@@ -54,6 +59,9 @@ pub enum SessionCommand {
         /// Attach another session as context (repeatable)
         #[arg(long = "ref", value_name = "SESSION")]
         refs: Vec<String>,
+        /// Show an image file to the agent with the prompt (repeatable)
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
         /// Create the session without starting a turn
         #[arg(long)]
         no_start: bool,
@@ -69,6 +77,11 @@ pub enum SessionCommand {
         from: String,
         #[command(flatten)]
         agent: AgentArgs,
+        /// Where the new session runs: computer (default), cloud, or a remote
+        /// host by name or id. A remote host runs its own Hermes agent, with
+        /// no worktree or diff here
+        #[arg(long)]
+        location: Option<String>,
     },
     /// Branch a session from its latest finished turn into a new session
     Fork {
@@ -91,6 +104,12 @@ pub enum SessionCommand {
         /// queued
         #[arg(long)]
         now: bool,
+        /// Attach another session as context (repeatable)
+        #[arg(long = "ref", value_name = "SESSION")]
+        refs: Vec<String>,
+        /// Show an image file to the agent with the message (repeatable)
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
     },
     /// Wait until a session is idle, needs input, or either
     Wait {
@@ -122,7 +141,8 @@ pub enum SessionCommand {
         /// Id of the queued message (as listed by `session show`), or a unique prefix of 3+ characters
         message: String,
     },
-    /// Change a session's title, status, or note
+    /// Change a session's title, status, note, or icon; status cancelled
+    /// archives it and any other status restores it
     Set {
         session: String,
         #[arg(long)]
@@ -133,6 +153,17 @@ pub enum SessionCommand {
         /// Short status line shown on the session's row; "" clears it
         #[arg(long)]
         note: Option<String>,
+        /// Icon on the session's row, e.g. bug or rocket; "" clears it
+        #[arg(long)]
+        icon: Option<String>,
+    },
+    /// Delete a session that is not working, with the worktrees only it
+    /// uses; its branch and run logs stay
+    Delete {
+        session: String,
+        /// Show what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// List what a session references (or, with --inbound, what references it)
     Refs {
@@ -148,18 +179,63 @@ pub enum SessionCommand {
         #[arg(short = 'm', long = "message")]
         message: Option<String>,
     },
+    /// Show a cloud turn's result that came back to a checkout which changed
+    /// while the turn ran: the files each side changed
+    Result { session: String },
+    /// Choose what to do with the waiting cloud result: merge it into this
+    /// computer's changes, replace them with it, or keep them. Nothing is
+    /// lost: the side not taken stays under a ref
+    Resolve {
+        session: String,
+        #[command(flatten)]
+        choice: ChoiceArgs,
+        /// The result's turn as `session result` showed it; defaults to the
+        /// one waiting now
+        #[arg(long)]
+        turn: Option<uuid::Uuid>,
+    },
     /// Rebase the session's branch onto a base branch
     Rebase {
         session: String,
         /// Defaults to the session's target branch
-        #[arg(long)]
+        #[arg(long, conflicts_with = "abort")]
         onto: Option<String>,
+        /// Give up a rebase that stopped on conflicts and restore the branch
+        #[arg(long)]
+        abort: bool,
     },
+}
+
+/// Exactly one way to take a waiting cloud result.
+#[derive(clap::Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+pub struct ChoiceArgs {
+    /// Merge the result into this computer's changes
+    #[arg(long)]
+    merge: bool,
+    /// Take the result; this computer's changes are set aside under a ref
+    #[arg(long)]
+    replace: bool,
+    /// Keep this computer's changes; the result stays under its ref
+    #[arg(long)]
+    keep: bool,
+}
+
+impl ChoiceArgs {
+    fn choice(&self) -> CloudChoice {
+        if self.merge {
+            CloudChoice::Merge
+        } else if self.replace {
+            CloudChoice::Replace
+        } else {
+            CloudChoice::Keep
+        }
+    }
 }
 
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct AgentArgs {
-    /// claude, codex, or pi; defaults to the app's setting
+    /// claude, codex, pi, gemini, or grok; antigravity; defaults to the app's setting
     #[arg(long)]
     pub agent: Option<String>,
     /// Model id passed to the agent
@@ -242,8 +318,44 @@ pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Upload each image file; their ids go with the message that shows them.
+pub(crate) fn upload_images(c: &Client, files: &[PathBuf]) -> Result<Vec<uuid::Uuid>, Failure> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let body = image_upload(file)?;
+            c.call_part(&format!("image-{index}"), &routes::IMAGE_UPLOAD, &body)
+                .map(|answer| answer.result.id)
+        })
+        .collect()
+}
+
+fn image_upload(file: &Path) -> Result<ImageUpload, ErrorBody> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let usage = |message: String| ErrorBody::new(ErrorCode::Usage, message);
+    let data = std::fs::read(file)
+        .map_err(|err| usage(format!("reading image {}: {err}", file.display())))?;
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(usage(format!(
+            "image {} is {} MB; the most is {} MB",
+            file.display(),
+            data.len() / (1024 * 1024),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| usage(format!("{} is not a file", file.display())))?;
+    Ok(ImageUpload {
+        name,
+        data: STANDARD.encode(data),
+    })
+}
+
 /// The prompt text, read from stdin when given as `-`.
-fn prompt_text(raw: String) -> Result<String, ErrorBody> {
+pub(crate) fn prompt_text(raw: String) -> Result<String, ErrorBody> {
     if raw != "-" {
         return Ok(raw);
     }
@@ -298,16 +410,19 @@ pub(crate) fn run(
             agent,
             title,
             refs,
+            images,
             no_start,
         } => finish(
             mode,
             (|| {
+                let prompt = prompt_text(prompt)?;
                 let body = NewSession {
                     project: match project {
                         Some(project) => project,
                         None => cwd_project_selector()?,
                     },
-                    prompt: prompt_text(prompt)?,
+                    images: upload_images(c, &images)?,
+                    prompt,
                     title,
                     agent: agent.into(),
                     refs,
@@ -320,6 +435,7 @@ pub(crate) fn run(
             prompt,
             from,
             agent,
+            location,
         } => finish(
             mode,
             prompt_text(prompt)
@@ -332,6 +448,7 @@ pub(crate) fn run(
                         Some(&Delegate {
                             prompt,
                             agent: agent.into(),
+                            location,
                         }),
                     )
                 }),
@@ -356,21 +473,19 @@ pub(crate) fn run(
             prompt,
             no_queue,
             now,
+            refs,
+            images,
         } => finish(
             mode,
-            prompt_text(prompt)
-                .map_err(Failure::from)
-                .and_then(|prompt| {
-                    c.call(
-                        &routes::SESSION_SEND,
-                        &[&session],
-                        &[],
-                        Some(&SendMessage {
-                            prompt,
-                            when_busy: when_busy(no_queue, now),
-                        }),
-                    )
-                }),
+            (|| {
+                let body = SendMessage {
+                    prompt: prompt_text(prompt)?,
+                    when_busy: when_busy(no_queue, now),
+                    refs,
+                    images: upload_images(c, &images)?,
+                };
+                c.call(&routes::SESSION_SEND, &[&session], &[], Some(&body))
+            })(),
         ),
         SessionCommand::Wait {
             session,
@@ -424,18 +539,20 @@ pub(crate) fn run(
             title,
             status,
             note,
+            icon,
         } => {
             let body = UpdateSession {
                 title,
                 status,
                 note,
+                icon,
             };
             if body == UpdateSession::default() {
                 return super::output::fail(
                     mode,
                     ErrorBody::new(
                         ErrorCode::Usage,
-                        "nothing to change: pass --title, --status, or --note",
+                        "nothing to change: pass --title, --status, --note, or --icon",
                     ),
                 );
             }
@@ -468,7 +585,15 @@ pub(crate) fn run(
                 Some(&Merge { message }),
             ),
         ),
-        SessionCommand::Rebase { session, onto } => finish(
+        SessionCommand::Rebase {
+            session,
+            abort: true,
+            ..
+        } => finish(
+            mode,
+            c.call(&routes::SESSION_REBASE_ABORT, &[&session], &[], None),
+        ),
+        SessionCommand::Rebase { session, onto, .. } => finish(
             mode,
             c.call(
                 &routes::SESSION_REBASE,
@@ -476,6 +601,48 @@ pub(crate) fn run(
                 &[],
                 Some(&Rebase { onto }),
             ),
+        ),
+        SessionCommand::Result { session } => finish(
+            mode,
+            c.call(&routes::SESSION_CLOUD_RESULT, &[&session], &[], None),
+        ),
+        SessionCommand::Resolve {
+            session,
+            choice,
+            turn,
+        } => finish(
+            mode,
+            (|| {
+                let turn = match turn {
+                    Some(turn) => turn,
+                    None => {
+                        c.call(&routes::SESSION_CLOUD_RESULT, &[&session], &[], None)?
+                            .result
+                            .turn
+                    }
+                };
+                let body = ResolveCloudResult {
+                    turn,
+                    choice: choice.choice(),
+                };
+                c.call(
+                    &routes::SESSION_CLOUD_RESOLVE,
+                    &[&session],
+                    &[],
+                    Some(&body),
+                )
+            })(),
+        ),
+        SessionCommand::Delete {
+            session,
+            dry_run: true,
+        } => finish(
+            mode,
+            c.call(&routes::SESSION_DELETE_PLAN, &[&session], &[], None),
+        ),
+        SessionCommand::Delete { session, .. } => finish(
+            mode,
+            c.call(&routes::SESSION_DELETE, &[&session], &[], None),
         ),
     }
 }
@@ -512,6 +679,25 @@ mod tests {
         assert_eq!(sent_when_busy(&[]).unwrap(), WhenBusy::Queue);
         assert_eq!(sent_when_busy(&["--no-queue"]).unwrap(), WhenBusy::Refuse);
         assert_eq!(sent_when_busy(&["--now"]).unwrap(), WhenBusy::Interrupt);
+    }
+
+    #[test]
+    fn a_cloud_result_is_resolved_one_way() {
+        let parse = |flags: &[&str]| {
+            TerminalCli::try_parse_from(
+                ["chro", "session", "resolve", "ab12"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        match parse(&["--replace"]).unwrap().command {
+            Some(Commands::Session {
+                command: SessionCommand::Resolve { choice, .. },
+            }) => assert_eq!(choice.choice(), CloudChoice::Replace),
+            other => panic!("parsed as {other:?}"),
+        }
+        assert!(parse(&[]).is_err(), "a choice is required");
+        assert!(parse(&["--merge", "--keep"]).is_err());
     }
 
     #[test]

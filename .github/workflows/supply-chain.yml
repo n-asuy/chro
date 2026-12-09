@@ -3,31 +3,50 @@ on:
   push:
     paths:
       - '**'
+  workflow_call:
   workflow_dispatch:
+
+permissions:
+  contents: read
+env:
+  VORPAL_SSH_PRIVATE_KEY: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
 
 jobs:
   licenses:
     name: License audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.19.0
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.14
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
       - name: 📜 Audit dependency licenses (Rust + JS)
         run: bun run licenses
+      - name: Test release tooling
+        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Verify the phone's copy of the diagram library and its licences
+        run: bun apps/ios/scripts/import-diagram-library.mjs --check
 
   secrets:
     name: Secret scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +54,18 @@ jobs:
       - name: Install gitleaks
         run: |
           version="8.30.0"
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
-            | tar -xz -C /usr/local/bin gitleaks
+          case "$(uname -m)" in
+            x86_64) arch=x64 sha=79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e ;;
+            aarch64) arch=arm64 sha=b4cbbb6ddf7d1b2a603088cd03a4e3f7ce48ee7fd449b51f7de6ee2906f5fa2f ;;
+            *) echo "no gitleaks build for $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -sSfL -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_${arch}.tar.gz"
+          echo "$sha  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: 🔒 Scan git history for secrets
         run: gitleaks git . --config .gitleaks.toml --redact --no-banner
+      - name: Verify narrow secret-scan exceptions
+        run: python3 scripts/check-gitleaks-evidence.py

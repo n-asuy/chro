@@ -5,19 +5,21 @@ use std::{
 };
 
 use chrono::Utc;
+use db::models::SessionLocation;
 use db::{
     models::{
-        AgentProfile, ForkAnchor, ForkMode, HandoffInfo, ProjectRecord, TaskContextRef,
-        TaskContextRefInput, TaskMerge, TaskRecord, TaskRun, TaskSession,
+        AgentProfile, ForkAnchor, ForkMode, HandoffInfo, PrStatusUpdate, ProjectRecord,
+        TaskContextRef, TaskContextRefInput, TaskMerge, TaskRecord, TaskRun, TaskSession,
     },
-    types::{RunStatus, TaskStatus},
+    types::{ArchiveReason, MergeStatus, RunStatus, TaskStatus},
 };
-use executors::ExecutorProfileId;
+use executors::{BaseCodingAgent, ExecutorProfileId};
 use git::BranchInfo;
 use image::ImageService;
 use log_types::LogEntry;
 use serde::{Deserialize, Serialize};
 use serde_json;
+use server_contract::ExecutionLocation;
 use skills::{apply_materialized_skills, SkillRegistry};
 use sqlx::{Pool, Sqlite};
 use tracing::{info, warn};
@@ -25,7 +27,7 @@ use uuid::Uuid;
 
 use worktree::{generate_attempt_branch_name, worktree_dir_name, EnsureOptions};
 
-use config::{chats_dir, render_merge_commit_template, DEFAULT_MERGE_COMMIT_TEMPLATE};
+use config::{render_merge_commit_template, DEFAULT_MERGE_COMMIT_TEMPLATE};
 
 use crate::{
     execution::ExecutionStartParams,
@@ -61,7 +63,11 @@ pub struct SessionDeletePlan {
     pub uncommitted_files: Option<usize>,
 }
 
-fn count_uncommitted_files(git: &git::GitService, worktrees: &[String]) -> Option<usize> {
+/// Staged, modified and untracked files across `worktrees` (ignored files are
+/// not counted, nor untracked `.DS_Store` files, which Finder writes and no
+/// one made); a missing worktree counts as none. `None` when any status cannot
+/// be read.
+pub fn count_uncommitted_files(git: &git::GitService, worktrees: &[String]) -> Option<usize> {
     let mut total = 0;
     for worktree in worktrees {
         let path = Path::new(worktree);
@@ -74,17 +80,49 @@ fn count_uncommitted_files(git: &git::GitService, worktrees: &[String]) -> Optio
             .iter()
             .chain(&status.modified)
             .map(|change| change.path.as_str())
-            .chain(status.untracked.iter().map(String::as_str))
+            .chain(
+                status
+                    .untracked
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|entry| !is_finder_metadata(&path.join(entry))),
+            )
             .collect();
         total += files.len();
     }
     Some(total)
 }
 
+/// Whether the untracked `path` is only Finder metadata: a `.DS_Store` file,
+/// or a directory (git reports a new directory as one entry) that holds
+/// nothing else. The walk stops at the first other file.
+fn is_finder_metadata(path: &Path) -> bool {
+    if path.file_name().is_some_and(|name| name == ".DS_Store") {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        entry.is_ok_and(|entry| {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => is_finder_metadata(&path),
+                Ok(_) => path.file_name().is_some_and(|name| name == ".DS_Store"),
+                Err(_) => false,
+            }
+        })
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskRunBranchStatus {
     pub commits_ahead: Option<usize>,
     pub commits_behind: Option<usize>,
+    /// Whether merging would change the target at all. Commits ahead are not
+    /// enough: they can cancel out or already be contained in the target, and
+    /// such a merge is refused as "nothing to merge". `None` when unknown.
+    pub has_changes_to_merge: Option<bool>,
     pub target_branch: Option<String>,
     pub is_rebase_in_progress: bool,
     pub merges: Vec<TaskMerge>,
@@ -155,10 +193,6 @@ pub struct ExecutionSessionStart {
     pub executor_session_id: Uuid,
 }
 
-/// The directory a new task is addressed to: the first `@directory` context
-/// reference on its first prompt, the same way a folder mention scopes a chat
-/// in an IDE. Absent when no directory was mentioned; the address is then
-/// derived from the first auto-commit.
 fn home_dir_from_refs(context_refs: &[TaskContextRefInput]) -> Option<String> {
     context_refs
         .iter()
@@ -169,7 +203,7 @@ fn home_dir_from_refs(context_refs: &[TaskContextRefInput]) -> Option<String> {
 
 #[derive(Debug, Clone)]
 pub struct StartExecutionSessionParams {
-    pub execution_location: Option<String>,
+    pub execution_location: Option<ExecutionLocation>,
     pub prompt: Option<String>,
     pub workspace_path: PathBuf,
     pub resume_session_id: Option<String>,
@@ -198,17 +232,12 @@ pub struct StartExecutionProcessParams {
     pub resume_session_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskMessageMode {
+    #[default]
     Auto,
     New,
-}
-
-impl Default for TaskMessageMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +254,7 @@ pub struct SendTaskMessageParams {
 #[serde(default)]
 pub struct MessageOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_location: Option<String>,
+    pub execution_location: Option<ExecutionLocation>,
     pub mode: TaskMessageMode,
     pub executor_profile_id: Option<ExecutorProfileId>,
     pub image_ids: Option<Vec<Uuid>>,
@@ -475,7 +504,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         let mode = self.resolve_fork_mode(&anchor_run).await;
         let title = fork_title(&source_task.title);
         let mut task = TaskRecord::new_with_prompt(source_task.project_id, title, None, None);
-        // A continuation works where its source worked.
         task.home_dir = source_task.home_dir.clone();
         task.insert(self.pool()).await?;
 
@@ -762,14 +790,22 @@ impl<'a, R: Runtime> TaskService<'a, R> {
     /// records the provenance, and the child starts running immediately. The
     /// response half is [`Self::settle_delegation_handoff`], which fires when a
     /// child run completes.
+    ///
+    /// `location` chooses where the child runs (this computer when `None`); a
+    /// child on a remote host runs the host's agent with no worktree.
     pub async fn delegate_task(
         &self,
         source_task_id: Uuid,
         prompt: String,
         executor_profile_id: Option<ExecutorProfileId>,
+        location: Option<ExecutionLocation>,
     ) -> Result<TaskRecord, RuntimeError> {
         let prompt = normalize_optional_text(Some(prompt))
             .ok_or(RuntimeError::BadRequest("prompt is required"))?;
+        if let Some(ExecutionLocation::RemoteHost(host)) = location {
+            // Refused before the child exists, not after.
+            self.runtime().check_remote_host(host)?;
+        }
         let source_task = TaskRecord::get(self.pool(), source_task_id).await?;
         let project = ProjectRecord::get(self.pool(), source_task.project_id).await?;
 
@@ -796,11 +832,11 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         // The child branches from wherever the delegating task currently
         // works: its digest describes that state, so a worktree cut from the
         // project's default branch would contradict what the prompt says.
-        let target_branch = source_task.branch.clone();
+        let target_branch = self.checked_out_branch(&source_task);
 
         let start = self
             .start_execution_session(StartExecutionSessionParams {
-                execution_location: None,
+                execution_location: location,
                 prompt: Some(prompt),
                 workspace_path: PathBuf::from(&project.git_repo_path),
                 resume_session_id: None,
@@ -809,15 +845,12 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 executor_profile_id,
                 image_ids: None,
                 use_worktree: None,
-                target_branch,
+                target_branch: target_branch.clone(),
                 selected_skill_ids: Vec::new(),
                 // Spawn-time push: the delegating session rides in as a
                 // session ref so the shared digest materialization inlines it
                 // into the boot prompt.
-                context_refs: vec![TaskContextRefInput::session(
-                    source_task.id,
-                    source_task.branch.clone(),
-                )],
+                context_refs: vec![TaskContextRefInput::session(source_task.id, target_branch)],
             })
             .await?;
 
@@ -829,6 +862,17 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         );
 
         Ok(TaskRecord::get(self.pool(), task.id).await?)
+    }
+
+    /// The branch a task's workspace has checked out right now. The recorded
+    /// `branch` is only a fallback for a workspace that is gone: a session in
+    /// the project checkout owns no branch, and older records name one that
+    /// was never created.
+    fn checked_out_branch(&self, task: &TaskRecord) -> Option<String> {
+        task.worktree_path
+            .as_deref()
+            .and_then(|path| self.runtime().git().get_current_branch(path).ok())
+            .or_else(|| task.branch.clone())
     }
 
     /// Close the delegation loop for a finished run: record the handoff on the
@@ -1116,19 +1160,28 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         Ok(())
     }
 
+    /// The worktrees that go with the session: those only it uses and chro
+    /// created. A session that ran in the project folder records that folder
+    /// too, and it is not chro's to remove.
+    async fn removable_worktrees(&self, task_id: Uuid) -> Result<Vec<String>, RuntimeError> {
+        let mut paths = TaskRecord::exclusive_worktree_paths(self.pool(), task_id).await?;
+        let manager = self.runtime().worktree();
+        paths.retain(|path| manager.is_within_base_dir(Path::new(path)));
+        Ok(paths)
+    }
+
     /// What deleting the session would remove, for the confirmation dialog.
-    /// `worktrees` comes from the same query `delete_task` acts on, so the
-    /// dialog never promises to keep or remove something the delete does not.
+    /// `worktrees` is the list `delete_task` acts on, so the dialog never
+    /// promises to keep or remove something the delete does not.
     pub async fn delete_plan(&self, task_id: Uuid) -> Result<SessionDeletePlan, RuntimeError> {
         let task = TaskRecord::get(self.pool(), task_id).await?;
-        let worktrees = TaskRecord::exclusive_worktree_paths(self.pool(), task_id).await?;
+        let worktrees = self.removable_worktrees(task_id).await?;
         let git = self.runtime().git().clone();
         let paths = worktrees.clone();
-        let uncommitted_files = tokio::task::spawn_blocking(move || {
-            count_uncommitted_files(&git, &paths)
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(anyhow::anyhow!("git status task failed: {e}")))?;
+        let uncommitted_files =
+            tokio::task::spawn_blocking(move || count_uncommitted_files(&git, &paths))
+                .await
+                .map_err(|e| RuntimeError::Other(anyhow::anyhow!("git status task failed: {e}")))?;
         Ok(SessionDeletePlan {
             branch: task.branch,
             worktrees,
@@ -1148,7 +1201,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         let task = TaskRecord::get(self.pool(), task_id).await?;
         let project = ProjectRecord::get(self.pool(), task.project_id).await?;
         let runs = TaskRun::list_by_task_id(self.pool(), task.id).await?;
-        let worktree_paths = TaskRecord::exclusive_worktree_paths(self.pool(), task.id).await?;
+        let worktree_paths = self.removable_worktrees(task.id).await?;
 
         for run in &runs {
             if matches!(run.status, RunStatus::Running | RunStatus::Pending) {
@@ -1166,7 +1219,10 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             if let Err(err) = self
                 .runtime()
                 .worktree()
-                .cleanup_worktree(Path::new(&worktree_path), Some(Path::new(&project.git_repo_path)))
+                .cleanup_worktree(
+                    Path::new(&worktree_path),
+                    Some(Path::new(&project.git_repo_path)),
+                )
                 .await
             {
                 warn!(
@@ -1189,12 +1245,30 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         Ok(())
     }
 
+    /// Set the session's status. `cancelled` is the archive, so it also has
+    /// the runtime stop what the session's agents left running.
     pub async fn update_task_status(
         &self,
         task_id: Uuid,
         status: TaskStatus,
     ) -> Result<TaskRecord, RuntimeError> {
+        if status == TaskStatus::Cancelled {
+            return self.archive_task(task_id, ArchiveReason::Manual).await;
+        }
         TaskRecord::update_status(self.pool(), task_id, status).await?;
+        let task = TaskRecord::get(self.pool(), task_id).await?;
+        Ok(task)
+    }
+
+    /// Archive the session, recording why, and have the runtime stop what its
+    /// agents left running.
+    pub async fn archive_task(
+        &self,
+        task_id: Uuid,
+        reason: ArchiveReason,
+    ) -> Result<TaskRecord, RuntimeError> {
+        TaskRecord::archive(self.pool(), task_id, reason).await?;
+        self.runtime().session_archived(task_id);
         let task = TaskRecord::get(self.pool(), task_id).await?;
         Ok(task)
     }
@@ -1342,16 +1416,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             "[TaskService::start_execution_session] received request"
         );
 
-        let executor_profile = match executor_profile_id {
-            Some(profile) => profile,
-            None => {
-                let config = self.runtime().config().read().await;
-                config.executor_profile.clone()
-            }
-        };
-        let executor_label = serde_json::to_string(&executor_profile)
-            .unwrap_or_else(|_| executor_profile.executor.to_string());
-
         let provided_prompt = prompt.as_ref().and_then(|value| {
             let trimmed = value.trim();
             if trimmed.is_empty() {
@@ -1369,65 +1433,102 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             return Err(RuntimeError::BadRequest("workspace path is invalid"));
         }
 
-        let is_git_repository = {
+        let (is_git_repository, is_head_unborn) = {
             let git = self.runtime().git().clone();
             let path = workspace_path.clone();
-            tokio::task::spawn_blocking(move || git.is_repository(&path))
-                .await
-                .map_err(|e| {
-                    RuntimeError::Other(anyhow::anyhow!("git is-repository task failed: {e}"))
-                })?
+            tokio::task::spawn_blocking(move || {
+                let is_repository = git.is_repository(&path);
+                let unborn = is_repository && git.is_head_unborn(&path)?;
+                Ok::<_, git::GitServiceError>((is_repository, unborn))
+            })
+            .await
+            .map_err(|e| {
+                RuntimeError::Other(anyhow::anyhow!("git is-repository task failed: {e}"))
+            })??
         };
-        if let Some(location) = execution_location.as_deref() {
-            if !matches!(location, "computer" | "cloud") {
-                return Err(RuntimeError::BadRequest("invalid execution location"));
-            }
-            if location == "cloud"
-                && (!is_git_repository || image_ids.as_ref().is_some_and(|ids| !ids.is_empty()))
+        match execution_location {
+            Some(ExecutionLocation::Cloud)
+                if !is_git_repository || image_ids.as_ref().is_some_and(|ids| !ids.is_empty()) =>
             {
                 return Err(RuntimeError::BadRequest(
                     "Cloud requires a Git repository; image attachments are not supported yet",
                 ));
             }
+            Some(ExecutionLocation::RemoteHost(host)) => {
+                self.runtime().check_remote_host(host)?;
+                if image_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                    return Err(RuntimeError::BadRequest(
+                        "Image attachments are not supported on a remote host yet",
+                    ));
+                }
+            }
+            _ => {}
         }
-        let stored_location: Option<String> = if let Some(id) = task_id {
-            sqlx::query_scalar("SELECT location FROM session_execution_locations WHERE task_id = ?")
-                .bind(id)
-                .fetch_optional(self.pool())
-                .await?
-        } else {
-            None
+        let stored_location = match task_id {
+            Some(id) => SessionLocation::get(self.pool(), id).await?,
+            None => None,
         };
         if stored_location
-            .as_deref()
-            .zip(execution_location.as_deref())
+            .zip(execution_location)
             .is_some_and(|(old, new)| old != new)
         {
             return Err(RuntimeError::BadRequest(
                 "execution location cannot change after a session starts",
             ));
         }
-        let location = stored_location
-            .as_deref()
-            .or(execution_location.as_deref())
-            .unwrap_or("computer");
+        let location = stored_location.or(execution_location).unwrap_or_default();
+        let on_remote_host = location.remote_host().is_some();
+        let executor_profile = match executor_profile_id {
+            // A remote host runs its own agent, and decides its model.
+            Some(profile) if on_remote_host && profile.executor != BaseCodingAgent::Hermes => {
+                return Err(RuntimeError::BadRequest(
+                    "A remote host runs its Hermes agent; choose Hermes or leave the agent unset",
+                ));
+            }
+            Some(profile) => profile,
+            None if on_remote_host => ExecutorProfileId::new(BaseCodingAgent::Hermes),
+            None => {
+                let config = self.runtime().config().read().await;
+                config.executor_profile.clone()
+            }
+        };
+        let executor_label = serde_json::to_string(&executor_profile)
+            .unwrap_or_else(|_| executor_profile.executor.to_string());
+        if location == ExecutionLocation::Cloud {
+            if !executor_profile.executor.runs_in_cloud() {
+                return Err(RuntimeError::BadRequest(
+                    "This agent runs only on this computer, not in Cloud",
+                ));
+            }
+            if let Some(id) = task_id {
+                self.ensure_no_cloud_result_waiting(id).await?;
+            }
+        }
         let use_worktree = resolve_use_worktree_mode(
             is_git_repository,
-            if location == "cloud" {
-                Some(true)
-            } else {
-                use_worktree
+            match location {
+                ExecutionLocation::Cloud => Some(true),
+                // A remote host's turns run there: no worktree, branch or diff.
+                ExecutionLocation::RemoteHost(_) => Some(false),
+                ExecutionLocation::Computer => use_worktree,
             },
         );
+        let tracks_git = is_git_repository && !on_remote_host;
+        if use_worktree && is_head_unborn {
+            return Err(git::GitServiceError::UnbornHead.into());
+        }
 
         let repo_path = workspace_path.clone();
         let repo_path_str = repo_path.to_string_lossy().into_owned();
-        // A general-purpose ("scratch") chat runs under the shared chats root
-        // rather than a real repo: one hidden "General" project keyed on this
-        // path, with each chat isolated in its own per-task subfolder.
-        let is_scratch_chat = repo_path == chats_dir();
         let project =
             ProjectRecord::ensure_with_name_hint(self.pool(), &repo_path_str, None).await?;
+        // A general-purpose ("scratch") chat runs under a chats root rather
+        // than a real repo: its hidden "General" project is recorded in the
+        // general-project registry, and each chat is isolated in its own
+        // per-task subfolder.
+        let is_scratch_chat = ProjectRecord::general_project_ids(self.pool())
+            .await?
+            .contains(&project.id);
         self.validate_context_refs_for_project(project.id, &context_refs)
             .await?;
 
@@ -1476,7 +1577,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             }
             let mut run = TaskRun::new_local(task.id, Some("codingagent".into()));
             run.executor_label = Some(executor_label.clone());
-            run.insert(self.pool()).await?;
             (task, run, false)
         } else {
             let prompt_text = provided_prompt.clone().unwrap_or_default();
@@ -1488,17 +1588,10 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             task.insert(self.pool()).await?;
             let mut run = TaskRun::new_local(task.id, Some("codingagent".into()));
             run.executor_label = Some(executor_label.clone());
-            run.insert(self.pool()).await?;
             (task, run, false)
         };
 
-        sqlx::query(
-            "INSERT OR IGNORE INTO session_execution_locations (task_id, location) VALUES (?, ?)",
-        )
-        .bind(task.id)
-        .bind(location)
-        .execute(self.pool())
-        .await?;
+        SessionLocation::choose(self.pool(), task.id, location).await?;
 
         // Cache the agent this task ran with so the session tab can show its
         // logo. Stored as the bare agent kind ("CLAUDE_CODE" / "CODEX").
@@ -1522,6 +1615,8 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 )
                 .await;
         }
+
+        self.insert_live_run(&run).await?;
 
         // Everything past this point provisions a run row that already exists
         // (worktree creation, session insert, executor spawn). If any step
@@ -1553,7 +1648,10 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             }
         }
 
-        let (branch_name, target_branch, is_new_branch) = if is_git_repository {
+        // Only a worktree run owns a branch. A run in the project checkout works
+        // on whatever that checkout has checked out, so it records none rather
+        // than a generated name that is never created.
+        let (branch_name, target_branch, is_new_branch) = if tracks_git && use_worktree {
             let resolved_target_branch = if let Some(specified) = target_branch {
                 Some(specified)
             } else {
@@ -1565,10 +1663,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 )
             };
 
-            // A later session continues the task it belongs to, so it works on
-            // the branch the task already has. Minting a second branch here
-            // would strand every commit the earlier sessions made, which is
-            // what happened whenever the task's worktree could not be adopted.
             let resolved_branch_name = run
                 .branch_name
                 .clone()
@@ -1590,14 +1684,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         // prepares the directory (and branch) at fork time so the anchor
         // survives. Adopt it instead of cutting a fresh worktree from the
         // target branch.
-        //
-        // Adoption requires a checkout that still opens, not merely a directory
-        // that exists. An interrupted cleanup leaves the files behind without
-        // their `.git`, and adopting that skips provisioning altogether: the run
-        // records a path no git command can open, so its first rebase, diff or
-        // commit fails with "could not find repository". Refusing here sends the
-        // session through `ensure_worktree`, which rebuilds the worktree on the
-        // task's own branch.
         let adopted_workspace = task
             .worktree_path
             .clone()
@@ -1851,7 +1937,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
     /// `ClaudeLogProcessor` to break immediately.
     ///
     /// The new TaskRun inherits worktree/branch info from the previous run.
-
     pub async fn follow_up_execution_with_context_refs(
         &self,
         run_id: Uuid,
@@ -1899,8 +1984,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         let repo_path = PathBuf::from(&project.git_repo_path);
         let branch = match (git.is_repository(&repo_path), run.branch_name.clone()) {
             (true, Some(branch)) => branch,
-            // Nothing to rebuild from (a project that is not a git repository,
-            // or a run with no branch): the directory is all there is.
             _ => {
                 return match recorded {
                     Some(recorded) if recorded.exists() => Ok(recorded),
@@ -1918,7 +2001,6 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             branch = %branch,
             "run workspace is no longer a git worktree; rebuilding it from the branch"
         );
-
         let mut options = EnsureOptions::new(&branch).create_branch();
         if let Some(target) = run.target_branch.clone() {
             options = options.with_base_branch(target);
@@ -1939,6 +2021,79 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         Ok(handle.path)
     }
 
+    /// Moves a session to run its next turn on this computer or in Cloud. The
+    /// files and the agent's conversation follow when the turn starts; only a
+    /// session between turns, with no cloud result waiting, can move. A
+    /// session on a remote host stays there: its conversation lives with the
+    /// host's agent and it has no files here to carry.
+    pub async fn move_session(
+        &self,
+        task_id: Uuid,
+        location: ExecutionLocation,
+    ) -> Result<(), RuntimeError> {
+        let current = SessionLocation::get(self.pool(), task_id).await?;
+        if current == Some(location) {
+            return Ok(());
+        }
+        if location.remote_host().is_some() || current.and_then(|c| c.remote_host()).is_some() {
+            return Err(RuntimeError::BadRequest(
+                "A session cannot move to or from a remote host; start a new session there instead",
+            ));
+        }
+        let latest = TaskRun::latest_for_task(self.pool(), task_id)
+            .await?
+            .ok_or(RuntimeError::BadRequest(
+                "The session has no turn to continue yet",
+            ))?;
+        if matches!(latest.status, RunStatus::Pending | RunStatus::Running) {
+            return Err(RuntimeError::SessionBusy);
+        }
+        self.ensure_no_cloud_result_waiting(task_id).await?;
+        if location == ExecutionLocation::Cloud {
+            let workspace = latest
+                .workspace_path
+                .clone()
+                .map(PathBuf::from)
+                .ok_or(RuntimeError::BadRequest("Cloud requires a Git repository"))?;
+            let git = self.runtime().git().clone();
+            let is_repository = tokio::task::spawn_blocking(move || git.is_repository(&workspace))
+                .await
+                .map_err(|e| {
+                    RuntimeError::Other(anyhow::anyhow!("git is-repository task failed: {e}"))
+                })?;
+            if !is_repository {
+                return Err(RuntimeError::BadRequest("Cloud requires a Git repository"));
+            }
+            let agent = latest
+                .executor_label
+                .as_deref()
+                .and_then(|label| serde_json::from_str::<ExecutorProfileId>(label).ok())
+                .map(|profile| profile.executor);
+            if agent.is_some_and(|agent| !agent.runs_in_cloud()) {
+                return Err(RuntimeError::BadRequest(
+                    "This agent runs only on this computer, not in Cloud",
+                ));
+            }
+        }
+        SessionLocation::set(self.pool(), task_id, location).await?;
+        Ok(())
+    }
+
+    /// A cloud result kept aside because the session's files changed while
+    /// the turn ran waits for a person's choice. A new turn would start from
+    /// files that lack it, so none starts until the choice is made.
+    async fn ensure_no_cloud_result_waiting(&self, task_id: Uuid) -> Result<(), RuntimeError> {
+        if db::models::CloudTurn::waiting(self.pool(), task_id)
+            .await?
+            .is_some()
+        {
+            return Err(RuntimeError::BadRequest(
+                "Choose what to do with the cloud result before sending another message",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn follow_up_execution_with_options(
         &self,
         run_id: Uuid,
@@ -1954,6 +2109,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
 
         let previous_run = TaskRun::get(self.pool(), run_id).await?;
         let task = TaskRecord::get(self.pool(), previous_run.task_id).await?;
+        self.ensure_no_cloud_result_waiting(task.id).await?;
         let project = ProjectRecord::get(self.pool(), task.project_id).await?;
         self.validate_context_refs_for_project(project.id, &context_refs)
             .await?;
@@ -2018,14 +2174,12 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         new_run.executor_action = previous_run.executor_action.clone();
         new_run.branch_name = previous_run.branch_name.clone();
         new_run.target_branch = previous_run.target_branch.clone();
-        // The resolved workspace, not the previous run's record: a worktree
-        // that had to be rebuilt must not carry the stale path forward.
         new_run.container_ref = Some(workspace_path.clone());
         new_run.workspace_path = Some(workspace_path.clone());
         new_run.resume_session_id = resume_session_id.clone();
         new_run.status = RunStatus::Running;
         new_run.started_at = Some(Utc::now());
-        new_run.insert(self.pool()).await?;
+        self.insert_live_run(&new_run).await?;
 
         // As in start_execution_session: once the run row exists, any
         // provisioning failure must land the run in a terminal state instead
@@ -2233,40 +2387,35 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 },
         } = params;
 
-        if let Some(requested) = execution_location.as_deref() {
-            let stored: Option<String> = sqlx::query_scalar(
-                "SELECT location FROM session_execution_locations WHERE task_id = ?",
-            )
-            .bind(task_id)
-            .fetch_optional(self.pool())
-            .await?;
-            if stored
-                .as_deref()
-                .is_some_and(|location| location != requested)
-            {
-                return Err(RuntimeError::BadRequest(
-                    "execution location cannot change after a session starts",
-                ));
-            }
-        }
-        let cloud: Option<String> = sqlx::query_scalar(
-            "SELECT location FROM session_execution_locations WHERE task_id = ?",
-        )
-        .bind(task_id)
-        .fetch_optional(self.pool())
-        .await?;
-        if cloud.as_deref() == Some("cloud")
-            && image_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+        let stored = SessionLocation::get(self.pool(), task_id).await?;
+        if stored
+            .zip(execution_location)
+            .is_some_and(|(stored, requested)| stored != requested)
         {
             return Err(RuntimeError::BadRequest(
-                "Cloud image attachments are not supported yet",
+                "execution location cannot change after a session starts",
             ));
+        }
+        if image_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+            match stored {
+                Some(ExecutionLocation::Cloud) => {
+                    return Err(RuntimeError::BadRequest(
+                        "Cloud image attachments are not supported yet",
+                    ))
+                }
+                Some(ExecutionLocation::RemoteHost(_)) => {
+                    return Err(RuntimeError::BadRequest(
+                        "Image attachments are not supported on a remote host yet",
+                    ))
+                }
+                Some(ExecutionLocation::Computer) | None => {}
+            }
         }
         match mode {
             TaskMessageMode::New => {
                 let execution = self
                     .start_execution_session(StartExecutionSessionParams {
-                        execution_location: execution_location.clone(),
+                        execution_location,
                         prompt: Some(prompt),
                         workspace_path: self.workspace_path_for_task(task_id).await?,
                         resume_session_id: None,
@@ -2309,7 +2458,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
 
                 let execution = self
                     .start_execution_session(StartExecutionSessionParams {
-                        execution_location: execution_location.clone(),
+                        execution_location,
                         prompt: Some(prompt),
                         workspace_path: self.workspace_path_for_task(task_id).await?,
                         resume_session_id: None,
@@ -2348,18 +2497,45 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             .map(|result| result.execution)
     }
 
+    /// Insert the row of a run that is about to execute. Its log store is
+    /// registered first: clients open the run's log stream as soon as the row
+    /// reaches them through the change feed, which is before the executor
+    /// starts, and without a store that stream would end as an empty replay
+    /// and the run would show no reply.
+    pub async fn insert_live_run(&self, run: &TaskRun) -> Result<(), RuntimeError> {
+        self.runtime().msg_store_for_run(run.id).await?;
+        if let Err(err) = run.insert(self.pool()).await {
+            self.runtime().release_task_run(run.id).await;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Best-effort terminal transition for a run whose provisioning failed
-    /// before the executor launched. Marks the run Failed (which also settles
-    /// the task status) and clears the task's live-session pointer so the
-    /// sidebar never shows a forever-running session for a run that has no
-    /// executor behind it.
+    /// before the executor launched. Records the reason, which is all the
+    /// conversation can show (no agent ever wrote a log), and shows it to
+    /// readers already following the run. Marks the run Failed (which also
+    /// settles the task status) and clears the task's live-session pointer so
+    /// the sidebar never shows a forever-running session for a run that has
+    /// no executor behind it.
     async fn fail_unlaunched_run(&self, run_id: Uuid, task_id: Uuid, err: &RuntimeError) {
+        let reason = err.to_string();
         warn!(
             task_run_id = %run_id,
             task_id = %task_id,
-            error = %err,
+            error = %reason,
             "execution provisioning failed; marking run as failed"
         );
+        if let Err(record_err) = TaskRun::record_failure(self.pool(), run_id, &reason).await {
+            warn!(
+                task_run_id = %run_id,
+                error = %record_err,
+                "failed to record why the unlaunched run failed"
+            );
+        }
+        if let Some(store) = self.runtime().msg_stores().read().await.get(&run_id) {
+            store.push_patch(log_types::run_failure_patch(&store.history(), &reason));
+        }
         if let Err(mark_err) = self
             .update_execution_status(run_id, RunStatus::Failed, None)
             .await
@@ -2383,6 +2559,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 "failed to clear active session pointer for unlaunched run"
             );
         }
+        self.runtime().release_task_run(run_id).await;
     }
 
     pub async fn update_execution_status(
@@ -2431,6 +2608,11 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         let worktree_path = PathBuf::from(run.container_ref.clone().ok_or(
             RuntimeError::BadRequest("task run is missing worktree metadata"),
         )?);
+        if self.runtime().held_by_cloud_turn(&worktree_path) {
+            return Err(RuntimeError::BadRequest(
+                "This session's files are with its cloud turn. Try again when the turn ends.",
+            ));
+        }
 
         let task = TaskRecord::get(self.pool(), run.task_id).await?;
         let project = ProjectRecord::get(self.pool(), task.project_id).await?;
@@ -2512,11 +2694,33 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         .bind(run.id)
         .execute(self.pool())
         .await?;
+        self.runtime().session_merged(task.id);
 
         Ok(MergeOutcome {
             merge_commit,
             target_branch,
         })
+    }
+
+    /// Record a tracked pull request's status. The moment it merges, the
+    /// session is marked completed (an archived one stays archived) and the
+    /// runtime hears that its work merged.
+    pub async fn record_pr_status(
+        &self,
+        merge_id: Uuid,
+        status: MergeStatus,
+        merge_commit_sha: Option<String>,
+    ) -> Result<PrStatusUpdate, RuntimeError> {
+        let update =
+            TaskMerge::update_pr_status(self.pool(), merge_id, status, merge_commit_sha).await?;
+        if update.became_merged() {
+            let task = TaskRecord::get(self.pool(), update.merge.task_id).await?;
+            if task.status != TaskStatus::Cancelled {
+                TaskRecord::update_status(self.pool(), task.id, TaskStatus::Completed).await?;
+            }
+            self.runtime().session_merged(task.id);
+        }
+        Ok(update)
     }
 
     pub async fn rebase_task_run(
@@ -2541,6 +2745,11 @@ impl<'a, R: Runtime> TaskService<'a, R> {
         let worktree_path = PathBuf::from(run.container_ref.clone().ok_or(
             RuntimeError::BadRequest("task run is missing worktree metadata"),
         )?);
+        if self.runtime().held_by_cloud_turn(&worktree_path) {
+            return Err(RuntimeError::BadRequest(
+                "This session's files are with its cloud turn. Try again when the turn ends.",
+            ));
+        }
         let task = TaskRecord::get(self.pool(), run.task_id).await?;
         let project = ProjectRecord::get(self.pool(), task.project_id).await?;
 
@@ -2630,6 +2839,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 return Ok(TaskRunBranchStatus {
                     commits_ahead: None,
                     commits_behind: None,
+                    has_changes_to_merge: None,
                     target_branch: run.target_branch,
                     is_rebase_in_progress: false,
                     merges,
@@ -2645,6 +2855,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 return Ok(TaskRunBranchStatus {
                     commits_ahead: None,
                     commits_behind: None,
+                    has_changes_to_merge: None,
                     target_branch: None,
                     is_rebase_in_progress: false,
                     merges,
@@ -2684,8 +2895,25 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                     }
                     None => (false, Vec::new(), None),
                 };
-                let status =
-                    git.get_branch_status(&repo_path, &branch_for_status, &target_for_status);
+                let status = git
+                    .get_branch_status(&repo_path, &branch_for_status, &target_for_status)
+                    .map(|(ahead, behind)| {
+                        // Nothing ahead lands nothing; skip the merge simulation.
+                        let has_changes = if ahead == 0 {
+                            Some(false)
+                        } else {
+                            git.merge_would_change_base(
+                                &repo_path,
+                                &branch_for_status,
+                                &target_for_status,
+                            )
+                            .inspect_err(|err| {
+                                warn!(error = %err, "failed to simulate merge for branch status")
+                            })
+                            .ok()
+                        };
+                        (ahead, behind, has_changes)
+                    });
                 (in_rebase, conflicts, op, status)
             })
             .await
@@ -2694,9 +2922,10 @@ impl<'a, R: Runtime> TaskService<'a, R> {
             })?;
 
         match status {
-            Ok((ahead, behind)) => Ok(TaskRunBranchStatus {
+            Ok((ahead, behind, has_changes_to_merge)) => Ok(TaskRunBranchStatus {
                 commits_ahead: Some(ahead),
                 commits_behind: Some(behind),
+                has_changes_to_merge,
                 target_branch: Some(target_branch),
                 is_rebase_in_progress,
                 merges,
@@ -2712,6 +2941,7 @@ impl<'a, R: Runtime> TaskService<'a, R> {
                 Ok(TaskRunBranchStatus {
                     commits_ahead: None,
                     commits_behind: None,
+                    has_changes_to_merge: None,
                     target_branch: Some(target_branch),
                     is_rebase_in_progress,
                     merges,
@@ -2872,12 +3102,12 @@ fn infer_task_description(prompt: &str) -> Option<String> {
     let mut seen_title = false;
     let description = text
         .lines()
-        .filter_map(|line| {
+        .filter(|line| {
             if !seen_title && !line.trim().is_empty() {
                 seen_title = true;
-                return None;
+                return false;
             }
-            Some(line)
+            true
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -3229,7 +3459,7 @@ mod tests {
         assert!(!bare.contains("Workspace:"));
         assert!(bare.contains("(the task produced no summary)"));
 
-        let single = build_barrier_wake_prompt(&[full.clone()]);
+        let single = build_barrier_wake_prompt(std::slice::from_ref(&full));
         assert!(single.starts_with("A task you delegated has finished."));
         assert!(single.contains("Integrate these results"));
 

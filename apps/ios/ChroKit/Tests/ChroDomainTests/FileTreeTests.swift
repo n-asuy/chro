@@ -110,33 +110,3 @@ import Testing
         #expect(FileNaming.deleteMessage(isDirectory: true) == "This action cannot be undone. This will permanently delete the folder and all its contents.")
     }
 }
-
-@Suite struct DirectoryAgentTests {
-    @Test func briefIsAgentsThenClaudeInsideTheDirectory() {
-        let files: Set<String> = ["CLAUDE.md", "apps/desktop/AGENTS.md", "apps/desktop/CLAUDE.md"]
-        #expect(DirectoryBrief.find(in: "apps/desktop", files: files) == "apps/desktop/AGENTS.md")
-        #expect(DirectoryBrief.find(in: "", files: files) == "CLAUDE.md")
-        #expect(DirectoryBrief.find(in: "apps", files: files) == nil)
-    }
-
-    @Test func inheritedBriefIsTheNearestAncestors() {
-        let files: Set<String> = ["CLAUDE.md", "apps/AGENTS.md"]
-        #expect(DirectoryBrief.inherited(by: "apps/desktop/src", files: files) == "apps/AGENTS.md")
-        #expect(DirectoryBrief.inherited(by: "docs", files: files) == "CLAUDE.md")
-        #expect(DirectoryBrief.inherited(by: "", files: files) == nil)
-    }
-
-    @Test func crumbsStartWithTheProjectName() {
-        #expect(DirectoryBrief.crumbs(projectName: "inventory-service", path: "docs/skus") == ["inventory-service", "docs", "skus"])
-        #expect(DirectoryBrief.crumbs(projectName: "inventory-service", path: "") == ["inventory-service"])
-    }
-
-    @Test func outcomesLabelTheLedger() {
-        #expect(LedgerOutcome.allCases.map(\.label) == ["Merged", "Completed", "Failed", "Archived"])
-        #expect(LedgerOutcome(status: "completed", merged: false) == .completed)
-        #expect(LedgerOutcome(status: "completed", merged: true) == .merged)
-        #expect(LedgerOutcome(status: "failed", merged: false) == .failed)
-        #expect(LedgerOutcome(status: "cancelled", merged: false) == .archived)
-        #expect(LedgerOutcome(status: "in_progress", merged: false) == nil)
-    }
-}

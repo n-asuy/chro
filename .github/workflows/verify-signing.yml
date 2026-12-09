@@ -2,7 +2,7 @@ name: Verify Code Signing
 
 # Fast, standalone check of the Azure Artifact Signing setup (OIDC federation,
 # role assignment, certificate profile). Signs a throwaway executable through
-# the same Tauri sign hook the release uses, so an auth/config problem surfaces
+# the same shared signing hook the release uses, so an auth/config problem surfaces
 # in a few minutes instead of after the full ~30-minute desktop Rust build.
 # Manual-trigger only.
 on:
@@ -45,10 +45,10 @@ jobs:
             -OutputAssembly test.exe -OutputType ConsoleApplication
           if (-not (Test-Path test.exe)) { throw 'test.exe was not created' }
 
-      - name: Sign with the Tauri signCommand wrapper
+      - name: Sign with the shared Azure wrapper
         shell: pwsh
         run: |
-          & "${{ github.workspace }}/apps/desktop/scripts/sign-windows.ps1" `
+          & "${{ github.workspace }}/scripts/sign-windows.ps1" `
             "${{ github.workspace }}/test.exe"
 
       - name: Check signer and timestamp

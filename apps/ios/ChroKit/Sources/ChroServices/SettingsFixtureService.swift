@@ -12,10 +12,12 @@ final class SettingsFixtureService: SettingsService, @unchecked Sendable {
     private var accentHex: String?
     private var nest = true
     private var agent = AgentKind.claudeCode
+    private var questions = QuestionToolSettings(agents: [.claudeCode], disabled: [])
+    private let agents: AgentsFixture
     private var mcp: [AgentKind: McpConfigFile] = SettingsFixtureService.capturedMcp
 
     /// Every scenario shares the captured settings.
-    init(scenario: FixtureScenario) {}
+    init(scenario: FixtureScenario, agents: AgentsFixture = .captured) { self.agents = agents }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
@@ -47,9 +49,33 @@ final class SettingsFixtureService: SettingsService, @unchecked Sendable {
 
     func setNestDelegations(_ on: Bool) async throws { locked { nest = on } }
 
-    func defaultAgent() async throws -> AgentKind { locked { agent } }
+    func defaultAgent() async throws -> AgentKind {
+        if agents == .unreadable { throw AgentsFixture.unreadableError }
+        return locked { agent }
+    }
 
-    func setDefaultAgent(_ agent: AgentKind) async throws { locked { self.agent = agent } }
+    func setDefaultAgent(_ agent: AgentKind) async throws {
+        try await Task.sleep(for: .milliseconds(300))
+        if agents == .refusing { throw ServiceError.refused("Failed to update the agent profile.") }
+        locked { self.agent = agent }
+    }
+
+    func questionTool() async throws -> QuestionToolSettings? {
+        switch agents {
+        case .olderHost: return nil
+        case .unreadable: throw AgentsFixture.unreadableError
+        case .captured, .missing, .probing, .refusing: return locked { questions }
+        }
+    }
+
+    func setQuestionTool(_ on: Bool, for agent: AgentKind) async throws -> QuestionToolSettings {
+        try await Task.sleep(for: .milliseconds(300))
+        if agents == .refusing { throw QuestionToolRejected.managedByArguments }
+        return locked {
+            questions = questions.setting(agent, on: on)
+            return questions
+        }
+    }
 
     func mcpConfig(for agent: AgentKind) async throws -> McpConfigFile {
         try locked {

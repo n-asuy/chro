@@ -1,4 +1,5 @@
-//! Pure, synchronous mobile responder; no sockets, runtime, or wall clock.
+//! Pure, synchronous mobile link protocol: the desktop's responder and the
+//! phone's initiator; no sockets, runtime, or wall clock.
 //!
 //! `HostKey::load_or_generate(path)` persists the host identity. `Registry::open`
 //! loads credentials; `Offers::issue` returns an offer, URL, expiry and SVG.
@@ -13,12 +14,19 @@
 //! `Registry::exchange_ticket(credential, new_device_token, now_ms)`; the RPC params
 //! are `{deviceToken: new_device_token}`. New-token authentication commits rotation.
 //! `SessionKeys` / `Framer` are low-level interop APIs; applications use `Responder`.
+//! The phone side is `Initiator` (pure) and, with feature `client`, `client::Link`.
+#[cfg(feature = "client")]
+pub mod client;
 mod crypto;
 mod handshake;
+mod initiator;
+mod offer;
 mod storage;
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub use crypto::*;
 pub use handshake::*;
+pub use initiator::*;
+pub use offer::*;
 pub use storage::*;
 
 #[derive(Debug, thiserror::Error)]

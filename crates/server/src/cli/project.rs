@@ -1,9 +1,9 @@
 //! `chro project ...`
 
-use std::{path::PathBuf, process::Command, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Subcommand;
-use server_contract::{
+use server_contract::operator::{
     api::EnsureProject,
     routes::{self, NoBody},
     ErrorBody, ErrorCode,
@@ -35,7 +35,7 @@ pub enum ProjectCommand {
 fn cwd_root() -> Result<PathBuf, ErrorBody> {
     let cwd = std::env::current_dir()
         .map_err(|err| ErrorBody::new(ErrorCode::Usage, format!("current directory: {err}")))?;
-    let toplevel = Command::new("git")
+    let toplevel = process::std_command("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&cwd)
         .output()

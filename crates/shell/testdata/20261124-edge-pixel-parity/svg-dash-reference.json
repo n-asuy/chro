@@ -1,0 +1,26 @@
+{
+  "source": {
+    "path": "/tmp/edge-parity/evidence/svg-normalized-dash-diagnostic-v2/result.json",
+    "sha256": "c23cd0abdeff159b1fe5ccca173c86c92fad4313a2deaf14e752f5606677a82d",
+    "browser": "158.0.8127.88",
+    "reference_component": "apps/desktop/src/edge-toolbar/components/edge-ring.tsx",
+    "reference_revision": "e3b820b7",
+    "scope": "pathLength=100 normalized using the original browser geometry metric; never substitute mathematical circumference"
+  },
+  "cases": {
+    "tile": {
+      "radius": 14,
+      "stroke_width": 1.5,
+      "cap": "round",
+      "length": 87.39775085449219,
+      "dasharray": "19.22750518798828 68.1702456665039"
+    },
+    "tab": {
+      "radius": 2.9,
+      "stroke_width": 1.25,
+      "cap": "butt",
+      "length": 17.75650978088379,
+      "dasharray": "5.326952934265137 12.429556846618652"
+    }
+  }
+}

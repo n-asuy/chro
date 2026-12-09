@@ -13,7 +13,9 @@ use thiserror::Error;
 
 use crate::{
     command::split_command_line,
-    executors::{BaseCodingAgent, CodingAgent, claude, codex, pi},
+    executors::{
+        BaseCodingAgent, CodingAgent, antigravity, claude, codex, gemini, grok, hermes, pi,
+    },
 };
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -72,6 +74,10 @@ pub fn reserved_launch_flags(agent: BaseCodingAgent) -> &'static [&'static str] 
         BaseCodingAgent::ClaudeCode => claude::RESERVED_LAUNCH_FLAGS,
         BaseCodingAgent::Codex => codex::RESERVED_LAUNCH_FLAGS,
         BaseCodingAgent::Pi => pi::RESERVED_LAUNCH_FLAGS,
+        BaseCodingAgent::Gemini => gemini::RESERVED_LAUNCH_FLAGS,
+        BaseCodingAgent::Grok => grok::RESERVED_LAUNCH_FLAGS,
+        BaseCodingAgent::Antigravity => antigravity::RESERVED_LAUNCH_FLAGS,
+        BaseCodingAgent::Hermes => hermes::RESERVED_LAUNCH_FLAGS,
     }
 }
 
@@ -114,6 +120,10 @@ impl CodingAgent {
             CodingAgent::ClaudeCode(agent) => &mut agent.cmd,
             CodingAgent::Codex(agent) => &mut agent.cmd,
             CodingAgent::Pi(agent) => &mut agent.cmd,
+            CodingAgent::Gemini(agent) => &mut agent.cmd,
+            CodingAgent::Grok(agent) => &mut agent.cmd,
+            CodingAgent::Antigravity(agent) => &mut agent.cmd,
+            CodingAgent::Hermes(agent) => &mut agent.cmd,
         };
         cmd.additional_params
             .get_or_insert_with(Vec::new)
@@ -144,6 +154,10 @@ mod tests {
             CodingAgent::ClaudeCode(agent) => &agent.cmd,
             CodingAgent::Codex(agent) => &agent.cmd,
             CodingAgent::Pi(agent) => &agent.cmd,
+            CodingAgent::Gemini(agent) => &agent.cmd,
+            CodingAgent::Grok(agent) => &agent.cmd,
+            CodingAgent::Antigravity(agent) => &agent.cmd,
+            CodingAgent::Hermes(agent) => &agent.cmd,
         };
         apply_overrides(CommandBuilder::new("agent"), cmd)
             .expect("overrides apply")
@@ -249,6 +263,39 @@ mod tests {
             unreachable!()
         };
         assert!(claude.disable_question_tool);
+    }
+
+    #[test]
+    fn additional_agents_refuse_their_headless_and_session_flags() {
+        for (agent, flags) in [
+            (BaseCodingAgent::Gemini, gemini::RESERVED_LAUNCH_FLAGS),
+            (BaseCodingAgent::Grok, grok::RESERVED_LAUNCH_FLAGS),
+        ] {
+            for flag in flags {
+                assert_eq!(
+                    validate_launch_args(agent, &format!("{flag}=override")),
+                    Err(LaunchArgsError::ReservedFlag {
+                        flag: (*flag).into()
+                    }),
+                    "{agent}: {flag}"
+                );
+            }
+            assert!(!supports_question_tool(agent));
+        }
+    }
+
+    #[test]
+    fn additional_agents_receive_launch_args_without_question_settings() {
+        for agent in [
+            CodingAgent::Gemini(Default::default()),
+            CodingAgent::Grok(Default::default()),
+        ] {
+            assert_eq!(agent.clone().with_question_tool(false), agent);
+            assert_eq!(
+                built_args(&agent.with_launch_args("--custom \"quoted value\"")),
+                vec!["--custom", "quoted value"]
+            );
+        }
     }
 
     #[test]

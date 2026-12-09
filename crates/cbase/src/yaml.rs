@@ -54,10 +54,7 @@ pub fn json_to_yaml(value: &JsonValue) -> serde_yaml::Value {
         JsonValue::Object(map) => {
             let mut mapping = serde_yaml::Mapping::new();
             for (key, val) in map {
-                mapping.insert(
-                    serde_yaml::Value::String(key.clone()),
-                    json_to_yaml(val),
-                );
+                mapping.insert(serde_yaml::Value::String(key.clone()), json_to_yaml(val));
             }
             serde_yaml::Value::Mapping(mapping)
         }

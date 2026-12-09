@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use local_runtime::LocalRuntime;
 use runtime::Runtime;
@@ -8,18 +8,19 @@ use serde_json::json;
 use sqlx::{Pool, Sqlite};
 use tokio::sync::Semaphore;
 
+use crate::agent_sign_in::AgentSignIns;
 use crate::browser_session::BrowserService;
 use crate::mobile::MobileHub;
 use crate::operator::IdempotencyLedger;
 use crate::perf;
 use crate::routes::rpc::cli_status::LatestReleaseCache;
-use crate::routes::rpc::usage::UsageCache;
 use crate::runtime_identity::RuntimeIdentity;
 
 /// Once-per-process gate for index pre-warming, keyed by canonical repo path.
 /// A single warm is enough: afterwards the lazy paths keep each index fresh
-/// (the cbase index self-invalidates by mtime; the name-search FST rebuilds on
-/// HeadMoved via its git-state subscription).
+/// (the cbase index self-invalidates by mtime; the name-search index refreshes
+/// its git-history ranking on HeadMoved via its git-state subscription, once
+/// HEAD settles).
 #[derive(Default)]
 pub(crate) struct PrewarmRegistry {
     warmed: Mutex<HashSet<PathBuf>>,
@@ -38,7 +39,9 @@ pub(crate) struct AppState {
     pub(crate) runtime: LocalRuntime,
     pub(crate) browser: Arc<BrowserService>,
     pub(crate) latest_release_cache: Arc<LatestReleaseCache>,
-    pub(crate) usage_cache: Arc<UsageCache>,
+    pub(crate) model_catalog_refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Signing this machine's agent CLIs in from the desktop (cloud machines only).
+    pub(crate) agent_sign_ins: Arc<AgentSignIns>,
     /// Shared incremental frontmatter index reused across `.cbase` queries so
     /// repeated queries (tab re-activation) skip re-reading unchanged files.
     pub(crate) cbase_index: cbase::CbaseIndexCache,
@@ -49,8 +52,34 @@ pub(crate) struct AppState {
     pub(crate) identity: Arc<RuntimeIdentity>,
     /// Request ids of recent mutating operator calls.
     pub(crate) idempotency: Arc<IdempotencyLedger>,
-    /// Paired phones, once their listener runs.
-    pub(crate) mobile: Arc<OnceLock<Arc<MobileHub>>>,
+    /// Paired phones: whether their listener is starting, running or absent.
+    pub(crate) mobile: Arc<tokio::sync::watch::Sender<MobileStatus>>,
+}
+
+/// Held by the task that starts the phone listener; see
+/// [`AppState::begin_mobile_startup`].
+pub(crate) struct MobileStartup(Arc<tokio::sync::watch::Sender<MobileStatus>>);
+
+impl Drop for MobileStartup {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|status| match status {
+            MobileStatus::Starting => {
+                *status = MobileStatus::Unavailable;
+                true
+            }
+            MobileStatus::Unavailable | MobileStatus::Running(_) => false,
+        });
+    }
+}
+
+/// Phone pairing as the API sees it. The server starts the listener after it
+/// begins serving; pairing requests in that window wait for the outcome
+/// instead of reporting pairing as unavailable.
+#[derive(Clone)]
+pub(crate) enum MobileStatus {
+    Starting,
+    Running(Arc<MobileHub>),
+    Unavailable,
 }
 
 impl AppState {
@@ -59,24 +88,62 @@ impl AppState {
             runtime,
             browser: Arc::new(BrowserService::new()),
             latest_release_cache: Arc::new(LatestReleaseCache::new()),
-            usage_cache: Arc::new(UsageCache::new()),
+            model_catalog_refresh: Arc::new(tokio::sync::Mutex::new(())),
+            agent_sign_ins: Arc::new(AgentSignIns::from_env()),
             cbase_index: cbase::CbaseIndexCache::new(),
             cbase_query_semaphore: Arc::new(Semaphore::new(2)),
             prewarm: Arc::new(PrewarmRegistry::default()),
             identity: Arc::new(identity),
             idempotency: Arc::new(IdempotencyLedger::default()),
-            mobile: Arc::new(OnceLock::new()),
+            mobile: Arc::new(tokio::sync::watch::Sender::new(MobileStatus::Unavailable)),
         }
     }
 
+    /// The hub if it is running now, without waiting for a startup.
+    #[cfg(test)]
     pub(crate) fn mobile(&self) -> Option<Arc<MobileHub>> {
-        self.mobile.get().cloned()
+        match &*self.mobile.borrow() {
+            MobileStatus::Running(hub) => Some(Arc::clone(hub)),
+            MobileStatus::Starting | MobileStatus::Unavailable => None,
+        }
+    }
+
+    /// The running hub, waiting while its listener is still starting.
+    pub(crate) async fn mobile_when_started(&self) -> Option<Arc<MobileHub>> {
+        let mut status = self.mobile.subscribe();
+        let settled = status
+            .wait_for(|status| !matches!(status, MobileStatus::Starting))
+            .await;
+        match settled.as_deref() {
+            Ok(MobileStatus::Running(hub)) => Some(Arc::clone(hub)),
+            _ => None,
+        }
+    }
+
+    /// Mark the listener as starting; pairing requests wait from here on.
+    /// Dropping the returned guard settles a startup that never installed a
+    /// hub (an error or a panic) as unavailable, so no request waits forever.
+    pub(crate) fn begin_mobile_startup(&self) -> MobileStartup {
+        self.mobile.send_if_modified(|status| match status {
+            MobileStatus::Unavailable => {
+                *status = MobileStatus::Starting;
+                true
+            }
+            MobileStatus::Starting | MobileStatus::Running(_) => false,
+        });
+        MobileStartup(self.mobile.clone())
     }
 
     /// Make the phone hub reachable from every clone of this state. Only the
     /// first install takes effect.
     pub(crate) fn install_mobile(&self, hub: Arc<MobileHub>) {
-        let _ = self.mobile.set(hub);
+        self.mobile.send_if_modified(|status| match status {
+            MobileStatus::Running(_) => false,
+            MobileStatus::Starting | MobileStatus::Unavailable => {
+                *status = MobileStatus::Running(hub);
+                true
+            }
+        });
     }
 
     pub(crate) fn identity(&self) -> &RuntimeIdentity {
@@ -89,8 +156,8 @@ impl AppState {
 
     /// Warm the lazy indexes for a project the user just opened, in the
     /// background: the cbase frontmatter index (any later `.cbase` query hits
-    /// warm per-file entries) and, for git repos, the name-search index plus its
-    /// watcher invalidation wiring (HEAD moves and worktree file changes). Best-effort and once per process per
+    /// warm per-file entries) and, for git repos, the name-search FST plus its
+    /// HeadMoved invalidation wiring. Best-effort and once per process per
     /// path; never blocks the calling request.
     pub(crate) fn spawn_index_prewarm(&self, repo_path: PathBuf) {
         if !repo_path.is_dir() || !self.prewarm.first_visit(&repo_path) {
@@ -130,7 +197,7 @@ impl AppState {
                             "root": repo_path.display().to_string(),
                             "cbase_files": rows.len(),
                             "cbase_ms": perf::elapsed_ms(started),
-                            "name_index_enqueued": is_git_repo,
+                            "fst_enqueued": is_git_repo,
                         }),
                     );
                 }
@@ -154,10 +221,6 @@ impl AppState {
 
     pub(crate) fn latest_release_cache(&self) -> &Arc<LatestReleaseCache> {
         &self.latest_release_cache
-    }
-
-    pub(crate) fn usage_cache(&self) -> &Arc<UsageCache> {
-        &self.usage_cache
     }
 
     pub(crate) fn pool(&self) -> &Pool<Sqlite> {

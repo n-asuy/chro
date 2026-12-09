@@ -1,8 +1,16 @@
 //! Desktop-owned credentials and the transport to a session's remote server.
 mod auth;
-mod bundle;
-pub use auth::{begin_sign_in, cancel_sign_in, sign_in, sign_out, status, CloudSettings};
-pub use bundle::{git, import_bundle, repository_bundle};
+pub mod checkout;
+pub(crate) mod credential_build;
+mod git;
+pub mod lfs;
+pub mod transport;
+pub mod workstate;
+pub use auth::{
+    begin_sign_in, cancel_sign_in, sign_in, sign_out, start_sign_in, status, CloudSettings,
+    CloudStatus,
+};
+pub use git::{git, git_env, git_output};
 
 use anyhow::{bail, Context, Result};
 use reqwest::{Client, Method};
@@ -75,24 +83,15 @@ impl CloudClient {
         }
     }
 
-    pub async fn upload(&self, base: &str, path: &str, bytes: Vec<u8>) -> Result<()> {
-        auth::validate_url(base)?;
-        let response = self
-            .client
-            .post(format!("{}{path}", base.trim_end_matches('/')))
-            .header("cf-access-token", &self.token)
-            .body(bytes)
-            .send()
-            .await
-            .context("Cannot reach cloud service")?;
-        reject_signed_out(&response).await?;
-        if !response.status().is_success() {
-            bail!(
-                "Cloud repository upload failed ({}). Sign in again if access expired.",
-                response.status()
-            );
-        }
-        Ok(())
+    /// The session's repository on the machine at `endpoint`, reached with
+    /// this client's sign-in.
+    pub fn remote(&self, endpoint: &str, session: uuid::Uuid) -> Result<transport::Remote> {
+        auth::validate_url(endpoint)?;
+        Ok(transport::Remote::new(
+            endpoint,
+            session,
+            self.token.clone(),
+        ))
     }
 
     pub async fn json<T: DeserializeOwned>(
@@ -122,7 +121,8 @@ impl CloudClient {
             }
             match instance.state.as_str() {
                 "ready" => {
-                    auth::validate_url(&instance.endpoint)?;
+                    self.wait_until_serving(&instance.endpoint, deadline)
+                        .await?;
                     return Ok(instance);
                 }
                 "sleeping" => {
@@ -143,10 +143,7 @@ impl CloudClient {
                 "provisioning" => {}
                 other => bail!("Unknown cloud instance state: {other}"),
             }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("Cloud instance took too long to become ready. Retry this session.");
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            pause_before(deadline).await?;
             instance = self
                 .json(
                     base,
@@ -157,6 +154,52 @@ impl CloudClient {
                 .await?;
         }
     }
+
+    /// A ready instance is a machine that is on. Its server comes up a moment
+    /// later, and until then the gateway can only answer with an error.
+    async fn wait_until_serving(
+        &self,
+        endpoint: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let health = auth::validate_url(endpoint)?.join("/health")?;
+        loop {
+            let answer = self
+                .client
+                .get(health.clone())
+                .header("cf-access-token", &self.token)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            if let Ok(response) = answer {
+                reject_signed_out(&response).await?;
+                if response.status().is_success() {
+                    return Ok(());
+                }
+            }
+            pause_before(deadline).await?;
+        }
+    }
+}
+
+/// Where a person watches and operates the instance's display. One host serves
+/// the server and the screen, so the screen's socket lives under its path too.
+pub fn screen_url(instance: &Instance) -> Result<String> {
+    let mut url = auth::validate_url(&instance.endpoint)?.join("/_screen/vnc.html")?;
+    url.query_pairs_mut()
+        .append_pair("autoconnect", "1")
+        .append_pair("resize", "scale")
+        .append_pair("path", "_screen/websockify");
+    Ok(url.into())
+}
+
+/// Waits between two looks at an instance that is still coming up.
+async fn pause_before(deadline: tokio::time::Instant) -> Result<()> {
+    if tokio::time::Instant::now() >= deadline {
+        bail!("Cloud instance took too long to become ready. Retry this session.");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Ok(())
 }
 
 /// The edge answers a stale token by sending it to the login page, and a
@@ -178,12 +221,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn gateway_requests_and_uploads_use_client_token() {
+    async fn gateway_requests_use_client_token() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let edge = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..1 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = vec![0; 8192];
                 let size = socket.read(&mut bytes).await.unwrap();
@@ -209,10 +252,6 @@ mod tests {
             .request(&base, Method::GET, "/rpc/cloud/runs/run/snapshot", None)
             .await
             .unwrap();
-        client
-            .upload(&base, "/rpc/cloud/repositories/repo", vec![1, 2, 3])
-            .await
-            .unwrap();
         edge.await.unwrap();
     }
     #[tokio::test]
@@ -232,6 +271,15 @@ mod tests {
             assert!(request.contains("\"session_id\":\"session-one\""));
             let body = json!({"id": "instance-one", "session_id": "session-one", "state": "ready", "endpoint": endpoint}).to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(
+                socket.read(&mut bytes).await.unwrap() > 0,
+                "health request arrived"
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
         });
         let client = CloudClient {
             client: Client::new(),
@@ -247,5 +295,59 @@ mod tests {
             "instance-one"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn the_screen_and_its_socket_stay_under_the_screen_path() {
+        let instance = Instance {
+            id: "instance-one".into(),
+            session_id: "session-one".into(),
+            state: "ready".into(),
+            endpoint: "https://one.example.test".into(),
+            failure_reason: None,
+        };
+        assert_eq!(
+            screen_url(&instance).unwrap(),
+            "https://one.example.test/_screen/vnc.html?autoconnect=1&resize=scale&path=_screen%2Fwebsockify"
+        );
+    }
+    #[tokio::test]
+    async fn an_instance_is_handed_out_only_once_its_server_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = base.clone();
+        let server = tokio::spawn(async move {
+            let ready = json!({"id": "instance-one", "session_id": "session-one", "state": "ready", "endpoint": endpoint}).to_string();
+            let mut paths = Vec::new();
+            for (status, body) in [(200, ready.as_str()), (500, ""), (503, ""), (200, "{}")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 8192];
+                let size = socket.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..size]).to_lowercase();
+                assert!(request.contains("cf-access-token: test-token\r\n"));
+                paths.push(request.split(" http/").next().unwrap().to_string());
+                socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        let client = CloudClient {
+            client: Client::new(),
+            settings: CloudSettings {
+                control_plane_url: base,
+                audience: "test".into(),
+                transfer_url: "http://127.0.0.1".into(),
+            },
+            token: "test-token".into(),
+        };
+        client.instance("session-one").await.unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "post /v1/instances",
+                "get /health",
+                "get /health",
+                "get /health"
+            ]
+        );
     }
 }

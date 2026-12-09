@@ -2,7 +2,7 @@
 
 use axum::{extract::State, Extension};
 use db::models::TaskRecord;
-use server_contract::{
+use server_contract::operator::{
     api::{CallerView, StatusView},
     CONTRACT_REV,
 };

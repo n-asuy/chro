@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -7,6 +8,17 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::slug::generate_slug;
+
+/// `app_meta` key holding the ids of every project that backs general-purpose
+/// ("scratch") chats, as a JSON array of UUID strings.
+///
+/// Identity is persisted here instead of being re-derived by comparing
+/// `git_repo_path` against the current chats root: the database is shared
+/// across builds whose chats roots differ, so a path comparison flips the flag
+/// depending on which build happens to be running. Kept in `app_meta` rather
+/// than a new column so older binaries sharing this database keep booting
+/// (their migrator rejects unknown applied migrations).
+const GENERAL_PROJECT_IDS_KEY: &str = "general_project_ids";
 
 /// Project record
 ///
@@ -22,8 +34,6 @@ pub struct ProjectRecord {
     pub dev_script: Option<String>,
     pub cleanup_script: Option<String>,
     pub copy_files: Option<String>,
-    /// Identity color rendered as a small dot next to the project name.
-    /// A preset palette name or normalized "#rrggbb"; `None` means no color.
     pub badge_color: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -40,18 +50,21 @@ const BADGE_COLOR_PRESETS: [&str; 9] = [
 ///
 /// Accepts a preset palette name (stored verbatim) or 3-/6-digit hex with or
 /// without the leading `#` (canonicalized to `#rrggbb`). Anything else is
-/// rejected with `None` so callers can 400.
+/// rejected with `None` so callers can return a bad request.
 pub fn normalize_badge_color(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if BADGE_COLOR_PRESETS.contains(&trimmed) {
         return Some(trimmed.to_string());
     }
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !hex.chars().all(|character| character.is_ascii_hexdigit()) {
         return None;
     }
     let expanded = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
+        3 => hex
+            .chars()
+            .flat_map(|character| [character, character])
+            .collect::<String>(),
         6 => hex.to_string(),
         _ => return None,
     };
@@ -146,20 +159,33 @@ impl ProjectRecord {
             .unwrap_or_else(|| Self::infer_name_from_path(git_repo_path));
 
         let project = ProjectRecord::new(resolved_name, git_repo_path.to_string());
-        sqlx::query(
-            "INSERT INTO project_records (id, slug, name, git_repo_path, setup_script, dev_script, cleanup_script, copy_files, created_at, updated_at)
-             VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
-        )
-        .bind(project.id)
-        .bind(&project.slug)
-        .bind(&project.name)
-        .bind(&project.git_repo_path)
-        .bind(project.created_at)
-        .bind(project.updated_at)
-        .execute(pool)
-        .await?;
-
+        project.insert(pool).await?;
         Ok(project)
+    }
+
+    /// Persist the project row with every column as given.
+    pub async fn insert<'e, E>(&self, executor: E) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
+        sqlx::query(
+            "INSERT INTO project_records (id, slug, name, git_repo_path, setup_script, dev_script, cleanup_script, copy_files, badge_color, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(self.id)
+        .bind(&self.slug)
+        .bind(&self.name)
+        .bind(&self.git_repo_path)
+        .bind(&self.setup_script)
+        .bind(&self.dev_script)
+        .bind(&self.cleanup_script)
+        .bind(&self.copy_files)
+        .bind(&self.badge_color)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .execute(executor)
+        .await?;
+        Ok(())
     }
 
     /// Fetch a project by slug.
@@ -197,6 +223,62 @@ impl ProjectRecord {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    /// Ids of every project that backs general-purpose ("scratch") chats.
+    /// Unparseable entries are ignored rather than failing the whole read.
+    pub async fn general_project_ids(pool: &Pool<Sqlite>) -> Result<HashSet<Uuid>, sqlx::Error> {
+        let raw = sqlx::query_scalar::<_, String>("SELECT value FROM app_meta WHERE key = ?")
+            .bind(GENERAL_PROJECT_IDS_KEY)
+            .fetch_optional(pool)
+            .await?;
+        let Some(raw) = raw else {
+            return Ok(HashSet::new());
+        };
+        let entries: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(entries
+            .iter()
+            .filter_map(|entry| Uuid::parse_str(entry).ok())
+            .collect())
+    }
+
+    /// Mark a project as backing general-purpose chats. Idempotent, and atomic
+    /// per statement so concurrent registrations cannot drop each other.
+    pub async fn register_general_project(
+        pool: &Pool<Sqlite>,
+        id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO app_meta (key, value) VALUES (?, json_array()) ON CONFLICT(key) DO NOTHING")
+            .bind(GENERAL_PROJECT_IDS_KEY)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "UPDATE app_meta SET value = json_insert(value, '$[#]', ?2)
+             WHERE key = ?1
+               AND NOT EXISTS (SELECT 1 FROM json_each(app_meta.value) WHERE json_each.value = ?2)",
+        )
+        .bind(GENERAL_PROJECT_IDS_KEY)
+        .bind(id.to_string())
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Register chats-root rows created before the registry existed: every
+    /// build keyed its hidden "General" project on its own chats directory, so
+    /// a shared database accumulates one such row per checkout. All of them
+    /// are general; recognizing them is what keeps their chats in the Chats
+    /// section instead of surfacing as a project named "General".
+    pub async fn adopt_legacy_general_projects(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+        for project in Self::list_all(pool).await? {
+            let is_chats_root = Path::new(&project.git_repo_path)
+                .file_name()
+                .is_some_and(|name| name == "chats");
+            if project.name == "General" && is_chats_root {
+                Self::register_general_project(pool, project.id).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Derive a human-friendly name from a repository path.
     pub fn infer_name_from_path(path: &str) -> String {
         Path::new(path)
@@ -223,10 +305,7 @@ mod tests {
 
     #[test]
     fn normalize_badge_color_accepts_hex_forms() {
-        assert_eq!(
-            normalize_badge_color("#8A6AD2").as_deref(),
-            Some("#8a6ad2")
-        );
+        assert_eq!(normalize_badge_color("#8A6AD2").as_deref(), Some("#8a6ad2"));
         assert_eq!(normalize_badge_color("8a6ad2").as_deref(), Some("#8a6ad2"));
         assert_eq!(normalize_badge_color("#fa0").as_deref(), Some("#ffaa00"));
         assert_eq!(
@@ -243,7 +322,16 @@ mod tests {
 
     #[test]
     fn normalize_badge_color_rejects_garbage() {
-        for invalid in ["", "#", "#12", "#12345", "#1234567", "crimson", "#ggg", "rgb(1,2,3)"] {
+        for invalid in [
+            "",
+            "#",
+            "#12",
+            "#12345",
+            "#1234567",
+            "crimson",
+            "#ggg",
+            "rgb(1,2,3)",
+        ] {
             assert_eq!(normalize_badge_color(invalid), None, "input: {invalid}");
         }
     }
@@ -275,5 +363,75 @@ mod tests {
             .await
             .unwrap();
         assert!(cleared.badge_color.is_none());
+    }
+
+    #[tokio::test]
+    async fn general_registry_roundtrip_is_idempotent() {
+        let pool = migrated_pool().await;
+        assert!(ProjectRecord::general_project_ids(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        ProjectRecord::register_general_project(&pool, first)
+            .await
+            .unwrap();
+        ProjectRecord::register_general_project(&pool, first)
+            .await
+            .unwrap();
+        ProjectRecord::register_general_project(&pool, second)
+            .await
+            .unwrap();
+
+        let ids = ProjectRecord::general_project_ids(&pool).await.unwrap();
+        assert_eq!(ids, HashSet::from([first, second]));
+
+        let raw: String = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
+            .bind(GENERAL_PROJECT_IDS_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let entries: Vec<String> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(entries.len(), 2, "double registration must not duplicate");
+    }
+
+    #[tokio::test]
+    async fn adopting_legacy_rows_flags_only_chats_roots_named_general() {
+        let pool = migrated_pool().await;
+        let orig = ProjectRecord::ensure_with_name_hint(
+            &pool,
+            "/checkouts/a/crates/config/../../dev_assets/chats",
+            Some("General"),
+        )
+        .await
+        .unwrap();
+        let gpui = ProjectRecord::ensure_with_name_hint(
+            &pool,
+            "/checkouts/b/dev_assets/chats",
+            Some("General"),
+        )
+        .await
+        .unwrap();
+        let repo = ProjectRecord::ensure_with_name_hint(&pool, "/work/repo", None)
+            .await
+            .unwrap();
+        let decoy =
+            ProjectRecord::ensure_with_name_hint(&pool, "/work/general-repo", Some("General"))
+                .await
+                .unwrap();
+
+        ProjectRecord::adopt_legacy_general_projects(&pool)
+            .await
+            .unwrap();
+        ProjectRecord::adopt_legacy_general_projects(&pool)
+            .await
+            .unwrap();
+
+        let ids = ProjectRecord::general_project_ids(&pool).await.unwrap();
+        assert_eq!(ids, HashSet::from([orig.id, gpui.id]));
+        assert!(!ids.contains(&repo.id));
+        assert!(!ids.contains(&decoy.id));
     }
 }

@@ -1,0 +1,24 @@
+[package]
+name = "cli"
+version = "0.1.65"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "chro"
+path = "src/main.rs"
+
+[features]
+default = []
+cloud = ["chro-server/cloud"]
+
+[dependencies]
+chro-server.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+process = { workspace = true }
+serde_json.workspace = true
+tempfile = "3"

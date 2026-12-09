@@ -10,16 +10,15 @@ use approvals::Approvals;
 use async_trait::async_trait;
 use config::Config;
 use db::{
-    models::{ProjectRecord, TaskMerge, TaskRecord, TaskRun},
+    models::{AutomationRun, ProjectRecord, TaskMerge, TaskRecord, TaskRun},
     types::{RunStatus, TaskStatus},
     DBService,
 };
-use diff_stream;
 use events::MsgStore;
 use executors::{
     BaseCodingAgent, CodingAgent, ExecutionEnv, ExecutionProcess, ExecutorApprovalService,
-    ExecutorConfigs, ExecutorExitResult, ExecutorProfileId, NoopExecutorApprovalService,
-    RepoContext, StandardCodingAgentExecutor,
+    ExecutorConfigs, ExecutorExitResult, ExecutorProfileId, RepoContext,
+    StandardCodingAgentExecutor,
 };
 use futures::{
     stream::{self, BoxStream},
@@ -28,10 +27,12 @@ use futures::{
 use git::{DiffTarget, GitService};
 use log_types::{Diff, LogEntry};
 use runtime::{
+    automations::is_no_report,
     container::{ContainerError, ContainerService},
     ExecutionEvent, ExecutionEventStream, ExecutionStartParams,
 };
 use serde_json::Value;
+use server_contract::ExecutionLocation;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::{broadcast, oneshot, watch, RwLock},
@@ -47,6 +48,8 @@ use crate::MsgStoreMap;
 
 mod cloud;
 mod executor_approval_bridge;
+mod remote_host;
+pub use cloud::{CloudResolution, CloudResultChanges, CloudResultChoice};
 
 use executor_approval_bridge::ExecutorApprovalBridge;
 
@@ -77,11 +80,35 @@ pub struct LocalContainerService {
     run_finished_hook: Arc<RwLock<Option<RunFinishedHook>>>,
     approval_pending_hook: Arc<RwLock<Option<RunApprovalPendingHook>>>,
     session_tokens: SessionTokens,
+    /// Checkouts whose session is running a turn in Cloud. Their state was
+    /// sent to the machine and the result comes back into them, so nothing
+    /// may write to them meanwhile.
+    cloud_held: Arc<std::sync::RwLock<HashSet<PathBuf>>>,
+    /// The remote host registry turns on a host read.
+    remote_hosts: Arc<std::sync::RwLock<Arc<crate::remote_host::RemoteHosts>>>,
+    /// Running remote turns, for their connection state and Reconnect.
+    remote_turns: Arc<RwLock<HashMap<Uuid, Arc<remote_host::RemoteTurnLink>>>>,
+    /// Runs held open with no execution (see [`Self::hold_run`]).
+    held_runs: Arc<RwLock<HashSet<Uuid>>>,
 }
 
 struct ExecutionHandle {
     cancel: oneshot::Sender<()>,
     join: JoinHandle<()>,
+}
+
+pub(crate) struct CloudHold {
+    held: Arc<std::sync::RwLock<HashSet<PathBuf>>>,
+    checkout: PathBuf,
+}
+
+impl Drop for CloudHold {
+    fn drop(&mut self) {
+        self.held
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.checkout);
+    }
 }
 
 fn task_status_for_terminal_run_status(run_status: RunStatus) -> Option<TaskStatus> {
@@ -99,6 +126,14 @@ impl LocalContainerService {
         cursor: u64,
     ) -> std::io::Result<(Vec<LogEntry>, u64, bool)> {
         log_writer::read_log_page(&self.logs_dir, run_id, cursor).await
+    }
+    /// Whether any of the runs' logs holds any of `texts` (newest run first).
+    pub async fn run_logs_mention(
+        &self,
+        run_ids: &[Uuid],
+        texts: &[&str],
+    ) -> std::io::Result<bool> {
+        log_writer::logs_mention(&self.logs_dir, run_ids, texts).await
     }
     pub fn cloud_repository_root(&self) -> PathBuf {
         self.logs_dir.join("cloud-repositories")
@@ -130,6 +165,73 @@ impl LocalContainerService {
             run_finished_hook: Arc::new(RwLock::new(None)),
             approval_pending_hook: Arc::new(RwLock::new(None)),
             session_tokens: SessionTokens::new(),
+            cloud_held: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            remote_hosts: Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::remote_host::RemoteHosts::of_this_profile(),
+            ))),
+            remote_turns: Arc::new(RwLock::new(HashMap::new())),
+            held_runs: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    /// The remote host registry.
+    pub fn remote_hosts(&self) -> Arc<crate::remote_host::RemoteHosts> {
+        self.remote_hosts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces where remote hosts and their keys are kept. The app keeps the
+    /// profile's registry; a test points it at its own file and store.
+    pub fn use_remote_hosts(&self, hosts: crate::remote_host::RemoteHosts) {
+        *self.remote_hosts.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(hosts);
+    }
+
+    /// Keep `run_id` open with no agent behind it: it gets a live log store
+    /// that starts with `history` (the run's conversation so far, as an
+    /// agent's normalizer would have pushed it), so clients following the
+    /// run see that conversation and every approval created for it, and the
+    /// orphan sweep treats it as running. Holding a run twice keeps the
+    /// first store. Nothing ever finishes it; only a parity fixture's server
+    /// holds runs.
+    pub async fn hold_run(&self, run_id: Uuid, history: Vec<LogEntry>) {
+        self.msg_stores
+            .write()
+            .await
+            .entry(run_id)
+            .or_insert_with(|| {
+                let store = Arc::new(MsgStore::new());
+                for entry in history {
+                    // The run has not finished; its clients must keep following.
+                    if !matches!(entry, LogEntry::Finished) {
+                        store.push(entry);
+                    }
+                }
+                store
+            });
+        self.held_runs.write().await.insert(run_id);
+    }
+
+    /// Whether `path` lies in a checkout held by a turn running in Cloud.
+    pub fn cloud_holds(&self, path: &Path) -> bool {
+        self.cloud_held
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|held| path.starts_with(held))
+    }
+
+    /// Holds `checkout` until the returned guard is dropped.
+    pub(crate) fn hold_for_cloud(&self, checkout: &Path) -> CloudHold {
+        let checkout = checkout.to_path_buf();
+        self.cloud_held
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(checkout.clone());
+        CloudHold {
+            held: self.cloud_held.clone(),
+            checkout,
         }
     }
 
@@ -273,9 +375,9 @@ impl LocalContainerService {
     /// survives worktree deletion: fork resolves the source's code state from
     /// it, so it must be a real commit, not a value the frontend may or may not
     /// backfill. Best-effort — a non-git workspace has no HEAD.
-    async fn record_run_start_commit(&self, run_id: Uuid, workspace_path: &PathBuf) {
+    async fn record_run_start_commit(&self, run_id: Uuid, workspace_path: &Path) {
         let git = self.git.clone();
-        let workspace = workspace_path.clone();
+        let workspace = workspace_path.to_path_buf();
         let head = runtime::perf::spawn_blocking_instrumented("git.run_start_head", move || {
             git.head_commit(&workspace)
         })
@@ -297,18 +399,13 @@ impl LocalContainerService {
 
     /// Auto-commit changes after successful execution.
     /// Commits all changes in the workspace if any exist.
-    async fn try_commit_changes(
-        &self,
-        run_id: Uuid,
-        task_id: Option<Uuid>,
-        workspace_path: &PathBuf,
-    ) {
+    async fn try_commit_changes(&self, run_id: Uuid, workspace_path: &Path) {
         let message = format!("Auto-commit changes from task run {}", run_id);
 
         // commit_all runs a blocking git status scan + commit; offload it so it
         // never ties up an async worker thread on large worktrees.
         let git = self.git.clone();
-        let workspace = workspace_path.clone();
+        let workspace = workspace_path.to_path_buf();
         let result = runtime::perf::spawn_blocking_instrumented("git.auto_commit", move || {
             git.commit_all(&workspace, &message)
         })
@@ -321,7 +418,7 @@ impl LocalContainerService {
             Ok(Ok(Some(oid))) => Some(oid.clone()),
             _ => {
                 let git = self.git.clone();
-                let workspace = workspace_path.clone();
+                let workspace = workspace_path.to_path_buf();
                 runtime::perf::spawn_blocking_instrumented("git.after_head", move || {
                     git.head_commit(&workspace)
                 })
@@ -351,8 +448,9 @@ impl LocalContainerService {
                     %oid,
                     "[try_commit_changes] committed changes"
                 );
-                if let Some(task_id) = task_id {
-                    self.settle_home_dir(task_id, workspace_path, &oid).await;
+                if let Ok(run) = TaskRun::get(self.db.pool(), run_id).await {
+                    self.settle_home_dir(run.task_id, workspace_path, &oid)
+                        .await;
                 }
             }
             Ok(Ok(None)) => {
@@ -378,25 +476,6 @@ impl LocalContainerService {
         }
     }
 
-    /// Settle a finished run, then hand the outcome to post-completion
-    /// housekeeping.
-    ///
-    /// The order is load-bearing. `mark_run_completion` clears the task's
-    /// `active_session_id`, and that is the single fact the UI reads to stop
-    /// showing the session as running. Housekeeping — today a full
-    /// `git status` + `add` + `commit` — can take many seconds and can stall
-    /// on a large or locked worktree, so it must never sit between the agent
-    /// exiting and the run being recorded as finished. Awaiting it first once
-    /// left the sidebar spinning long after the conversation showed the turn
-    /// was done.
-    ///
-    /// Expressing the sequence here rather than as two adjacent statements at
-    /// the call site keeps the ordering in one place and lets a test observe
-    /// it: `housekeeping` runs with the completion already persisted.
-    /// Address a task that has none yet: the lowest common ancestor of the
-    /// paths its first auto-commit touched. A task dispatched from a directory
-    /// already carries its address and is left alone, as is a task whose
-    /// commit touched nothing usable.
     async fn settle_home_dir(&self, task_id: Uuid, workspace_path: &Path, commit_sha: &str) {
         let task = match TaskRecord::find_by_id(self.db.pool(), task_id).await {
             Ok(Some(task)) => task,
@@ -678,7 +757,8 @@ impl LocalContainerService {
     /// Derive a one-line outcome from the run's final assistant message and
     /// persist it: per-session on `task_sessions.summary`, and denormalized
     /// onto the task as `last_summary` for list surfaces. No-op when the run
-    /// produced no assistant prose (e.g. it only ran tools).
+    /// produced no assistant prose (e.g. it only ran tools) or was a scheduled
+    /// run with nothing to report.
     async fn record_run_outcome(
         &self,
         run_id: Uuid,
@@ -686,11 +766,25 @@ impl LocalContainerService {
         update_task_summary: bool,
     ) -> Result<(), ContainerError> {
         let entries = self.fetch_logs(run_id).await?;
-        let Some(summary) = crate::transcript::last_assistant_text(&entries)
-            .and_then(|text| crate::transcript::outcome_summary(&text))
-        else {
+        let run = TaskRun::find_by_id(self.db.pool(), run_id).await?;
+        let reply = tokio::task::spawn_blocking(move || {
+            crate::run_replay::final_reply(run.as_ref(), &entries)
+        })
+        .await?;
+        let Some(reply) = reply else {
             return Ok(());
         };
+        let Some(summary) = crate::transcript::outcome_summary(&reply) else {
+            return Ok(());
+        };
+        // NO_REPORT is the agent's answer to the scheduler, not an outcome.
+        if is_no_report(&reply)
+            && AutomationRun::find_by_task_run(self.db.pool(), run_id)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
 
         db::models::TaskSession::set_summary_by_run_id(self.db.pool(), run_id, &summary).await?;
         if update_task_summary {
@@ -779,12 +873,18 @@ impl LocalContainerService {
         mut cancel_rx: oneshot::Receiver<()>,
         msg_store: Arc<MsgStore>,
     ) -> Result<(), ContainerError> {
-        let cloud: Option<String> = sqlx::query_scalar("SELECT l.location FROM session_execution_locations l JOIN task_runs r ON r.task_id = l.task_id WHERE r.id = ?")
-            .bind(params.task_run_id).fetch_optional(self.db.pool()).await?;
-        if cloud.as_deref() == Some("cloud") {
-            return self
-                .run_cloud_execution(params, events_tx, cancel_rx, msg_store)
-                .await;
+        match db::models::SessionLocation::of_run(self.db.pool(), params.task_run_id).await? {
+            Some(ExecutionLocation::Cloud) => {
+                return self
+                    .run_cloud_execution(params, events_tx, cancel_rx, msg_store)
+                    .await;
+            }
+            Some(ExecutionLocation::RemoteHost(host)) => {
+                return self
+                    .run_remote_host_execution(params, host, events_tx, cancel_rx, msg_store)
+                    .await;
+            }
+            Some(ExecutionLocation::Computer) | None => {}
         }
         let run_id = params.task_run_id;
         let process_started_at = std::time::Instant::now();
@@ -807,25 +907,22 @@ impl LocalContainerService {
             agent_kind = ?agent_kind,
             "[run_execution_process] using coding agent"
         );
+        if let Some(resume) = params.resume_session_id.as_deref() {
+            self.bring_conversation_back(run_id, agent_kind, resume, &params.workspace_path)
+                .await?;
+        }
 
         let task_id = TaskRun::find_by_id(self.db.pool(), params.task_run_id)
             .await?
             .map(|run| run.task_id);
 
-        let approvals_service: Arc<dyn ExecutorApprovalService> = if matches!(
-            agent_kind,
-            BaseCodingAgent::Codex | BaseCodingAgent::ClaudeCode | BaseCodingAgent::Pi
-        ) {
-            ExecutorApprovalBridge::new(
-                self.approvals.clone(),
-                params.task_run_id,
-                task_id,
-                self.db.clone(),
-                self.approval_pending_hook.read().await.clone(),
-            )
-        } else {
-            Arc::new(NoopExecutorApprovalService)
-        };
+        let approvals_service: Arc<dyn ExecutorApprovalService> = ExecutorApprovalBridge::new(
+            self.approvals.clone(),
+            params.task_run_id,
+            task_id,
+            self.db.clone(),
+            self.approval_pending_hook.read().await.clone(),
+        );
         agent.use_approvals(approvals_service.clone());
 
         let repo_names = Self::collect_workspace_repo_names(&params.workspace_path);
@@ -841,7 +938,7 @@ impl LocalContainerService {
                 .unwrap_or_else(|| task_id.to_string());
             env.insert(crate::session_processes::SESSION_ENV, session);
             env.insert(
-                "CHRO_SESSION_TOKEN",
+                executors::env::SESSION_TOKEN_ENV,
                 self.session_tokens.issue(task_id, run_id),
             );
         }
@@ -879,6 +976,7 @@ impl LocalContainerService {
         let mut child = spawned.child;
         let exit_signal = spawned.exit_signal;
         let executor_cancel = spawned.cancel;
+        let stop_grace = spawned.stop_grace;
 
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
@@ -1069,6 +1167,10 @@ impl LocalContainerService {
                 if let Some(cancel) = executor_cancel.as_ref() {
                     cancel.cancel();
                 }
+                // Let an agent that settles its own turn do so first.
+                if let Some(grace) = stop_grace {
+                    let _ = tokio::time::timeout(grace, &mut exit_signal_future).await;
+                }
                 let mut child_guard = child_arc.write().await;
                 let _ = child_guard.terminate().await;
                 let wait_result = child_guard.wait().await;
@@ -1094,16 +1196,7 @@ impl LocalContainerService {
                 let wait_result = child_guard.wait().await;
                 (reason, wait_result)
             }
-            _result = async {
-                loop {
-                    if completion_rx.changed().await.is_err() {
-                        return; // Sender dropped
-                    }
-                    if *completion_rx.borrow() {
-                        return; // Completion signaled
-                    }
-                }
-            } => {
+            _result = result_signaled(&mut completion_rx) => {
                 tracing::info!(%run_id, "[run_execution_process] completion signaled, killing process");
                 if let Some(cancel) = executor_cancel.as_ref() {
                     cancel.cancel();
@@ -1254,14 +1347,19 @@ impl LocalContainerService {
 
         tracing::debug!(%run_id, "[run_execution_process] calling finalize_run");
 
-        // The agent process is already gone, so the turn is done: record the
-        // completion first, auto-commit second. See `finalize_run`.
+        // Mark the run complete (which clears the task's `active_session_id`)
+        // BEFORE the auto-commit. The agent process is already gone by this
+        // point, so the turn is done — the sidebar's "running" spinner must
+        // resolve now. The auto-commit below is a full `git status` + `add` +
+        // `commit` that can take many seconds (and stall on a large or locked
+        // worktree); awaiting it before clearing `active_session_id` left the
+        // sidebar spinning long after the conversation already showed the turn
+        // finished. Completion visibility must not be gated on housekeeping.
         let commit_workspace = params.workspace_path.clone();
         let finalize = self
             .finalize_run(run_id, exit_code, move |status| async move {
                 if status == RunStatus::Completed {
-                    self.try_commit_changes(run_id, task_id, &commit_workspace)
-                        .await;
+                    self.try_commit_changes(run_id, &commit_workspace).await;
                 }
             })
             .await;
@@ -1385,14 +1483,16 @@ impl ContainerService for LocalContainerService {
 
         let run_id = params.task_run_id;
 
-        // Create the MsgStore before spawning so it is guaranteed to exist
-        // when the API response reaches the frontend (which may immediately
-        // open a log-stream WebSocket for this run).
-        let msg_store = Arc::new(MsgStore::new());
-        {
-            let mut map = self.msg_stores.write().await;
-            map.insert(run_id, msg_store.clone());
-        }
+        // The run's log store is normally registered with its row, because
+        // clients open the log stream as soon as the row reaches them. Keep
+        // that store so those streams receive this execution's log and end.
+        let msg_store = self
+            .msg_stores
+            .write()
+            .await
+            .entry(run_id)
+            .or_insert_with(|| Arc::new(MsgStore::new()))
+            .clone();
 
         // Gate the worker on registration so it can never finalize-and-remove
         // its own execution handle before this function has inserted it (the
@@ -1414,7 +1514,7 @@ impl ContainerService for LocalContainerService {
                 params,
                 events_tx.clone(),
                 cancel_rx,
-                msg_store,
+                msg_store.clone(),
             ))
             .catch_unwind()
             .await;
@@ -1434,6 +1534,13 @@ impl ContainerService for LocalContainerService {
                         "error": message,
                     }),
                 );
+                // The agent's log cannot say why chro lost it: record the
+                // reason for later replays and show it to current readers.
+                if let Err(err) = TaskRun::record_failure(service.db.pool(), run_id, &message).await
+                {
+                    error!(%run_id, error = %err, "failed to record why the execution failed");
+                }
+                msg_store.push_patch(log_types::run_failure_patch(&msg_store.history(), &message));
                 let _ = events_tx.send(ExecutionEvent::Error {
                     id: run_id,
                     message,
@@ -1524,7 +1631,9 @@ impl ContainerService for LocalContainerService {
 
     async fn release_task_run(&self, task_run_id: Uuid) {
         self.event_channels.write().await.remove(&task_run_id);
-        self.msg_stores.write().await.remove(&task_run_id);
+        if let Some(msg_store) = self.msg_stores.write().await.remove(&task_run_id) {
+            msg_store.push(LogEntry::Finished);
+        }
     }
 
     async fn execution_event_stream(
@@ -1545,13 +1654,14 @@ impl ContainerService for LocalContainerService {
         // every Running/Pending row really was owned by the previous process.
         // Keep the live-set guard anyway: calling this maintenance hook on a
         // running server must never make its workers disappear from the UI.
-        let live_run_ids = self
+        let mut live_run_ids = self
             .executions
             .read()
             .await
             .keys()
             .copied()
             .collect::<HashSet<_>>();
+        live_run_ids.extend(self.held_runs.read().await.iter().copied());
         let candidates =
             sqlx::query_scalar::<_, Uuid>("SELECT id FROM task_runs WHERE status IN (?, ?)")
                 .bind(RunStatus::Running)
@@ -1641,22 +1751,58 @@ impl ContainerService for LocalContainerService {
         task_run_id: Uuid,
         stats_only: bool,
     ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, ContainerError> {
+        self.stream_diff_scoped(task_run_id, stats_only, log_types::DiffScope::Branch)
+            .await
+    }
+
+    async fn stream_diff_scoped(
+        &self,
+        task_run_id: Uuid,
+        stats_only: bool,
+        scope: log_types::DiffScope,
+    ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, ContainerError> {
         let run = TaskRun::find_by_id(self.db.pool(), task_run_id)
             .await?
             .ok_or(ContainerError::TaskRunNotFound(task_run_id))?;
-        let location: Option<String> = sqlx::query_scalar(
-            "SELECT location FROM session_execution_locations WHERE task_id = ?",
-        )
-        .bind(run.task_id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        if location.as_deref() == Some("cloud")
-            && matches!(run.status, RunStatus::Pending | RunStatus::Running)
-        {
-            return self.cloud_diff_stream(task_run_id, stats_only).await;
+        match db::models::SessionLocation::get(self.db.pool(), run.task_id).await? {
+            Some(ExecutionLocation::Cloud)
+                if matches!(run.status, RunStatus::Pending | RunStatus::Running) =>
+            {
+                return self.cloud_diff_stream(task_run_id, stats_only).await;
+            }
+            // A remote host's turns change no files here.
+            Some(ExecutionLocation::RemoteHost(_)) => {
+                return Ok(stream::iter([
+                    Ok(diff_stream::snapshot_complete()),
+                    Ok(LogEntry::Finished),
+                ])
+                .boxed());
+            }
+            _ => {}
         }
         let project_repo_path = self.get_project_repo_path(run.task_id).await?;
         let latest_merge = TaskMerge::find_latest_by_task(self.db.pool(), run.task_id).await?;
+        let session_base = if scope == log_types::DiffScope::Session {
+            let first: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT before_head_commit FROM task_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
+            ).bind(run.task_id).fetch_optional(self.db.pool()).await?;
+            let before = first.flatten();
+            let git = self.git.clone();
+            let workspace = run.workspace_path.clone().map(PathBuf::from);
+            tokio::task::spawn_blocking(move || {
+                let commit = workspace
+                    .as_deref()
+                    .zip(before.as_deref())
+                    .and_then(|(path, before)| git.ancestor_commit(path, before));
+                match diff_stream::resolve_session_base(before.as_deref(), commit.is_some()) {
+                    diff_stream::DiffBase::Session(_) => commit,
+                    diff_stream::DiffBase::Branch => None,
+                }
+            })
+            .await?
+        } else {
+            None
+        };
 
         let is_ahead = match (run.branch_name.as_deref(), run.target_branch.as_deref()) {
             (Some(branch), Some(target_branch)) => {
@@ -1680,7 +1826,7 @@ impl ContainerService for LocalContainerService {
 
         if let Some(merge) = latest_merge {
             if let Some(commit) = merge.merge_commit() {
-                if is_clean && !is_ahead {
+                if session_base.is_none() && is_clean && !is_ahead {
                     return self
                         .create_merged_diff_stream(&project_repo_path, commit, stats_only)
                         .await;
@@ -1700,7 +1846,7 @@ impl ContainerService for LocalContainerService {
         // on every recompute so a rebase re-anchors the diff instead of leaking
         // the target branch's commits. Runs without a branch (e.g. non-git) fall
         // back to a fixed worktree HEAD captured now.
-        let base = match (run.branch_name.as_deref(), run.target_branch.as_deref()) {
+        let branch_base = match (run.branch_name.as_deref(), run.target_branch.as_deref()) {
             (Some(branch), Some(target_branch)) => diff_stream::BaseSource::MergeBase {
                 repo_path: project_repo_path.clone(),
                 branch: branch.to_string(),
@@ -1712,6 +1858,15 @@ impl ContainerService for LocalContainerService {
                 let head = tokio::task::spawn_blocking(move || git.head_commit(&wp)).await??;
                 diff_stream::BaseSource::Fixed(head)
             }
+        };
+        let base = if let Some(commit) = session_base {
+            diff_stream::BaseSource::Session {
+                worktree: workspace_path.clone(),
+                before: commit.as_oid().to_string(),
+                branch: Box::new(branch_base),
+            }
+        } else {
+            branch_base
         };
         let events = self.worktree_watchers.subscribe(workspace_path.clone());
         let handle =
@@ -1770,14 +1925,14 @@ impl LocalContainerService {
 
     async fn create_merged_diff_stream(
         &self,
-        project_repo_path: &PathBuf,
+        project_repo_path: &Path,
         merge_commit_id: &str,
         stats_only: bool,
     ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, ContainerError> {
         // get_diffs walks the commit tree via git2; offload so building a merged
         // diff stream never blocks an async worker thread.
         let git = self.git.clone();
-        let repo_path = project_repo_path.clone();
+        let repo_path = project_repo_path.to_path_buf();
         let commit_sha = merge_commit_id.to_string();
         let diffs = tokio::task::spawn_blocking(move || {
             git.get_diffs(
@@ -1842,6 +1997,24 @@ fn escape_json_pointer_segment(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
+/// Resolves once the stdout reader has seen the run's closing `result`.
+///
+/// The reader drops the sender when stdout reaches EOF. That is not a
+/// completion: an agent that prints its outcome and exits (or crashes) closes
+/// stdout just before its exit status is available, and treating the drop as
+/// success would race the process-exit arm and record a failed run as completed.
+/// After a drop this never resolves, so the exit status decides.
+async fn result_signaled(completion_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *completion_rx.borrow_and_update() {
+            return;
+        }
+        if completion_rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// Whether a stream message is the `result` that ends *our* turn.
 ///
 /// A run submits exactly one prompt, but the agent may run more turns than
@@ -1863,8 +2036,151 @@ fn result_closes_run(payload: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    use db::models::{AgentProfile, TaskSession};
+    use chrono::{SubsecRound, Utc};
+
+    use db::models::{AgentProfile, AutomationOutcome, AutomationTrigger, TaskSession};
+
+    #[tokio::test]
+    async fn auto_commit_assigns_the_first_usable_directory_and_preserves_explicit_root() {
+        let (service, temp) = build_service().await;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(process::std_command("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let (task_id, run_id) = seed_running_task(&service, RunStatus::Completed).await;
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(repo.join("src/deep/file.rs"), "first").unwrap();
+        service.try_commit_changes(run_id, &repo).await;
+        assert_eq!(
+            TaskRecord::get(service.db.pool(), task_id)
+                .await
+                .unwrap()
+                .home_dir
+                .as_deref(),
+            Some("src/deep")
+        );
+        std::fs::write(repo.join("README.md"), "later").unwrap();
+        service.try_commit_changes(run_id, &repo).await;
+        assert_eq!(
+            TaskRecord::get(service.db.pool(), task_id)
+                .await
+                .unwrap()
+                .home_dir
+                .as_deref(),
+            Some("src/deep")
+        );
+        sqlx::query("UPDATE task_records SET home_dir = '' WHERE id = ?")
+            .bind(task_id)
+            .execute(service.db.pool())
+            .await
+            .unwrap();
+        std::fs::write(repo.join("src/deep/file.rs"), "next").unwrap();
+        service.try_commit_changes(run_id, &repo).await;
+        assert_eq!(
+            TaskRecord::get(service.db.pool(), task_id)
+                .await
+                .unwrap()
+                .home_dir
+                .as_deref(),
+            Some("")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_signals_completion() {
+        let (tx, mut rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), result_signaled(&mut rx))
+            .await
+            .expect("a seen result completes the run");
+    }
+
+    #[tokio::test]
+    async fn stdout_ending_without_a_result_leaves_the_outcome_to_the_exit_status() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            result_signaled(&mut rx),
+        )
+        .await;
+        assert!(waited.is_err(), "a closed stdout is not a completion");
+    }
+
+    /// Wait until a followed log stream receives the run's end marker.
+    async fn sees_finished(mut followed: futures::stream::BoxStream<'static, LogEntry>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(entry) = followed.next().await {
+                if matches!(entry, LogEntry::Finished) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// A run's log store is registered with its row, before the executor
+    /// starts, and clients follow it from then on. Starting the execution must
+    /// keep that store: replacing it would strand every attached stream on a
+    /// store that never receives the run's log or its end.
+    #[tokio::test]
+    async fn start_execution_keeps_the_log_store_clients_already_follow() {
+        let (service, temp) = build_service().await;
+        // No run row exists, so the execution fails at once and finalizes.
+        let run_id = Uuid::new_v4();
+        let registered = Arc::new(MsgStore::new());
+        service
+            .msg_stores
+            .write()
+            .await
+            .insert(run_id, registered.clone());
+        let followed = registered.history_plus_stream();
+
+        service
+            .start_execution(ExecutionStartParams {
+                task_run_id: run_id,
+                executor_session_id: Uuid::new_v4(),
+                prompt: "prompt".into(),
+                workspace_path: temp.path().join("missing-workspace"),
+                resume_session_id: None,
+                force_new_attempt: None,
+                fork_session: false,
+                session_title_request: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            sees_finished(followed).await,
+            "the stream attached before the start must see the run end"
+        );
+    }
+
+    /// Releasing a run that never launched (or whose session was deleted) must
+    /// end the streams attached to it rather than leave them waiting forever.
+    #[tokio::test]
+    async fn release_task_run_ends_attached_log_streams() {
+        let (service, _temp) = build_service().await;
+        let run_id = Uuid::new_v4();
+        let registered = Arc::new(MsgStore::new());
+        service
+            .msg_stores
+            .write()
+            .await
+            .insert(run_id, registered.clone());
+        let followed = registered.history_plus_stream();
+
+        service.release_task_run(run_id).await;
+
+        assert!(sees_finished(followed).await);
+        assert!(!service.msg_stores.read().await.contains_key(&run_id));
+    }
 
     /// Build a `LocalContainerService` backed by a throwaway on-disk SQLite db.
     /// Only the fields the finalizer touches (`db`, the in-memory registries)
@@ -1949,6 +2265,133 @@ mod tests {
         .unwrap();
 
         (task.id, run.id)
+    }
+
+    /// A held run has no execution, yet the orphan sweep keeps it running
+    /// and it has a live log store; an unheld run beside it is still failed.
+    #[tokio::test]
+    async fn the_orphan_sweep_keeps_a_held_run_and_fails_the_rest() {
+        let (service, _temp) = build_service().await;
+        let pool = service.db.pool();
+        let (task_id, held) = seed_running_task(&service, RunStatus::Running).await;
+        let mut orphan = TaskRun::new_local(task_id, None);
+        orphan.status = RunStatus::Running;
+        orphan.insert(pool).await.unwrap();
+
+        let patch = LogEntry::JsonPatch(serde_json::json!([
+            { "op": "add", "path": "/entries/0", "value": { "content": "so far" } }
+        ]));
+        service
+            .hold_run(held, vec![patch.clone(), LogEntry::Finished])
+            .await;
+        service.hold_run(held, Vec::new()).await;
+        service.cleanup_orphan_executions().await.unwrap();
+        let store = service.msg_stores.read().await[&held].clone();
+        assert_eq!(store.history(), vec![patch], "history kept, never finished");
+
+        let held_run = TaskRun::get(pool, held).await.unwrap();
+        assert_eq!(held_run.status, RunStatus::Running);
+        assert_eq!(held_run.completed_at, None);
+        assert!(service.msg_stores.read().await.contains_key(&held));
+        assert_eq!(
+            TaskRun::get(pool, orphan.id).await.unwrap().status,
+            RunStatus::Failed
+        );
+        let task = TaskRecord::find_by_id(pool, task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            task.active_session_id.is_some(),
+            "the held session stays active"
+        );
+    }
+
+    /// A row in a session list shows what the session last had to say, and a
+    /// scheduled run with nothing to report says nothing.
+    #[tokio::test]
+    async fn a_scheduled_run_with_nothing_to_report_leaves_the_last_summary() {
+        let (service, _temp) = build_service().await;
+        let pool = service.db.pool();
+        let (task_id, person_run) = seed_running_task(&service, RunStatus::Completed).await;
+        let project_id = TaskRecord::find_by_id(pool, task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id;
+        sqlx::query(
+            "INSERT INTO automations (id, project_id, name, prompt, rrule, dtstart, timezone)
+             VALUES (?, ?, 'deps', 'check', 'FREQ=DAILY', datetime('now'), 'UTC')",
+        )
+        .bind(Uuid::nil())
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let scheduled_run = TaskRun::new_local(task_id, None);
+        scheduled_run.insert(pool).await.unwrap();
+        let mut occurrence = AutomationRun::new(
+            Uuid::nil(),
+            Utc::now(),
+            AutomationTrigger::Schedule,
+            AutomationOutcome::Running,
+        );
+        occurrence.task_run_id = Some(scheduled_run.id);
+        occurrence.insert(pool).await.unwrap();
+
+        for (run_id, reply, shown) in [
+            (scheduled_run.id, "tokio moved", "tokio moved"),
+            (scheduled_run.id, "NO_REPORT", "tokio moved"),
+            // Elsewhere the words are the agent's own.
+            (person_run, "NO_REPORT", "NO_REPORT"),
+        ] {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+            });
+            service
+                .append_logs(run_id, &[LogEntry::Stdout(format!("{line}\n"))])
+                .await
+                .unwrap();
+            service
+                .record_run_outcome(run_id, task_id, true)
+                .await
+                .unwrap();
+            let task = TaskRecord::find_by_id(pool, task_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.last_summary.as_deref(), Some(shown));
+        }
+
+        // Any agent's reply is read, not only Claude Code's stream.
+        let mut hermes_run = TaskRun::new_local(task_id, None);
+        hermes_run.executor_label = Some(r#"{"executor":"HERMES"}"#.to_string());
+        hermes_run.insert(pool).await.unwrap();
+        let chunk = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "tokio 1.48.3 is listed."},
+            }},
+        });
+        service
+            .append_logs(hermes_run.id, &[LogEntry::Stdout(format!("{chunk}\n"))])
+            .await
+            .unwrap();
+        service
+            .record_run_outcome(hermes_run.id, task_id, true)
+            .await
+            .unwrap();
+        let task = TaskRecord::find_by_id(pool, task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            task.last_summary.as_deref(),
+            Some("tokio 1.48.3 is listed.")
+        );
     }
 
     /// The core regression: when an execution ends abnormally, the finalizer
@@ -2082,7 +2525,8 @@ mod tests {
     async fn run_completion_stamps_task_with_subsecond_time() {
         let (service, _temp) = build_service().await;
         let (task_id, run_id) = seed_running_task(&service, RunStatus::Running).await;
-        let sent_at = Utc::now();
+        // SQLite's subsecond time has millisecond resolution.
+        let sent_at = Utc::now().trunc_subsecs(3);
 
         service.mark_run_completion(run_id, Some(0)).await.unwrap();
 
@@ -2117,18 +2561,11 @@ mod tests {
         assert_eq!(run_after.exit_code, None);
     }
 
-    /// Post-completion housekeeping (the auto-commit) must not gate the run
-    /// being recorded as finished: by the time it starts, the task's
-    /// `active_session_id` — the flag the UI reads to keep a session marked
-    /// running — is already cleared. Flipping the two back would leave the
-    /// sidebar spinning for the whole length of a `git status` + `commit`.
     #[tokio::test]
     async fn housekeeping_observes_the_run_already_completed() {
         let (service, _temp) = build_service().await;
         let (task_id, run_id) = seed_running_task(&service, RunStatus::Running).await;
         let pool = service.db.pool();
-
-        // Prove the precondition: the task looks busy before the run settles.
         let before = TaskRecord::find_by_id(pool, task_id)
             .await
             .unwrap()
@@ -2137,7 +2574,6 @@ mod tests {
 
         let seen_active_session = Arc::new(RwLock::new(None));
         let observer = seen_active_session.clone();
-
         let status = service
             .finalize_run(run_id, Some(0), move |_status| async move {
                 let task = TaskRecord::find_by_id(pool, task_id)
@@ -2148,13 +2584,8 @@ mod tests {
             })
             .await
             .unwrap();
-
         assert_eq!(status, RunStatus::Completed);
-        assert_eq!(
-            *seen_active_session.read().await,
-            Some(None),
-            "housekeeping ran before the completion was persisted"
-        );
+        assert_eq!(*seen_active_session.read().await, Some(None));
     }
 
     /// Seed a project + task + run with the given statuses and NO session row,

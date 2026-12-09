@@ -1,0 +1,30 @@
+[package]
+autotests = false
+name = "syntax-tables"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["compressed"]
+compressed = []
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[build-dependencies]
+process = { workspace = true }
+arborium-cmake = "=2.18.2"
+cc = "1"
+serde_json.workspace = true
+
+[dev-dependencies]
+parser.workspace = true
+serde_json.workspace = true
+arborium = { version = "=2.18.2", default-features = false }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

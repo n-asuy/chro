@@ -11,20 +11,21 @@
 //! - `config`: Preferences and executor configuration
 //! - `events`: Global event triggers
 //! - `developer`: Developer tools (worktree management)
-//! - `dev_events`: Local activity recording (dev builds only)
 //! - `images`: Image upload/serve (merged from api.rs)
 //! - `merges`: Merge record management (merged from api.rs)
 
+mod agent_sign_in;
 mod approvals;
 mod asset_response;
+mod automations;
 mod byte_range;
 mod cbase;
 pub(crate) mod cli_status;
 mod cloud;
-mod config;
+pub(crate) mod config;
 mod context_refs;
 mod dev_events;
-mod developer;
+pub(crate) mod developer;
 mod directory_map;
 mod events;
 mod filesystem;
@@ -32,28 +33,35 @@ mod flags;
 mod git;
 mod images;
 mod merges;
+mod model_catalog;
+#[cfg(feature = "parity-fixture")]
+mod parity_fixture;
+#[cfg(feature = "parity-fixture")]
+pub(crate) use parity_fixture::hold_fixture_runs;
 mod path_link;
 mod path_resolve;
 mod projects;
+pub(crate) mod remote_hosts;
+pub(crate) use remote_hosts::named_location;
+mod reply_images;
 pub(crate) mod session_list;
 mod sessions;
 mod skills;
 mod task_runs;
 mod tasks;
-pub(crate) mod usage;
 mod workspace;
 
 use axum::Router;
 
 use crate::AppState;
 
-/// Records every API request. Applied once, at the outermost layer of the API
-/// surface; see `dev_events` for why it lives outside the handlers.
 pub(crate) use dev_events::recorder as dev_events_recorder;
 
 pub(crate) fn router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
+        .merge(automations::router())
         .merge(projects::router())
+        .merge(directory_map::router())
         .merge(tasks::router())
         .merge(task_runs::router())
         .merge(sessions::router())
@@ -63,19 +71,24 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(approvals::router())
         .merge(config::router())
         .merge(cloud::router())
+        .merge(remote_hosts::router())
+        .merge(agent_sign_in::router())
         .merge(events::router())
         .merge(developer::router())
-        .merge(directory_map::router())
         .merge(cli_status::router())
-        .merge(usage::router())
         .merge(flags::router())
         .merge(images::router())
+        .merge(reply_images::router())
         .merge(merges::router())
         .merge(git::router())
         .merge(filesystem::router())
         .merge(cbase::router())
+        .merge(asset_response::router())
         .merge(dev_events::router())
-        .merge(crate::mobile::routes::router())
+        .merge(crate::mobile::routes::router());
+    #[cfg(feature = "parity-fixture")]
+    let router = router.merge(parity_fixture::router());
+    router
 }
 
 pub(crate) fn sessions_router() -> Router<AppState> {

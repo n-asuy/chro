@@ -11,9 +11,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ignore::WalkBuilder;
 
 use crate::error::CbaseError;
-use document::frontmatter::extract_properties;
 use crate::glob::DatasetMatcher;
 use crate::types::{CbaseDataset, CbaseRow};
+use document::frontmatter::extract_properties;
 
 /// A candidate file fed into the pure indexer.
 pub struct FileInput {
@@ -97,8 +97,7 @@ pub fn index_project(root: &Path, dataset: &CbaseDataset) -> Result<Vec<CbaseRow
     Ok(rows)
 }
 
-
-
+/// The display name is the filename with its final extension removed.
 fn to_relative_string(relative: &Path) -> String {
     relative
         .components()

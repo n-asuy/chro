@@ -69,27 +69,69 @@ struct CapturedWorkspaceTests {
 struct FixtureSessionsTests {
     @Test func archiveAndRestoreMoveASessionBetweenListAndArchive() async throws {
         let w = workspace()
-        try await w.archive(sessionID: "7a3f5d10-add")
+        try await w.archive(sessionID: "7a3f5d10-add", stoppingRun: false)
         #expect(await first(w.sessions()).contains { $0.id == "7a3f5d10-add" } == false)
         let archived = try await w.archivedSessions(projectID: "inv", matching: "", offset: 0).sessions
         #expect(archived.map(\.id) == ["7a3f5d10-add"])
         #expect(archived[0].archivedAt == fixedNow)
-        try await w.restore(sessionID: "7a3f5d10-add")
+        #expect(try await w.status(of: "7a3f5d10-add") == "cancelled")
+        try await w.restore(sessionID: "7a3f5d10-add", to: "completed")
         #expect(try await w.archivedSessions(projectID: "inv", matching: "", offset: 0).sessions.isEmpty)
-        #expect(await first(w.sessions()).map(\.id).contains("7a3f5d10-add"))
+        #expect(await first(w.sessions()).first { $0.id == "7a3f5d10-add" }?.status == "completed")
     }
 
     @Test func archivingStopsALiveSession() async throws {
         let w = workspace()
-        try await w.archive(sessionID: "5c1e0f6a-pol")
+        try await w.archive(sessionID: "5c1e0f6a-pol", stoppingRun: true)
         let entry = try await w.archivedSessions(projectID: "inv", matching: "", offset: 0).sessions[0]
         #expect(entry.session.isRunning == false)
         #expect(entry.session.awaitingInput == false)
     }
 
+    @Test func deleteRemovesASessionFromTheListOrTheArchive() async throws {
+        let w = workspace()
+        try await w.delete(sessionID: "bd50a1e2-img")
+        #expect(await first(w.sessions()).contains { $0.id == "bd50a1e2-img" } == false)
+        #expect(try await w.status(of: "bd50a1e2-img") == nil)
+        try await w.archive(sessionID: "7a3f5d10-add", stoppingRun: false)
+        try await w.delete(sessionID: "7a3f5d10-add")
+        #expect(try await w.archivedSessions(projectID: "inv", matching: "", offset: 0).total == 0)
+    }
+
+    /// A worktree two sessions share stays with the other one.
+    @Test func theDeletePlanNamesOnlyTheSessionsOwnWorktree() async throws {
+        let w = workspace()
+        let own = try await w.deletePlan(sessionID: "c4534455-rw")
+        #expect(own == SessionDeletePlan(branch: "ch/c453-reword-readme-summary", worktrees: ["/private/tmp/mm/iso/worktrees/ch/c453-reword-readme-summary"], uncommittedFiles: 1))
+        #expect(try await w.deletePlan(sessionID: "bd50a1e2-img").uncommittedFiles == 0)
+        #expect(try await w.deletePlan(sessionID: "7a3f5d10-add") == SessionDeletePlan(branch: "ch/e7a6-add-removestock-to-stock", worktrees: [], uncommittedFiles: 0))
+    }
+
+    @Test func aRefusingFixtureKeepsTheSession() async throws {
+        let w = FixtureWorkspace(scenario: .standard, now: { fixedNow }, deleteRefusal: "run did not stop")
+        await #expect(throws: ServiceError.unavailable("run did not stop")) { try await w.delete(sessionID: "bd50a1e2-img") }
+        #expect(try await w.status(of: "bd50a1e2-img") == "completed")
+    }
+
+    /// `-ChroLoseAnswers`: the change took effect, only its answer is missing.
+    @Test func aLostAnswerAppliesTheChange() async throws {
+        let sessions = ChroServiceContainer.fixture(losingAnswers: true).sessions
+        func lost(_ change: () async throws -> Void) async -> Bool {
+            do { try await change(); return false } catch { return (error as? ServiceError)?.isOutcomeUnknown == true }
+        }
+        #expect(await lost { try await sessions.archive(sessionID: "7a3f5d10-add", stoppingRun: false) })
+        #expect(try await sessions.status(of: "7a3f5d10-add") == "cancelled")
+        #expect(await lost { try await sessions.restore(sessionID: "7a3f5d10-add", to: "completed") })
+        #expect(try await sessions.status(of: "7a3f5d10-add") == "completed")
+        #expect(await lost { try await sessions.delete(sessionID: "7a3f5d10-add") })
+        #expect(try await sessions.status(of: "7a3f5d10-add") == nil)
+    }
+
     @Test func unknownSessionsThrow() async {
-        await #expect(throws: ServiceError.self) { try await workspace().archive(sessionID: "nope") }
-        await #expect(throws: ServiceError.self) { try await workspace().restore(sessionID: "nope") }
+        await #expect(throws: ServiceError.self) { try await workspace().archive(sessionID: "nope", stoppingRun: false) }
+        await #expect(throws: ServiceError.self) { try await workspace().restore(sessionID: "nope", to: "pending") }
+        await #expect(throws: ServiceError.self) { try await workspace().delete(sessionID: "nope") }
+        await #expect(throws: ServiceError.self) { try await workspace().deletePlan(sessionID: "nope") }
     }
 
     @Test func startingASessionAddsARunningRowThenTitlesIt() async throws {
@@ -210,7 +252,7 @@ struct FixtureProjectsTests {
 
     @Test func branchesFilesSkillsModels() async throws {
         let w = workspace()
-        let branches = try await w.branches(projectID: "inv")
+        let branches = try await w.branches(projectID: "inv").branches
         #expect(branches.first == BranchOption(name: "main", isCurrent: true))
         #expect(branches.map(\.name).contains("ch/e7a6-add-removestock-to-stock"))
         #expect(Set(branches.map(\.name)).count == branches.count)
@@ -273,6 +315,24 @@ struct FixturePairingTests {
         let state = await first(w.hosts())
         #expect(state.hosts.count == 1)
         #expect(state.hosts[0].endpoint == "ws://100.64.0.9:6768")
+    }
+
+    @Test func pairingConnects() async {
+        let w = workspace(.unpaired)
+        _ = await run(w, Self.offer(), .paste)
+        #expect(await first(w.hosts()).connection == .connected)
+    }
+
+    /// The desktop is off: nothing of it is known until it answers.
+    @Test func anOfflineHostLoadsOnceItConnects() async {
+        let w = workspace(.offlineHost)
+        #expect(await first(w.hosts()).connection == .connecting)
+        #expect(await first(w.projects()).isLoaded == false)
+        await w.reconnect()
+        #expect(await first(w.hosts()).connection == .connected)
+        let projects = await first(w.projects())
+        #expect(projects.isLoaded)
+        #expect(projects.openProjects.isEmpty == false)
     }
 
     @Test func removeAndActivate() async {

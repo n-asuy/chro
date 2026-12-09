@@ -351,7 +351,7 @@ fn tool_entry(
         timestamp: None,
         entry_type: NormalizedEntryType::ToolUse {
             tool_name: tool_name.to_string(),
-            action_type,
+            action_type: Box::new(action_type),
             status,
         },
         content: tool_content(tool_name, args),
@@ -388,6 +388,7 @@ fn pi_action(tool_name: &str, args: &Value, result: Option<&Value>) -> ActionTyp
                 .unwrap_or_default();
             ActionType::CommandRun {
                 command,
+                description: str_arg("description"),
                 result: result.map(command_result),
             }
         }
@@ -532,10 +533,16 @@ mod tests {
         assert_eq!(started.len(), 1);
         match &started[0].1.entry_type {
             NormalizedEntryType::ToolUse {
-                action_type: ActionType::CommandRun { command, result },
+                action_type,
                 status,
                 ..
-            } => {
+            } if matches!(action_type.as_ref(), ActionType::CommandRun { .. }) => {
+                let ActionType::CommandRun {
+                    command, result, ..
+                } = action_type.as_ref()
+                else {
+                    unreachable!();
+                };
                 assert_eq!(command, "ls -la");
                 assert!(result.is_none());
                 assert_eq!(status, &ToolStatus::Created);
@@ -549,13 +556,23 @@ mod tests {
         assert_eq!(ended[0].0, started[0].0, "tool entry replaced in place");
         match &ended[0].1.entry_type {
             NormalizedEntryType::ToolUse {
-                action_type:
-                    ActionType::CommandRun {
-                        result: Some(run), ..
-                    },
+                action_type,
                 status,
                 ..
-            } => {
+            } if matches!(
+                action_type.as_ref(),
+                ActionType::CommandRun {
+                    result: Some(_),
+                    ..
+                }
+            ) =>
+            {
+                let ActionType::CommandRun {
+                    result: Some(run), ..
+                } = action_type.as_ref()
+                else {
+                    unreachable!();
+                };
                 assert_eq!(status, &ToolStatus::Success);
                 assert_eq!(run.output.as_deref(), Some("total 0"));
                 assert_eq!(
@@ -574,10 +591,12 @@ mod tests {
         let start = r#"{"type":"tool_execution_start","toolCallId":"e1","toolName":"edit","args":{"path":"/tmp/a.txt","edits":[{"oldText":"foo","newText":"bar"}]}}"#;
         let started = entries(process_line(start, &mut state, &idx));
         match &started[0].1.entry_type {
-            NormalizedEntryType::ToolUse {
-                action_type: ActionType::FileEdit { path, changes },
-                ..
-            } => {
+            NormalizedEntryType::ToolUse { action_type, .. }
+                if matches!(action_type.as_ref(), ActionType::FileEdit { .. }) =>
+            {
+                let ActionType::FileEdit { path, changes } = action_type.as_ref() else {
+                    unreachable!();
+                };
                 assert_eq!(path, "/tmp/a.txt");
                 assert_eq!(changes.len(), 1);
                 match &changes[0] {

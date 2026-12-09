@@ -1,0 +1,168 @@
+[package]
+name = "app"
+version = "0.1.65"
+description = "Chro is an AI-powered productivity desktop application."
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "chro-gpui"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+name = "Chro"
+identifier = "com.chro-ai.desktop"
+icon = ["packaging/generated/icon.ico", "packaging/generated/icon.icns", "packaging/generated/icon.png"]
+resources = ["bundle-resources/*"]
+category = "Productivity"
+short_description = "Chro desktop app"
+long_description = "Chro is an AI-powered productivity desktop application."
+osx_minimum_system_version = "10.15"
+osx_url_schemes = ["chro"]
+
+[package.metadata.bundle.bin.chro-gpui]
+name = "Chro"
+identifier = "com.chro-ai.desktop"
+icon = ["packaging/generated/icon.ico", "packaging/generated/icon.icns", "packaging/generated/icon.png"]
+resources = ["bundle-resources/*"]
+category = "Productivity"
+short_description = "Chro desktop app"
+long_description = "Chro is an AI-powered productivity desktop application."
+osx_minimum_system_version = "10.15"
+osx_url_schemes = ["chro"]
+
+[features]
+edge-parity = ["shell/edge-parity"]
+# The parity probe and its file sink (plan W5, E5); never in release builds.
+parity-probe = ["shell/parity-probe", "chro-server/parity-fixture"]
+
+[dependencies]
+process = { workspace = true }
+calamine = "0.38.0"
+syntax-tables = { path = "../../crates/syntax-tables" }
+speech-to-text = { path = "../../crates/speech-to-text" }
+native-packs = { path = "../../crates/native-packs" }
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_http_client.workspace = true
+fluid-ui.workspace = true
+scene.workspace = true
+render-gpui.workspace = true
+parser.workspace = true
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+pulldown-cmark = { version = "0.13.4", default-features = false }
+
+workspace = { workspace = true }
+shell.workspace = true
+ui-core.workspace = true
+settings = { workspace = true, features = ["native"] }
+file-index.workspace = true
+terminal-core = { workspace = true, features = ["native-pty"] }
+terminal-view.workspace = true
+directories.workspace = true
+chat-core.workspace = true
+chat-view.workspace = true
+agent.workspace = true
+local-api.workspace = true
+backend-client.workspace = true
+backend-protocol.workspace = true
+chro-server.workspace = true
+server-contract.workspace = true
+analytics = { path = "../../crates/analytics" }
+browser-view = { workspace = true, features = ["native-surface"] }
+editor-view = { workspace = true, features = ["native-editor"] }
+knowledge-view.workspace = true
+indexmap.workspace = true
+
+tokio = { workspace = true }
+async-lock = "3.4"
+event-listener = "5.4"
+futures.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls", "stream"] }
+tokio-tungstenite.workspace = true
+http = "1"
+serde_urlencoded = "0.7"
+chrono.workspace = true
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+uuid.workspace = true
+crossbeam-channel.workspace = true
+unicode-segmentation.workspace = true
+icu_collator = "2"
+unicode-normalization = "0.1"
+icu_locale = "2"
+sys-locale = "0.3"
+mermaid-rs-renderer.workspace = true
+image.workspace = true
+tempfile = "3"
+base64 = "0.22"
+flate2 = "1"
+fs2.workspace = true
+minisign-verify = "0.2"
+semver = "1"
+sysinfo = "0.31"
+tar = "0.4"
+once_cell = "1"
+resvg = "0.43"
+usvg = "0.43"
+tiny-skia = "0.11"
+tray-icon = { version = "0.21.3", default-features = false }
+qrcode = { version = "0.14", default-features = false }
+url = "2"
+percent-encoding = "2"
+accesskit.workspace = true
+raw-window-handle.workspace = true
+clap.workspace = true
+libc = "0.2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The display servers the desktop draws on; without these features GPUI's
+# Linux platform has no backend and runs headless.
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+gtk = "0.18"
+rodio = { version = "0.21", default-features = false, features = ["playback", "wav"] }
+x11rb = { version = "0.13", features = ["randr", "shape"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "=0.26.3"
+dispatch = "0.2"
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSBundle", "NSKeyValueCoding", "NSLocale", "NSString", "NSTimeZone", "NSUserNotification", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "NSBitmapImageRep", "NSImageRep", "NSScreen", "NSWindow", "NSResponder", "NSEvent", "NSGraphics", "NSImage", "NSSound", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "SCShareableContent", "SCScreenshotManager", "SCStream"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+accesskit_windows = "=0.33.1"
+tauri-winrt-notification = "0.7.2"
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+shell = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+ui-core = { workspace = true, features = ["contract-tests"] }
+
+[build-dependencies]
+base64 = "0.22"
+embed-resource = "=3.0.9"
+

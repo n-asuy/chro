@@ -10,13 +10,12 @@ struct ProjectLauncherScreen: View {
 
     let projectID: String
     let kind: Kind
-    /// New session here: the directory the composer starts mentioned.
-    var homeDir: String? = nil
     @Environment(WorkspaceStore.self) private var store
     @Environment(ComposerDrafts.self) private var drafts
     @Environment(Router.self) private var router
     @Environment(SheetPresenter.self) private var sheets
     @Environment(ToastCenter.self) private var toasts
+    @Environment(CloudAccess.self) private var cloud
     @Environment(\.externalScreens) private var external
     private static let edgeFade: CGFloat = 16
 
@@ -58,19 +57,7 @@ struct ProjectLauncherScreen: View {
             ComposerView(model: composer) { send(composer) }
         }
         .background(Palette.bg.ignoresSafeArea())
-        .task {
-            await composer.load()
-            seedHomeDirectory(composer)
-        }
-    }
-
-    /// single-agent-session.tsx: a new session opened for a directory starts
-    /// with that directory mentioned, exactly like typing `@dir`, unless the
-    /// draft already has content.
-    private func seedHomeDirectory(_ composer: ComposerModel) {
-        guard let homeDir, !homeDir.isEmpty, composer.isEmpty else { return }
-        let name = homeDir.split(separator: "/").last.map(String.init) ?? homeDir
-        composer.attach(ComposerReference(kind: .directory, label: "@\(name)", target: homeDir))
+        .task { await composer.load() }
     }
 
     private func send(_ composer: ComposerModel) {
@@ -78,12 +65,12 @@ struct ProjectLauncherScreen: View {
             do {
                 let prompt = composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let runtime = composer.runtime
-                let session = try await composer.send()
+                let session = try await composer.send(cloudEnabled: cloud.isAvailable)
                 SessionModels.shared.model(session.id, services: store.services).showStarted(prompt: prompt, runtime: runtime)
                 store.noteOpened(session.id)
                 router.reset(to: external.session != nil ? [.session(id: session.id)] : [])
             } catch {
-                toasts.show("Failed to start session", description: (error as? ServiceError)?.message ?? error.localizedDescription)
+                toasts.show("Failed to start session", description: CloudMessages.localize((error as? ServiceError)?.message ?? error.localizedDescription))
             }
         }
     }

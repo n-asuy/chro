@@ -151,7 +151,8 @@ final class SourceControlFixtureService: SourceControlService, @unchecked Sendab
     func branchStatus(sessionID: String) async throws -> BranchStatus {
         try locked {
             let run = try runGit(sessionID)
-            return BranchStatus(commitsAhead: run.ahead, commitsBehind: run.behind, targetBranch: run.target,
+            // Every fixture commit adds content, so being ahead always lands something.
+            return BranchStatus(commitsAhead: run.ahead, commitsBehind: run.behind, hasChangesToMerge: run.ahead > 0, targetBranch: run.target,
                                 isRebaseInProgress: run.interrupted != nil, conflictedFiles: run.conflictedFiles, mergeCount: run.mergeCount)
         }
     }

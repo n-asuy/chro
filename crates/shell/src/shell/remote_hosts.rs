@@ -1,0 +1,1386 @@
+//! Remote hosts in the shell: the new-session location picker rows, the
+//! session header's host chip, the composer's connection notice, the host
+//! name on sidebar rows and Refs, and Settings › 接続 with its edit dialog.
+//! Everything here is behind the opt-in `remote_hosts` beta.
+
+use super::native_button;
+use super::settings::settings_card;
+use super::*;
+use crate::remote_hosts::{
+    choose_location, filter_options, fixed_agent, location_label, location_options,
+    reconnect_failure, reconnect_failure_text, status_line, status_text, FormSubmission, HostForm,
+    LocationLabel, LocationNote, LocationOption, RemoteHostRegistry, RemoteTurnNotice, StatusTone,
+    TurnNoticeView, TurnPhase, BETA_KEY,
+};
+use crate::services::{RemoteHostAnswer, RemoteHostOperation, RemoteHostRequest};
+use backend_protocol::{
+    BaseCodingAgent, ExecutionLocation, NormalizedEntryType, RemoteHost, RemoteHostId,
+    UpdateRemoteHost,
+};
+
+/// How often a running turn on a host is asked about its connection.
+const TURN_POLL: Duration = Duration::from_secs(3);
+
+/// How often the host list (and each host's status) is read again, so hosts
+/// added from the CLI or another window show up and statuses stay current.
+const LIST_REFRESH: Duration = Duration::from_secs(60);
+
+const DIALOG_WIDTH: f32 = 440.0;
+
+/// The prompt 再試行 sends: a new turn on the host that picks the work up.
+const RETRY_PROMPT: &str = "The previous turn lost its connection to the remote host before it finished. Continue from where you left off.";
+
+pub(super) struct RemoteHostsUi {
+    pub(super) registry: RemoteHostRegistry,
+    listed: bool,
+    pub(super) notices: HashMap<TaskId, RemoteTurnNotice>,
+    /// Where sessions that may run on a host run, for rows that are not open.
+    task_locations: HashMap<TaskId, ExecutionLocation>,
+    looked_up: HashSet<TaskId>,
+    pub(super) dialog: Option<HostDialog>,
+    pub(super) row_menu: Option<RemoteHostId>,
+    pub(super) removing: Option<RemoteHost>,
+    saving_enabled: HashSet<RemoteHostId>,
+    refresh_scheduled: bool,
+    /// The agent a host fixes a new session to.
+    hermes: ExecutorProfileId,
+}
+
+impl Default for RemoteHostsUi {
+    fn default() -> Self {
+        Self {
+            registry: RemoteHostRegistry::default(),
+            listed: false,
+            notices: HashMap::new(),
+            task_locations: HashMap::new(),
+            looked_up: HashSet::new(),
+            dialog: None,
+            row_menu: None,
+            removing: None,
+            saving_enabled: HashSet::new(),
+            refresh_scheduled: false,
+            hermes: ExecutorProfileId {
+                executor: BaseCodingAgent::Hermes,
+                variant: None,
+                model: None,
+                reasoning_effort: None,
+                speed: None,
+            },
+        }
+    }
+}
+
+/// The add/edit dialog. The key input is masked and its text is dropped with
+/// the dialog; it is never filled from a saved host.
+pub(super) struct HostDialog {
+    form: HostForm,
+    attempted: bool,
+    saving: bool,
+    error: Option<String>,
+    revision: u64,
+    name: Entity<TextInput>,
+    address: Entity<TextInput>,
+    key: Entity<PromptInput>,
+}
+
+/// Which dialog field a text input writes.
+#[derive(Clone, Copy)]
+enum FormField {
+    Name,
+    Address,
+}
+
+impl ChroShell {
+    pub(super) fn remote_hosts_enabled(&self) -> bool {
+        self.feature_flag_enabled(BETA_KEY, true)
+    }
+
+    fn remote_host_request(&self, revision: u64, operation: RemoteHostOperation) {
+        self.api.request_remote_host(RemoteHostRequest {
+            revision,
+            operation,
+        });
+    }
+
+    /// Where a started session runs: its open tab's answer, else the answer
+    /// looked up for its row.
+    pub(super) fn session_location(&self, task: TaskId) -> Option<ExecutionLocation> {
+        self.cloud
+            .machines
+            .get(&task)
+            .and_then(|machine| machine.location)
+            .or_else(|| self.remote_hosts.task_locations.get(&task).copied())
+    }
+
+    /// The host a started session runs on, by name, while the beta is on.
+    pub(super) fn session_host_name(&self, task: TaskId) -> Option<String> {
+        if !self.remote_hosts_enabled() {
+            return None;
+        }
+        let location = self.session_location(task)?;
+        location.remote_host()?;
+        match location_label(location, &self.remote_hosts.registry) {
+            LocationLabel::Host(name) => Some(name),
+            LocationLabel::Computer | LocationLabel::Cloud => None,
+        }
+    }
+
+    /// Where a session runs, as the left panel groups and filters it. A host
+    /// counts only while the beta is on, like its name on the row; a session
+    /// not started yet runs on this computer.
+    pub(super) fn session_environment(&self, task: TaskId) -> LocationLabel {
+        match self
+            .session_location(task)
+            .map(|location| location_label(location, &self.remote_hosts.registry))
+        {
+            Some(LocationLabel::Host(_)) if !self.remote_hosts_enabled() => LocationLabel::Computer,
+            Some(label) => label,
+            None => LocationLabel::Computer,
+        }
+    }
+
+    /// Every listed session that runs somewhere other than this computer.
+    pub(super) fn session_environments(&self) -> HashMap<TaskId, LocationLabel> {
+        self.session_state
+            .backend_tasks
+            .iter()
+            .map(|task| (task.id, self.session_environment(task.id)))
+            .filter(|(_, label)| *label != LocationLabel::Computer)
+            .collect()
+    }
+
+    /// A tab whose session runs, or will start, on a host.
+    pub(super) fn tab_on_remote_host(&self, tab: TabId) -> bool {
+        match self.task_id_for_tab(tab) {
+            Some(task) => self.session_host_name(task).is_some(),
+            None => self
+                .cloud_submission_location(tab)
+                .is_some_and(|location| location.remote_host().is_some()),
+        }
+    }
+
+    /// The fixed agent of a new session on a host: Hermes.
+    pub(super) fn fixed_profile_for_tab(&self, tab: TabId) -> Option<&ExecutorProfileId> {
+        self.cloud_submission_location(tab)
+            .and_then(fixed_agent)
+            .map(|_| &self.remote_hosts.hermes)
+    }
+
+    // -- sync ---------------------------------------------------------------
+
+    pub(super) fn sync_remote_hosts(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_hosts_enabled() {
+            self.remote_hosts.notices.clear();
+            self.remote_hosts.listed = false;
+            for _ in self.api.take_remote_host_results() {}
+            return;
+        }
+        if !self.remote_hosts.listed {
+            self.remote_hosts.listed = true;
+            self.reload_remote_hosts();
+        }
+        // Rows of sessions that may run on a host learn where they run once:
+        // a session never moves to or from a host.
+        let lookups = self
+            .session_state
+            .backend_tasks
+            .iter()
+            .filter(|task| {
+                task.last_executor
+                    .as_deref()
+                    .is_some_and(|executor| executor.eq_ignore_ascii_case("HERMES"))
+            })
+            .map(|task| task.id)
+            .filter(|task| self.remote_hosts.looked_up.insert(*task))
+            .collect::<Vec<_>>();
+        for task in lookups {
+            self.cloud_request(0, crate::services::CloudOperation::Location(task));
+        }
+        self.sync_turn_notices(cx);
+        for answer in self.api.take_remote_host_results() {
+            self.apply_remote_host_answer(answer.request, answer.result, cx);
+        }
+    }
+
+    /// Records where a session runs, from a location answer.
+    pub(super) fn record_session_location(&mut self, task: TaskId, location: ExecutionLocation) {
+        self.remote_hosts.task_locations.insert(task, location);
+        // A host this window has not listed yet (added from the CLI or
+        // another window): read the list again to learn its name.
+        if location
+            .remote_host()
+            .is_some_and(|id| self.remote_hosts.registry.host(id).is_none())
+            && self.remote_hosts_enabled()
+        {
+            self.reload_remote_hosts();
+        }
+    }
+
+    /// Reads the host list again, each host probed for its status.
+    pub(super) fn reload_remote_hosts(&mut self) {
+        let revision = self.remote_hosts.registry.begin_load();
+        self.remote_host_request(revision, RemoteHostOperation::List);
+    }
+
+    fn refresh_list_later(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.remote_hosts.refresh_scheduled, true) {
+            return;
+        }
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(LIST_REFRESH).await;
+            let _ = shell.update(cx, |shell, _cx| {
+                shell.remote_hosts.refresh_scheduled = false;
+                if shell.remote_hosts_enabled() {
+                    shell.reload_remote_hosts();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_turn_notices(&mut self, cx: &mut Context<Self>) {
+        let open = self
+            .workspace
+            .layout
+            .tabs()
+            .into_iter()
+            .filter_map(|tab| match tab.kind {
+                TabKind::Session {
+                    task_id: Some(task),
+                    ..
+                } => Some(task),
+                _ => None,
+            })
+            .filter(|task| {
+                self.session_location(*task)
+                    .is_some_and(|location| location.remote_host().is_some())
+            })
+            .collect::<HashSet<_>>();
+        self.remote_hosts
+            .notices
+            .retain(|task, _| open.contains(task));
+        for task in open {
+            let phase = self.turn_phase(task, cx);
+            if let Some((run, revision)) = self
+                .remote_hosts
+                .notices
+                .entry(task)
+                .or_default()
+                .observe(phase)
+            {
+                self.remote_host_request(revision, RemoteHostOperation::Turn(task, run));
+            }
+        }
+    }
+
+    /// The session's newest turn, and for one that ended, whether it ended
+    /// because the host stayed unreachable.
+    fn turn_phase(&self, task: TaskId, cx: &App) -> TurnPhase {
+        let Some(run) = self
+            .session_state
+            .task_runs
+            .get(&task)
+            .and_then(|state| backend_protocol::latest_run(&state.runs))
+        else {
+            return TurnPhase::None;
+        };
+        match run.status {
+            backend_protocol::RunStatus::Running | backend_protocol::RunStatus::Pending => {
+                TurnPhase::Running(run.id)
+            }
+            backend_protocol::RunStatus::Failed => TurnPhase::Ended {
+                run: run.id,
+                failure: self
+                    .conversation_model
+                    .read(cx)
+                    .entries(task)
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.run_id == run.id)
+                    .filter_map(backend_protocol::DisplayEntry::normalized)
+                    .find(|entry| {
+                        matches!(entry.entry_type, NormalizedEntryType::ErrorMessage { .. })
+                    })
+                    .and_then(|entry| reconnect_failure(&entry.content)),
+            },
+            _ => TurnPhase::Ended {
+                run: run.id,
+                failure: None,
+            },
+        }
+    }
+
+    fn poll_turn_later(&self, task: TaskId, cx: &mut Context<Self>) {
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(TURN_POLL).await;
+            let _ = shell.update(cx, |shell, _cx| {
+                if let Some((run, revision)) = shell
+                    .remote_hosts
+                    .notices
+                    .get(&task)
+                    .and_then(RemoteTurnNotice::poll)
+                {
+                    shell.remote_host_request(revision, RemoteHostOperation::Turn(task, run));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_remote_host_answer(
+        &mut self,
+        request: RemoteHostRequest,
+        result: Result<RemoteHostAnswer, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = request.revision;
+        match request.operation {
+            RemoteHostOperation::List => {
+                let result = match result {
+                    Ok(RemoteHostAnswer::Hosts(hosts)) => Ok(hosts),
+                    Err(error) => Err(error),
+                    _ => return,
+                };
+                if self.remote_hosts.registry.apply_list(revision, result) {
+                    cx.notify();
+                }
+                self.refresh_list_later(cx);
+            }
+            RemoteHostOperation::Add(_) | RemoteHostOperation::Update(..) => {
+                let enabled_toggle = match &request.operation {
+                    RemoteHostOperation::Update(id, update) if update.enabled.is_some() => {
+                        self.remote_hosts.saving_enabled.remove(id);
+                        true
+                    }
+                    _ => false,
+                };
+                let dialog_request = !enabled_toggle
+                    && self
+                        .remote_hosts
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.revision == revision);
+                match result {
+                    Ok(RemoteHostAnswer::Saved(host)) => {
+                        self.remote_hosts.registry.apply_saved(host);
+                        if dialog_request {
+                            self.remote_hosts.dialog = None;
+                        }
+                    }
+                    Err(error) => {
+                        if dialog_request {
+                            if let Some(dialog) = self.remote_hosts.dialog.as_mut() {
+                                dialog.saving = false;
+                                dialog.error = Some(error);
+                            }
+                        } else {
+                            self.remote_hosts.registry.error = Some(error);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }
+            RemoteHostOperation::Remove(id) => {
+                match result {
+                    Ok(_) => self.remote_hosts.registry.apply_removed(id),
+                    Err(error) => self.remote_hosts.registry.error = Some(error),
+                }
+                cx.notify();
+            }
+            RemoteHostOperation::Check(id) => {
+                let result = match result {
+                    Ok(RemoteHostAnswer::Status(status)) => Ok(status),
+                    Err(error) => Err(error),
+                    _ => return,
+                };
+                self.remote_hosts.registry.apply_check(id, result);
+                cx.notify();
+            }
+            RemoteHostOperation::Turn(task, _) => {
+                let result = match result {
+                    Ok(RemoteHostAnswer::Turn(connection)) => Ok(connection),
+                    Err(error) => Err(error),
+                    _ => return,
+                };
+                let Some(notice) = self.remote_hosts.notices.get_mut(&task) else {
+                    return;
+                };
+                if notice.apply_connection(revision, result) {
+                    if notice.poll().is_some() {
+                        self.poll_turn_later(task, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            RemoteHostOperation::Reconnect(task, run) => {
+                let result = match result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Some(notice) = self.remote_hosts.notices.get_mut(&task) {
+                    notice.apply_reconnect(revision, result);
+                }
+                // Ask again now: the poll the server just ran may have found
+                // the turn's end.
+                self.remote_host_request(revision, RemoteHostOperation::Turn(task, run));
+                cx.notify();
+            }
+        }
+    }
+
+    // -- location picker ----------------------------------------------------
+
+    /// The new-session location rows for a tab whose composer offers them.
+    pub(super) fn new_session_location_options(&self, tab: TabId) -> Vec<LocationOption> {
+        if !self.cloud_new_session_eligible(tab) {
+            return Vec::new();
+        }
+        let cloud = self.feature_flag_enabled("cloud_sessions", true);
+        let hosts = if self.remote_hosts_enabled() {
+            self.remote_hosts.registry.hosts()
+        } else {
+            &[]
+        };
+        let options = location_options(cloud, self.local_only_agent(tab), hosts);
+        if options.len() > 1 {
+            options
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn filtered_location_options(&self, tab: TabId) -> Vec<LocationOption> {
+        let query = self
+            .execution_options
+            .get(&tab)
+            .map(|state| state.branch_query.as_str())
+            .unwrap_or_default();
+        filter_options(self.new_session_location_options(tab), query, self.locale())
+    }
+
+    pub(super) fn choose_new_session_location(
+        &mut self,
+        tab: TabId,
+        option: &LocationOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(choice) = choose_location(option) else {
+            return;
+        };
+        self.cloud.locations.insert(tab, choice.location);
+        if let Some(host) = choice.recheck {
+            if self.remote_hosts.registry.begin_check(host) {
+                self.remote_host_request(0, RemoteHostOperation::Check(host));
+            }
+        }
+        self.execution_menu = None;
+        if let Some(composer) = self.composers.get(&tab) {
+            composer.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_active_location(
+        &mut self,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.execution_menu else {
+            return;
+        };
+        if let Some(option) = self
+            .filtered_location_options(tab)
+            .get(menu.active_index)
+            .cloned()
+        {
+            self.choose_new_session_location(tab, &option, window, cx);
+        }
+    }
+
+    /// The tray chip that opens the location picker.
+    pub(super) fn location_chip(&self, tab: TabId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.new_session_location_options(tab).is_empty() {
+            return None;
+        }
+        let location = self.cloud_submission_location(tab).unwrap_or_default();
+        let label = location_label(location, &self.remote_hosts.registry);
+        let open = self
+            .execution_menu
+            .is_some_and(|menu| menu.tab_id == tab && menu.view == ExecutionMenuView::Location);
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "execution-location-trigger-{tab}"
+                )))
+                .min_w_0()
+                .max_w(px(200.0))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .rounded_full()
+                .text_size(px(13.0))
+                .cursor_pointer()
+                .when(open, |chip| chip.bg(p::primary_alpha(0.06)))
+                .hover(|style| style.bg(p::primary_alpha(0.06)))
+                .on_click(
+                    cx.surface_listener(move |shell, event: &ClickEvent, window, cx| {
+                        if event.standard_click() {
+                            cx.stop_propagation();
+                            shell.open_execution_menu(tab, ExecutionMenuView::Location, window, cx);
+                        }
+                    }),
+                )
+                .child(icon(label.icon(), 16.0, p::muted()))
+                .child(div().min_w_0().truncate().child(label.text(self.locale())))
+                .into_any_element(),
+        )
+    }
+
+    /// The picker's rows, inside the execution popover.
+    pub(super) fn location_menu_rows(
+        &self,
+        tab: TabId,
+        active_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let current = self.cloud_submission_location(tab).unwrap_or_default();
+        self.filtered_location_options(tab)
+            .into_iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let selected = index == active_index;
+                let chosen = option.location == current;
+                let disabled = option.disabled;
+                let muted = matches!(option.note, Some(LocationNote::Unavailable(_)));
+                let checking = option
+                    .location
+                    .remote_host()
+                    .is_some_and(|id| self.remote_hosts.registry.checking(id));
+                let note = option.note.map(|note| match note {
+                    LocationNote::Unavailable(status) => status_text(self.locale(), status)
+                        .unwrap_or_default()
+                        .to_string(),
+                    LocationNote::ComputerOnly(agent) => {
+                        format!("{agent}: {}", self.text(T::CloudAgentComputerOnly))
+                    }
+                });
+                let label = option.label.text(self.locale());
+                let row_icon = option.label.icon();
+                let click_option = option.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "execution-location-{tab}-{index}"
+                    )))
+                    .h(px(31.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .text_size(px(13.0))
+                    .text_color(if muted { p::muted() } else { p::text() })
+                    .when(selected && !disabled, |row| row.bg(p::hover()))
+                    .when(disabled, |row| row.opacity(0.5))
+                    .when(!disabled, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(p::hover()))
+                            .on_hover(cx.surface_listener(move |shell, hovering: &bool, _, cx| {
+                                if *hovering {
+                                    if let Some(menu) = shell.execution_menu.as_mut() {
+                                        if menu.tab_id == tab
+                                            && menu.view == ExecutionMenuView::Location
+                                        {
+                                            menu.active_index = index;
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_click(cx.surface_listener(
+                                move |shell, event: &ClickEvent, window, cx| {
+                                    if event.standard_click() {
+                                        cx.stop_propagation();
+                                        shell.choose_new_session_location(
+                                            tab,
+                                            &click_option,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                    })
+                    .child(icon(row_icon, 16.0, p::muted()))
+                    .child(div().min_w_0().flex_1().truncate().child(label))
+                    .when(checking, |row| {
+                        row.child(crate::icons::spinner(12.0, p::muted()))
+                    })
+                    .when_some(note, |row, note| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(p::quiet_text())
+                                .child(note),
+                        )
+                    })
+                    .when(chosen, |row| row.child(icon("check", 16.0, p::text())))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    // -- session header, refs and notice --------------------------------------
+
+    /// The header chip of a session on a host, in the place of its branch.
+    pub(super) fn remote_host_header_chip(
+        &self,
+        tab: TabId,
+        task: Option<TaskId>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let task = task?;
+        let name = self.session_host_name(task)?;
+        let address = self
+            .session_location(task)
+            .and_then(ExecutionLocation::remote_host)
+            .and_then(|id| self.remote_hosts.registry.host(id))
+            .map(|host| host.base_url.clone());
+        Some(
+            div()
+                .id(SharedString::from(format!("remote-host-chip-{tab}")))
+                .when_some(address, |chip, address| {
+                    chip.tooltip_text(cx, address, ui_core::MOTION.tooltip_delay)
+                })
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(29.0))
+                .max_w(px(240.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(p::card_border())
+                .text_size(px(12.0))
+                .child(icon("server", 14.0, p::text()))
+                .child(div().min_w_0().truncate().child(name))
+                .into_any_element(),
+        )
+    }
+
+    /// The composer notice of a session's turn on a host: the stream dropped
+    /// (再接続), or the turn ended because the host stayed unreachable (再試行).
+    pub(super) fn remote_turn_notice(
+        &self,
+        tab: TabId,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let task = self.task_id_for_tab(tab)?;
+        let host = self.session_host_name(task)?;
+        let (line, button, busy) = match self.remote_hosts.notices.get(&task)?.view() {
+            TurnNoticeView::Hidden => return None,
+            TurnNoticeView::Disconnected { reconnecting } => (
+                self.text(T::RemoteHostDisconnected)
+                    .replace("{host}", &host),
+                T::RemoteHostReconnect,
+                reconnecting,
+            ),
+            TurnNoticeView::Failed(failure) => (
+                reconnect_failure_text(self.locale(), &failure),
+                T::RemoteHostRetry,
+                self.tab_is_sending(tab),
+            ),
+        };
+        Some(
+            div()
+                .id(SharedString::from(format!("remote-turn-notice-{tab}")))
+                .mt(px(-4.0))
+                .mb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(p::hover())
+                .text_size(px(12.0))
+                .text_color(p::muted())
+                .child(div().min_w_0().flex_1().child(line))
+                .child(native_button(
+                    "remote-turn-notice-action",
+                    self.text(button),
+                    true,
+                    busy,
+                    ui_core::ButtonVariant::Outline,
+                    cx.surface_listener(move |shell, _event, _window, cx| {
+                        shell.remote_turn_notice_action(tab, cx)
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn remote_turn_notice_action(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let Some(task) = self.task_id_for_tab(tab) else {
+            return;
+        };
+        let Some(notice) = self.remote_hosts.notices.get_mut(&task) else {
+            return;
+        };
+        match notice.view() {
+            TurnNoticeView::Disconnected { .. } => {
+                if let Some((run, revision)) = notice.reconnect() {
+                    self.remote_host_request(revision, RemoteHostOperation::Reconnect(task, run));
+                }
+            }
+            TurnNoticeView::Failed(_) => {
+                if notice.retry().is_some() {
+                    self.retry_conversation_turn(tab, RETRY_PROMPT, cx);
+                }
+            }
+            TurnNoticeView::Hidden => {}
+        }
+        cx.notify();
+    }
+
+    // -- Settings › 接続 --------------------------------------------------------
+
+    /// The settings sections shown: 接続 only while its beta is on.
+    pub(super) fn settings_sections(
+        &self,
+    ) -> Vec<(crate::settings_view::SettingsSection, &'static str, T)> {
+        let connections = self.remote_hosts_enabled();
+        crate::settings_view::SettingsSection::ALL
+            .into_iter()
+            .filter(|(section, _, _)| {
+                connections || *section != crate::settings_view::SettingsSection::Connections
+            })
+            .collect()
+    }
+
+    pub(super) fn ensure_remote_hosts_loaded(&mut self) {
+        if self.remote_hosts_enabled() {
+            self.remote_hosts.listed = true;
+            self.reload_remote_hosts();
+        }
+    }
+
+    pub(super) fn connections_settings_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let registry = &self.remote_hosts.registry;
+        let body = if !registry.loaded() {
+            match &registry.error {
+                Some(error) => self.connections_message(
+                    self.text(T::RemoteHostsLoadFailed)
+                        .replace("{error}", error),
+                    true,
+                ),
+                None => div()
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(crate::icons::spinner(13.0, p::muted()))
+                    .child(self.text(T::LoadingMessage))
+                    .into_any_element(),
+            }
+        } else if registry.hosts().is_empty() {
+            self.connections_message(self.text(T::RemoteHostsEmpty).to_string(), false)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .children(
+                    registry
+                        .hosts()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, host)| self.remote_host_row(index, host, cx)),
+                )
+                .into_any_element()
+        };
+        let stale_error = registry.loaded().then(|| registry.error.clone()).flatten();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p::text())
+                    .child(self.text(T::SettingsTabsConnections)),
+            )
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p::text())
+                            .child(self.text(T::RemoteHostsTitle)),
+                    )
+                    .child(native_button(
+                        "remote-host-add",
+                        self.text(T::RemoteHostAdd),
+                        false,
+                        false,
+                        ui_core::ButtonVariant::Primary,
+                        cx.surface_listener(|shell, _event, window, cx| {
+                            shell.open_remote_host_dialog(None, window, cx)
+                        }),
+                    )),
+            )
+            .child(settings_card().child(body))
+            .when_some(stale_error, |section, error| {
+                section.child(
+                    div()
+                        .px(px(2.0))
+                        .text_size(px(12.0))
+                        .text_color(p::error_text())
+                        .child(error),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn connections_message(&self, text: String, error: bool) -> AnyElement {
+        div()
+            .px(px(16.0))
+            .py(px(14.0))
+            .text_size(px(12.0))
+            .text_color(if error { p::error_text() } else { p::muted() })
+            .child(text)
+            .into_any_element()
+    }
+
+    fn remote_host_row(
+        &self,
+        index: usize,
+        host: &RemoteHost,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (tone, status) = status_line(self.locale(), host);
+        let dot = match tone {
+            StatusTone::Connected => p::added(),
+            StatusTone::Offline => p::quiet_text(),
+            StatusTone::Attention => p::deleted(),
+        };
+        let id = host.id;
+        let enabled = host.enabled;
+        let menu_open = self.remote_hosts.row_menu == Some(id);
+        let saving = self.remote_hosts.saving_enabled.contains(&id);
+        div()
+            .id(("remote-host-row", index))
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .items_center()
+            .gap(px(13.0))
+            .when(index > 0, |row| {
+                row.border_t_1().border_color(p::card_border_alpha(0.3))
+            })
+            .child(icon("server", 18.0, p::icon_fg()))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(p::text())
+                            .child(host.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(p::quiet_text())
+                            .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot))
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id(("remote-host-more", index))
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .when(menu_open, |button| button.bg(p::hover()))
+                            .hover(|style| style.bg(p::hover()))
+                            .tooltip_text(
+                                cx,
+                                self.text(T::RemoteHostMore),
+                                ui_core::MOTION.tooltip_dense_delay,
+                            )
+                            .on_click(cx.surface_listener(
+                                move |shell, event: &ClickEvent, _, cx| {
+                                    if event.standard_click() {
+                                        cx.stop_propagation();
+                                        shell.remote_hosts.row_menu =
+                                            (shell.remote_hosts.row_menu != Some(id)).then_some(id);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(icon("ellipsis", 16.0, p::muted())),
+                    )
+                    .when(menu_open, |anchor| {
+                        anchor.child(
+                            gpui::deferred(self.remote_host_row_menu(host, cx)).with_priority(50),
+                        )
+                    }),
+            )
+            .child(crate::settings_view::switch(
+                SharedString::from(format!("remote-host-enabled-{index}")),
+                enabled,
+                saving,
+                cx.surface_listener(move |shell, _event, _window, cx| {
+                    shell.set_remote_host_enabled(id, !enabled, cx)
+                }),
+            ))
+            .into_any_element()
+    }
+
+    fn remote_host_row_menu(&self, host: &RemoteHost, cx: &mut Context<Self>) -> AnyElement {
+        let edit_host = host.clone();
+        let remove_host = host.clone();
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(5.0))
+                .text_size(px(13.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(p::hover()))
+                .child(label)
+        };
+        div()
+            .id("remote-host-row-menu")
+            .occlude()
+            .absolute()
+            .top(px(32.0))
+            .right_0()
+            .w(px(180.0))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(p::card_border())
+            .bg(p::card_bg())
+            .shadow_lg()
+            .on_mouse_down_out(cx.surface_listener(|shell, _event, _window, cx| {
+                shell.remote_hosts.row_menu = None;
+                cx.notify();
+            }))
+            .child(
+                item("remote-host-edit", self.text(T::RemoteHostEdit)).on_click(
+                    cx.surface_listener(move |shell, _event, window, cx| {
+                        shell.remote_hosts.row_menu = None;
+                        shell.open_remote_host_dialog(Some(&edit_host), window, cx);
+                    }),
+                ),
+            )
+            .child(
+                item("remote-host-remove", self.text(T::RemoteHostRemove))
+                    .text_color(p::deleted())
+                    .on_click(cx.surface_listener(move |shell, _event, _window, cx| {
+                        shell.remote_hosts.row_menu = None;
+                        shell.remote_hosts.removing = Some(remove_host.clone());
+                        cx.notify();
+                    })),
+            )
+            .popup_motion(PopupSide::Bottom)
+            .into_any_element()
+    }
+
+    pub(super) fn set_remote_host_enabled(
+        &mut self,
+        id: RemoteHostId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.remote_hosts.saving_enabled.insert(id) {
+            return;
+        }
+        self.remote_host_request(
+            0,
+            RemoteHostOperation::Update(
+                id,
+                UpdateRemoteHost {
+                    enabled: Some(enabled),
+                    ..UpdateRemoteHost::default()
+                },
+            ),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn remote_host_remove_confirmation(
+        &self,
+        host: RemoteHost,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = host.id;
+        self.blocking_confirmation_dialog(
+            "remote-host-remove-backdrop",
+            "remote-host-remove-dialog",
+            400.0,
+            self.text(T::RemoteHostRemoveTitle)
+                .replace("{host}", &host.name),
+            self.text(T::RemoteHostRemoveDescription),
+            None,
+            "remote-host-remove-cancel",
+            "remote-host-remove-confirm",
+            self.text(T::RemoteHostRemove),
+            cx.surface_listener(move |shell, _event, _window, cx| {
+                if shell
+                    .remote_hosts
+                    .removing
+                    .as_ref()
+                    .is_some_and(|removing| removing.id == id)
+                {
+                    shell.activate_blocking_confirmation(cx);
+                }
+            }),
+            cx,
+        )
+    }
+
+    /// The blocking confirmation's confirm: removes the host being removed.
+    pub(super) fn confirm_remote_host_removal(&mut self) -> bool {
+        let Some(host) = self.remote_hosts.removing.take() else {
+            return false;
+        };
+        self.remote_host_request(0, RemoteHostOperation::Remove(host.id));
+        true
+    }
+
+    // -- edit dialog ------------------------------------------------------------
+
+    pub(super) fn open_remote_host_dialog(
+        &mut self,
+        editing: Option<&RemoteHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = editing
+            .map(HostForm::edit)
+            .unwrap_or_else(HostForm::new_host);
+        let shell = cx.entity();
+        let field = |cx: &mut Context<Self>, field: FormField, value: &str, placeholder: &str| {
+            let input = crate::input_chrome::build_text_input(cx, placeholder.to_owned());
+            let change = shell.clone();
+            let value = value.to_owned();
+            input.update(cx, |input, cx| {
+                input.set_content(value, cx);
+                input.set_on_change(move |value, _window, cx| {
+                    let value = value.to_owned();
+                    change.update(cx, |shell, cx| {
+                        if let Some(dialog) = shell.remote_hosts.dialog.as_mut() {
+                            match field {
+                                FormField::Name => dialog.form.name = value,
+                                FormField::Address => dialog.form.address = value,
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+            input
+        };
+        let name = field(cx, FormField::Name, &form.name, "build-01");
+        let address = field(
+            cx,
+            FormField::Address,
+            &form.address,
+            "http://100.64.0.2:8642",
+        );
+        let key_placeholder = if editing.is_some() {
+            self.text(T::RemoteHostKeyUnchangedPlaceholder)
+        } else {
+            ""
+        };
+        let key = PromptInput::build(cx, key_placeholder);
+        {
+            let change = shell.clone();
+            let submit = shell.clone();
+            key.update(cx, |input, cx| {
+                input.set_single_line(true);
+                input.set_submit_on_plain_enter(true);
+                input.set_masked(true, cx);
+                input.set_max_height(32.0, cx);
+                input.set_element_id("remote-host-key", cx);
+                input.set_on_change(move |value, _window, cx| {
+                    let value = value.to_owned();
+                    change.update(cx, |shell, cx| {
+                        if let Some(dialog) = shell.remote_hosts.dialog.as_mut() {
+                            dialog.form.key = value;
+                        }
+                        cx.notify();
+                    });
+                });
+                input.set_on_submit(move |_value, _window, cx| {
+                    submit.update(cx, |shell, cx| shell.submit_remote_host_dialog(cx));
+                });
+            });
+        }
+        window.focus(&name.read(cx).focus_handle(), cx);
+        self.remote_hosts.row_menu = None;
+        self.remote_hosts.dialog = Some(HostDialog {
+            form,
+            attempted: false,
+            saving: false,
+            error: None,
+            revision: 0,
+            name,
+            address,
+            key,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_remote_host_dialog(&mut self, cx: &mut Context<Self>) {
+        // Dropping the dialog drops the typed key with it.
+        self.remote_hosts.dialog = None;
+        cx.notify();
+    }
+
+    fn submit_remote_host_dialog(&mut self, cx: &mut Context<Self>) {
+        let others = self.remote_hosts.registry.hosts().to_vec();
+        let Some(dialog) = self.remote_hosts.dialog.as_mut() else {
+            return;
+        };
+        if dialog.saving {
+            return;
+        }
+        dialog.attempted = true;
+        dialog.error = None;
+        let operation = match dialog.form.validate(&others) {
+            Err(_) => {
+                cx.notify();
+                return;
+            }
+            Ok(FormSubmission::Unchanged) => {
+                self.close_remote_host_dialog(cx);
+                return;
+            }
+            Ok(FormSubmission::Add(add)) => RemoteHostOperation::Add(add),
+            Ok(FormSubmission::Update(id, update)) => RemoteHostOperation::Update(id, update),
+        };
+        // Each save is its own request; a late answer to an earlier one is
+        // told apart by the revision.
+        dialog.revision = dialog.revision.wrapping_add(1).max(1);
+        dialog.saving = true;
+        let revision = dialog.revision;
+        self.remote_host_request(revision, operation);
+        cx.notify();
+    }
+
+    pub(super) fn remote_host_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.remote_hosts.dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let editing = dialog.form.editing.is_some();
+        let errors = if dialog.attempted {
+            dialog
+                .form
+                .validate(self.remote_hosts.registry.hosts())
+                .err()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let field_box = |content: AnyElement, focus: gpui::Stateful<gpui::Div>| {
+            focus
+                .w_full()
+                .h(px(32.0))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(p::card_border())
+                .bg(p::canvas())
+                .text_size(px(13.0))
+                .child(content)
+        };
+        let labeled = |label: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p::muted())
+                        .child(label),
+                )
+                .child(control)
+        };
+        let saving = dialog.saving;
+        let body =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .line_height(px(24.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(self.text(if editing {
+                            T::RemoteHostEdit
+                        } else {
+                            T::RemoteHostDialogAddTitle
+                        })),
+                )
+                .child(labeled(
+                    self.text(T::RemoteHostFieldName),
+                    field_box(
+                        dialog.name.clone().into_any_element(),
+                        input_chrome(&dialog.name, cx),
+                    )
+                    .into_any_element(),
+                ))
+                .child(labeled(
+                    self.text(T::RemoteHostFieldAddress),
+                    field_box(
+                        dialog.address.clone().into_any_element(),
+                        input_chrome(&dialog.address, cx),
+                    )
+                    .into_any_element(),
+                ))
+                .child(labeled(
+                    self.text(T::RemoteHostFieldKey),
+                    field_box(
+                        dialog.key.clone().into_any_element(),
+                        input_chrome(&dialog.key, cx),
+                    )
+                    .into_any_element(),
+                ))
+                .when(!errors.is_empty() || dialog.error.is_some(), |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .text_size(px(12.0))
+                            .text_color(p::error_text())
+                            .children(errors.into_iter().map(|error| {
+                                div().child(self.text(error.key())).into_any_element()
+                            }))
+                            .when_some(dialog.error.clone(), |list, error| {
+                                list.child(
+                                    div().child(
+                                        self.text(T::RemoteHostSaveFailed)
+                                            .replace("{error}", &error),
+                                    ),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(native_button(
+                            "remote-host-dialog-cancel",
+                            self.text(T::CancelButtonLabel),
+                            false,
+                            false,
+                            ui_core::ButtonVariant::Outline,
+                            cx.surface_listener(|shell, _event, _window, cx| {
+                                shell.close_remote_host_dialog(cx)
+                            }),
+                        ))
+                        .child(native_button(
+                            "remote-host-dialog-save",
+                            self.text(if editing {
+                                T::RemoteHostSave
+                            } else {
+                                T::RemoteHostAdd
+                            }),
+                            false,
+                            saving,
+                            ui_core::ButtonVariant::Primary,
+                            cx.surface_listener(|shell, _event, _window, cx| {
+                                shell.submit_remote_host_dialog(cx)
+                            }),
+                        )),
+                );
+        div()
+            .id("remote-host-dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .backdrop_motion(p::backdrop())
+            .on_click(
+                cx.surface_listener(|shell, _event, _window, cx| {
+                    shell.close_remote_host_dialog(cx)
+                }),
+            )
+            .child(
+                div()
+                    .id("remote-host-dialog")
+                    .w(px(DIALOG_WIDTH))
+                    .max_w_full()
+                    .p(px(18.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .bg(p::card_bg())
+                    .shadow_md()
+                    .on_click(|_event, _window, cx| cx.stop_propagation())
+                    .on_key_down(
+                        cx.surface_listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                shell.close_remote_host_dialog(cx);
+                            }
+                        }),
+                    )
+                    .child(body)
+                    .dialog_content_motion(),
+            )
+            .into_any_element()
+    }
+}

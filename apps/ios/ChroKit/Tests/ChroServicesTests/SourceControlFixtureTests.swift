@@ -46,7 +46,7 @@ struct SourceControlCapturedRunTests {
     @Test func branchStatusIsTwoAheadOfMain() async throws {
         let (sc, _) = service()
         let branch = try await sc.branchStatus(sessionID: DockFixtureCheckouts.Run.added)
-        #expect(branch == BranchStatus(commitsAhead: 2, commitsBehind: 0, targetBranch: "main", isRebaseInProgress: false, conflictedFiles: [], mergeCount: 0))
+        #expect(branch == BranchStatus(commitsAhead: 2, commitsBehind: 0, hasChangesToMerge: true, targetBranch: "main", isRebaseInProgress: false, conflictedFiles: [], mergeCount: 0))
     }
 
     @Test func runDiffMatchesAllChanges() async throws {
@@ -103,7 +103,7 @@ struct SourceControlConflictTests {
         _ = await gitMessage { try await sc.rebase(sessionID: reworded, onto: "main") }
         try await sc.abortConflicts(sessionID: reworded)
         let branch = try await sc.branchStatus(sessionID: reworded)
-        #expect(branch == BranchStatus(commitsAhead: 1, commitsBehind: 2, targetBranch: "main", isRebaseInProgress: false, conflictedFiles: [], mergeCount: 0))
+        #expect(branch == BranchStatus(commitsAhead: 1, commitsBehind: 2, hasChangesToMerge: true, targetBranch: "main", isRebaseInProgress: false, conflictedFiles: [], mergeCount: 0))
         #expect(try await sc.status(.run(sessionID: reworded)).currentBranch == "ch/c453-reword-readme-summary")
         let diff = try await sc.runDiff(sessionID: reworded)
         #expect(diff.map(\.path) == ["README.md"])

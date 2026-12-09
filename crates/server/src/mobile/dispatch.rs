@@ -49,7 +49,7 @@ use axum::{
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use server_contract::routes::HEADER_REQUEST_ID;
+use server_contract::operator::routes::HEADER_REQUEST_ID;
 use tokio::{
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
@@ -71,7 +71,8 @@ use crate::{
 };
 
 /// The device API generation. Raised only when a listed endpoint changes
-/// incompatibly; adding endpoints keeps it.
+/// incompatibly; adding endpoints keeps it. The schema lock records it and
+/// refuses an incompatible change that does not raise it (`schema_lock`).
 pub(crate) const API_GENERATION: u64 = 1;
 /// A device that declares this takes a stream message too large for one reply as
 /// ordered `{type:"part", text, final}` replies whose texts join to the message.
@@ -1014,7 +1015,9 @@ fn build_http_request(
     let mut target = params.path.clone();
     if !params.query.is_empty() {
         let mut query = form_urlencoded::Serializer::new(String::new());
-        for (name, value) in &params.query {
+        let mut parameters: Vec<_> = params.query.iter().collect();
+        parameters.sort_unstable_by_key(|(name, _)| *name);
+        for (name, value) in parameters {
             match value {
                 Value::Array(values) => {
                     for value in values {

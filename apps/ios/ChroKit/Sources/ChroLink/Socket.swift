@@ -77,6 +77,10 @@ final class NetworkLinkSocket: LinkSocket, @unchecked Sendable {
     private let lock = NSLock()
     private var ended: SocketClosed?
     private var pendingOpen: CheckedContinuation<Void, Error>?
+    /// The reader waiting for a message, the message that came before its reader, and whether one is being asked for.
+    private var receiver: CheckedContinuation<LinkMessage, Error>?
+    private var arrived: LinkMessage?
+    private var isReceiving = false
 
     init(_ connection: NWConnection) {
         self.connection = connection
@@ -128,33 +132,63 @@ final class NetworkLinkSocket: LinkSocket, @unchecked Sendable {
         }
     }
 
+    /// The next message. One receive is kept outstanding between calls: a close
+    /// frame that arrives while none is loses its code when the connection goes away.
     func receive() async throws -> LinkMessage {
-        while true {
-            if let ended = closed { throw ended }
-            let (data, metadata) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data?, NWProtocolWebSocket.Metadata?), Error>) in
-                connection.receiveMessage { [weak self] data, context, _, error in
-                    if let error {
-                        let lost = SocketClosed(code: 1006, reason: error.localizedDescription, remote: true)
-                        continuation.resume(throwing: self?.end(lost) ?? lost)
-                        return
-                    }
-                    let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
-                    continuation.resume(returning: (data, metadata))
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<LinkMessage, Error>) in
+            let next = lock.withLock { () -> Result<LinkMessage, Error>? in
+                if let ended { arrived = nil; return .failure(ended) }
+                if let message = arrived {
+                    arrived = nil
+                    return .success(message)
                 }
+                precondition(receiver == nil, "one receive at a time")
+                receiver = continuation
+                return nil
             }
-            guard let metadata else {
-                throw end(SocketClosed(code: 1006, reason: "Connection lost", remote: true))
-            }
-            switch metadata.opcode {
-            case .text: return .text(String(decoding: data ?? Data(), as: UTF8.self))
-            case .binary: return .binary(data ?? Data())
-            case .close:
-                let closed = end(SocketClosed(code: Self.code(metadata.closeCode), reason: String(decoding: data ?? Data(), as: UTF8.self), remote: true))
-                connection.cancel()
-                throw closed
-            default: continue
-            }
+            armReceive()
+            if let next { continuation.resume(with: next) }
         }
+    }
+
+    /// Asks the connection for one message unless it is already being asked, or the last one was not taken yet.
+    private func armReceive() {
+        let start = lock.withLock { () -> Bool in
+            guard !isReceiving, arrived == nil, ended == nil || receiver != nil else { return false }
+            isReceiving = true
+            return true
+        }
+        guard start else { return }
+        connection.receiveMessage { [weak self] data, context, _, error in
+            self?.received(data, context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata, error)
+        }
+    }
+
+    private func received(_ data: Data?, _ metadata: NWProtocolWebSocket.Metadata?, _ error: NWError?) {
+        let outcome: Result<LinkMessage, Error>?
+        if let error {
+            outcome = .failure(end(SocketClosed(code: 1006, reason: error.localizedDescription, remote: true)))
+        } else if let metadata {
+            switch metadata.opcode {
+            case .text: outcome = .success(.text(String(decoding: data ?? Data(), as: UTF8.self)))
+            case .binary: outcome = .success(.binary(data ?? Data()))
+            case .close:
+                outcome = .failure(end(SocketClosed(code: Self.code(metadata.closeCode), reason: String(decoding: data ?? Data(), as: UTF8.self), remote: true)))
+                connection.cancel()
+            default: outcome = nil
+            }
+        } else {
+            outcome = .failure(end(SocketClosed(code: 1006, reason: "Connection lost", remote: true)))
+        }
+        let waiting = lock.withLock { () -> CheckedContinuation<LinkMessage, Error>? in
+            isReceiving = false
+            guard let outcome else { return nil }
+            defer { receiver = nil }
+            if receiver == nil, case .success(let message) = outcome { arrived = message }
+            return receiver
+        }
+        if let outcome { waiting?.resume(with: outcome) }
+        armReceive()
     }
 
     func close(code: Int, reason: String) {

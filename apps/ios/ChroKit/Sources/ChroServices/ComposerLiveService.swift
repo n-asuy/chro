@@ -61,17 +61,27 @@ extension LiveWorkspace: ComposerService {
         let provider: String?
     }
 
+    private struct AntigravityModel: Decodable {
+        let value: String
+        let label: String
+    }
+
     public func models() async throws -> [ModelOption] {
         let pi = (try? await json([PiModel].self, RawRequest(path: "/rpc/executor/pi/models"))) ?? []
-        return Self.staticModels + pi.map {
-            ModelOption(label: $0.label, value: $0.value, agent: .pi, description: $0.provider ?? "", efforts: [], supportsFastSpeed: false)
-        }
+        let antigravity = (try? await json([AntigravityModel].self, RawRequest(path: "/rpc/executor/antigravity/models"))) ?? []
+        return Self.staticModels
+            + pi.map {
+                ModelOption(label: $0.label, value: $0.value, agent: .pi, description: $0.provider ?? "", efforts: [], supportsFastSpeed: false)
+            }
+            + antigravity.map {
+                ModelOption(label: $0.label, value: $0.value, agent: .antigravity, description: "", efforts: [], supportsFastSpeed: false)
+            }
     }
 
     /// Settings → default agent: `GET /rpc/executor/profile`, the model shown by its label.
     public func defaultRuntime() async throws -> RuntimeChoice {
         let profile = try await json(ProfileEnvelope.self, RawRequest(path: "/rpc/executor/profile")).profile
-        guard let agent = AgentKind(rawValue: profile.executor) else { throw ServiceError.unavailable("Unexpected response from the desktop (/rpc/executor/profile).") }
+        let agent = AgentKind(rawValue: profile.executor)
         var label = profile.model
         if let value = profile.model {
             label = Self.staticModels.first { $0.agent == agent && $0.value == value }?.label ?? value
@@ -91,15 +101,16 @@ extension LiveWorkspace: ComposerService {
             let isRemote: Bool
         }
 
+        let isRepository: Bool
         let branches: [Branch]
     }
 
     /// Local branches, the checked-out one first (use-session-execution-options.ts).
-    public func branches(projectID: String) async throws -> [BranchOption] {
+    public func branches(projectID: String) async throws -> ProjectBranches {
         let list = try await json(BranchList.self, RawRequest(path: RawRequest.path("rpc", "projects", projectID, "git", "branches")))
         let local = list.branches.filter { !$0.isRemote }
         let ordered = local.filter(\.isCurrent) + local.filter { !$0.isCurrent }
-        return ordered.map { BranchOption(name: $0.name, isCurrent: $0.isCurrent) }
+        return ProjectBranches(isRepository: list.isRepository, branches: ordered.map { BranchOption(name: $0.name, isCurrent: $0.isCurrent) })
     }
 
     public func skills(projectID: String) async throws -> [SkillSummary] {
@@ -142,6 +153,12 @@ extension LiveWorkspace: OnboardingService {
         let claudeCode: Executable
         let codex: Executable
         let pi: Executable
+        /// Absent from desktops released before Antigravity support.
+        let antigravity: Executable?
+        /// Absent from a desktop that predates Hermes support.
+        let hermes: Executable?
+        let gemini: Executable?
+        let grok: Executable?
         let git: Executable
     }
 
@@ -152,6 +169,10 @@ extension LiveWorkspace: OnboardingService {
         }
         return InstallStatus(git: detection(status.git), agents: [
             .claudeCode: detection(status.claudeCode), .codex: detection(status.codex), .pi: detection(status.pi),
+            .antigravity: status.antigravity.map(detection) ?? .notInstalled,
+            .hermes: status.hermes.map(detection) ?? .notInstalled,
+            .gemini: status.gemini.map(detection) ?? .notInstalled,
+            .grok: status.grok.map(detection) ?? .notInstalled,
         ])
     }
 

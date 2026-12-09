@@ -8,6 +8,7 @@ use crate::{HealthReport, OpsState, Quiesced};
 pub struct ServerProbe {
     base_url: String,
     client: reqwest::Client,
+    token: Option<String>,
 }
 
 impl ServerProbe {
@@ -20,12 +21,23 @@ impl ServerProbe {
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
                 .unwrap_or_default(),
+            token: std::env::var("CHRO_API_TOKEN")
+                .ok()
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
+        }
+    }
+
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        let request = self.client.get(format!("{}{path}", self.base_url));
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
         }
     }
 
     pub async fn healthy(&self) -> bool {
-        self.client
-            .get(format!("{}/health", self.base_url))
+        self.get("/health")
             .send()
             .await
             .map(|r| r.status().is_success())
@@ -42,8 +54,7 @@ impl ServerProbe {
             last_activity_ms: Option<i64>,
         }
 
-        self.client
-            .get(format!("{}/rpc/activity", self.base_url))
+        self.get("/rpc/activity")
             .send()
             .await
             .ok()?

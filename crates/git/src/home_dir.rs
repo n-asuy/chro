@@ -63,9 +63,18 @@ mod tests {
 
     #[test]
     fn normalizes_separators_and_dots() {
-        assert_eq!(normalize_home_dir("apps/desktop/").as_deref(), Some("apps/desktop"));
-        assert_eq!(normalize_home_dir("./apps//desktop").as_deref(), Some("apps/desktop"));
-        assert_eq!(normalize_home_dir("apps\\desktop").as_deref(), Some("apps/desktop"));
+        assert_eq!(
+            normalize_home_dir("apps/desktop/").as_deref(),
+            Some("apps/desktop")
+        );
+        assert_eq!(
+            normalize_home_dir("./apps//desktop").as_deref(),
+            Some("apps/desktop")
+        );
+        assert_eq!(
+            normalize_home_dir("apps\\desktop").as_deref(),
+            Some("apps/desktop")
+        );
         assert_eq!(normalize_home_dir("").as_deref(), Some(""));
         assert_eq!(normalize_home_dir(" . ").as_deref(), Some(""));
     }

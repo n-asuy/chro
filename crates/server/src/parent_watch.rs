@@ -123,9 +123,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reaped_process_is_not_alive() {
-        use std::process::Command;
-
-        let mut child = Command::new("sleep")
+        let mut child = process::std_command("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -152,9 +150,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn parent_lost_fires_once_owner_dies() {
-        use std::process::Command;
-
-        let mut child = Command::new("sleep")
+        let mut child = process::std_command("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");

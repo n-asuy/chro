@@ -7,8 +7,20 @@ skills-lock.json
 .github/workflows/oss-sanitization.yml
 .github/workflows/sync-oss.yml
 .github/workflows/release-gate.yml
+.github/workflows/ios-testflight.yml
 .github/public-oss-ignore-rules.json
 tooling/scripts/check-oss-sanitization.mjs
 tooling/scripts/check-provenance.mjs
 tooling/scripts/check-provenance.test.mjs
 tooling/provenance/
+# Self-hosted runner for the private repository.
+tooling/ci-runner/
+# Private policy/provenance tools require the excluded ledgers.
+scripts/check-provenance.py
+scripts/tests/test_provenance.py
+# Local runner configuration and private performance/evidence tooling.
+.chro/
+.gitmodules
+scripts/sync-public-release.sh
+scripts/tests/test_public_tag.py
+tooling/scripts/check-oss-sanitization.test.mjs

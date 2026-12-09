@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="dark light"><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#121317;color:#9ca3af;font:12px -apple-system,sans-serif}
+#player{box-sizing:border-box;height:100%;padding:32px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px}
+#icon{width:48px;height:48px}
+#media{width:100%;max-width:576px}
+#status[data-error="true"]{color:#ef4444}
+</style></head><body><div id="player"><svg id="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/></svg><div id="status"></div><audio id="media" src="http://x/a.mp3?b=1&amp;c=2&quot;" controls preload="metadata"></audio></div><script>
+const media=document.getElementById('media');
+const status=document.getElementById('status');
+const pad=(value)=>String(value).padStart(2,'0');
+const format=(seconds)=>{const total=Math.round(seconds);const h=Math.floor(total/3600);const m=Math.floor((total%3600)/60);const s=pad(total%60);return h>0?`${h}:${pad(m)}:${s}`:`${m}:${s}`;};
+media.addEventListener('loadedmetadata',()=>{if(Number.isFinite(media.duration))status.textContent=format(media.duration);});
+media.addEventListener('error',()=>{status.dataset.error='true';status.textContent='Failed to load audio';});
+</script></body></html>

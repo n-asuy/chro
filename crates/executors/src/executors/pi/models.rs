@@ -15,10 +15,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use ts_rs::TS;
 
 use super::pi_home;
@@ -153,7 +150,7 @@ async fn query_pi() -> Result<(Vec<PiModelOption>, Option<String>), ExecutorErro
         .build_initial()?;
     let Invocation { program, args } = command_parts.into_resolved().await?;
 
-    let mut child = Command::new(&program)
+    let mut child = process::tokio_command(&program)
         .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

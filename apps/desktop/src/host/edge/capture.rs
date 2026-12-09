@@ -1,0 +1,629 @@
+//! A separately owned region picker. The frame is shown only after its
+//! first painted layer, and Escape is watched independently of the input.
+
+#[cfg(target_os = "macos")]
+use super::capture_life::{LayerReport, Life, Step};
+#[cfg(target_os = "macos")]
+use ::shell::edge::model::Rect;
+use ::shell::edge::model::Target;
+#[cfg(target_os = "macos")]
+use ::shell::prompt_input::PromptInput;
+#[cfg(target_os = "macos")]
+use futures::FutureExt as _;
+#[cfg(target_os = "macos")]
+use ui_core::host::{Media as _, VoiceCommand};
+
+#[cfg(target_os = "macos")]
+type Screenshot = futures::future::Shared<gpui::Task<Result<Vec<u8>, String>>>;
+
+#[cfg(target_os = "macos")]
+thread_local! {static CAPTURE:std::cell::Cell<Option<gpui::WindowHandle<Capture>>>=const {std::cell::Cell::new(None)};}
+
+pub fn gesture(gesture: ::shell::edge::option_tap::OptionGesture, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let handle = CAPTURE.with(std::cell::Cell::get);
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |capture, _window, cx| capture.gesture(gesture, cx));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (gesture, cx);
+}
+
+pub fn listening(cx: &App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        CAPTURE
+            .with(std::cell::Cell::get)
+            .is_some_and(|handle| handle.read(cx).is_ok_and(|capture| capture.dictating))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+        false
+    }
+}
+#[cfg(any(target_os = "macos", feature = "edge-parity"))]
+use gpui::prelude::*;
+#[cfg(any(target_os = "macos", feature = "edge-parity"))]
+use gpui::{div, px};
+use gpui::{App, Window};
+#[cfg(target_os = "macos")]
+use gpui::{
+    AppContext, Context, Entity, IntoElement, MouseButton, Render, WindowBackgroundAppearance,
+    WindowKind, WindowOptions,
+};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+struct ScreenInfo {
+    screen: ui_core::host::Handle,
+    /// The edge's and this overlay's window numbers, left out of captures
+    /// while the overlay is open.
+    excluded: [u32; 2],
+}
+
+#[cfg(target_os = "macos")]
+pub struct Capture {
+    shell: gpui::WeakEntity<::shell::shell::ChroShell>,
+    target: Target,
+    /// Resolved before the window opens: the first frame is drawn while the
+    /// caller still holds the shell, so render must not read it.
+    help: &'static str,
+    start: Option<(f32, f32)>,
+    rect: Option<Rect>,
+    input: Entity<PromptInput>,
+    screen: Option<ScreenInfo>,
+    life: Life,
+    started: std::time::Instant,
+    sending: bool,
+    error: Option<String>,
+    voice: ::shell::edge::voice::Session,
+    media: std::rc::Rc<crate::host::media::DesktopMedia>,
+    dictating: bool,
+    voice_ready: bool,
+    dictation_base: String,
+    dictated: String,
+    send_on_stop: bool,
+    shot: Option<Screenshot>,
+}
+
+pub fn open(
+    shell: gpui::WeakEntity<::shell::shell::ChroShell>,
+    target: Target,
+    help: &'static str,
+    edge_window: &Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        anyhow::ensure!(
+            crate::host::capture::ScreenCapture::supported(),
+            "Region capture requires macOS 14 or later."
+        );
+        anyhow::ensure!(
+            super::native::screen_access(true),
+            "Allow Screen Recording in System Settings, then try again."
+        );
+        let edge_number = super::native::ns_window(edge_window)
+            .map(|ns| ns.windowNumber() as u32)
+            .unwrap_or(0);
+        let input = PromptInput::build(cx, "Ask about this region…");
+        let media = crate::host::DesktopServices::global(cx).media.clone();
+        let handle = cx.open_window(
+            WindowOptions {
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                show: false,
+                focus: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                super::native::configure(window, true);
+                let screen = super::native::ns_window(window)
+                    .and_then(|ns| {
+                        crate::host::capture::ScreenCapture::cover_pointer_screen(
+                            (ns as *const objc2_app_kit::NSWindow).cast_mut().cast(),
+                        )
+                        .ok()
+                    })
+                    .map(|(display_id, _scale, number)| {
+                        for window in [edge_number, number] {
+                            media.capture().exclude_window(window);
+                        }
+                        ScreenInfo {
+                            screen: ui_core::host::Handle(u64::from(display_id)),
+                            excluded: [edge_number, number],
+                        }
+                    });
+                cx.new(|cx| {
+                    // The send button follows whether anything is typed.
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    let weak: gpui::WeakEntity<Capture> = cx.weak_entity();
+                    input.update(cx, |input, _cx| {
+                        input.set_on_submit(move |_, window, cx| {
+                            let weak = weak.clone();
+                            let window = window.window_handle();
+                            cx.defer(move |cx| {
+                                let _ = window.update(cx, |_, window, cx| {
+                                    let _ = weak.update(cx, |capture, cx| capture.send(window, cx));
+                                });
+                            });
+                        });
+                    });
+                    Capture {
+                        shell,
+                        target,
+                        help,
+                        start: None,
+                        rect: None,
+                        input,
+                        screen,
+                        life: Life::default(),
+                        started: std::time::Instant::now(),
+                        sending: false,
+                        error: None,
+                        voice: ::shell::edge::voice::Session::default(),
+                        media: media.clone(),
+                        dictating: false,
+                        voice_ready: false,
+                        dictation_base: String::new(),
+                        dictated: String::new(),
+                        send_on_stop: false,
+                        shot: None,
+                    }
+                })
+            },
+        )?;
+        CAPTURE.with(|slot| slot.set(Some(handle)));
+        handle.update(cx, |capture, window, cx| {
+            capture.follow_voice(window, cx);
+            capture.life.page_load();
+            let ready = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = ready.update(cx, |capture, cx| {
+                    let step = capture.life.report(LayerReport::Ready);
+                    if step == Step::Show {
+                        super::native::show(window, true);
+                        ::shell::activation::window(window);
+                    }
+                    cx.notify();
+                });
+            });
+            cx.spawn_in(window, async move |capture, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                if capture
+                    .update_in(cx, |capture, window, cx| {
+                        let now = capture.started.elapsed().as_millis() as u64;
+                        let escape = super::native::sample().is_some_and(|sample| sample.escape);
+                        if capture.life.shown()
+                            && (f32::from(window.viewport_size().width) <= 0.0
+                                || f32::from(window.viewport_size().height) <= 0.0)
+                        {
+                            capture.fail(super::capture_life::Failure::Lost, window, cx);
+                            return false;
+                        }
+                        if capture.dictating {
+                            capture.life.report(LayerReport::EscHeld);
+                            if escape {
+                                let _ = capture.life.escape(true, now);
+                                capture.cancel_voice(cx);
+                                capture.dictating = false;
+                                capture.send_on_stop = false;
+                                capture.life.report(LayerReport::EscFree);
+                                cx.notify();
+                                return true;
+                            }
+                        }
+                        if matches!(capture.life.escape(escape, now), Step::Close(_)) {
+                            capture.close(window, cx);
+                            return false;
+                        }
+                        if now > super::capture_life::READY_WITHIN_MS
+                            && matches!(capture.life.deadline(), Step::Close(_))
+                        {
+                            capture.fail(super::capture_life::Failure::NotReady, window, cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .is_err_and(|_| true)
+                {
+                    break;
+                }
+            })
+            .detach();
+        })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (shell, target, help, edge_window, cx);
+        anyhow::bail!("Region capture is available on macOS only.")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Capture {
+    #[cfg(target_os = "macos")]
+    fn begin_screenshot(&mut self, rect: Rect, cx: &mut Context<Self>) {
+        let Some(screen) = self.screen else {
+            return;
+        };
+        let shot = self.media.capture_screen(Some(ui_core::host::ScreenRegion {
+            screen: screen.screen,
+            rect: ui_core::host::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            },
+        }));
+        self.shot = Some(
+            cx.spawn(async move |_, _| {
+                shot.await
+                    .map(|blob| blob.bytes)
+                    .map_err(|error| error.to_string())
+            })
+            .shared(),
+        );
+    }
+    fn fail(
+        &mut self,
+        failure: super::capture_life::Failure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.shell.update(cx, |shell, cx| {
+            shell.edge_capture_failed(failure.reason().into(), cx);
+        });
+        self.close(window, cx);
+    }
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        CAPTURE.with(|slot| slot.set(None));
+        self.cancel_voice(cx);
+        if let Some(screen) = self.screen.take() {
+            for window in screen.excluded {
+                self.media.capture().release_window(window);
+            }
+        }
+        let _ = self
+            .shell
+            .update(cx, |shell, cx| shell.edge_capture_closed(cx));
+        window.remove_window();
+    }
+
+    fn gesture(
+        &mut self,
+        gesture: ::shell::edge::option_tap::OptionGesture,
+        cx: &mut Context<Self>,
+    ) {
+        use ::shell::edge::option_tap::OptionGesture;
+        if self.rect.is_none() || self.start.is_some() || self.sending {
+            return;
+        }
+        match gesture {
+            OptionGesture::HoldStart => {
+                self.dictation_base = self.input.read(cx).content().to_owned();
+                self.dictated.clear();
+                let (owner, generation) = self.voice.begin("edge-capture");
+                self.send_voice(
+                    VoiceCommand::Start {
+                        owner,
+                        generation,
+                        language: None,
+                        live: true,
+                    },
+                    cx,
+                );
+                self.dictating = true;
+                self.voice_ready = false;
+                self.send_on_stop = false;
+            }
+            OptionGesture::HoldEnd | OptionGesture::Send => {
+                if self.dictating {
+                    if self.voice_ready {
+                        self.send_on_stop = true;
+                        if let Some(owner) = self.voice.stop() {
+                            self.send_voice(VoiceCommand::Stop { owner }, cx);
+                        }
+                        super::native::play_sound("stop");
+                    } else {
+                        self.dictating = false;
+                        self.cancel_voice(cx);
+                        self.send_on_stop = false;
+                    }
+                }
+            }
+            OptionGesture::Summon => {}
+        }
+        cx.notify();
+    }
+
+    /// Feeds the host's voice events to this overlay's gesture; events of
+    /// other owners are left alone.
+    fn follow_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut events = self.media.voice_events();
+        cx.spawn_in(window, async move |capture, cx| {
+            use futures::StreamExt as _;
+            while let Some(event) = events.next().await {
+                let Ok(event) = event else {
+                    continue;
+                };
+                let applied = capture.update_in(cx, |capture, window, cx| {
+                    if capture.voice.receive(&event) {
+                        capture.voice_events(window, cx);
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn send_voice(&self, command: VoiceCommand, cx: &mut Context<Self>) {
+        let sent = self.media.voice(command);
+        cx.foreground_executor()
+            .spawn(async move {
+                if let Err(error) = sent.await {
+                    tracing::warn!(%error, "voice command failed");
+                }
+            })
+            .detach();
+    }
+
+    fn cancel_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.voice.cancel() {
+            self.send_voice(VoiceCommand::Cancel { owner }, cx);
+        }
+    }
+
+    fn voice_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use ::shell::edge::voice::Event;
+        for event in self.voice.drain() {
+            match event {
+                Event::Listening => {
+                    self.voice_ready = true;
+                    super::native::play_sound("start");
+                }
+                Event::Partial(text) => {
+                    self.dictated = text;
+                    self.update_dictated(cx);
+                }
+                Event::Stopped(text) => {
+                    if !text.trim().is_empty() {
+                        self.dictated = text;
+                    }
+                    self.update_dictated(cx);
+                    self.dictating = false;
+                    self.cancel_voice(cx);
+                    self.life.report(LayerReport::EscFree);
+                    if self.send_on_stop && !self.dictated.trim().is_empty() {
+                        self.send_on_stop = false;
+                        self.send(window, cx);
+                    }
+                }
+                Event::Blocked => {
+                    self.dictating = false;
+                    self.error = Some("Allow microphone access in System Settings.".into());
+                }
+                Event::ModelMissing => {
+                    self.dictating = false;
+                    self.error =
+                        Some("Download the voice model from the edge toolbar's Settings.".into());
+                }
+                Event::Unavailable(error) | Event::Failed(error) => {
+                    self.dictating = false;
+                    self.error = Some(error);
+                }
+                Event::Levels(_) => {}
+            }
+            cx.notify();
+        }
+    }
+
+    fn update_dictated(&self, cx: &mut Context<Self>) {
+        let separator = if self.dictation_base.is_empty()
+            || self.dictation_base.ends_with(char::is_whitespace)
+        {
+            ""
+        } else {
+            " "
+        };
+        let text = format!("{}{separator}{}", self.dictation_base, self.dictated);
+        self.input
+            .update(cx, |input, cx| input.set_content(text, cx));
+    }
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).content().trim().to_owned();
+        if self.sending || text.is_empty() || self.rect.is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.screen.is_none() {
+                self.error = Some("The capture screen is no longer available.".into());
+                cx.notify();
+                return;
+            }
+            let rect = self.rect.unwrap();
+            if self.shot.is_none() {
+                self.begin_screenshot(rect, cx);
+            }
+            let shot = self.shot.clone();
+            self.sending = true;
+            self.error = None;
+            cx.notify();
+            cx.spawn_in(window, async move |capture, cx| {
+                let image = match shot {
+                    Some(shot) => shot.await,
+                    None => Err("The capture screen is no longer available.".into()),
+                };
+                let _ = capture.update_in(cx, |capture, window, cx| match image {
+                    Ok(bytes) => {
+                        let target = capture.target.clone();
+                        let handed = capture.shell.update(cx, |shell, cx| {
+                            shell.edge_send(target, text, Some(bytes), cx)
+                        });
+                        if handed.is_ok() {
+                            capture.finish(super::capture_life::End::Sent, window, cx);
+                        } else {
+                            capture.sending = false;
+                            capture.error = Some("The toolbar is no longer available.".into());
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        capture.sending = false;
+                        capture.error = Some(error);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn finish(
+        &mut self,
+        end: super::capture_life::End,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match end {
+            super::capture_life::End::Failed(failure) => self.fail(failure, window, cx),
+            _ => self.close(window, cx),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Render for Capture {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame = window.viewport_size();
+        let mut root = div()
+            .pixel_snap_border()
+            .size_full()
+            .relative()
+            .font(::shell::palette::ui_font())
+            .text_color(gpui::rgb(0xffffff))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|capture, event: &gpui::MouseDownEvent, _window, cx| {
+                    if capture.rect.is_none() {
+                        capture.start = Some((event.position.x.into(), event.position.y.into()));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|capture, event: &gpui::MouseMoveEvent, _window, cx| {
+                    if let Some(start) = capture.start {
+                        capture.rect = Some(Rect::between(
+                            start,
+                            (event.position.x.into(), event.position.y.into()),
+                        ));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|capture, event: &gpui::MouseUpEvent, window, cx| {
+                    if let Some(start) = capture.start.take() {
+                        let rect = Rect::between(
+                            start,
+                            (event.position.x.into(), event.position.y.into()),
+                        );
+                        if !rect.valid_pick() {
+                            capture.close(window, cx);
+                            return;
+                        }
+                        capture.rect = Some(rect);
+                        #[cfg(target_os = "macos")]
+                        capture.begin_screenshot(rect, cx);
+                        let focus = capture.input.read(cx).focus_handle();
+                        window.focus(&focus, cx);
+                        cx.notify();
+                    }
+                }),
+            );
+        if self.rect.is_none() || self.start.is_some() {
+            root = root.child(::shell::edge::chrome::picking_chrome(self.help, None));
+        }
+        if let Some(rect) = self.rect {
+            root = root.child(
+                div()
+                    .pixel_snap_border()
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y))
+                    .w(px(rect.width))
+                    .h(px(rect.height))
+                    .border(px(1.5))
+                    .rounded(px(4.0))
+                    .border_color(gpui::rgb(0xffffff))
+                    .shadow(vec![
+                        gpui::BoxShadow {
+                            color: ::shell::edge::style::alpha(0, 0.32).into(),
+                            offset: gpui::point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(9999.0),
+                            inset: false,
+                        },
+                        gpui::BoxShadow {
+                            color: ::shell::edge::style::alpha(0, 0.35).into(),
+                            offset: gpui::point(px(0.0), px(0.0)),
+                            blur_radius: px(0.0),
+                            spread_radius: px(1.0),
+                            inset: false,
+                        },
+                    ]),
+            );
+            if self.start.is_none() {
+                let left = (rect.x + rect.width / 2.0 - 165.0)
+                    .max(12.0)
+                    .min((f32::from(frame.width) - 342.0).max(12.0));
+                let top = (rect.y + rect.height + 14.0)
+                    .min(f32::from(frame.height) - 120.0)
+                    .max(12.0);
+                let input = self.input.read(cx);
+                let send = if self.sending {
+                    ::shell::edge::chrome::AskSend::Sending
+                } else if input.content().trim().is_empty() {
+                    ::shell::edge::chrome::AskSend::Empty
+                } else {
+                    ::shell::edge::chrome::AskSend::Ready
+                };
+                let focus = input.focus_handle();
+                root = root.child(
+                    div()
+                        .pixel_snap_border()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(330.0))
+                        .child(::shell::edge::chrome::capture_ask(
+                            self.input.clone(),
+                            &focus,
+                            self.error.clone().map(Into::into),
+                            send,
+                            cx.listener(|capture, _, window, cx| capture.send(window, cx)),
+                        )),
+                );
+            }
+        }
+        root
+    }
+}

@@ -7,24 +7,26 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, put},
-    Extension, Json, Router,
+    Json, Router,
 };
 use config::{
+    settings::{normalize_accent, normalize_merge_template, FONT_SIZES, LINE_HEIGHTS, TAB_SIZES},
     AppTheme, AppearanceConfig, EditorConfig, LanguagePreference, NotificationConfig,
     DEFAULT_MERGE_COMMIT_TEMPLATE,
 };
 use executors::{
-    check_mcp_status, delete_pi_credential, get_install_status_all, list_pi_credentials,
-    list_pi_models, load_mcp_config, save_mcp_config, set_pi_api_key, supports_question_tool,
-    validate_launch_args, BaseCodingAgent, ExecutorConfigs, ExecutorInstallStatusResult,
-    ExecutorProfileId, LaunchArgsError, LoadedMcpConfig, McpConfigPayload, McpStatusResult,
-    PiCredentialInfo, PiModelOption, SavedMcpConfig,
+    check_mcp_status, delete_pi_credential, get_install_status_all, list_antigravity_models,
+    list_pi_credentials, list_pi_models, load_mcp_config, save_mcp_config, set_pi_api_key,
+    supports_question_tool, validate_launch_args, AntigravityModelOption, BaseCodingAgent,
+    ExecutorConfigs, ExecutorInstallStatusResult, ExecutorProfileId, LaunchArgsError,
+    LoadedMcpConfig, McpConfigPayload, McpStatusResult, PiCredentialInfo, PiModelOption,
+    ReasoningEffort, SavedMcpConfig,
 };
 use runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{mobile::mcp_redaction, operator::DeviceAdmission, ApiError, AppState};
+use crate::{mobile::mcp_redaction, operator::DeviceCaller, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -52,7 +54,12 @@ pub(super) fn router() -> Router<AppState> {
         )
         .route("/executor/install-status", get(get_install_status_handler))
         .route("/executor/mcp-status", get(check_mcp_status_handler))
+        .route("/executor/models", get(get_agent_models))
         .route("/executor/pi/models", get(get_pi_models_handler))
+        .route(
+            "/executor/antigravity/models",
+            get(get_antigravity_models_handler),
+        )
         .route("/executor/pi/credentials", get(get_pi_credentials_handler))
         .route(
             "/executor/pi/api-key",
@@ -65,6 +72,10 @@ pub(super) fn router() -> Router<AppState> {
         .route(
             "/executor/launch-settings",
             get(get_agent_launch_settings).put(update_agent_launch_settings),
+        )
+        .route(
+            "/executor/question-tool",
+            get(get_question_tool).put(update_question_tool),
         )
 }
 
@@ -161,13 +172,13 @@ async fn update_editor_config(
         .runtime()
         .update_config(|config| {
             if let Some(v) = payload.font_size {
-                config.editor.font_size = v.clamp(12, 32);
+                config.editor.font_size = v.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
             }
             if let Some(v) = payload.font_family {
                 config.editor.font_family = v;
             }
             if let Some(v) = payload.line_height {
-                config.editor.line_height = v.clamp(1.0, 2.5);
+                config.editor.line_height = v.clamp(*LINE_HEIGHTS.start(), *LINE_HEIGHTS.end());
             }
             if let Some(v) = payload.show_line_numbers {
                 config.editor.show_line_numbers = v;
@@ -176,7 +187,7 @@ async fn update_editor_config(
                 config.editor.line_wrapping = v;
             }
             if let Some(v) = payload.tab_size {
-                config.editor.tab_size = if v == 2 { 2 } else { 4 };
+                config.editor.tab_size = if TAB_SIZES.contains(&v) { v } else { 4 };
             }
             if let Some(v) = payload.indent_with_spaces {
                 config.editor.indent_with_spaces = v;
@@ -196,39 +207,31 @@ struct AppearanceConfigEnvelope {
     appearance: AppearanceConfig,
 }
 
+impl AppearanceConfigEnvelope {
+    fn of(mut appearance: AppearanceConfig) -> Self {
+        // The phone contract always includes this nullable key. Keep the
+        // shared-file representation unchanged until an explicit edit.
+        appearance
+            .retained
+            .entry("accent".to_string())
+            .or_insert(Value::Null);
+        Self { appearance }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateAppearanceConfigRequest {
     #[serde(default)]
     theme: Option<AppTheme>,
-    /// Accent seed hex. Absent leaves it unchanged; explicit `null` clears it
-    /// (reset to the built-in brand). Malformed values are ignored (cleared) so a
-    /// bad pick degrades to brand instead of corrupting config.
     #[serde(default, deserialize_with = "double_option")]
     accent: Option<Option<String>>,
-}
-
-/// Validate and normalize an accent seed to lowercase `#rrggbb`. Accepts 3- or
-/// 6-digit hex with a leading `#`; returns `None` for anything malformed.
-fn normalize_accent_hex(raw: &str) -> Option<String> {
-    let hex = raw.trim().strip_prefix('#')?;
-    let expanded = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
-        6 => hex.to_string(),
-        _ => return None,
-    };
-    expanded
-        .chars()
-        .all(|c| c.is_ascii_hexdigit())
-        .then(|| format!("#{}", expanded.to_lowercase()))
 }
 
 async fn get_appearance_config(
     State(state): State<AppState>,
 ) -> Result<Json<AppearanceConfigEnvelope>, ApiError> {
     let config = state.runtime().current_config().await;
-    Ok(Json(AppearanceConfigEnvelope {
-        appearance: config.appearance,
-    }))
+    Ok(Json(AppearanceConfigEnvelope::of(config.appearance)))
 }
 
 async fn update_appearance_config(
@@ -242,13 +245,15 @@ async fn update_appearance_config(
                 config.appearance.theme = v;
             }
             if let Some(accent) = payload.accent {
-                config.appearance.accent = accent.and_then(|hex| normalize_accent_hex(&hex));
+                let accent = accent.and_then(|value| normalize_accent(&value));
+                config
+                    .appearance
+                    .retained
+                    .insert("accent".into(), json!(accent));
             }
         })
         .await?;
-    Ok(Json(AppearanceConfigEnvelope {
-        appearance: updated.appearance,
-    }))
+    Ok(Json(AppearanceConfigEnvelope::of(updated.appearance)))
 }
 
 #[derive(Debug, Serialize)]
@@ -327,14 +332,8 @@ async fn update_merge_settings(
     let updated = state
         .runtime()
         .update_config(|config| {
-            config.merge_commit_template = payload.merge_commit_template.and_then(|t| {
-                let trimmed = t.trim().to_string();
-                if trimmed.is_empty() || trimmed == DEFAULT_MERGE_COMMIT_TEMPLATE {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            });
+            config.merge_commit_template =
+                normalize_merge_template(payload.merge_commit_template.as_deref());
         })
         .await?;
     let template = updated
@@ -363,15 +362,52 @@ where
     Ok(Some(Option::deserialize(de)?))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct UpdateExecutorProfileRequest {
-    /// The executor to use (e.g., "CLAUDE_CODE", "CODEX")
+    /// The executor to use (e.g., "CLAUDE_CODE", "CODEX", "ANTIGRAVITY")
     #[serde(default)]
     executor: Option<BaseCodingAgent>,
     /// The variant to use (e.g., "DEFAULT"). Absent leaves
     /// the variant untouched; explicit `null` resets it to the default variant.
     #[serde(default, deserialize_with = "double_option")]
     variant: Option<Option<String>>,
+    /// The default model for new sessions. Absent leaves it untouched;
+    /// `null` or blank falls back to the agent's own default.
+    #[serde(default, deserialize_with = "double_option")]
+    model: Option<Option<String>>,
+    /// The default reasoning level for new sessions, with the same absent /
+    /// `null` semantics as `model`.
+    #[serde(default, deserialize_with = "double_option")]
+    reasoning_effort: Option<Option<ReasoningEffort>>,
+}
+
+impl UpdateExecutorProfileRequest {
+    /// Apply the update. A variant, model, reasoning level and speed belong to
+    /// one agent, so switching to another agent drops them before the
+    /// request's own values are applied.
+    fn apply(self, profile: &mut ExecutorProfileId) {
+        if let Some(executor) = self.executor {
+            if executor != profile.executor {
+                profile.variant = None;
+                profile.model = None;
+                profile.reasoning_effort = None;
+                profile.speed = None;
+            }
+            profile.executor = executor;
+        }
+        if let Some(variant) = self.variant {
+            profile.variant = variant;
+        }
+        if let Some(model) = self.model {
+            profile.model = model.and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        }
+        if let Some(reasoning_effort) = self.reasoning_effort {
+            profile.reasoning_effort = reasoning_effort;
+        }
+    }
 }
 
 async fn get_executor_profile(
@@ -388,19 +424,15 @@ async fn update_executor_profile(
     State(state): State<AppState>,
     Json(payload): Json<UpdateExecutorProfileRequest>,
 ) -> Result<Json<ExecutorProfileEnvelope>, ApiError> {
-    let UpdateExecutorProfileRequest { executor, variant } = payload;
-
     let updated = state
         .runtime()
-        .update_config(|config| {
-            if let Some(new_executor) = executor {
-                config.executor_profile.executor = new_executor;
-            }
-            if let Some(new_variant) = variant {
-                config.executor_profile.variant = new_variant;
-            }
-        })
+        .update_config(|config| payload.apply(&mut config.executor_profile))
         .await?;
+
+    state
+        .runtime()
+        .events()
+        .emit_ui_event(log_types::UiEventKind::SettingsChanged, None);
 
     Ok(Json(ExecutorProfileEnvelope {
         profile: updated.executor_profile,
@@ -408,29 +440,46 @@ async fn update_executor_profile(
     }))
 }
 
+/// Which agents may ask multiple-choice questions.
 #[derive(Debug, Serialize)]
-struct AgentLaunchSettingsEnvelope {
-    /// Extra launch arguments per agent.
-    launch_args: BTreeMap<BaseCodingAgent, String>,
+struct QuestionToolEnvelope {
     /// Agents that have a question tool chro can turn off.
     question_tool_agents: Vec<BaseCodingAgent>,
     /// Agents whose question tool is off.
     question_tool_disabled: BTreeSet<BaseCodingAgent>,
 }
 
-impl AgentLaunchSettingsEnvelope {
+impl QuestionToolEnvelope {
     fn of(config: config::Config) -> Self {
         Self {
-            launch_args: config.agent_launch_args,
             question_tool_agents: [
                 BaseCodingAgent::ClaudeCode,
                 BaseCodingAgent::Codex,
                 BaseCodingAgent::Pi,
+                BaseCodingAgent::Antigravity,
+                BaseCodingAgent::Hermes,
             ]
             .into_iter()
             .filter(|agent| supports_question_tool(*agent))
             .collect(),
             question_tool_disabled: config.question_tool_disabled,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AgentLaunchSettingsEnvelope {
+    /// Extra launch arguments per agent.
+    launch_args: BTreeMap<BaseCodingAgent, String>,
+    #[serde(flatten)]
+    question_tool: QuestionToolEnvelope,
+}
+
+impl AgentLaunchSettingsEnvelope {
+    fn of(mut config: config::Config) -> Self {
+        Self {
+            launch_args: std::mem::take(&mut config.agent_launch_args),
+            question_tool: QuestionToolEnvelope::of(config),
         }
     }
 }
@@ -500,6 +549,43 @@ async fn update_agent_launch_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateAgentLaunchSettingsRequest>,
 ) -> Result<Json<AgentLaunchSettingsEnvelope>, LaunchSettingsError> {
+    let updated = apply_launch_settings(&state, payload).await?;
+    Ok(Json(AgentLaunchSettingsEnvelope::of(updated)))
+}
+
+/// The question tool half of the launch settings, for callers that may not
+/// see or set launch arguments.
+#[derive(Debug, Deserialize)]
+struct UpdateQuestionToolRequest {
+    executor: BaseCodingAgent,
+    enabled: bool,
+}
+
+async fn get_question_tool(
+    State(state): State<AppState>,
+) -> Result<Json<QuestionToolEnvelope>, ApiError> {
+    Ok(Json(QuestionToolEnvelope::of(
+        state.runtime().current_config().await,
+    )))
+}
+
+async fn update_question_tool(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateQuestionToolRequest>,
+) -> Result<Json<QuestionToolEnvelope>, LaunchSettingsError> {
+    let update = UpdateAgentLaunchSettingsRequest {
+        executor: payload.executor,
+        args: None,
+        question_tool: Some(payload.enabled),
+    };
+    let updated = apply_launch_settings(&state, update).await?;
+    Ok(Json(QuestionToolEnvelope::of(updated)))
+}
+
+async fn apply_launch_settings(
+    state: &AppState,
+    payload: UpdateAgentLaunchSettingsRequest,
+) -> Result<config::Config, LaunchSettingsError> {
     let executor = payload.executor;
     let args = payload
         .args
@@ -532,7 +618,7 @@ async fn update_agent_launch_settings(
             }
         })
         .await?;
-    Ok(Json(AgentLaunchSettingsEnvelope::of(updated)))
+    Ok(updated)
 }
 
 #[derive(Debug, Deserialize)]
@@ -564,9 +650,6 @@ struct McpConfigSaveResponse {
     mcp_config: McpConfigPayload,
     servers_count: usize,
 }
-
-/// A paired device's request: its MCP views hide credentials.
-type DeviceCaller = Option<Extension<DeviceAdmission>>;
 
 async fn get_mcp_config_handler(
     device: DeviceCaller,
@@ -674,6 +757,12 @@ async fn get_pi_models_handler() -> Json<Vec<PiModelOption>> {
     Json(list_pi_models().await.unwrap_or_default())
 }
 
+/// Models the signed-in Antigravity account offers, for the runtime picker.
+/// Empty when the CLI is missing, signed out or unreachable.
+async fn get_antigravity_models_handler() -> Json<Vec<AntigravityModelOption>> {
+    Json(list_antigravity_models().await)
+}
+
 /// Providers configured in pi's auth file (no secrets returned).
 async fn get_pi_credentials_handler() -> Json<Vec<PiCredentialInfo>> {
     Json(list_pi_credentials())
@@ -771,6 +860,68 @@ async fn update_ui_state(
         ui_state: updated.ui_state,
         database: state.runtime().db().database_id().await?,
     }))
+}
+
+#[derive(Default, Deserialize)]
+struct ModelCatalogQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn get_agent_models(
+    State(state): State<AppState>,
+    Query(query): Query<ModelCatalogQuery>,
+) -> Json<Vec<server_contract::model_catalog::AgentModelOption>> {
+    Json(served_catalogs(&state, query.refresh).await)
+}
+
+/// The Codex and Grok catalogs, cached on disk; `refresh` asks the CLIs again
+/// unless another refresh is already running.
+pub(crate) async fn served_catalogs(
+    state: &AppState,
+    refresh: bool,
+) -> Vec<server_contract::model_catalog::AgentModelOption> {
+    use server_contract::BaseCodingAgent;
+    let dir = state
+        .identity
+        .file
+        .parent()
+        .expect("runtime data directory");
+    let lock = state.model_catalog_refresh.try_lock();
+    let (mut codex, grok) = if refresh && lock.is_ok() {
+        tokio::join!(
+            super::model_catalog::refresh(dir, BaseCodingAgent::Codex),
+            super::model_catalog::refresh(dir, BaseCodingAgent::Grok)
+        )
+    } else {
+        (
+            super::model_catalog::load(dir, BaseCodingAgent::Codex),
+            super::model_catalog::load(dir, BaseCodingAgent::Grok),
+        )
+    };
+    codex.extend(grok);
+    codex
+}
+
+#[cfg(test)]
+mod ui_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn names_the_database_the_same_on_every_read_and_write() {
+        let app = crate::test_support::app().await;
+        let Json(read) = get_ui_state(State(app.state.clone())).await.unwrap();
+        let payload = [("chro.check".to_string(), json!(1))].into_iter().collect();
+        let Json(written) = update_ui_state(State(app.state.clone()), Json(payload))
+            .await
+            .unwrap();
+        assert!(!read.database.is_empty());
+        assert_eq!(written.database, read.database);
+        assert_eq!(
+            read.database,
+            app.state.runtime().db().database_id().await.unwrap()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -881,22 +1032,26 @@ mod launch_settings_tests {
         let app = crate::test_support::app().await;
         let initial = read(&app.state).await;
         assert_eq!(
-            initial.question_tool_agents,
+            initial.question_tool.question_tool_agents,
             vec![BaseCodingAgent::ClaudeCode]
         );
-        assert!(initial.question_tool_disabled.is_empty(), "on by default");
+        assert!(
+            initial.question_tool.question_tool_disabled.is_empty(),
+            "on by default"
+        );
 
         let off = put(&app.state, BaseCodingAgent::ClaudeCode, None, Some(false))
             .await
             .expect("accepted");
         assert!(off
+            .question_tool
             .question_tool_disabled
             .contains(&BaseCodingAgent::ClaudeCode));
 
         let on = put(&app.state, BaseCodingAgent::ClaudeCode, None, Some(true))
             .await
             .expect("accepted");
-        assert!(on.question_tool_disabled.is_empty());
+        assert!(on.question_tool.question_tool_disabled.is_empty());
 
         let (status, body) = put(&app.state, BaseCodingAgent::Codex, None, Some(false))
             .await
@@ -919,53 +1074,112 @@ mod launch_settings_tests {
         assert_eq!(body["error"]["code"], "question_tool_flag");
     }
 }
+
 #[cfg(test)]
-mod ui_state_tests {
+mod executor_profile_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn names_the_database_the_same_on_every_read_and_write() {
-        let app = crate::test_support::app().await;
-        let Json(read) = get_ui_state(State(app.state.clone())).await.unwrap();
-        let payload = [("chro.check".to_string(), json!(1))].into_iter().collect();
-        let Json(written) = update_ui_state(State(app.state.clone()), Json(payload))
+    async fn put(state: &AppState, body: Value) -> ExecutorProfileId {
+        let request = serde_json::from_value(body).unwrap();
+        let Json(envelope) = update_executor_profile(State(state.clone()), Json(request))
             .await
             .unwrap();
-        assert!(!read.database.is_empty());
-        assert_eq!(written.database, read.database);
-        assert_eq!(
-            read.database,
-            app.state.runtime().db().database_id().await.unwrap()
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_accent_hex;
-
-    #[test]
-    fn normalizes_valid_six_digit_hex() {
-        assert_eq!(normalize_accent_hex("#7C3AED").as_deref(), Some("#7c3aed"));
-        assert_eq!(
-            normalize_accent_hex("  #0c6cbe ").as_deref(),
-            Some("#0c6cbe")
-        );
+        envelope.profile
     }
 
-    #[test]
-    fn expands_three_digit_hex() {
-        assert_eq!(normalize_accent_hex("#0af").as_deref(), Some("#00aaff"));
+    #[tokio::test]
+    async fn default_model_and_reasoning_are_saved_with_the_agent() {
+        let app = crate::test_support::app().await;
+        put(&app.state, json!({"executor": "CODEX", "variant": null})).await;
+        let profile = put(
+            &app.state,
+            json!({"model": "gpt-5.5", "reasoning_effort": "xhigh"}),
+        )
+        .await;
+        assert_eq!(profile.executor, BaseCodingAgent::Codex);
+        assert_eq!(profile.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(profile.reasoning_effort, Some(ReasoningEffort::Xhigh));
+
+        let reread = app.state.runtime().current_config().await.executor_profile;
+        assert_eq!(reread, profile);
     }
 
-    #[test]
-    fn rejects_malformed_values() {
-        assert_eq!(normalize_accent_hex("not-a-color"), None);
-        assert_eq!(normalize_accent_hex(""), None);
-        assert_eq!(normalize_accent_hex("#"), None);
-        assert_eq!(normalize_accent_hex("#12"), None);
-        assert_eq!(normalize_accent_hex("#1234"), None);
-        assert_eq!(normalize_accent_hex("7c3aed"), None); // missing '#'
-        assert_eq!(normalize_accent_hex("#zzzzzz"), None);
+    #[tokio::test]
+    async fn an_absent_field_keeps_its_value_and_null_clears_it() {
+        let app = crate::test_support::app().await;
+        put(
+            &app.state,
+            json!({"executor": "CODEX", "model": "gpt-5.5", "reasoning_effort": "high"}),
+        )
+        .await;
+        let profile = put(&app.state, json!({"reasoning_effort": null})).await;
+        assert_eq!(profile.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(profile.reasoning_effort, None);
+    }
+
+    /// A model and reasoning level belong to one agent: switching the default
+    /// agent must not carry a Codex model over to Antigravity.
+    #[tokio::test]
+    async fn switching_the_agent_drops_the_previous_agents_model_and_reasoning() {
+        let app = crate::test_support::app().await;
+        put(
+            &app.state,
+            json!({"executor": "CODEX", "model": "gpt-5.5", "reasoning_effort": "high"}),
+        )
+        .await;
+        let profile = put(&app.state, json!({"executor": "ANTIGRAVITY"})).await;
+        assert_eq!(profile.executor, BaseCodingAgent::Antigravity);
+        assert_eq!(profile.model, None);
+        assert_eq!(profile.reasoning_effort, None);
+        assert_eq!(profile.speed, None);
+    }
+
+    #[tokio::test]
+    async fn reselecting_the_same_agent_keeps_its_model() {
+        let app = crate::test_support::app().await;
+        put(
+            &app.state,
+            json!({"executor": "CODEX", "model": "gpt-5.5", "reasoning_effort": "high"}),
+        )
+        .await;
+        let profile = put(&app.state, json!({"executor": "CODEX"})).await;
+        assert_eq!(profile.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(profile.reasoning_effort, Some(ReasoningEffort::High));
+    }
+
+    #[tokio::test]
+    async fn trims_model_ids_and_persists_antigravity_models() {
+        let app = crate::test_support::app().await;
+
+        let codex = put(
+            &app.state,
+            json!({
+                "executor": "CODEX",
+                "variant": "PLAN",
+                "model": " gpt-5.6-terra ",
+                "reasoning_effort": "xhigh"
+            }),
+        )
+        .await;
+        assert_eq!(codex.executor, BaseCodingAgent::Codex);
+        assert_eq!(codex.variant.as_deref(), Some("PLAN"));
+        assert_eq!(codex.model.as_deref(), Some("gpt-5.6-terra"));
+        assert_eq!(codex.reasoning_effort, Some(ReasoningEffort::Xhigh));
+
+        let agy = put(
+            &app.state,
+            json!({
+                "executor": "ANTIGRAVITY",
+                "model": "gemini-4-carbon-high"
+            }),
+        )
+        .await;
+        assert_eq!(agy.executor, BaseCodingAgent::Antigravity);
+        assert_eq!(agy.variant, None);
+        assert_eq!(agy.model.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(agy.reasoning_effort, None);
+
+        let cleared = put(&app.state, json!({"model": "   "})).await;
+        assert_eq!(cleared.model, None);
     }
 }

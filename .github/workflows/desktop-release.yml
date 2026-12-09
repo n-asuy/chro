@@ -1,10 +1,22 @@
 name: Desktop Release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
+      recovery_action:
+        description: Build test packages or sign emergency updater controls
+        required: true
+        type: choice
+        default: build
+        options:
+          - build
+          - disable
+          - rollback
       target_os:
-        description: "Target platform to build"
+        description: Platform for a manual test build
         required: false
         default: all
         type: choice
@@ -12,429 +24,462 @@ on:
           - all
           - macos
           - windows
-  push:
-    tags:
-      - "v*"
+      release_tag:
+        description: Current latest release tag (required for disable or rollback)
+        required: false
+        type: string
+      rollback_tag:
+        description: Previously published tag to restore (rollback only)
+        required: false
+        type: string
 
-env:
-  CHRO_CLOUD_CONTROL_PLANE_URL: ${{ vars.CHRO_CLOUD_CONTROL_PLANE_URL }}
-  CHRO_CLOUD_ACCESS_AUDIENCE: ${{ vars.CHRO_CLOUD_ACCESS_AUDIENCE }}
-  TURBO_TELEMETRY_DISABLED: "1"
-  RELEASE_REPO: ${{ vars.RELEASE_REPO || 'n-asuy/chro' }}
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
+env:
+  CHRO_CLOUD_CONTROL_PLANE_URL: ${{ vars.CHRO_CLOUD_CONTROL_PLANE_URL }}
+  CHRO_CLOUD_ACCESS_AUDIENCE: ${{ vars.CHRO_CLOUD_ACCESS_AUDIENCE }}
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  VORPAL_SSH_PRIVATE_KEY: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+  CHRO_UPDATE_REPOSITORY: ${{ vars.RELEASE_REPO || 'n-asuy/chro' }}
+
 jobs:
-  # This workflow is mirrored to the public repo, which is where releases are
-  # actually built. On the private source repo every job is a no-op.
-  create-release:
-    name: Create Release
+  supply-chain:
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.recovery_action == 'build'))
+    uses: ./.github/workflows/supply-chain.yml
+    secrets: inherit
+
+  release-inputs:
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.recovery_action == 'build'))
     runs-on: ubuntu-latest
-    if: >
-      github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') &&
-      startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # Release notes are the tag's section of CHANGELOG.md. The tag itself
-      # carries no annotation here: the OSS sync recreates it as a lightweight
-      # tag on the exported commit, so reading `%(contents)` would only yield
-      # the commit message.
-      - name: Extract release notes from CHANGELOG.md
-        id: notes
+      - uses: actions/checkout@v4
+      - name: Verify stable tag, versions and curated notes
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          awk -v heading="## ${VERSION}" '
-            $0 == heading { in_section = 1; next }
-            in_section && /^## / { exit }
-            in_section { print }
-          ' CHANGELOG.md | sed -e '/./,$!d' > release-notes.md
-          if grep -q '^- ' release-notes.md; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
           else
-            echo "::warning::CHANGELOG.md has no entry for ${VERSION}; generating notes from commits"
-            echo "found=false" >> "$GITHUB_OUTPUT"
+            python3 scripts/release.py check
           fi
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "${{ steps.notes.outputs.found }}" = "true" ]; then
-            gh release create ${{ github.ref_name }} --repo ${{ env.RELEASE_REPO }} --title "Chro ${{ github.ref_name }}" --notes-file release-notes.md
-          else
-            gh release create ${{ github.ref_name }} --repo ${{ env.RELEASE_REPO }} --title "Chro ${{ github.ref_name }}" --generate-notes
-          fi
+  # The browser client ships inside the app, so `chro web` against the
+  # desktop's embedded server serves the same release's bundle. Manual test
+  # builds are stamped with their commit instead of a tag.
+  web-bundle:
+    needs: release-inputs
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.recovery_action == 'build'))
+    uses: ./.github/workflows/web-bundle.yml
+    with:
+      version: ${{ github.event_name == 'push' && github.ref_name || format('dispatch-{0}', github.sha) }}
+    secrets: inherit
 
   macos:
-    name: Build macOS (${{ matrix.arch }})
-    needs: create-release
-    if: >
-      always() &&
-      github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') &&
-      (needs.create-release.result == 'success' || !startsWith(github.ref, 'refs/tags/')) &&
-      (!startsWith(github.ref, 'refs/tags/') || !contains(github.ref_name, '-')) &&
-      (github.event_name != 'workflow_dispatch' ||
-       github.event.inputs.target_os == 'all' ||
-       github.event.inputs.target_os == 'macos')
-    runs-on: ${{ matrix.os }}
+    name: macOS ${{ matrix.arch }}
+    needs: [supply-chain, release-inputs, web-bundle]
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.recovery_action == 'build')) && (github.event_name == 'push' || inputs.target_os == 'all' || inputs.target_os == 'macos')
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            arch: x64
-            triple: x86_64-apple-darwin
-            artifact_name: desktop-macos-x64
-          - os: macos-15
-            arch: arm64
-            triple: aarch64-apple-darwin
-            artifact_name: desktop-macos-arm64
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            arch: aarch64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     steps:
-      - name: Checkout
+      - name: Check out release source
         uses: actions/checkout@v4
+
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
         with:
-          fetch-depth: 0
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.1.26
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.triple }}
+      - name: Install Rust release target
+        run: rustup target add "${{ matrix.target }}"
 
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            apps/desktop/src-tauri
-            crates/server
-          shared-key: desktop-${{ matrix.arch }}
-          cache-on-failure: true
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --version 0.11.0 --locked
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Generate Tauri icons
-        run: bun run --filter=@chro/desktop tauri:icons
-
-      - name: Read desktop version
-        id: desktop_version
-        run: |
-          VERSION=$(node -p "require('./apps/desktop/package.json').version")
-          echo "value=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Package desktop (${{ matrix.arch }})
+      - name: Import Apple signing certificate
+        if: github.event_name == 'push'
         env:
-          NODE_ENV: production
-          # Tauri 2 picks these env vars up to sign + notarize the .app /
-          # .dmg automatically; the legacy CSC_* secrets are remapped to the
-          # Tauri-native names so we can reuse the same .p12 unchanged.
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE || secrets.CSC_LINK }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD || secrets.CSC_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bun ./apps/desktop/scripts/deployer.ts package --project desktop -- --mac --${{ matrix.arch }}
-
-      - name: Verify mac app signature
-        shell: bash
-        env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
-          VERSION="${{ steps.desktop_version.outputs.value }}"
-          # Tauri produces both .app.tar.gz (updater bundle) and .dmg per arch.
-          # We check the latter so any signing regression surfaces inside CI.
-          DMG_PATH=$(find "apps/desktop/release/${VERSION}" -maxdepth 1 -name "*.dmg" | head -n 1)
-          if [ -z "${DMG_PATH}" ]; then
-            echo "No DMG produced in apps/desktop/release/${VERSION}"
+          test -n "$CERTIFICATE"
+          keychain="$RUNNER_TEMP/chro-signing.keychain-db"
+          certificate="$RUNNER_TEMP/chro-signing.p12"
+          printf '%s' "$CERTIFICATE" | openssl base64 -d -A > "$certificate"
+          security create-keychain -p actions "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p actions "$keychain"
+          security import "$certificate" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k actions "$keychain"
+
+      - name: Download web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: ${{ runner.temp }}/web-bundle
+
+      # cargo-bundle copies apps/desktop/bundle-resources/* (directories
+      # included) into Contents/Resources/bundle-resources before signing.
+      - name: Stage web bundle as a desktop resource
+        run: |
+          staged=apps/desktop/bundle-resources/web
+          rm -rf "$staged"
+          mkdir -p "$staged"
+          unzip -q "$RUNNER_TEMP/web-bundle/chro-web.zip" -d "$staged"
+          test -s "$staged/build.json"
+
+      - name: Build self-contained app, bundle and sign
+        env:
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+          APPLE_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then test -n "$APPLE_SIGNING_IDENTITY"; fi
+          bash scripts/package-macos.sh
+
+      - name: Verify the app ships the web bundle of this release
+        env:
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ github.event_name == 'push' && github.ref_name || format('dispatch-{0}', github.sha) }}
+        run: |
+          stamp="target/$CHRO_RELEASE_TARGET/release/bundle/osx/Chro.app/Contents/Resources/bundle-resources/web/build.json"
+          test -s "$stamp"
+          actual="$(jq -r .version "$stamp")"
+          if [ "$actual" != "$EXPECTED_VERSION" ]; then
+            echo "::error::$stamp carries version $actual, expected $EXPECTED_VERSION"
             exit 1
           fi
-          TMP_DIR=$(mktemp -d)
-          hdiutil attach -nobrowse -mountpoint "${TMP_DIR}/mnt" "${DMG_PATH}"
-          APP_PATH=$(find "${TMP_DIR}/mnt" -maxdepth 2 -name "*.app" | head -n 1)
-          if [ -z "${APP_PATH}" ]; then
-            echo "No .app found inside ${DMG_PATH}"
-            hdiutil detach "${TMP_DIR}/mnt" || true
-            exit 1
-          fi
-          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
-          if [ -n "${APPLE_TEAM_ID}" ]; then
-            TEAM_ID=$(codesign -dv --verbose=4 "${APP_PATH}" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')
-            if [ "${TEAM_ID}" != "${APPLE_TEAM_ID}" ]; then
-              echo "Code signing team mismatch: expected ${APPLE_TEAM_ID}, got ${TEAM_ID}"
-              hdiutil detach "${TMP_DIR}/mnt" || true
-              exit 1
-            fi
-          fi
-          hdiutil detach "${TMP_DIR}/mnt" || true
-          rm -rf "${TMP_DIR}"
+          test -s "$(dirname "$stamp")/index.html"
+          test -s "$(dirname "$stamp")/host_web_bg.wasm"
 
-      - name: Upload Artifact
+      - name: Notarize, staple and recreate updater archive
+        if: github.event_name == 'push'
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          test -n "$APPLE_NOTARY_KEY"
+          test -n "$APPLE_NOTARY_KEY_ID"
+          test -n "$APPLE_NOTARY_ISSUER_ID"
+          target="$CHRO_RELEASE_TARGET"
+          app="target/$target/release/bundle/osx/Chro.app"
+          case "$target" in
+            x86_64-apple-darwin) expected_arch=x86_64 ;;
+            aarch64-apple-darwin) expected_arch=arm64 ;;
+            *) echo "unsupported macOS target: $target" >&2; exit 1 ;;
+          esac
+          bash scripts/check-macos-bundle.sh "$app" "$expected_arch"
+          key="$RUNNER_TEMP/AuthKey_$APPLE_NOTARY_KEY_ID.p8"
+          archive="$RUNNER_TEMP/Chro-notary.zip"
+          printf '%s' "$APPLE_NOTARY_KEY" > "$key"
+          ditto -c -k --keepParent "$app" "$archive"
+          xcrun notarytool submit "$archive" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          version="${GITHUB_REF_NAME#v}"
+          output="dist/Chro-$version-$target.app.tar.gz"
+          tar -C "$(dirname "$app")" -czf "$output" "$(basename "$app")"
+          updater_name="$(python3 scripts/release.py asset-name "$target" updater)"
+          dmg_name="$(python3 scripts/release.py asset-name "$target" dmg)"
+          mv "$output" "dist/$updater_name"
+          bash scripts/package-dmg.sh "$app" "dist/$dmg_name"
+
+      - name: Sign the native pack inventory and prove the signed app loads it
+        if: github.event_name == 'push' && matrix.target == 'aarch64-apple-darwin'
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          brew install minisign
+          target="$CHRO_RELEASE_TARGET"
+          manifest="dist/native-packs-$target.json"
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d -i apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
+          minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig"
+          rm -f "$key"
+          minisign -Vm "$manifest" -x "$manifest.minisig" -p "$public_key"
+          # Positive admission: the notarized, hardened app with library
+          # validation must accept the engine signed with the same certificate
+          # and reach the engine's model-open call. No model is needed for that.
+          cache="$RUNNER_TEMP/native-pack-cache"
+          python3 scripts/release.py stage-native-packs "$manifest" "$cache"
+          app="target/$target/release/bundle/osx/Chro.app"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          answer="$("$app/Contents/MacOS/$executable" --speech-worker "$RUNNER_TEMP/no-speech-model" "$cache" </dev/null | head -1)"
+          python3 scripts/release.py check-native-pack-load "$answer"
+
+      - name: Package manual macOS disk image
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CHRO_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          app="target/$CHRO_RELEASE_TARGET/release/bundle/osx/Chro.app"
+          dmg="$(python3 scripts/release.py asset-name "$CHRO_RELEASE_TARGET" dmg)"
+          bash scripts/package-dmg.sh "$app" "dist/$dmg"
+
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: |
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.dmg
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.app.tar.gz
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.app.tar.gz.sig
-          retention-days: 7
-
-      - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ env.RELEASE_REPO }}
-        run: bun ./apps/desktop/scripts/deployer.ts upload --tag ${{ github.ref_name }}
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
 
   windows:
-    name: Build Windows (x64)
-    needs: create-release
-    if: >
-      always() &&
-      github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') &&
-      (needs.create-release.result == 'success' || !startsWith(github.ref, 'refs/tags/')) &&
-      (!startsWith(github.ref, 'refs/tags/') || !contains(github.ref_name, '-')) &&
-      (github.event_name != 'workflow_dispatch' ||
-       github.event.inputs.target_os == 'all' ||
-       github.event.inputs.target_os == 'windows')
+    name: Windows x86_64
+    needs: [supply-chain, release-inputs, web-bundle]
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.recovery_action == 'build')) && (github.event_name == 'push' || inputs.target_os == 'all' || inputs.target_os == 'windows')
     runs-on: windows-latest
-    # Azure Artifact Signing authenticates with GitHub OIDC (no secrets). The
-    # Entra app's federated credential trusts this environment, which makes the
-    # token subject `repo:<owner>/<repo>:environment:windows-signing` for every
-    # tag instead of a per-tag ref.
     environment: windows-signing
     permissions:
-      contents: write
+      contents: read
       id-token: write
-    # Signing is configured when both repository/environment variables are set.
-    # They are absent on forks and may be absent for manual test builds, which
-    # then stay unsigned; tagged releases refuse to continue without them.
     env:
-      ARTIFACT_SIGNING_CLIENT_ID: ${{ vars.ARTIFACT_SIGNING_CLIENT_ID }}
-      ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
-      WINDOWS_SIGNING: ${{ vars.ARTIFACT_SIGNING_CLIENT_ID != '' && vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE != '' }}
-      # Matched against the signer subject of every verified binary. The exact
-      # CN comes from the validated identity, so match on the organization.
       WINDOWS_SIGNER_SUBJECT: Curino
+    timeout-minutes: 180
     steps:
-      - name: Checkout
+      - name: Check out release source
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      # A tagged release that ships an unsigned Windows build is blocked by Smart
-      # App Control on end-user machines, so refuse to publish one. Manual
-      # (workflow_dispatch) builds may stay unsigned for internal testing.
-      - name: Require code-signing for tagged releases
-        if: startsWith(github.ref, 'refs/tags/') && env.WINDOWS_SIGNING != 'true'
-        shell: bash
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+      - name: Use public HTTPS when no framework key is configured
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install installer compiler
+        shell: pwsh
         run: |
-          echo "::error::Missing Artifact Signing variables (ARTIFACT_SIGNING_CLIENT_ID/ARTIFACT_SIGNING_CERTIFICATE_PROFILE). Refusing to publish an unsigned Windows release that Smart App Control will block." >&2
-          exit 1
+          choco install nsis --no-progress -y
+          "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.1.26
+      - name: Validate Windows packaging scripts
+        shell: pwsh
+        run: ./scripts/test-windows-packaging.ps1
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            apps/desktop/src-tauri
-            crates/server
-          shared-key: desktop-windows
-          cache-on-failure: true
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Generate Tauri icons
-        run: bun run --filter=@chro/desktop tauri:icons
-
-      - name: Read desktop version
-        id: desktop_version
-        shell: bash
-        run: |
-          VERSION=$(node -p "require('./apps/desktop/package.json').version")
-          echo "value=$VERSION" >> $GITHUB_OUTPUT
-
-      # Installs SignTool + the Artifact Signing dlib and exports their paths.
-      # Tauri then calls scripts/sign-windows.ps1 through
-      # bundle.windows.signCommand for every Windows binary at the correct point
-      # in the bundle lifecycle, so each file is signed before it is packaged.
       - name: Setup Azure Artifact Signing
-        if: env.WINDOWS_SIGNING == 'true'
+        if: github.event_name == 'push'
         uses: ./.github/actions/setup-artifact-signing
         with:
-          client-id: ${{ env.ARTIFACT_SIGNING_CLIENT_ID }}
-          certificate-profile: ${{ env.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+          client-id: ${{ vars.ARTIFACT_SIGNING_CLIENT_ID }}
+          certificate-profile: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
 
-      - name: Package signed desktop (Windows x64)
-        if: env.WINDOWS_SIGNING == 'true'
+      - name: Download web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: ${{ runner.temp }}/web-bundle
+
+      - name: Check the web bundle carries this release's version
+        shell: pwsh
         env:
-          NODE_ENV: production
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bun ./apps/desktop/scripts/deployer.ts package --project desktop -- --win --x64
+          EXPECTED_VERSION: ${{ github.event_name == 'push' && github.ref_name || format('dispatch-{0}', github.sha) }}
+        run: |
+          $Zip = Join-Path $env:RUNNER_TEMP "web-bundle/chro-web.zip"
+          $Check = Join-Path $env:RUNNER_TEMP "web-bundle-check"
+          Expand-Archive -LiteralPath $Zip -DestinationPath $Check -Force
+          $Actual = (Get-Content -Raw (Join-Path $Check "build.json") | ConvertFrom-Json).version
+          if ($Actual -ne $env:EXPECTED_VERSION) { throw "chro-web.zip carries version $Actual, expected $env:EXPECTED_VERSION" }
+          "CHRO_WEB_BUNDLE_ZIP=$Zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      # The sign hook's own output never reaches the build log (the bundler
-      # captures it), so this is the only readable trace of a signing failure.
+      - name: Build and verify signed app, CLI and installer
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
       - name: Show Windows signing log
-        if: failure()
+        if: always()
         shell: pwsh
         run: |
-          $log = Join-Path $env:RUNNER_TEMP "sign-windows.log"
-          if (Test-Path -LiteralPath $log) {
-            Get-Content -LiteralPath $log
-          } else {
-            Write-Host "No signing log at ${log}: the sign hook never started."
-          }
+          $Log = Join-Path $env:RUNNER_TEMP "sign-windows.log"
+          if (Test-Path $Log) { Get-Content $Log }
 
-      - name: Package unsigned desktop (manual test build)
-        if: "!startsWith(github.ref, 'refs/tags/') && env.WINDOWS_SIGNING != 'true'"
-        env:
-          NODE_ENV: production
-        run: bun ./apps/desktop/scripts/deployer.ts package --project desktop --skip-sign -- --win --x64
-
-      - name: Verify packaged Windows signatures
-        if: env.WINDOWS_SIGNING == 'true'
-        shell: pwsh
-        run: |
-          # NSIS ignores the sign hook's exit status for the uninstaller, so a
-          # failure there leaves a green build and an unsigned uninstaller. The
-          # hook's own log is the only record of every invocation.
-          $signLog = Join-Path $env:RUNNER_TEMP "sign-windows.log"
-          if (-not (Test-Path -LiteralPath $signLog)) {
-            throw "No signing log at '$signLog': the sign hook never ran."
-          }
-          $hookFailures = @(Select-String -LiteralPath $signLog -Pattern '^ERROR: ')
-          if ($hookFailures.Count -gt 0) {
-            $hookFailures | ForEach-Object { Write-Host $_.Line }
-            throw "The Windows sign hook reported $($hookFailures.Count) failure(s)."
-          }
-
-          # One signature per Windows binary Tauri hands to the hook: the two
-          # sidecars, chro-desktop.exe, five NSIS plugin DLLs, the uninstaller,
-          # and the installer. A lower count means a file skipped the hook.
-          $expectedSignatureCount = 10
-          $signedFiles = @(Select-String -LiteralPath $signLog -Pattern '^Signed: ')
-          $signedFiles | ForEach-Object { Write-Host $_.Line }
-          if ($signedFiles.Count -ne $expectedSignatureCount) {
-            throw "Expected $expectedSignatureCount signed files, the sign hook signed $($signedFiles.Count)."
-          }
-
-          function Assert-ExpectedSigner {
-            param([string]$Label, [string]$Path)
-            $signature = Get-AuthenticodeSignature -FilePath $Path
-            if ($signature.Status -ne "Valid" -or $null -eq $signature.SignerCertificate) {
-              throw "Signature is not valid for '$Label': $($signature.StatusMessage)"
-            }
-            $subject = $signature.SignerCertificate.Subject
-            if ($subject -notlike "*$env:WINDOWS_SIGNER_SUBJECT*") {
-              throw "Unexpected signer for '$Label': $subject (expected '$env:WINDOWS_SIGNER_SUBJECT')"
-            }
-            if ($null -eq $signature.TimeStamperCertificate) {
-              throw "Signature for '$Label' carries no timestamp; it would expire with the short-lived certificate."
-            }
-            Write-Host "$Label signer: $subject"
-          }
-
-          $releaseDir = "apps/desktop/release/${{ steps.desktop_version.outputs.value }}"
-          $installer = Get-ChildItem -Path $releaseDir -Filter "*-setup.exe" |
-            Select-Object -First 1
-          if ($null -eq $installer) {
-            throw "No Windows installer found in '$releaseDir'."
-          }
-
-          Assert-ExpectedSigner -Label $installer.Name -Path $installer.FullName
-
-          # Inspect the actual payload that users receive, not the build tree
-          # that Tauri restores to its unsigned state after bundling.
-          $sevenZip = (Get-Command 7z -ErrorAction Stop).Source
-          $extractDir = Join-Path $env:RUNNER_TEMP "chro-installer-$([guid]::NewGuid())"
-          New-Item -ItemType Directory -Path $extractDir | Out-Null
-          & $sevenZip x $installer.FullName "-o$extractDir" -y | Write-Host
-          if ($LASTEXITCODE -ne 0) {
-            throw "7-Zip failed to extract the Windows installer."
-          }
-
-          $packagedExecutables = @(
-            Get-ChildItem -Path $extractDir -Recurse -File -Filter "*.exe"
-          )
-          $expectedFiles = @(
-            "chro-desktop.exe",
-            "chro-server.exe",
-            "chro.exe"
-          )
-          foreach ($expectedFile in $expectedFiles) {
-            $packagedFile = $packagedExecutables |
-              Where-Object { $_.Name -eq $expectedFile } |
-              Select-Object -First 1
-            if ($null -eq $packagedFile) {
-              throw "Installer payload is missing an expected binary: $expectedFile"
-            }
-            Assert-ExpectedSigner -Label $expectedFile -Path $packagedFile.FullName
-          }
-
-      - name: Upload Artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-windows-x64
-          path: |
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.exe
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.msi
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.zip
-            apps/desktop/release/${{ steps.desktop_version.outputs.value }}/*.zip.sig
-          retention-days: 7
+          name: windows-x86_64
+          path: dist/*
+          if-no-files-found: error
 
-      - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ env.RELEASE_REPO }}
-        run: bun ./apps/desktop/scripts/deployer.ts upload --tag ${{ github.ref_name }}
-
-  # Assemble the macOS updater feed (latest-darwin.json) from the per-arch
-  # signed bundles once both have been published, and upload it to the release.
-  # This is what the in-app updater fetches; without it the endpoint 404s.
-  updater-manifest:
-    name: Publish updater manifest
-    needs: macos
-    if: >
-      github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') &&
-      startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+  publish:
+    name: Sign update metadata and publish
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: [macos, windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout
+      - name: Check out release metadata
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
         with:
-          bun-version: 1.1.26
+          path: dist
+          merge-multiple: true
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Verify release tag
+        run: |
+          python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
 
-      - name: Build and upload latest-darwin.json
+      - name: Install manifest signer
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Sign updater packages and generate target manifests
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
+          version="${GITHUB_REF_NAME#v}"
+          notes="$(python3 scripts/release.py notes "$version")"
+          printf '%s\n' "$notes" > dist/release-notes.md
+          for package in dist/*.app.tar.gz dist/*-setup.exe; do
+            minisign -S -s "$key" -m "$package" -x "$package.minisig"
+            minisign -Vm "$package" -x "$package.minisig" -p "$public_key"
+            signature="$(base64 -w0 < "$package.minisig")"
+            filename="$(basename "$package")"
+            case "$filename" in
+              Chro_aarch64.app.tar.gz) target=darwin-aarch64 ;;
+              Chro_x64.app.tar.gz) target=darwin-x86_64 ;;
+              Chro_x64-setup.exe) target=windows-x86_64 ;;
+              *) echo "unknown updater target: $filename" >&2; exit 1 ;;
+            esac
+            url="https://github.com/${CHRO_UPDATE_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${filename}"
+            jq -n --arg version "$version" --arg notes "$notes" --arg url "$url" --arg signature "$signature" \
+              '{version:$version,notes:$notes,url:$url,signature:$signature}' > "dist/latest-$target.json"
+            minisign -S -s "$key" -m "dist/latest-$target.json" -x "dist/latest-$target.json.minisig"
+            minisign -Vm "dist/latest-$target.json" -x "dist/latest-$target.json.minisig" -p "$public_key"
+          done
+
+          python3 scripts/release.py compatibility-feeds dist
+          for os in darwin windows; do
+            minisign -S -s "$key" -m "dist/latest-$os.json" -x "dist/latest-$os.json.minisig"
+            minisign -Vm "dist/latest-$os.json" -x "dist/latest-$os.json.minisig" -p "$public_key"
+          done
+          # Installed apps fetch their engine from their own release tag.
+          minisign -Vm dist/native-packs-aarch64-apple-darwin.json -x dist/native-packs-aarch64-apple-darwin.json.minisig -p "$public_key"
+
+      - name: Create draft, upload immutable artifacts, and publish atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ env.RELEASE_REPO }}
-        run: bun ./apps/desktop/scripts/deployer.ts updater-manifest --tag ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          packages=(dist/*.app.tar.gz dist/*-setup.exe)
+          test "${#packages[@]}" -eq 3
+          dmgs=(dist/*.dmg)
+          test "${#dmgs[@]}" -eq 2
+          for artifact in "${packages[@]}" "${dmgs[@]}"; do
+            test -s "$artifact"
+          done
+          for package in "${packages[@]}"; do
+            test -s "$package.minisig"
+          done
+          for target in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+            test -s "dist/latest-$target.json"
+            test -s "dist/latest-$target.json.minisig"
+          done
+          test -s dist/native-packs-aarch64-apple-darwin.json
+          test -s dist/native-packs-aarch64-apple-darwin.json.minisig
+          test -s dist/speech-engine-aarch64-apple-darwin.dylib
+
+          if gh release view "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --draft --notes-file dist/release-notes.md --verify-tag
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$CHRO_UPDATE_REPOSITORY" --draft=false --latest
+
+  recovery:
+    name: Sign and publish emergency updater controls
+    if: github.repository == (vars.RELEASE_REPO || 'n-asuy/chro') && github.event_name == 'workflow_dispatch' && inputs.recovery_action != 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+
+      - name: Install manifest signer
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Replace latest manifests with a signed disable or rollback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          RECOVERY_ACTION: ${{ inputs.recovery_action }}
+          RECOVERY_RELEASE_TAG: ${{ inputs.release_tag }}
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_PRIVATE_KEY"
+          test "$(gh release view --repo "$CHRO_UPDATE_REPOSITORY" --json tagName --jq .tagName)" = "$RECOVERY_RELEASE_TAG"
+          if [ "$RECOVERY_ACTION" = rollback ]; then
+            test -n "$ROLLBACK_TAG"
+            test "$ROLLBACK_TAG" != "$RECOVERY_RELEASE_TAG"
+            source_tag="$ROLLBACK_TAG"
+          else
+            source_tag="$RECOVERY_RELEASE_TAG"
+          fi
+
+          mkdir source recovery
+          gh release download "$source_tag" --repo "$CHRO_UPDATE_REPOSITORY" --pattern 'latest-*.json' --dir source
+          key="$RUNNER_TEMP/chro-updater.key"
+          public_key="$RUNNER_TEMP/chro-updater.pub"
+          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
+          base64 -d apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
+
+          for target in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+            input="source/latest-$target.json"
+            output="recovery/latest-$target.json"
+            test -s "$input"
+            if [ "$RECOVERY_ACTION" = disable ]; then
+              jq '.disabled = true | .allowDowngrade = false | .notes = ("Distribution paused. " + (.notes // ""))' "$input" > "$output"
+            else
+              jq '.disabled = false | .allowDowngrade = true | .notes = ("Emergency rollback. " + (.notes // ""))' "$input" > "$output"
+            fi
+            minisign -S -s "$key" -m "$output" -x "$output.minisig"
+            minisign -Vm "$output" -x "$output.minisig" -p "$public_key"
+          done
+          python3 scripts/release.py compatibility-feeds recovery
+          for os in darwin windows; do
+            minisign -S -s "$key" -m "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig"
+            minisign -Vm "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig" -p "$public_key"
+          done
+          gh release upload "$RECOVERY_RELEASE_TAG" --repo "$CHRO_UPDATE_REPOSITORY" recovery/* --clobber

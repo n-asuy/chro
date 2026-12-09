@@ -51,9 +51,6 @@ echo "Cleaning previous builds..."
 rm -rf "$SCRIPT_DIR/npx-cli/dist"
 mkdir -p "$SCRIPT_DIR/npx-cli/dist/$PLATFORM_DIR"
 
-echo "Building frontend..."
-(cd "$REPO_ROOT" && bun run --filter=@chro/desktop build:vite)
-
 echo "Building chro-server (release)..."
 cargo build --release --manifest-path "$SERVER_CARGO"
 
@@ -66,6 +63,17 @@ cp "$TARGET_DIR/$BIN_NAME" "$SCRIPT_DIR/$BIN_NAME"
 (cd "$SCRIPT_DIR" && zip -q chro-server.zip "$BIN_NAME")
 rm -f "$SCRIPT_DIR/$BIN_NAME"
 mv "$SCRIPT_DIR/chro-server.zip" "$SCRIPT_DIR/npx-cli/dist/$PLATFORM_DIR/chro-server.zip"
+
+# The browser client is built separately (wasm, nightly toolchain); package it
+# when a stamped bundle exists, the way the release does.
+WEB_DIST="${CHRO_WEB_DIST:-$REPO_ROOT/apps/web/dist/web}"
+if [ -f "$WEB_DIST/build.json" ]; then
+  echo "Packaging web bundle from $WEB_DIST..."
+  (cd "$WEB_DIST" && zip -q -r "$SCRIPT_DIR/npx-cli/dist/chro-web.zip" .)
+else
+  echo "No web bundle with build.json at $WEB_DIST (set CHRO_WEB_DIST to another one)."
+  echo "The local launcher then needs CHRO_WEB_BUNDLE set to a bundle directory."
+fi
 
 echo "Generating binary manifest..."
 node -e '

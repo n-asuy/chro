@@ -112,8 +112,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-    let mut cmd = Command::new("git");
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    let mut cmd = process::std_command("git");
     cmd.current_dir(cwd).args(&args);
     if opts.optional_locks_off {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -169,17 +172,10 @@ fn run_command_capped(
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub branch: Option<String>,
-    /// Git still has the registration but the checkout behind it is gone or
-    /// broken (`git worktree prune` would drop it). Such an entry keeps
-    /// reporting its branch, so anything that resolves "where is this branch
-    /// checked out" has to skip it or it hands out a path that cannot be
-    /// opened as a repository.
+    /// Git still has the registration but the checkout is gone or broken.
     pub prunable: bool,
 }
 
-/// Parse `git worktree list --porcelain`. Entries are newline-separated blocks
-/// introduced by a `worktree <path>` line; `branch`, `locked` and `prunable`
-/// are optional attributes of the block that precedes them.
 fn parse_worktree_porcelain(stdout: &str) -> Vec<WorktreeInfo> {
     let mut result: Vec<WorktreeInfo> = Vec::new();
     for line in stdout.lines() {
@@ -237,6 +233,31 @@ fn split_remote_branch(ref_name: &str) -> Option<(String, String)> {
     Some((ref_name[..idx].to_string(), ref_name[idx + 1..].to_string()))
 }
 
+/// The ignored files in `git status --porcelain=v1 -z --ignored` output,
+/// without collapsed ignored directories (entries ending in `/`) and without
+/// `.DS_Store`.
+fn parse_ignored_files(raw: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut entries = raw.split('\0').filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        let (code, path) = entry.split_at(entry.len().min(3));
+        if matches!(code.as_bytes().first(), Some(b'R' | b'C')) {
+            // A rename or copy is followed by its source path.
+            entries.next();
+            continue;
+        }
+        if code != "!! " || path.ends_with('/') {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name == ".DS_Store" {
+            continue;
+        }
+        files.push(path.to_string());
+    }
+    files
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitCli;
 
@@ -290,13 +311,28 @@ impl GitCli {
     pub fn status_porcelain(&self, repo_path: &Path) -> Result<String, GitCliError> {
         self.git(
             repo_path,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        )
+    }
+
+    /// Git-ignored files in the worktree (`.env`, local configuration): files
+    /// that exist nowhere else and that a commit would not have saved.
+    ///
+    /// A directory git collapses because everything in it is ignored
+    /// (`node_modules/`, `target/`) is build output, not a file someone made,
+    /// and is left out; so is `.DS_Store`.
+    pub fn ignored_files(&self, repo_path: &Path) -> Result<Vec<String>, GitCliError> {
+        let raw = self.git(
+            repo_path,
             [
                 "status",
                 "--porcelain=v1",
                 "-z",
+                "--ignored",
                 "--untracked-files=normal",
             ],
-        )
+        )?;
+        Ok(parse_ignored_files(&raw))
     }
 
     /// Commits ahead/behind a base ref, computed with a single killable
@@ -318,32 +354,59 @@ impl GitCli {
         Ok((ahead, behind))
     }
 
+    /// Whether squash-merging `branch` into `base` would change `base`'s tree.
+    /// A branch can be ahead in commits yet land nothing: its commits cancel
+    /// out, or their content already reached the base by another route. This
+    /// answers with the same three-way merge the squash performs
+    /// (`git merge-tree --write-tree`, which touches no ref, index or worktree),
+    /// so it holds whether or not the branch is behind. A conflicted merge
+    /// counts as a change: there is work to land once the conflict is resolved.
+    pub fn merge_would_change_base(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<bool, GitCliError> {
+        let output = exec_git(
+            repo_path,
+            ["merge-tree", "--write-tree", "--no-messages", base, branch],
+            GitRunOpts::read(),
+        )?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(true),
+            _ => {
+                return Err(GitCliError::CommandFailed(
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ))
+            }
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let merged_tree = stdout.lines().next().unwrap_or_default().trim();
+        let base_tree = self.git(repo_path, ["rev-parse", &format!("{base}^{{tree}}")])?;
+        Ok(merged_tree != base_tree.trim())
+    }
+
     pub fn list_worktrees(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, GitCliError> {
         let (stdout, _) = self.run(repo_path, &["worktree", "list", "--porcelain"])?;
         Ok(parse_worktree_porcelain(&stdout))
     }
 
-    /// Every worktree git still lists and can actually open. Callers that are
-    /// about to *use* a checkout want this rather than the raw listing: a
-    /// prunable entry keeps reporting its branch long after the checkout it
-    /// names stopped being a repository.
     pub fn list_live_worktrees(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, GitCliError> {
         Ok(self
             .list_worktrees(repo_path)?
             .into_iter()
-            .filter(|wt| !wt.prunable)
+            .filter(|worktree| !worktree.prunable)
             .collect())
     }
 
-    /// Drop registrations whose checkout is gone, so the branches they hold
-    /// hostage can be checked out again.
     pub fn prune_worktrees(&self, repo_path: &Path) -> Result<(), GitCliError> {
         self.run(repo_path, &["worktree", "prune"])?;
         Ok(())
     }
 
     pub fn has_staged_changes(&self, repo_path: &Path) -> Result<bool, GitCliError> {
-        let output = Command::new("git")
+        let output = process::std_command("git")
             .current_dir(repo_path)
             .args(["diff", "--cached", "--quiet"])
             .output()?;
@@ -454,12 +517,12 @@ impl GitCli {
     ) -> Result<String, GitCliError> {
         self.run(repo_path, &["checkout", base_branch])?;
         self.run(repo_path, &["reset", "--hard", base_branch])?;
-        let merge_result = Command::new("git")
+        let merge_result = process::std_command("git")
             .current_dir(repo_path)
             .args(["merge", "--squash", task_branch])
             .output()?;
         if !merge_result.status.success() {
-            let _ = Command::new("git")
+            let _ = process::std_command("git")
                 .current_dir(repo_path)
                 .args(["merge", "--abort"])
                 .status();
@@ -675,12 +738,18 @@ impl GitCli {
     fn configured_push_target(&self, repo_path: &Path) -> Option<(String, String)> {
         let branch = self.current_branch(repo_path)?;
         let remote = self
-            .git(repo_path, ["config", "--get", &format!("branch.{branch}.remote")])
+            .git(
+                repo_path,
+                ["config", "--get", &format!("branch.{branch}.remote")],
+            )
             .ok()?
             .trim()
             .to_string();
         let merge_ref = self
-            .git(repo_path, ["config", "--get", &format!("branch.{branch}.merge")])
+            .git(
+                repo_path,
+                ["config", "--get", &format!("branch.{branch}.merge")],
+            )
             .ok()?
             .trim()
             .to_string();
@@ -709,7 +778,8 @@ impl GitCli {
     /// otherwise `origin HEAD` (publish under the current branch name).
     pub fn push(&self, repo_path: &Path) -> Result<(), GitCliError> {
         let target = self.configured_push_target(repo_path);
-        let (remote, refspec) = target.unwrap_or_else(|| ("origin".to_string(), "HEAD".to_string()));
+        let (remote, refspec) =
+            target.unwrap_or_else(|| ("origin".to_string(), "HEAD".to_string()));
         self.run(repo_path, &["push", "--set-upstream", &remote, &refspec])?;
         Ok(())
     }
@@ -810,7 +880,7 @@ mod tests {
         // A 5s sleep with a 150ms deadline must be killed and surface a timeout
         // far sooner than its natural runtime — the safety net against the
         // multi-minute git hangs that froze the UI.
-        let mut cmd = Command::new("sleep");
+        let mut cmd = process::std_command("sleep");
         cmd.arg("5");
         let start = Instant::now();
         let result = run_command_capped(cmd, Duration::from_millis(150), "sleep 5".into());
@@ -824,7 +894,7 @@ mod tests {
 
     #[test]
     fn run_command_capped_captures_output() {
-        let mut cmd = Command::new("printf");
+        let mut cmd = process::std_command("printf");
         cmd.arg("hello");
         let out = run_command_capped(cmd, Duration::from_secs(5), "printf hello".into())
             .expect("printf runs");
@@ -832,8 +902,41 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hello");
     }
 
+    #[test]
+    fn ignored_files_skip_collapsed_directories_and_finder_metadata() {
+        let raw = "!! .env\0!! node_modules/\0!! .DS_Store\0!! sub/.DS_Store\0?? notes.md\0R  new.rs\0old.rs\0 M src/lib.rs\0!! config/local.toml\0";
+        assert_eq!(
+            parse_ignored_files(raw),
+            vec![".env".to_string(), "config/local.toml".to_string()]
+        );
+    }
+
+    #[test]
+    fn ignored_files_lists_an_env_file_but_not_build_output() {
+        let repo = tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        write(
+            repo.path(),
+            ".gitignore",
+            ".env\nnode_modules/\ntarget/\n.DS_Store\n",
+        );
+        fs::create_dir_all(repo.path().join("node_modules/pkg")).unwrap();
+        write(repo.path(), "node_modules/pkg/index.js", "x");
+        fs::create_dir_all(repo.path().join("target/debug")).unwrap();
+        write(repo.path(), "target/debug/app", "x");
+        write(repo.path(), ".DS_Store", "x");
+
+        assert!(GitCli::new().ignored_files(repo.path()).unwrap().is_empty());
+
+        write(repo.path(), ".env", "TOKEN=1");
+        assert_eq!(
+            GitCli::new().ignored_files(repo.path()).unwrap(),
+            vec![".env".to_string()]
+        );
+    }
+
     fn git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = process::std_command("git")
             .current_dir(cwd)
             .args(args)
             .status()
@@ -881,7 +984,7 @@ mod tests {
     }
 
     fn rev_parse(cwd: &Path, rev: &str) -> Option<String> {
-        let out = Command::new("git")
+        let out = process::std_command("git")
             .current_dir(cwd)
             .args(["rev-parse", "--verify", "--quiet", rev])
             .output()
@@ -900,7 +1003,10 @@ mod tests {
         let remote = tmp.path().join("remote.git");
         let work = tmp.path().join("work");
 
-        git(tmp.path(), &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
+        git(
+            tmp.path(),
+            &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+        );
         fs::create_dir(&work).unwrap();
         git(&work, &["init", "-b", "main"]);
         git(&work, &["config", "user.email", "tester@example.com"]);
@@ -908,10 +1014,76 @@ mod tests {
         write(&work, "README.md", "hello\n");
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-m", "init"]);
-        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
         git(&work, &["push", "-u", "origin", "main"]);
 
         (tmp, remote, work)
+    }
+
+    #[test]
+    fn worktree_porcelain_marks_prunable_entries() {
+        let listing = "\
+worktree /repo
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /tmp/gone
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/ch/76fe-vela
+prunable gitdir file points to non-existent location
+
+worktree /tmp/locked-but-live
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/ch/live
+locked
+";
+        let parsed = parse_worktree_porcelain(listing);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].branch.as_deref(), Some("main"));
+        assert!(!parsed[0].prunable);
+        assert_eq!(parsed[1].branch.as_deref(), Some("ch/76fe-vela"));
+        assert!(parsed[1].prunable);
+        assert_eq!(parsed[2].branch.as_deref(), Some("ch/live"));
+        assert!(!parsed[2].prunable, "locked worktrees remain usable");
+    }
+
+    #[test]
+    fn live_worktrees_exclude_a_deleted_checkout() {
+        let (tmp, _remote, work) = remote_and_clone();
+        let cli = GitCli::new();
+        let worktree = tmp.path().join("wt");
+        git(
+            &work,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ch/76fe-vela",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        fs::remove_file(worktree.join(".git")).unwrap();
+
+        assert!(cli
+            .list_worktrees(&work)
+            .unwrap()
+            .iter()
+            .any(|entry| { entry.branch.as_deref() == Some("ch/76fe-vela") && entry.prunable }));
+        assert!(!cli
+            .list_live_worktrees(&work)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some("ch/76fe-vela")));
+
+        cli.prune_worktrees(&work).unwrap();
+        assert!(!cli
+            .list_worktrees(&work)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some("ch/76fe-vela")));
     }
 
     #[test]
@@ -926,7 +1098,8 @@ mod tests {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-m", "feature work"]);
 
-        cli.push(&work).expect("first publish should set upstream and succeed");
+        cli.push(&work)
+            .expect("first publish should set upstream and succeed");
 
         // The remote now has the branch, and the local branch tracks it.
         assert!(
@@ -1070,80 +1243,6 @@ mod tests {
             message.to_lowercase().contains("nothing to commit"),
             "failure message lost git's explanation: {message}"
         );
-    }
-
-    #[test]
-    fn worktree_porcelain_marks_prunable_entries() {
-        let listing = "\
-worktree /repo
-HEAD 1111111111111111111111111111111111111111
-branch refs/heads/main
-
-worktree /tmp/gone
-HEAD 2222222222222222222222222222222222222222
-branch refs/heads/ch/76fe-vela
-prunable gitdir file points to non-existent location
-
-worktree /tmp/locked-but-live
-HEAD 3333333333333333333333333333333333333333
-branch refs/heads/ch/live
-locked
-";
-        let parsed = parse_worktree_porcelain(listing);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].branch.as_deref(), Some("main"));
-        assert!(!parsed[0].prunable);
-        assert_eq!(parsed[1].branch.as_deref(), Some("ch/76fe-vela"));
-        assert!(parsed[1].prunable, "prunable attribute belongs to its block");
-        assert_eq!(parsed[2].branch.as_deref(), Some("ch/live"));
-        assert!(
-            !parsed[2].prunable,
-            "a locked worktree is still usable and must not be dropped"
-        );
-    }
-
-    /// A worktree whose checkout was deleted (or half-deleted, losing its
-    /// `.git` file) stays registered and keeps advertising its branch. Callers
-    /// that ask "where is this branch checked out" would otherwise be handed a
-    /// path that cannot be opened.
-    #[test]
-    fn live_worktrees_exclude_a_deleted_checkout() {
-        let (tmp, _remote, work) = remote_and_clone();
-        let cli = GitCli::new();
-
-        let wt = tmp.path().join("wt");
-        git(&work, &["worktree", "add", "-b", "ch/76fe-vela", wt.to_str().unwrap()]);
-        assert!(cli
-            .list_live_worktrees(&work)
-            .unwrap()
-            .iter()
-            .any(|w| w.branch.as_deref() == Some("ch/76fe-vela")));
-
-        // Exactly the observed damage: the directory survives, its `.git` file
-        // does not.
-        fs::remove_file(wt.join(".git")).unwrap();
-
-        let all = cli.list_worktrees(&work).unwrap();
-        assert!(
-            all.iter()
-                .any(|w| w.branch.as_deref() == Some("ch/76fe-vela") && w.prunable),
-            "git still lists the dead worktree: {all:?}"
-        );
-        assert!(
-            !cli.list_live_worktrees(&work)
-                .unwrap()
-                .iter()
-                .any(|w| w.branch.as_deref() == Some("ch/76fe-vela")),
-            "a dead checkout must not count as where the branch lives"
-        );
-
-        // Pruning clears the registration so the branch can be checked out again.
-        cli.prune_worktrees(&work).unwrap();
-        assert!(!cli
-            .list_worktrees(&work)
-            .unwrap()
-            .iter()
-            .any(|w| w.branch.as_deref() == Some("ch/76fe-vela")));
     }
 
     #[test]

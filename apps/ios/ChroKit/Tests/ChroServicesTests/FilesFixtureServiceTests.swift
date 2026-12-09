@@ -121,26 +121,4 @@ struct FilesFixtureServiceTests {
         #expect(hits.contains { $0.path == "docs/skus" && !$0.isFile })
         #expect(hits.contains { $0.path == "docs/skus/A1.md" && $0.isFile })
     }
-
-    @Test func rootAgentListsTheProjectsFinishedSessions() async throws {
-        let agent = try await service().directoryAgent(projectID: "inv", path: "")
-        #expect(agent.brief == nil && agent.inheritedBrief == nil)
-        #expect(agent.ledger.map(\.title) == ["Add stock report images", "Reword README summary", "Add removeStock to stock module",
-                                               "Review removeStock in src/stock.ts for edge cases", "Summarize stock module"])
-        #expect(agent.ledger.last?.outcome == .failed)
-        #expect(agent.ledger.first?.outcome == .completed)
-    }
-
-    @Test func subdirectoryAgentHasNoHistory() async throws {
-        let agent = try await service().directoryAgent(projectID: "inv", path: "docs")
-        #expect(agent.path == "docs")
-        #expect(agent.ledger.isEmpty)
-    }
-
-    @Test func briefsComeFromTheCheckout() async throws {
-        let files = service()
-        try await files.createFile(projectID: "inv", path: "AGENTS.md", content: "# Agents")
-        #expect(try await files.directoryAgent(projectID: "inv", path: "").brief == "AGENTS.md")
-        #expect(try await files.directoryAgent(projectID: "inv", path: "docs/skus").inheritedBrief == "AGENTS.md")
-    }
 }

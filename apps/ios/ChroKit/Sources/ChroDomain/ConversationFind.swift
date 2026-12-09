@@ -28,23 +28,27 @@ public enum ConversationFind {
         return found
     }
 
-    /// The text nodes of an entry, in the order they render.
-    public static func textNodes(of kind: ConversationEntryKind) -> [String] {
+    /// The text nodes of an entry, in the order they render. `sessionLabel` names
+    /// the sessions the reader sees in place of their slugs.
+    public static func textNodes(of kind: ConversationEntryKind, sessionLabel: (String) -> String? = { _ in nil }) -> [String] {
         switch kind {
         case .userMessage(let content): return [PromptContent.parse(content).text]
-        case .assistantMessage(let markdown): return MarkdownDocument.parse(markdown).textNodes
-        case .errorMessage(let text, _): return [text]
+        case .assistantMessage(let markdown), .errorMessage(let markdown, _):
+            return MarkdownDocument.parsed(markdown).namingSessions(sessionLabel).textNodes
         default: return []
         }
     }
 
     /// Every match, in display order.
-    public static func matches(query: String, in entries: [ConversationEntry]) -> [Match] {
-        entries.flatMap { entry -> [Match] in
-            let count = textNodes(of: entry.kind).reduce(0) { $0 + ranges(of: query, in: $1).count }
+    public static func matches(query: String, in entries: [ConversationEntry], sessionLabel: (String) -> String? = { _ in nil }) -> [Match] {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return entries.flatMap { entry -> [Match] in
+            let count = count(of: query, in: textNodes(of: entry.kind, sessionLabel: sessionLabel))
             return (0..<count).map { Match(entryID: entry.id, localIndex: $0) }
         }
     }
+
+    public static func count(of query: String, in nodes: [String]) -> Int { nodes.reduce(0) { $0 + ranges(of: query, in: $1).count } }
 
     /// `{current}/{total}`, with nothing found reading `0/0`.
     public static func counter(current: Int, total: Int) -> String { total == 0 ? "0/0" : "\(current + 1)/\(total)" }
@@ -58,27 +62,16 @@ public enum ConversationFind {
 
 extension MarkdownDocument {
     /// Text and code leaves in render order.
-    public var textNodes: [String] { blocks.flatMap(Self.textNodes(of:)) }
+    public var textNodes: [String] { texts.flatMap(\.nodes) }
 
-    /// One block's text nodes; a table's run header first, then row by row.
-    public static func textNodes(of block: Block) -> [String] {
-        switch block {
-        case .paragraph(let inline), .heading(_, let inline), .quote(let inline): return leaves(inline)
-        case .list(_, _, let items): return items.flatMap { leaves($0.content) }
-        case .code(_, let text): return [text]
-        case .table(let header, let rows): return (header + rows.flatMap { $0 }).flatMap(leaves)
-        case .rule: return []
+    /// The ordinal of each text's first match, by the text's index.
+    public func firstMatchOrdinals(of query: String) -> [Int] {
+        var ordinals: [Int] = []
+        var count = 0
+        for text in texts {
+            ordinals.append(count)
+            count += ConversationFind.count(of: query, in: text.nodes)
         }
-    }
-
-    public static func leaves(_ inline: [Inline]) -> [String] {
-        inline.flatMap { run -> [String] in
-            switch run {
-            case .text(let text), .code(let text): return [text]
-            case .strong(let inner), .emphasis(let inner): return leaves(inner)
-            case .link(let text, _): return leaves(text)
-            case .lineBreak: return []
-            }
-        }
+        return ordinals
     }
 }

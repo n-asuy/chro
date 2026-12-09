@@ -1,0 +1,636 @@
+{
+  "reference_spec_sha256": "5ed25a817c216df7df41d25da95c96029d0087bd134c8a9422efe461751a37b3",
+  "display_scale": 2,
+  "rows": [
+    {
+      "case": "light/collapsed-to-grow-collapsed",
+      "frame": 0,
+      "part": "tab",
+      "slot_height": 0,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 571.5,
+        "width": 15,
+        "height": 0
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 571.5,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 0.0
+    },
+    {
+      "case": "light/collapsed-to-grow-collapsed",
+      "frame": 1,
+      "part": "tab",
+      "slot_height": 11.46875,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 566,
+        "width": 15,
+        "height": 11.46875
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568.234375,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 2.234375
+    },
+    {
+      "case": "light/collapsed-to-grow-collapsed",
+      "frame": 2,
+      "part": "tab",
+      "slot_height": 14.4140625,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564.5,
+        "width": 15,
+        "height": 14.4140625
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568.203125,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 3.703125
+    },
+    {
+      "case": "light/collapsed-to-grow-collapsed",
+      "frame": 3,
+      "part": "tab",
+      "slot_height": 14.953125,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564,
+        "width": 15,
+        "height": 14.953125
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 567.9765625,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 3.9765625
+    },
+    {
+      "case": "light/collapsed-to-grow-collapsed",
+      "frame": 4,
+      "part": "tab",
+      "slot_height": 15,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564,
+        "width": 15,
+        "height": 15
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 4.0
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 0,
+      "part": "tab",
+      "slot_height": 0,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 589,
+        "width": 34,
+        "height": 0
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 590.75,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 0.0
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 0,
+      "part": "tile",
+      "slot_height": 0,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 589,
+        "width": 34,
+        "height": 0
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": -14.0
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 1,
+      "part": "tab",
+      "slot_height": 24.46875,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 577,
+        "width": 34,
+        "height": 24.46875
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.484375,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 8.734375
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 1,
+      "part": "tile",
+      "slot_height": 24.46875,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 577,
+        "width": 34,
+        "height": 24.46875
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575.234375,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": -1.765625
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 2,
+      "part": "tab",
+      "slot_height": 30.7578125,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 573.5,
+        "width": 34,
+        "height": 30.7578125
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.125,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 11.875
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 2,
+      "part": "tile",
+      "slot_height": 30.7578125,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 573.5,
+        "width": 34,
+        "height": 30.7578125
+      },
+      "child_box": {
+        "x": 911,
+        "y": 574.875,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 1.375
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 3,
+      "part": "tab",
+      "slot_height": 31.8984375,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 573,
+        "width": 34,
+        "height": 31.8984375
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.1953125,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 12.4453125
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 3,
+      "part": "tile",
+      "slot_height": 31.8984375,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 573,
+        "width": 34,
+        "height": 31.8984375
+      },
+      "child_box": {
+        "x": 911,
+        "y": 574.9453125,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 1.9453125
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 4,
+      "part": "tab",
+      "slot_height": 34,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 572,
+        "width": 34,
+        "height": 34
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.25,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 13.5
+    },
+    {
+      "case": "light/tiles-to-grow-tiles",
+      "frame": 4,
+      "part": "tile",
+      "slot_height": 34,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 572,
+        "width": 34,
+        "height": 34
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 3.0
+    },
+    {
+      "case": "dark/collapsed-to-grow-collapsed",
+      "frame": 0,
+      "part": "tab",
+      "slot_height": 0,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 571.5,
+        "width": 15,
+        "height": 0
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 571.5,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 0.0
+    },
+    {
+      "case": "dark/collapsed-to-grow-collapsed",
+      "frame": 1,
+      "part": "tab",
+      "slot_height": 11.46875,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 566,
+        "width": 15,
+        "height": 11.46875
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568.234375,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 2.234375
+    },
+    {
+      "case": "dark/collapsed-to-grow-collapsed",
+      "frame": 2,
+      "part": "tab",
+      "slot_height": 14.4140625,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564.5,
+        "width": 15,
+        "height": 14.4140625
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568.203125,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 3.703125
+    },
+    {
+      "case": "dark/collapsed-to-grow-collapsed",
+      "frame": 3,
+      "part": "tab",
+      "slot_height": 14.953125,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564,
+        "width": 15,
+        "height": 14.953125
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 567.9765625,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 3.9765625
+    },
+    {
+      "case": "dark/collapsed-to-grow-collapsed",
+      "frame": 4,
+      "part": "tab",
+      "slot_height": 15,
+      "child_height": 7,
+      "scale": 1,
+      "slot_box": {
+        "x": 936.75,
+        "y": 564,
+        "width": 15,
+        "height": 15
+      },
+      "child_box": {
+        "x": 940.75,
+        "y": 568,
+        "width": 7,
+        "height": 7
+      },
+      "used_top": 4.0
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 0,
+      "part": "tab",
+      "slot_height": 0,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 589,
+        "width": 34,
+        "height": 0
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 590.75,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 0.0
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 0,
+      "part": "tile",
+      "slot_height": 0,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 589,
+        "width": 34,
+        "height": 0
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": -14.0
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 1,
+      "part": "tab",
+      "slot_height": 24.46875,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 577,
+        "width": 34,
+        "height": 24.46875
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.484375,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 8.734375
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 1,
+      "part": "tile",
+      "slot_height": 24.46875,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 577,
+        "width": 34,
+        "height": 24.46875
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575.234375,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": -1.765625
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 2,
+      "part": "tab",
+      "slot_height": 30.7578125,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 573.5,
+        "width": 34,
+        "height": 30.7578125
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.125,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 11.875
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 2,
+      "part": "tile",
+      "slot_height": 30.7578125,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 573.5,
+        "width": 34,
+        "height": 30.7578125
+      },
+      "child_box": {
+        "x": 911,
+        "y": 574.875,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 1.375
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 3,
+      "part": "tab",
+      "slot_height": 31.8984375,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 573,
+        "width": 34,
+        "height": 31.8984375
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.1953125,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 12.4453125
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 3,
+      "part": "tile",
+      "slot_height": 31.8984375,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 573,
+        "width": 34,
+        "height": 31.8984375
+      },
+      "child_box": {
+        "x": 911,
+        "y": 574.9453125,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 1.9453125
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 4,
+      "part": "tab",
+      "slot_height": 34,
+      "child_height": 7,
+      "scale": 0.5,
+      "slot_box": {
+        "x": 908,
+        "y": 572,
+        "width": 34,
+        "height": 34
+      },
+      "child_box": {
+        "x": 923.25,
+        "y": 587.25,
+        "width": 3.5,
+        "height": 3.5
+      },
+      "used_top": 13.5
+    },
+    {
+      "case": "dark/tiles-to-grow-tiles",
+      "frame": 4,
+      "part": "tile",
+      "slot_height": 34,
+      "child_height": 28,
+      "scale": 1,
+      "slot_box": {
+        "x": 908,
+        "y": 572,
+        "width": 34,
+        "height": 34
+      },
+      "child_box": {
+        "x": 911,
+        "y": 575,
+        "width": 28,
+        "height": 28
+      },
+      "used_top": 3.0
+    }
+  ]
+}

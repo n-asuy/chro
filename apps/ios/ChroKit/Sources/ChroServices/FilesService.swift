@@ -50,48 +50,11 @@ public struct FileSearchResults: Equatable, Sendable {
     public static let empty = FileSearchResults(hits: [], totalFiles: 0, totalLineMatches: 0, truncated: false)
 }
 
-/// GET /rpc/projects/:project_id/directory-agent.
-public struct DirectoryAgentInfo: Equatable, Sendable {
-    public struct Entry: Equatable, Sendable, Identifiable {
-        public var sessionID: String
-        public var title: String
-        public var summary: String?
-        public var outcome: LedgerOutcome
-        public var updatedAt: Date
-        public var id: String { sessionID }
-
-        public init(sessionID: String, title: String, summary: String?, outcome: LedgerOutcome, updatedAt: Date) {
-            self.sessionID = sessionID
-            self.title = title
-            self.summary = summary
-            self.outcome = outcome
-            self.updatedAt = updatedAt
-        }
-    }
-
-    /// Root-relative directory (`""` is the root).
-    public var path: String
-    /// The brief file inside the directory.
-    public var brief: String?
-    /// The nearest ancestor's brief, governing when `brief` is nil.
-    public var inheritedBrief: String?
-    /// Finished sessions addressed to the directory, most recent first.
-    public var ledger: [Entry]
-
-    public init(path: String, brief: String?, inheritedBrief: String?, ledger: [Entry]) {
-        self.path = path
-        self.brief = brief
-        self.inheritedBrief = inheritedBrief
-        self.ledger = ledger
-    }
-}
-
-/// Files and Search in the right dock, and the Agent panel (directory agent).
+/// Files and Search in the right dock.
 ///
 /// Reads: `/rpc/projects/:project_id/entries`, `/rpc/task-runs/:id/entries`,
-/// `/rpc/projects/:project_id/search`, `/rpc/projects/:project_id/directory-agent`,
-/// the run's diff stream (`/rpc/task-runs/:id/diff`, stats only) and the repo
-/// events streams. Writes (project scope only, as on the desktop): `PUT
+/// `/rpc/projects/:project_id/search`, the run's diff stream
+/// (`/rpc/task-runs/:id/diff`, stats only) and the repo events streams. Writes (project scope only, as on the desktop): `PUT
 /// /rpc/projects/:project_id/file`, `POST …/directory`, `POST …/rename`,
 /// `POST …/copy`, `DELETE …/file`.
 public protocol FilesService: Sendable {
@@ -116,8 +79,6 @@ public protocol FilesService: Sendable {
     func rename(projectID: String, from: String, to: String) async throws
     func copy(projectID: String, from: String, to: String) async throws
     func delete(projectID: String, path: String) async throws
-
-    func directoryAgent(projectID: String, path: String) async throws -> DirectoryAgentInfo
 
     /// Which path-like references of a conversation name something that exists
     /// (`POST /rpc/tasks/:id/probe-paths` for a session, `/rpc/projects/:id/probe-paths`

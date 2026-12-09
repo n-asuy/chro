@@ -67,10 +67,15 @@ public struct RuntimeChoice: Equatable, Sendable, Hashable {
 
     func option(in models: [ModelOption]) -> ModelOption? { models.first { $0.label == model } }
 
-    /// With no known model, Claude and Codex offer low…max and pi none.
+    /// With no known model, offer only effort levels supported by its executor.
+    /// Gemini and unknown agents keep their own defaults.
     public func efforts(in models: [ModelOption]) -> [Effort] {
         if let option = option(in: models) { return option.efforts }
-        return agent == .pi ? [] : Effort.lowToMax
+        switch agent {
+        case .claudeCode, .codex: return Effort.lowToMax
+        case .grok: return [.low, .medium, .high, .xhigh]
+        default: return []
+        }
     }
 
     public func supportsFastSpeed(in models: [ModelOption]) -> Bool { option(in: models)?.supportsFastSpeed ?? false }

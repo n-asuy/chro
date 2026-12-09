@@ -102,19 +102,6 @@ final class FilesLiveService: FilesService, @unchecked Sendable {
         try await calls.send(.delete, ["rpc", "projects", projectID, "file"], query: ["relative_path": path])
     }
 
-    func directoryAgent(projectID: String, path: String) async throws -> DirectoryAgentInfo {
-        let data = try await calls.body(.get, ["rpc", "projects", projectID, "directory-agent"], query: ["path": path])
-        let agent = try calls.decode(DirectoryAgentWire.self, data)
-        return DirectoryAgentInfo(
-            path: agent.path, brief: agent.brief?.path, inheritedBrief: agent.inheritedBrief?.path,
-            ledger: agent.ledger.compactMap { entry in
-                guard let outcome = LedgerOutcome(rawValue: entry.outcome) else { return nil }
-                return .init(sessionID: entry.taskId, title: entry.title, summary: entry.summary, outcome: outcome,
-                             updatedAt: RFC3339.parse(entry.updatedAt) ?? .distantPast)
-            }
-        )
-    }
-
     // MARK: Wire
 
     private struct Entry: Decodable {
@@ -189,21 +176,5 @@ final class FilesLiveService: FilesService, @unchecked Sendable {
         }
 
         let results: [Probe]
-    }
-
-    private struct DirectoryAgentWire: Decodable {
-        struct Brief: Decodable { let path: String }
-        struct LedgerEntry: Decodable {
-            let taskId: String
-            let title: String
-            let summary: String?
-            let outcome: String
-            let updatedAt: String
-        }
-
-        let path: String
-        let brief: Brief?
-        let inheritedBrief: Brief?
-        let ledger: [LedgerEntry]
     }
 }

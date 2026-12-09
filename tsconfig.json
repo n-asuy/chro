@@ -1,3 +1,10 @@
 {
-  "extends": "@chro/typescript/base.json"
+  "extends": "@chro/typescript/base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["bun"],
+    "module": "Preserve",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["apps/api/scripts/**/*.ts", "tooling/**/*.ts"]
 }

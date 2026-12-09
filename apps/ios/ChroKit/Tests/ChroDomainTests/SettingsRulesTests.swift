@@ -26,8 +26,9 @@ import Testing
         #expect(AgentCliText.version(found: true, version: "1.2") == "1.2")
         #expect(AgentCliText.version(found: true, version: nil) == "version n/a")
         #expect(AgentCliText.version(found: false, version: nil) == "not found")
-        #expect(AgentCliText.paneVersion(found: true, version: nil) == "Version unavailable")
-        #expect(AgentCliText.paneVersion(found: false, version: nil) == "Not found")
+        #expect(AgentCliText.executableVersion("1.2") == "1.2")
+        #expect(AgentCliText.executableVersion(nil) == "Version unavailable")
+        #expect(AgentCliText.detected(2) == "2 detected")
         #expect(AgentCliText.label(forManifestName: "claude") == "Claude Code")
         #expect(AgentCliText.label(forManifestName: "other") == "other")
     }

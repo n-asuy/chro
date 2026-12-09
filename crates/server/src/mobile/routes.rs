@@ -90,8 +90,8 @@ impl IntoResponse for MobileApiError {
 
 type MobileResult<T> = Result<Json<T>, MobileApiError>;
 
-fn hub(state: &AppState) -> Result<Arc<MobileHub>, MobileApiError> {
-    state.mobile().ok_or_else(|| {
+async fn hub(state: &AppState) -> Result<Arc<MobileHub>, MobileApiError> {
+    state.mobile_when_started().await.ok_or_else(|| {
         MobileApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "mobile_unavailable",
@@ -119,7 +119,7 @@ pub(crate) struct InterfacesResponse {
 }
 
 async fn interfaces(State(state): State<AppState>) -> MobileResult<InterfacesResponse> {
-    let hub = hub(&state)?;
+    let hub = hub(&state).await?;
     Ok(Json(InterfacesResponse {
         addresses: network::advertised_addresses(&hub.interfaces()),
     }))
@@ -231,7 +231,7 @@ async fn pairing_offer(
     State(state): State<AppState>,
     Json(request): Json<PairingOfferRequest>,
 ) -> MobileResult<PairingOfferResponse> {
-    let hub = hub(&state)?;
+    let hub = hub(&state).await?;
     let port = hub.port().ok_or_else(|| {
         MobileApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -314,7 +314,7 @@ pub(crate) struct DevicesResponse {
 }
 
 async fn devices(State(state): State<AppState>) -> MobileResult<DevicesResponse> {
-    let hub = hub(&state)?;
+    let hub = hub(&state).await?;
     let link = hub.link();
     let devices = blocking(move || link.devices())
         .await?
@@ -336,7 +336,7 @@ async fn devices(State(state): State<AppState>) -> MobileResult<DevicesResponse>
 pub(crate) struct Revoked {}
 
 async fn revoke(State(state): State<AppState>, Path(id): Path<String>) -> MobileResult<Revoked> {
-    let hub = hub(&state)?;
+    let hub = hub(&state).await?;
     let device_id = Uuid::parse_str(&id).map_err(|_| {
         MobileApiError::new(
             StatusCode::BAD_REQUEST,
@@ -344,9 +344,9 @@ async fn revoke(State(state): State<AppState>, Path(id): Path<String>) -> Mobile
             format!("{id:?} is not a device id"),
         )
     })?;
-    let link = hub.link();
-    let removed = blocking(move || link.revoke(device_id))
-        .await?
+    let removed = hub
+        .revoke(device_id)
+        .await
         .map_err(MobileApiError::registry)?;
     if !removed {
         return Err(MobileApiError::new(
@@ -355,8 +355,6 @@ async fn revoke(State(state): State<AppState>, Path(id): Path<String>) -> Mobile
             format!("no paired device {device_id}"),
         ));
     }
-    let cut = hub.disconnect(device_id);
-    tracing::info!(device = %device_id, connections = cut, "revoked a paired device");
     Ok(Json(Revoked {}))
 }
 

@@ -1,0 +1,83 @@
+[package]
+autotests = false
+name = "editor-view"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["native-editor"]
+# The native Markdown editor: shared editing engine, parser, layout, math
+# typesetting and the GPUI renderer.
+native-editor = [
+  "dep:gpui",
+  "dep:fluid-ui",
+  "dep:render-gpui",
+  "dep:scene",
+  "dep:parser",
+  "dep:engine",
+  "dep:editor-native",
+  "dep:editor-api",
+  "dep:layout",
+  "dep:futures",
+  "dep:ratex-layout",
+  "dep:ratex-parser",
+  "dep:ratex-render",
+  "dep:ratex-types",
+]
+
+[dependencies]
+text.workspace = true
+indexmap.workspace = true
+ropey.workspace = true
+similar = { version = "2", features = ["text"] }
+serde_yaml.workspace = true
+thiserror.workspace = true
+gpui = { workspace = true, optional = true }
+fluid-ui = { workspace = true, optional = true }
+render-gpui = { workspace = true, optional = true }
+scene = { workspace = true, optional = true }
+parser = { workspace = true, optional = true }
+engine = { workspace = true, optional = true }
+editor-native = { workspace = true, optional = true }
+editor-api = { workspace = true, optional = true }
+layout = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+ratex-layout = { version = "=0.1.14", optional = true }
+ratex-parser = { version = "=0.1.14", optional = true }
+ratex-render = { version = "=0.1.14", features = ["embed-fonts"], optional = true }
+ratex-types = { version = "=0.1.14", optional = true }
+
+[dev-dependencies]
+image.workspace = true
+serde_json.workspace = true
+gpui_platform.workspace = true
+
+# The bundled-font check needs Linux's real text system, which comes with a
+# display backend (without one GPUI uses a text system that draws nothing).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_platform = { workspace = true, features = ["x11", "wayland"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "=0.6.4"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry"] }
+raw-window-handle.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["native-editor"]
+
+# The platform text system starts on the main thread only (macOS), so this
+# target runs its checks from its own `main`.
+[[test]]
+name = "bundled_fonts"
+path = "tests/bundled_fonts.rs"
+harness = false
+required-features = ["native-editor"]
+
+[[example]]
+name = "native_editor"
+required-features = ["native-editor"]

@@ -13,7 +13,7 @@
 
 use std::{net::TcpListener, path::PathBuf, process::Stdio};
 
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use crate::error::{BrowserError, Result};
 
@@ -27,6 +27,10 @@ pub struct LaunchConfig {
     pub headless: bool,
     /// Optional first navigation, opened as a positional argument.
     pub start_url: Option<String>,
+    /// Additional command-line flags (for example renderer selection),
+    /// appended after the fixed arguments and before `start_url`. Empty keeps
+    /// the default launch unchanged.
+    pub extra_args: Vec<String>,
 }
 
 /// A launched Chrome process plus the coordinates needed to connect.
@@ -56,29 +60,8 @@ pub async fn launch(config: LaunchConfig) -> Result<ChromeProcess> {
         .map_err(|e| BrowserError::Launch(format!("create user-data-dir failed: {e}")))?;
     let port = free_port()?;
 
-    let mut cmd = Command::new(&executable);
-    cmd.arg(format!("--remote-debugging-port={port}"))
-        .arg(format!(
-            "--user-data-dir={}",
-            config.user_data_dir.display()
-        ))
-        // Allow the CDP WebSocket upgrade from a non-browser client (Chrome 111+).
-        .arg("--remote-allow-origins=*")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-popup-blocking")
-        // Keep the relaunch deterministic: never restore the previous session's
-        // tabs, never nag about an unclean shutdown.
-        .arg("--no-startup-window=false")
-        .arg("--disable-session-crashed-bubble")
-        .arg("--hide-crash-restore-bubble");
-
-    if config.headless {
-        cmd.arg("--headless=new");
-    }
-    if let Some(url) = &config.start_url {
-        cmd.arg(url);
-    }
+    let mut cmd = process::tokio_command(&executable);
+    cmd.args(chrome_args(&config, port));
 
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -95,6 +78,33 @@ pub async fn launch(config: LaunchConfig) -> Result<ChromeProcess> {
         port,
         user_data_dir: config.user_data_dir,
     })
+}
+
+/// The full Chrome argument list: fixed flags, then `--headless=new` when
+/// requested, then `extra_args`, then the optional start URL.
+fn chrome_args(config: &LaunchConfig, port: u16) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={port}"),
+        format!("--user-data-dir={}", config.user_data_dir.display()),
+        // Allow the CDP WebSocket upgrade from a non-browser client (Chrome 111+).
+        "--remote-allow-origins=*".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-popup-blocking".to_string(),
+        // Keep the relaunch deterministic: never restore the previous session's
+        // tabs, never nag about an unclean shutdown.
+        "--no-startup-window=false".to_string(),
+        "--disable-session-crashed-bubble".to_string(),
+        "--hide-crash-restore-bubble".to_string(),
+    ];
+    if config.headless {
+        args.push("--headless=new".to_string());
+    }
+    args.extend(config.extra_args.iter().cloned());
+    if let Some(url) = &config.start_url {
+        args.push(url.clone());
+    }
+    args
 }
 
 /// Reserve an ephemeral port by binding to `:0`, then release it for Chrome.
@@ -200,4 +210,60 @@ fn which_chrome() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra_args: Vec<String>) -> LaunchConfig {
+        LaunchConfig {
+            user_data_dir: PathBuf::from("/tmp/chro-profile"),
+            headless: true,
+            start_url: Some("https://example.com/".to_string()),
+            extra_args,
+        }
+    }
+
+    #[test]
+    fn default_arguments_are_unchanged_without_extra_args() {
+        assert_eq!(
+            chrome_args(&config(Vec::new()), 9222),
+            [
+                "--remote-debugging-port=9222",
+                "--user-data-dir=/tmp/chro-profile",
+                "--remote-allow-origins=*",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-popup-blocking",
+                "--no-startup-window=false",
+                "--disable-session-crashed-bubble",
+                "--hide-crash-restore-bubble",
+                "--headless=new",
+                "https://example.com/",
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_args_follow_the_fixed_arguments_and_precede_the_start_url() {
+        let args = chrome_args(
+            &config(vec![
+                "--use-angle=swiftshader".to_string(),
+                "--force-device-scale-factor=2".to_string(),
+            ]),
+            9222,
+        );
+        let fixed = chrome_args(&config(Vec::new()), 9222);
+        let (url, fixed_flags) = fixed.split_last().expect("start url present");
+        assert_eq!(&args[..fixed_flags.len()], fixed_flags);
+        assert_eq!(
+            &args[fixed_flags.len()..],
+            [
+                "--use-angle=swiftshader",
+                "--force-device-scale-factor=2",
+                url.as_str(),
+            ]
+        );
+    }
 }

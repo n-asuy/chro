@@ -1,0 +1,924 @@
+[
+  {
+    "package": "arborium-ada",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "79acd4b3fb500a24de358a2e8b9855cd5974d621b8d05859ede2e346231f0502",
+    "function": "tree_sitter_ada",
+    "compressed": true
+  },
+  {
+    "package": "arborium-agda",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "4990b97c446736b3500c00d13f9bbf8648f2d338adccec64dc87ff34010b5c05",
+    "function": "tree_sitter_agda",
+    "compressed": true
+  },
+  {
+    "package": "arborium-asciidoc",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "003c3d467aa7847aee534962faffa266efd3ddd5e4cf0863f5f7502378131678",
+    "function": "tree_sitter_asciidoc",
+    "compressed": true
+  },
+  {
+    "package": "arborium-asm",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "9657e13a165ae57678b487ca6db6055592daa6e39269290237d79293b98f0b54",
+    "function": "tree_sitter_asm",
+    "compressed": true
+  },
+  {
+    "package": "arborium-awk",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "cb15bc3e7d639e78a76e96b5ddfa4f25ad14f64baf4e9f531de458a09da7a7f9",
+    "function": "tree_sitter_awk",
+    "compressed": true
+  },
+  {
+    "package": "arborium-bash",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "5280fc61acb7bec2d1ced7ff1b51d108f462818d9597c767d70a6c988b466a92",
+    "function": "tree_sitter_bash",
+    "compressed": false
+  },
+  {
+    "package": "arborium-batch",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "4613028c307007e464ada0fa18fd29165d3cc79b0ada68e93190d5fb73a2d6d9",
+    "function": "tree_sitter_batch",
+    "compressed": true
+  },
+  {
+    "package": "arborium-c",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e106291ae14e2e7bd3c9c0267bd62401a1dc3eab68d266911d768b868a52faa3",
+    "function": "tree_sitter_c",
+    "compressed": true
+  },
+  {
+    "package": "arborium-c-sharp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "fbca3a39887b42cbc8f208f039e260a7020151feb79ef3f60d1ce3afc2be1a73",
+    "function": "tree_sitter_c_sharp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-caddy",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "882877a5a8b5485316e76ed588b0324e0b0403c0902322d2dd2f25e802b3179e",
+    "function": "tree_sitter_caddy",
+    "compressed": true
+  },
+  {
+    "package": "arborium-capnp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "c8a54ab5eef0da023084d590f53064f743687415ca73aec7230ca5cba2c24581",
+    "function": "tree_sitter_capnp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-cedar",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "65bb3aa9b333801aac86cc8e2b4232009eac5a172b6596720863a51be63c2314",
+    "function": "tree_sitter_cedar",
+    "compressed": true
+  },
+  {
+    "package": "arborium-cedarschema",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "c8b577708410094f0180664a47edbef965cc5a176fb90be0b7d0c9f1a2d6727c",
+    "function": "tree_sitter_cedarschema",
+    "compressed": true
+  },
+  {
+    "package": "arborium-clojure",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "b297357504f9398fef0fc99fa29f1c7f21ab5dc0a2094e2aa0006723dcddc0f2",
+    "function": "tree_sitter_clojure",
+    "compressed": true
+  },
+  {
+    "package": "arborium-cmake",
+    "version": "2.18.2",
+    "scanner": "grammar/scanner.c",
+    "scanner_sha256": "6f8973c8091994cf6b8eea8c8d88cc931464bc64c8f3dc7e3226db9973ac8270",
+    "parser": "grammar/src/parser.c",
+    "sha256": "3db3ce3ed08a145239cf384b1192f3f1a6739bf87213949df0e25e242fa78762",
+    "function": "tree_sitter_cmake",
+    "compressed": true
+  },
+  {
+    "package": "arborium-cobol",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e9ab17712e9bea9ce693e10208062997f07eb98d7537cfe2981ce013b80fea0d",
+    "function": "tree_sitter_cobol",
+    "compressed": true
+  },
+  {
+    "package": "arborium-commonlisp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "460145e5650e185f93ba3bfce514c41f732c53337508542c2bce7bccb838c0c7",
+    "function": "tree_sitter_commonlisp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-cpp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "aad02f0420dbb7e7b6d75336ebb1f767d817786ae33058f64bd1e8184084a161",
+    "function": "tree_sitter_cpp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-css",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "33589842db3377aedae58d8d0fbf76d2b7501d8c60559ac2c9172c6edb50cdcc",
+    "function": "tree_sitter_css",
+    "compressed": true
+  },
+  {
+    "package": "arborium-d",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ea60c34457bb1736e2b440a0b4fdd005c3b45333e7d3624cf3a0a9e6b6ea694c",
+    "function": "tree_sitter_d",
+    "compressed": true
+  },
+  {
+    "package": "arborium-dart",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "f94977f5d7dccec724af2ca0f46b4a949bd77534e153df87c2eb69e86af171cd",
+    "function": "tree_sitter_dart",
+    "compressed": true
+  },
+  {
+    "package": "arborium-devicetree",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "863938d0b5eadacca7747a01c74ac512def81781bf345f0ffdf704dbeba9dc23",
+    "function": "tree_sitter_devicetree",
+    "compressed": true
+  },
+  {
+    "package": "arborium-diff",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "37547052100ceba9ab5555e017d0dd3de6808dd0ba279d1714216f285f243a1c",
+    "function": "tree_sitter_diff",
+    "compressed": true
+  },
+  {
+    "package": "arborium-dockerfile",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "62fa958876386035bcf81bd16b97778b8276212e974eb5a8d39338b85d82abd2",
+    "function": "tree_sitter_dockerfile",
+    "compressed": true
+  },
+  {
+    "package": "arborium-dot",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "b06606861a7e955dae352c5a164ca80cddc282512df72337bb42dae2beb23a75",
+    "function": "tree_sitter_dot",
+    "compressed": true
+  },
+  {
+    "package": "arborium-elisp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "3d5ff0bffa232d83e2e2290992bdc3ecb800da4488126c75299841662e42e2bd",
+    "function": "tree_sitter_elisp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-elixir",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "aa7fffce0520484e64f0694e260d4244bc269acaf5e0c01daae40b6d8bc47223",
+    "function": "tree_sitter_elixir",
+    "compressed": true
+  },
+  {
+    "package": "arborium-elm",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "8c6baeae70de921e7f631bcebb73b2fc1f9c45f6e2f6a35e1f253b4bb183dd11",
+    "function": "tree_sitter_elm",
+    "compressed": true
+  },
+  {
+    "package": "arborium-erlang",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "839a25f881215dd5b53bc7f3b4f6ff8d282bad6c359edb20bef867619d0330e8",
+    "function": "tree_sitter_erlang",
+    "compressed": true
+  },
+  {
+    "package": "arborium-fish",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "8c19e1b6f0d4e43392e28344e305035af55e56013c500cae381969ddf8f3b5e5",
+    "function": "tree_sitter_fish",
+    "compressed": true
+  },
+  {
+    "package": "arborium-fsharp",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "89d5c1acaceac302a0ed691032c0727b2b605aeaed6d8375541612f3b9d87717",
+    "function": "tree_sitter_fsharp",
+    "compressed": true
+  },
+  {
+    "package": "arborium-gitattributes",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "3b870ab04f62dbdf68b0638809700ec103fdf6f17a61ea38e7356cb8334ae482",
+    "function": "tree_sitter_gitattributes",
+    "compressed": true
+  },
+  {
+    "package": "arborium-gleam",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "552d11c33b3885f96e43596641c23bc6041fae0b17808a6494d7e0c6449776cc",
+    "function": "tree_sitter_gleam",
+    "compressed": true
+  },
+  {
+    "package": "arborium-glsl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "eae1064bb06506d25d540c9c1a306ff9fce932f6f5bf749b9e2ea3e71942aaee",
+    "function": "tree_sitter_glsl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-go",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "b336097565aa5e711949c6af83b0e1a3db21685c9843e49cfae2290170d8153e",
+    "function": "tree_sitter_go",
+    "compressed": true
+  },
+  {
+    "package": "arborium-graphql",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "a78aee1ccab281889e8c3eec08e0fce87e295dbaacb80010297d39c0b779c049",
+    "function": "tree_sitter_graphql",
+    "compressed": true
+  },
+  {
+    "package": "arborium-groovy",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "56e9243a0f4033aee49ed79f03280e93720eac5ab3f7a6be4eefd5547ef498ea",
+    "function": "tree_sitter_groovy",
+    "compressed": true
+  },
+  {
+    "package": "arborium-haskell",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "28ac298072eb3ae2addd735ed07ea7449184dfb74becbf5ae7ebc97594c31cad",
+    "function": "tree_sitter_haskell",
+    "compressed": true
+  },
+  {
+    "package": "arborium-hcl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "255a7f7e352536e85d93c24ad95888070f53e3a4da3f1e9e7702896eee3f95f8",
+    "function": "tree_sitter_hcl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-hlsl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "627149728bdb694a7424b8e7477f7fa216f03d64679399831607c1ea92a7b1a3",
+    "function": "tree_sitter_hlsl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-html",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "af47966b9a82d5d0e79b9dd84e71d7c740b628eb68b9df9bd53098f6a64fb98d",
+    "function": "tree_sitter_html",
+    "compressed": true
+  },
+  {
+    "package": "arborium-idris",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "40eb7bb38ef162a02da87ff57d52ad114469451cda42948ea2aeedbd10ab7c69",
+    "function": "tree_sitter_idris",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ini",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e7b4d04eb2ca697619a6da3d26933be1b6c195e3add0279978fa1d3fd7a7fb1d",
+    "function": "tree_sitter_ini",
+    "compressed": true
+  },
+  {
+    "package": "arborium-java",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "448edbf1bc30dc1aa48a7003f810a99765f29cff122bd1831c4d5f3032e0f481",
+    "function": "tree_sitter_java",
+    "compressed": true
+  },
+  {
+    "package": "arborium-javascript",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "cc0c59c0b3990da8c898c6ba5eee56f680ecdc36be0e43b548d442797bf2c7e2",
+    "function": "tree_sitter_javascript",
+    "compressed": true
+  },
+  {
+    "package": "arborium-jinja2",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "0699dcceea5150975ea27d9451dfe2c34e884f53a38000c7eefe674e460d360f",
+    "function": "tree_sitter_jinja2",
+    "compressed": true
+  },
+  {
+    "package": "arborium-jq",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "33164f7dde87d1cfca79b400c42e653aae3ac315174100057f7bfb378f87afd0",
+    "function": "tree_sitter_jq",
+    "compressed": true
+  },
+  {
+    "package": "arborium-jsdoc",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "7a4c93759c1edccbe9fa73662076a308149e5cf864ccb8fa702a8400363535ec",
+    "function": "tree_sitter_jsdoc",
+    "compressed": true
+  },
+  {
+    "package": "arborium-json",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "9f3027c9dc2d2263203e717758d8d8780f0d3b1620830db5e5ba66a8e2f4b497",
+    "function": "tree_sitter_json",
+    "compressed": true
+  },
+  {
+    "package": "arborium-julia",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e694de705aab5d337f25495722138b1b5e9a89d7bedc28e363bb79521eb21d8a",
+    "function": "tree_sitter_julia",
+    "compressed": true
+  },
+  {
+    "package": "arborium-kconfig",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "c1c9f2a28fd49779d4e6d61ee4adc5fab924e04bd42350a48309a1e9abc1060d",
+    "function": "tree_sitter_kconfig",
+    "compressed": true
+  },
+  {
+    "package": "arborium-kdl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ad9f3d84735bc4f6dbe736dc3b365c0fa27b920cba666ff4fe638320c51570cc",
+    "function": "tree_sitter_kdl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-kotlin",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "b9c01ba5c1ae0bd2959a3f6a499431926dbb7ac352896f66078dcccba473da46",
+    "function": "tree_sitter_kotlin",
+    "compressed": true
+  },
+  {
+    "package": "arborium-lean",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "1797a7f6375e149624591ee1a5ba79d98ce58f810a955ba3cb3ba1fc4753cdf5",
+    "function": "tree_sitter_lean",
+    "compressed": true
+  },
+  {
+    "package": "arborium-lua",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e2aa56dc45f965635d8ca41b5cb209e1679f26054ffbde47ae93faccf0512834",
+    "function": "tree_sitter_lua",
+    "compressed": true
+  },
+  {
+    "package": "arborium-make",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "88e65030a309e3819402a6c502e485668bac54da5072dbce00ce13701e77aaf5",
+    "function": "tree_sitter_make",
+    "compressed": true
+  },
+  {
+    "package": "arborium-markdown",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "897adab7ffb16f319210635f66c07e930cfe71164771d5f549e6eaf2d503de77",
+    "function": "tree_sitter_markdown",
+    "compressed": true
+  },
+  {
+    "package": "arborium-matlab",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "cbdf85f02664ea7017bef66f880c561343a02ca08662e09bc00924adf489bf0d",
+    "function": "tree_sitter_matlab",
+    "compressed": true
+  },
+  {
+    "package": "arborium-meson",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "2a60a5a35db40b98f8d7cbc68188239ffee5502bf466da46251c2fda89dce162",
+    "function": "tree_sitter_meson",
+    "compressed": true
+  },
+  {
+    "package": "tree-sitter-nginx",
+    "version": "1.0.1",
+    "parser": "src/parser.c",
+    "sha256": "1b43619dadc87813e415f38e89d75512d0769a018aab1eb70f49db3f3958097d",
+    "function": "tree_sitter_nginx",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ninja",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "6bbd19f434ac925ba5a7c3a9c5e3ca520b9ef698f66f0b8b30385ac78975e8f8",
+    "function": "tree_sitter_ninja",
+    "compressed": true
+  },
+  {
+    "package": "arborium-nix",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "5112e81fd497ebf875845a5717a54cd222149720f68b91e3f76882a61c144c28",
+    "function": "tree_sitter_nix",
+    "compressed": true
+  },
+  {
+    "package": "arborium-objc",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "347fc54fedcfa0427e472644587b5b516a54c883beb60ba5e5142dcef3d0a1a9",
+    "function": "tree_sitter_objc",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ocaml",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "2e4c783476dd56d7db79a39c231fc6c0940282052b231ba4a74378fbf1807ada",
+    "function": "tree_sitter_ocaml",
+    "compressed": true
+  },
+  {
+    "package": "arborium-odin",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "5d8ae491e780d5ffadba44d5c4ee814af088b0dea5932f98775461d8117fb69c",
+    "function": "tree_sitter_odin",
+    "compressed": true
+  },
+  {
+    "package": "arborium-perl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "d09a03b17151741e440248a4ec398063ca2082a36dfe5b26cbd7347f491a4826",
+    "function": "tree_sitter_perl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-php",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ab1b012874c02f5af1c17a11021a706c9e629413f46c406634bd3468c74bf4c9",
+    "function": "tree_sitter_php",
+    "compressed": true
+  },
+  {
+    "package": "arborium-postscript",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "5396ada284b6daf70f9aed7c9c1dbe9f2f453df9ebb3379edbfae91993e32fc1",
+    "function": "tree_sitter_postscript",
+    "compressed": true
+  },
+  {
+    "package": "arborium-powershell",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "abff54baf225c34c1b7d9cb90a0c2c4e7829749ecdddb76d1af937d80631ed54",
+    "function": "tree_sitter_powershell",
+    "compressed": true
+  },
+  {
+    "package": "arborium-prolog",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "409fb03e8e0a2f245d5a18255e3761e019eab8f6df11d7d36393faca7978b67d",
+    "function": "tree_sitter_prolog",
+    "compressed": true
+  },
+  {
+    "package": "arborium-proto",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "2a81961c090f3351b5deaf5b978e26cbf9f475797fba4ceb4c5353dcec31746f",
+    "function": "tree_sitter_proto",
+    "compressed": true
+  },
+  {
+    "package": "arborium-python",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "20e34b9b06cddd0f722705b0b9076fbb9dd8303919796ac14eba0d3e49846546",
+    "function": "tree_sitter_python",
+    "compressed": false
+  },
+  {
+    "package": "arborium-query",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "c17f8cb69ef9589622a5334f734cf82f57449e378a55d06de2ee2ff2441fa919",
+    "function": "tree_sitter_query",
+    "compressed": true
+  },
+  {
+    "package": "arborium-r",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "a8ab90689ff583718bb8b77cb1477830f23e2699d5663ef5c6739832e867d451",
+    "function": "tree_sitter_r",
+    "compressed": true
+  },
+  {
+    "package": "arborium-regex",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "bdf6f06eff0ceb30aadd841e0939bdb20b7eccd1810fc859071639dac236ad02",
+    "function": "tree_sitter_regex",
+    "compressed": true
+  },
+  {
+    "package": "arborium-rego",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "d338196792f0e2c7f4a894f736c3011de7b3ea6fe96f7e0bb6dfbe53206d6296",
+    "function": "tree_sitter_rego",
+    "compressed": true
+  },
+  {
+    "package": "arborium-rescript",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "70c7e1fd2448c15c041722eba4f739a795490ac13d8a5f9a4307c12f1b35110c",
+    "function": "tree_sitter_rescript",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ron",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "4b6a592b771cda4438d40939c323063b217b2887b85d19f5dbaf637d71ac2c85",
+    "function": "tree_sitter_ron",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ruby",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "429dd21c06af2bc3bbd0635766da554567296f4d8e8c8301d112bfe49cfb5ee0",
+    "function": "tree_sitter_ruby",
+    "compressed": true
+  },
+  {
+    "package": "arborium-rust",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "1e9647346c37bcf13d5cc9efee1c5734d81bf0c06e1a08305004aa852c602a73",
+    "function": "tree_sitter_rust_orchard",
+    "compressed": true
+  },
+  {
+    "package": "arborium-scala",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "addfafca3dce632170d93a1c7c0775109411ff3783e2765c0ce9ed68323b92ee",
+    "function": "tree_sitter_scala",
+    "compressed": true
+  },
+  {
+    "package": "arborium-scheme",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "892815bd2b964f4675eabd874c90055380b56acda085e89fa4c50276f95bb29a",
+    "function": "tree_sitter_scheme",
+    "compressed": true
+  },
+  {
+    "package": "arborium-scss",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "0bad2cf98976d0cb81582b5774af97cbf453ccd49476b3c231ea271110931235",
+    "function": "tree_sitter_scss",
+    "compressed": true
+  },
+  {
+    "package": "arborium-solidity",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "22e75e02e8010f4427a9dc000f5035d9ac31e38a2c4e4d98d54392f46dd46c22",
+    "function": "tree_sitter_solidity",
+    "compressed": true
+  },
+  {
+    "package": "arborium-sparql",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "1aa82305a16a91018abce839671fce20f191e6e0313a3b66d41818b2546a91c9",
+    "function": "tree_sitter_sparql",
+    "compressed": true
+  },
+  {
+    "package": "arborium-sql",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "55c2563e4100340bfa44a382752793acdb6928fcb6c5facbe2d10c73324577a3",
+    "function": "tree_sitter_sql",
+    "compressed": true
+  },
+  {
+    "package": "arborium-ssh-config",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "81fdbabb7b6a897bf52eacf844751bec04ca926da141ad520166c251587ce29b",
+    "function": "tree_sitter_ssh_config",
+    "compressed": true
+  },
+  {
+    "package": "arborium-starlark",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "7c139e1f1e47263be89c75d86f5e7024ebe13a0fb0542d094ed77b4106b708df",
+    "function": "tree_sitter_starlark",
+    "compressed": true
+  },
+  {
+    "package": "arborium-styx",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "8b7dc00ecb7f73eb7de3edacdce97b1d67d550c13666c4c7a44b781e9ae3f7b0",
+    "function": "tree_sitter_styx",
+    "compressed": true
+  },
+  {
+    "package": "arborium-svelte",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "20fd0065b63bce694d9ad31f54139dc0f95c7e2bf0d4dd0ea2c9e4b3fda8c689",
+    "function": "tree_sitter_svelte",
+    "compressed": true
+  },
+  {
+    "package": "arborium-swift",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "eddc5fcb8df811c42e343b400f90a0fcad06baa03a90d6e69262cd43ab9ea8d7",
+    "function": "tree_sitter_swift",
+    "compressed": true
+  },
+  {
+    "package": "arborium-textproto",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "b840ed742f39f11f4dafc5213bc5cadaf05a00770928f2b5f5056a47089aac72",
+    "function": "tree_sitter_textproto",
+    "compressed": true
+  },
+  {
+    "package": "arborium-thrift",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e6c8d5195c8152ba3e299dd2afcddff5eee1740b953195d1d0fb33c780240bf0",
+    "function": "tree_sitter_thrift",
+    "compressed": true
+  },
+  {
+    "package": "arborium-tlaplus",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "a83b67fada73246b1ebcf6058a385c3acd43e39b58932004f458db7066e3393f",
+    "function": "tree_sitter_tlaplus",
+    "compressed": true
+  },
+  {
+    "package": "arborium-toml",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "dac76bf8a670f063f08c80d88d5a2c5611e6c265658950f41d19ba54298f1c0e",
+    "function": "tree_sitter_toml",
+    "compressed": true
+  },
+  {
+    "package": "arborium-tsx",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "410e19957cfbdfbf8d9ec3f4b332382b115ffb8e7efeee44a639d5843fc87dbf",
+    "function": "tree_sitter_tsx",
+    "compressed": false
+  },
+  {
+    "package": "arborium-typescript",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "85cbce26ce298f144e94c855334ecac4ee0d04c0a480eb39e6f38635e3fcbb58",
+    "function": "tree_sitter_typescript",
+    "compressed": false
+  },
+  {
+    "package": "arborium-typst",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "acf732ad22ddf566db8d1d8c69dae772ca9c8d78fecfbce0d4211ffd1019bd7b",
+    "function": "tree_sitter_typst",
+    "compressed": true
+  },
+  {
+    "package": "arborium-uiua",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "d7ad914d1ab299c21ce900504f083006df0cceae5eafe22ef79cfffa3796751b",
+    "function": "tree_sitter_uiua",
+    "compressed": true
+  },
+  {
+    "package": "arborium-vb",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "3105ad0ab90f8cee13b345fd28df60235f437cdf9d31dc3a4538139478626280",
+    "function": "tree_sitter_vb_dotnet",
+    "compressed": true
+  },
+  {
+    "package": "arborium-verilog",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "733c5fa92a93d964a14f54124ad817e432a27a933e21a4c026ba2c4742588805",
+    "function": "tree_sitter_verilog",
+    "compressed": true
+  },
+  {
+    "package": "arborium-vhdl",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "a204caa75f5f195fe44fe91d22ee7b9afb8068bff4b56224663eace931453b6d",
+    "function": "tree_sitter_vhdl",
+    "compressed": true
+  },
+  {
+    "package": "arborium-vim",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ef4b082e1c74443d53d1b51b6a6cc885cd245de217698d36c106929473bd5e1e",
+    "function": "tree_sitter_vim",
+    "compressed": true
+  },
+  {
+    "package": "arborium-vue",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "257545534a70d63f675bcf46ca807489008bd7e3798261e47b02194acdc3e726",
+    "function": "tree_sitter_vue",
+    "compressed": true
+  },
+  {
+    "package": "arborium-wit",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "8720ed13c4bde6eb32185da9a15c652fce7c9a530e0087214256ce994ef5b050",
+    "function": "tree_sitter_wit",
+    "compressed": true
+  },
+  {
+    "package": "arborium-x86asm",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "1f2bb753c1ef73c62fab687b39be76f81a5f6fd3a639edf4ed7f512f7584711b",
+    "function": "tree_sitter_x86asm",
+    "compressed": true
+  },
+  {
+    "package": "arborium-xml",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ac21fd3cec80fd376d2820f677c93c60d2deff1585ba4751c8cfb91ec0fb90e8",
+    "function": "tree_sitter_xml",
+    "compressed": true
+  },
+  {
+    "package": "arborium-yaml",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "e42fb537a5141be5bd3d718bf50333ae2dd0848d9a246d850232ee7dbad959de",
+    "function": "tree_sitter_yaml",
+    "compressed": true
+  },
+  {
+    "package": "arborium-yuri",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "ce72b2439fceec54db05bd994ed58093013f203e1b219b34d6d2edf26becdc2f",
+    "function": "tree_sitter_yuri",
+    "compressed": true
+  },
+  {
+    "package": "arborium-zig",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "672803c0eb912f706b0b3065a94039ee485be865e7834e1ed92de5ad6909773b",
+    "function": "tree_sitter_zig",
+    "compressed": true
+  },
+  {
+    "package": "arborium-zsh",
+    "version": "2.18.2",
+    "parser": "grammar/src/parser.c",
+    "sha256": "1c96dc488553044a6098862d67c646499a114b45418650dfeea17b93920f95ba",
+    "function": "tree_sitter_zsh",
+    "compressed": true
+  },
+  {
+    "package": "tree-sitter-bash",
+    "version": "0.25.1",
+    "parser": "src/parser.c",
+    "sha256": "5ad30bb1a260c76df5397490b8bd97e272e62ed9c99be36fa53da959d7667e7f",
+    "function": "tree_sitter_bash",
+    "compressed": false
+  },
+  {
+    "package": "tree-sitter-python",
+    "version": "0.25.0",
+    "parser": "src/parser.c",
+    "sha256": "a895f10b3cf7b2608f3283b43cd5cfed70971c7ee4a0136abbaaccbc4a7a25e0",
+    "function": "tree_sitter_python",
+    "compressed": true
+  },
+  {
+    "package": "tree-sitter-typescript",
+    "version": "0.23.2",
+    "parser": "typescript/src/parser.c",
+    "sha256": "74fe453edd70f4eae9af0a1050cbd7943d8971d59165b6aaebbaa0a0b716d1aa",
+    "function": "tree_sitter_typescript",
+    "compressed": true
+  },
+  {
+    "package": "tree-sitter-typescript",
+    "version": "0.23.2",
+    "parser": "tsx/src/parser.c",
+    "sha256": "1902cb53fa7ff5179df89b2eea863165e84c8cc866226419dc26921d8c055885",
+    "function": "tree_sitter_tsx",
+    "compressed": true
+  }
+]

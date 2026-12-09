@@ -9,8 +9,11 @@ public struct ConversationTurn: Identifiable, Equatable, Sendable {
     public var segments: [ConversationSegment]
     /// The turn's final assistant message: only it carries Copy and "Continue in a new session from here".
     public var lastAssistantEntryID: String?
-    /// The run that final message came from: where a continuation from this turn anchors.
+    /// The run that final message came from: where a continuation from this turn anchors. An inherited turn has none.
     public var anchorRunID: String?
+    /// When the final message was written: its own time, else the prompt's (the
+    /// server stamps no time on single entries).
+    public var replyTime: Date?
     /// Every entry was copied from the session this one continues.
     public var isInherited: Bool
 }
@@ -119,13 +122,14 @@ public enum ConversationLayout {
         }
         return groups.map { group in
             let all = (group.prompt.map { [$0] } ?? []) + group.following
-            let lastAssistant = group.following.last { $0.kind.assistantContent != nil && !$0.isInherited }
+            let lastAssistant = group.following.last { $0.kind.assistantContent != nil }
             return ConversationTurn(
                 id: (group.prompt ?? group.following[0]).id,
                 prompt: group.prompt,
                 segments: segments(group.following, approvalOnCard: approvalOnCard),
                 lastAssistantEntryID: lastAssistant?.id,
-                anchorRunID: lastAssistant?.runID,
+                anchorRunID: lastAssistant.flatMap { $0.isInherited ? nil : $0.runID },
+                replyTime: lastAssistant.flatMap { $0.timestamp ?? group.prompt?.timestamp },
                 isInherited: !all.isEmpty && all.allSatisfy(\.isInherited)
             )
         }
@@ -195,7 +199,8 @@ public enum ConversationLayout {
         case .toolUse(let tool):
             let fallback = tool.toolName.isEmpty ? nil : tool.toolName
             switch tool.action {
-            case .commandRun(let command, _):
+            case .commandRun(let command, _, let description):
+                if let first = description.flatMap(firstNonEmptyLine) { return first }
                 return firstNonEmptyLine(command).map { "$ \($0)" } ?? fallback
             case .fileRead(let path), .fileEdit(let path, _):
                 return path.isEmpty ? fallback : path

@@ -56,39 +56,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hides_the_extension_of_rendered_document_formats() {
-        assert_eq!(display_name("Design.md"), "Design");
-        assert_eq!(display_name("notes.markdown"), "notes");
-        assert_eq!(display_name("sketch.excalidraw"), "sketch");
-        assert_eq!(display_name("tasks.cbase"), "tasks");
-        // Case-insensitive, matching the filesystems chro runs on.
-        assert_eq!(display_name("README.MD"), "README");
-    }
-
-    #[test]
-    fn keeps_the_extension_of_every_other_file() {
-        // The rule that strips any extension would collide these two.
-        assert_eq!(display_name("main.rs"), "main.rs");
-        assert_eq!(display_name("main.ts"), "main.ts");
-        assert_eq!(display_name("archive.tar.gz"), "archive.tar.gz");
-    }
-
-    #[test]
-    fn treats_a_leading_dot_as_part_of_the_name() {
-        assert_eq!(display_name(".gitignore"), ".gitignore");
-        assert_eq!(display_name(".md"), ".md");
-    }
-
-    #[test]
-    fn uses_only_the_final_path_component() {
-        assert_eq!(display_name("docs/guides/Design.md"), "Design");
-        assert_eq!(display_name("docs\\guides\\Design.md"), "Design");
-        assert_eq!(directory_display_name("docs/guides"), "guides");
-    }
-
-    #[test]
-    fn directories_never_hide_anything() {
-        // A directory may legitimately be named like a document.
-        assert_eq!(directory_display_name("release.md"), "release.md");
+    fn display_names_follow_file_and_directory_rules() {
+        for (case, input, expected) in [
+            ("markdown", "Design.md", "Design"),
+            ("long markdown", "notes.markdown", "notes"),
+            ("drawing", "sketch.excalidraw", "sketch"),
+            ("table", "tasks.cbase", "tasks"),
+            ("case insensitive", "README.MD", "README"),
+            ("rust", "main.rs", "main.rs"),
+            ("typescript", "main.ts", "main.ts"),
+            ("multiple extensions", "archive.tar.gz", "archive.tar.gz"),
+            ("dotfile", ".gitignore", ".gitignore"),
+            ("leading dot", ".md", ".md"),
+            ("unix path", "docs/guides/Design.md", "Design"),
+            ("windows path", "docs\\guides\\Design.md", "Design"),
+        ] {
+            assert_eq!(display_name(input), expected, "{case}: {input}");
+        }
+        for (case, input, expected) in [
+            ("directory path", "docs/guides", "guides"),
+            ("document-like directory", "release.md", "release.md"),
+        ] {
+            assert_eq!(directory_display_name(input), expected, "{case}: {input}");
+        }
     }
 }

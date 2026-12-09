@@ -6,15 +6,22 @@ enum Route: Hashable {
     /// The project overview tab ("Home").
     case home(projectID: String)
     /// The same launcher titled "New session".
-    /// The same launcher titled "New session". `homeDir` (a directory relative to
-    /// the project root) addresses the session there: the composer starts with
-    /// that directory mentioned, as the desktop's "New session here" does.
-    case newSession(projectID: String, homeDir: String? = nil)
+    case newSession(projectID: String)
     case session(id: String)
     /// "Select workspace", from onboarding or "Open another project".
     case folderPicker(FolderPickerContext)
     /// A screen of the right dock's family (diff, file, gallery, skills, release notes).
     case panel(PanelRoute)
+
+    /// The session this screen shows: the conversation, or its diff, files and gallery.
+    var sessionID: String? {
+        switch self {
+        case .session(let id), .panel(.diff(let id, _)): id
+        case .panel(.file(let location)): location.sessionID
+        case .panel(.gallery(_, let id)): id
+        case .home, .newSession, .folderPicker, .panel(.skills), .panel(.releaseNotes): nil
+        }
+    }
 }
 
 /// Screens the right-dock module pushes above the left panel, from its own
@@ -55,6 +62,9 @@ final class Router {
     func push(_ route: Route) { path.append(route) }
 
     func pop() { if !path.isEmpty { path.removeLast() } }
+
+    /// Close every screen of a session that is being deleted.
+    func close(sessionID: String) { path.removeAll { $0.sessionID == sessionID } }
 
     /// Replace the whole stack above the left panel.
     func reset(to routes: [Route]) { path = routes }

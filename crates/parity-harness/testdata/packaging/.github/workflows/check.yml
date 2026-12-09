@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # Hosted macOS and Windows test jobs bill the account's Actions budget, so
+  # they run only on demand (for example before tagging a release). Every
+  # push still runs the Spark gates; full tests run on Spark before merging.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  parity:
+    name: Formatting and parity gates
+    runs-on: [self-hosted, spark]
+    timeout-minutes: 30
+    steps:
+      - name: Check out chro-gpui
+        uses: actions/checkout@v4
+
+      - name: Check out chro-origin for drift audit
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          repository: n-asuy/chro-origin
+          path: chro-origin
+          fetch-depth: 0
+
+      - name: Configure vorpal repository key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify source sanitization
+        run: bash scripts/check-source-sanitization.sh
+
+      - name: Verify parity inventory
+        run: cargo run --locked -p parity-harness -- check
+
+      - name: Verify upstream review ledger
+        if: github.event_name == 'push'
+
+  workspace:
+    name: Workspace and parity gates
+    needs: parity
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out chro-gpui
+        uses: actions/checkout@v4
+
+      - name: Configure vorpal repository key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint and test workspace
+        run: bash scripts/ci-rust-workspace.sh
+
+  windows:
+    name: Windows compatibility
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      # Cargo 1.99 supports warning denial without changing rustc argument hashes
+      # between Clippy and test builds. Preserve .cargo/config.toml's static CRT.
+      CARGO_BUILD_WARNINGS: deny
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out chro-gpui
+        uses: actions/checkout@v4
+
+      - name: Configure vorpal repository key
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+
+      - name: Identify compiler and runner image
+        id: compiler
+        shell: pwsh
+        run: |
+          $Compiler = (& rustc -vV) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Identity = "$Compiler`n$env:ImageOS`n$env:ImageVersion"
+          $Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Identity))).ToLowerInvariant()
+          "hash=$Hash" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Cargo artifacts
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ci
+          # Prefer an exact build-input snapshot, then reuse artifacts from the
+          # same compiler/runner image. Cargo fingerprints invalidate changed
+          # dependencies, profiles and flags before any artifact can be used.
+          key: windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml', 'scripts/ci-workspace.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml', 'scripts/ci-workspace.py') }}-
+            windows-msvc-ci-v1-${{ runner.arch }}-${{ steps.compiler.outputs.hash }}-
+
+      - name: Validate Windows packaging scripts
+        shell: pwsh
+        run: ./scripts/test-windows-packaging.ps1
+
+      - name: Compile workspace tests (includes type checking)
+        timeout-minutes: 80
+        run: python scripts/ci-workspace.py build
+
+      - name: Lint workspace
+        timeout-minutes: 30
+        run: python scripts/ci-workspace.py lint
+
+      - name: Test workspace
+        timeout-minutes: 15
+        run: python scripts/ci-workspace.py test
+
+      - name: Save Cargo artifacts including on failure
+        if: always() && steps.compiler.outcome == 'success' && steps.cargo-cache.outcome == 'success'
+        timeout-minutes: 15
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/ci
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Upload build timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-timings-${{ github.run_attempt }}
+          path: |
+            ci-timings.jsonl
+            target/cargo-timings/
+          if-no-files-found: error

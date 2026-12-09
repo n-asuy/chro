@@ -6,7 +6,8 @@
 //! - Implicit `AND` between space-separated terms, explicit `OR`, `-` negation,
 //!   and `(` `)` grouping.
 //! - `"exact phrase"` literal matches and `/regex/` patterns.
-//! - Field prefixes: `file:`, `path:`, `content:` (default), `tag:`.
+//! - A bare term matches the file's name or its content; field prefixes
+//!   narrow it: `file:`, `path:`, `content:`, `tag:`.
 //! - Same-line scoping: `line:(a b)` (or `line:a` for a single term).
 //! - Case control: `match-case:`, `ignore-case:`; otherwise the caller's
 //!   default (smart-case: sensitive only when the term has an uppercase letter).
@@ -50,6 +51,8 @@ enum Node {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
+    /// The file's name (basename) or its content: what a bare term searches.
+    NameOrContent,
     Content,
     File,
     Path,
@@ -85,6 +88,7 @@ impl CompiledQuery {
             tokens: &tokens,
             pos: 0,
             default_case,
+            in_line_scope: false,
         };
         let root = parser.parse_or()?;
         let reads_content = node_reads_content(&root);
@@ -231,6 +235,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     default_case: Option<bool>,
+    /// Inside `line:(…)`, where every bare term is matched against lines.
+    in_line_scope: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -298,6 +304,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The field a bare term searches here.
+    fn bare_field(&self) -> Field {
+        if self.in_line_scope {
+            Field::Content
+        } else {
+            Field::NameOrContent
+        }
+    }
+
     /// Turn a single word (with optional `field:` prefix) into a node.
     fn compile_word(&mut self, word: &str) -> Result<Node, QueryError> {
         // Split an optional field prefix: `field:value`.
@@ -306,8 +321,8 @@ impl<'a> Parser<'a> {
                 "file" => return self.leaf(Field::File, rest),
                 "path" => return self.leaf(Field::Path, rest),
                 "content" => return self.leaf(Field::Content, rest),
-                "match-case" => return self.leaf_cased(Field::Content, rest, Some(true)),
-                "ignore-case" => return self.leaf_cased(Field::Content, rest, Some(false)),
+                "match-case" => return self.leaf_cased(self.bare_field(), rest, Some(true)),
+                "ignore-case" => return self.leaf_cased(self.bare_field(), rest, Some(false)),
                 "tag" => {
                     // tag:work and tag:#work both search the literal "#work".
                     let tag = rest.strip_prefix('#').unwrap_or(rest);
@@ -315,18 +330,20 @@ impl<'a> Parser<'a> {
                 }
                 "line" => {
                     // line:(a b) scopes a sub-query; line:a scopes one term.
+                    let outer_scope = std::mem::replace(&mut self.in_line_scope, true);
                     let inner = if rest.is_empty() {
                         // `line:` followed by a parenthesized group.
-                        self.parse_atom()?
+                        self.parse_atom()
                     } else {
-                        self.leaf(Field::Content, rest)?
+                        self.leaf(Field::Content, rest)
                     };
-                    return Ok(Node::ScopedLine(Box::new(inner)));
+                    self.in_line_scope = outer_scope;
+                    return Ok(Node::ScopedLine(Box::new(inner?)));
                 }
                 _ => {}
             }
         }
-        self.leaf(Field::Content, word)
+        self.leaf(self.bare_field(), word)
     }
 
     fn leaf(&self, field: Field, value: &str) -> Result<Node, QueryError> {
@@ -400,7 +417,7 @@ fn has_uppercase(text: &str) -> bool {
 
 fn node_reads_content(node: &Node) -> bool {
     match node {
-        Node::Term(t) => t.field == Field::Content,
+        Node::Term(t) => matches!(t.field, Field::Content | Field::NameOrContent),
         Node::ScopedLine(_) => true,
         Node::Not(inner) => node_reads_content(inner),
         Node::And(kids) | Node::Or(kids) => kids.iter().any(node_reads_content),
@@ -498,28 +515,37 @@ fn eval_term(
                 None
             }
         }
-        Field::Content => {
-            let mut highlights = Highlights::new();
-            let mut matched = false;
-            for (idx, line) in lines.iter().enumerate() {
-                let (ranges, ranges_truncated) = term_ranges(term, line);
-                *truncated |= ranges_truncated;
-                if !ranges.is_empty() {
-                    matched = true;
-                    if highlights.len() >= max_highlight_lines {
-                        *truncated = true;
-                        break;
-                    }
-                    highlights.insert(idx as u64 + 1, ranges);
-                }
+        Field::Content => content_highlights(term, lines, max_highlight_lines, truncated),
+        Field::NameOrContent => content_highlights(term, lines, max_highlight_lines, truncated)
+            .or_else(|| {
+                let base = name.rsplit('/').next().unwrap_or(name);
+                term_matches_str(term, base).then(Highlights::new)
+            }),
+    }
+}
+
+/// The lines a content term matches, or `None` when it matches none.
+fn content_highlights(
+    term: &Term,
+    lines: &[&str],
+    max_highlight_lines: usize,
+    truncated: &mut bool,
+) -> Option<Highlights> {
+    let mut highlights = Highlights::new();
+    let mut matched = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let (ranges, ranges_truncated) = term_ranges(term, line);
+        *truncated |= ranges_truncated;
+        if !ranges.is_empty() {
+            matched = true;
+            if highlights.len() >= max_highlight_lines {
+                *truncated = true;
+                break;
             }
-            if matched {
-                Some(highlights)
-            } else {
-                None
-            }
+            highlights.insert(idx as u64 + 1, ranges);
         }
     }
+    matched.then_some(highlights)
 }
 
 /// Whether a name/path term matches a string (no ranges needed).
@@ -671,11 +697,258 @@ mod tests {
     }
 
     #[test]
-    fn implicit_and_requires_all_terms() {
-        // Both terms present (different lines) → match.
-        assert!(run("foo bar", "a.txt", "foo here\nbar there\n").is_some());
-        // Missing one term → no match.
-        assert!(run("foo baz", "a.txt", "foo here\nbar there\n").is_none());
+    fn query_matching_cases() {
+        for (case, query, name, content, expected) in [
+            (
+                "implicit_and_requires_all_terms/1",
+                "foo bar",
+                "a.txt",
+                "foo here\nbar there\n",
+                true,
+            ),
+            (
+                "implicit_and_requires_all_terms/2",
+                "foo baz",
+                "a.txt",
+                "foo here\nbar there\n",
+                false,
+            ),
+            (
+                "or_matches_either/1",
+                "foo OR baz",
+                "a.txt",
+                "only baz\n",
+                true,
+            ),
+            (
+                "or_matches_either/2",
+                "qux OR baz",
+                "a.txt",
+                "nothing\n",
+                false,
+            ),
+            (
+                "negation_excludes/1",
+                "foo -bar",
+                "a.txt",
+                "foo alone\n",
+                true,
+            ),
+            (
+                "negation_excludes/2",
+                "foo -bar",
+                "a.txt",
+                "foo and bar\n",
+                false,
+            ),
+            (
+                "grouping_controls_precedence/1",
+                "foo (bar OR baz)",
+                "a.txt",
+                "foo\nbaz\n",
+                true,
+            ),
+            (
+                "grouping_controls_precedence/2",
+                "foo (bar OR baz)",
+                "a.txt",
+                "foo only\n",
+                false,
+            ),
+            (
+                "exact_phrase_is_literal/1",
+                "\"foo bar\"",
+                "a.txt",
+                "foo bar baz\n",
+                true,
+            ),
+            (
+                "exact_phrase_is_literal/2",
+                "\"foo bar\"",
+                "a.txt",
+                "foo then bar\n",
+                false,
+            ),
+            (
+                "regex_term/1",
+                "/\\d{4}-\\d{2}/",
+                "a.txt",
+                "date 2026-07 today\n",
+                true,
+            ),
+            (
+                "regex_term/2",
+                "/\\d{4}-\\d{2}/",
+                "a.txt",
+                "no digits\n",
+                false,
+            ),
+            (
+                "line_scope_requires_same_line/1",
+                "line:(foo bar)",
+                "a.txt",
+                "foo and bar together\n",
+                true,
+            ),
+            (
+                "line_scope_requires_same_line/2",
+                "line:(foo bar)",
+                "a.txt",
+                "foo up here\nbar down there\n",
+                false,
+            ),
+            (
+                "tag_matches_hash_prefixed_word/1",
+                "tag:#work",
+                "a.txt",
+                "todo #work item\n",
+                true,
+            ),
+            (
+                "tag_matches_hash_prefixed_word/2",
+                "tag:work",
+                "a.txt",
+                "todo #work item\n",
+                true,
+            ),
+            (
+                "tag_matches_hash_prefixed_word/3",
+                "tag:work",
+                "a.txt",
+                "plain work\n",
+                false,
+            ),
+            (
+                "smart_case_and_overrides/1",
+                "needle",
+                "a.txt",
+                "NEEDLE\n",
+                true,
+            ),
+            (
+                "smart_case_and_overrides/2",
+                "Needle",
+                "a.txt",
+                "needle\n",
+                false,
+            ),
+            (
+                "smart_case_and_overrides/3",
+                "match-case:needle",
+                "a.txt",
+                "NEEDLE\n",
+                false,
+            ),
+            (
+                "smart_case_and_overrides/4",
+                "ignore-case:Needle",
+                "a.txt",
+                "needle\n",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                run(query, name, content).is_some(),
+                expected,
+                "{case}: query={query:?}, content={content:?}"
+            );
+        }
+
+        for (case, query, name, content, expected) in [
+            (
+                "explicit content field",
+                "content:foo",
+                "a.txt",
+                "foo",
+                true,
+            ),
+            ("one scoped term", "line:foo", "a.txt", "foo", true),
+            (
+                "unknown prefix is literal",
+                "other:foo",
+                "a.txt",
+                "other:foo",
+                true,
+            ),
+            (
+                "bare term matches the file name",
+                "idea",
+                "notes/idea.md",
+                "x",
+                true,
+            ),
+            (
+                "bare term ignores folder names",
+                "notes",
+                "notes/idea.md",
+                "x",
+                false,
+            ),
+            (
+                "negated bare term excludes by name",
+                "-idea",
+                "notes/idea.md",
+                "x",
+                false,
+            ),
+            (
+                "case override matches the name",
+                "match-case:Idea",
+                "Idea.md",
+                "x",
+                true,
+            ),
+            (
+                "content field ignores the name",
+                "content:idea",
+                "idea.md",
+                "x",
+                false,
+            ),
+            ("tag ignores the name", "tag:idea", "#idea.md", "x", false),
+            (
+                "line scope ignores the name",
+                "line:(idea x)",
+                "idea.md",
+                "x",
+                false,
+            ),
+            (
+                "single scoped term ignores the name",
+                "line:idea",
+                "idea.md",
+                "x",
+                false,
+            ),
+            ("empty group", "()", "a.txt", "", true),
+            ("empty content field", "content:", "a.txt", "", true),
+            ("file regex", "file:/report/", "report.md", "", true),
+            ("path regex", "path:/dir/", "dir/report.md", "", true),
+        ] {
+            assert_eq!(run(query, name, content).is_some(), expected, "{case}");
+        }
+        for (case, sensitive, expected) in [
+            ("forced sensitive", true, false),
+            ("forced insensitive", false, true),
+        ] {
+            let query = CompiledQuery::parse("needle", Some(sensitive)).unwrap();
+            assert_eq!(
+                query.evaluate("a.txt", &["NEEDLE"]).is_some(),
+                expected,
+                "{case}"
+            );
+        }
+        for (case, query) in [
+            ("content regex error", "/[/"),
+            ("file regex error", "file:/[/"),
+            ("path regex error", "path:/[/"),
+        ] {
+            let error = CompiledQuery::parse(query, None).expect_err(case);
+            assert!(
+                !error.0.is_empty(),
+                "{case}: compilation must explain the invalid pattern"
+            );
+        }
     }
 
     #[test]
@@ -702,37 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn or_matches_either() {
-        assert!(run("foo OR baz", "a.txt", "only baz\n").is_some());
-        assert!(run("qux OR baz", "a.txt", "nothing\n").is_none());
-    }
-
-    #[test]
-    fn negation_excludes() {
-        assert!(run("foo -bar", "a.txt", "foo alone\n").is_some());
-        assert!(run("foo -bar", "a.txt", "foo and bar\n").is_none());
-    }
-
-    #[test]
-    fn grouping_controls_precedence() {
-        // foo AND (bar OR baz)
-        assert!(run("foo (bar OR baz)", "a.txt", "foo\nbaz\n").is_some());
-        assert!(run("foo (bar OR baz)", "a.txt", "foo only\n").is_none());
-    }
-
-    #[test]
-    fn exact_phrase_is_literal() {
-        assert!(run("\"foo bar\"", "a.txt", "foo bar baz\n").is_some());
-        assert!(run("\"foo bar\"", "a.txt", "foo then bar\n").is_none());
-    }
-
-    #[test]
-    fn regex_term() {
-        assert!(run("/\\d{4}-\\d{2}/", "a.txt", "date 2026-07 today\n").is_some());
-        assert!(run("/\\d{4}-\\d{2}/", "a.txt", "no digits\n").is_none());
-    }
-
-    #[test]
     fn file_and_path_fields_do_not_read_content() {
         let q = CompiledQuery::parse("file:report", None).unwrap();
         assert!(!q.reads_content);
@@ -755,30 +997,6 @@ mod tests {
     }
 
     #[test]
-    fn line_scope_requires_same_line() {
-        assert!(run("line:(foo bar)", "a.txt", "foo and bar together\n").is_some());
-        assert!(run("line:(foo bar)", "a.txt", "foo up here\nbar down there\n").is_none());
-    }
-
-    #[test]
-    fn tag_matches_hash_prefixed_word() {
-        assert!(run("tag:#work", "a.txt", "todo #work item\n").is_some());
-        assert!(run("tag:work", "a.txt", "todo #work item\n").is_some());
-        assert!(run("tag:work", "a.txt", "plain work\n").is_none());
-    }
-
-    #[test]
-    fn smart_case_and_overrides() {
-        // Smart-case: lowercase query is insensitive.
-        assert!(run("needle", "a.txt", "NEEDLE\n").is_some());
-        // Uppercase query is sensitive.
-        assert!(run("Needle", "a.txt", "needle\n").is_none());
-        // Forced overrides.
-        assert!(run("match-case:needle", "a.txt", "NEEDLE\n").is_none());
-        assert!(run("ignore-case:Needle", "a.txt", "needle\n").is_some());
-    }
-
-    #[test]
     fn highlights_cover_all_positive_terms() {
         let compiled = CompiledQuery::parse("foo bar", None).unwrap();
         let h = compiled
@@ -788,6 +1006,18 @@ mod tests {
         assert_eq!(h.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
         // Line 3 has both foo and bar highlighted.
         assert_eq!(h[&3].len(), 2);
+    }
+
+    #[test]
+    fn a_name_only_match_carries_no_line_highlights() {
+        let q = CompiledQuery::parse("idea", None).unwrap();
+        assert!(q.reads_content);
+        assert_eq!(q.evaluate("notes/idea.md", &["x"]), Some(Highlights::new()));
+        assert_eq!(
+            q.evaluate("notes/idea.md", &["an idea"]).map(|h| h.len()),
+            Some(1),
+            "a content match still reports its line"
+        );
     }
 
     #[test]

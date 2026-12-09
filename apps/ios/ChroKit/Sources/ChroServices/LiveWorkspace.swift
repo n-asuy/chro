@@ -20,11 +20,13 @@ public final class LiveWorkspace: @unchecked Sendable {
     let links: LiveHostLinks
     let pairingCoordinator: PairingCoordinator
     let now: @Sendable () -> Date
+    /// What conversations measure silence and retries by.
+    let historyClock: any LinkClock
 
     let sessionList = ServiceBroadcast<[SessionSummary]>([])
     let countState = ServiceBroadcast<[String: SessionCounts]>([:])
     let preferenceState = ServiceBroadcast(SessionListPreferences(nestDelegations: false))
-    let projectState = ServiceBroadcast(ProjectsState(openProjects: [], recents: [], scratchProjectIDs: []))
+    let projectState = ServiceBroadcast(ProjectsState.unloaded)
     let pairingState: ServiceBroadcast<PairingState>
 
     let lock = NSLock()
@@ -71,11 +73,13 @@ public final class LiveWorkspace: @unchecked Sendable {
         defaults: UserDefaults = .standard,
         pairing: PairingCoordinator? = nil,
         now: @escaping @Sendable () -> Date = Date.init,
+        historyClock: any LinkClock = SystemLinkClock(),
         makeLink: @escaping @Sendable (ChroLink.Host, String) -> ChroLink = { host, token in ChroLink(host: host, deviceToken: token) }
     ) {
         hostStore = hosts
         self.tokens = tokens
         self.now = now
+        self.historyClock = historyClock
         pairingCoordinator = pairing ?? PairingCoordinator(hosts: hosts, tokens: tokens, now: now)
         pairingState = ServiceBroadcast(PairingState(hosts: [], activeHostID: nil))
         let pairingState = self.pairingState
@@ -160,7 +164,7 @@ public final class LiveWorkspace: @unchecked Sendable {
 
     /// Runs the session feed on `link` until the link is replaced or stops.
     private func follow(_ link: ChroLink?) async {
-        resetTasks()
+        forgetHost()
         guard let link else { return }
         while !Task.isCancelled {
             let capabilities: Set<String>
@@ -263,9 +267,8 @@ public final class LiveWorkspace: @unchecked Sendable {
     }
 
     private func reloadProfileAgent() async {
-        guard let profile = try? await json(ProfileEnvelope.self, RawRequest(path: "/rpc/executor/profile")),
-              let agent = AgentKind(rawValue: profile.profile.executor)
-        else { return }
+        guard let profile = try? await json(ProfileEnvelope.self, RawRequest(path: "/rpc/executor/profile")) else { return }
+        let agent = AgentKind(rawValue: profile.profile.executor)
         locked { profileAgent = agent }
         publishSessions()
     }
@@ -278,7 +281,9 @@ public final class LiveWorkspace: @unchecked Sendable {
 
     // MARK: Tasks
 
-    private func resetTasks() {
+    /// A new link is another host, or the same one after it refused this phone:
+    /// nothing the previous link showed stays on screen until this one answers.
+    private func forgetHost() {
         locked {
             taskDocument = .object([:])
             taskRows = [:]
@@ -287,8 +292,12 @@ public final class LiveWorkspace: @unchecked Sendable {
             subscribedSort = nil
             askedSessionIDs = []
             searchedRows = [:]
+            uiState = [:]
             uiStateLoaded = false
+            projectRows = []
         }
+        publishSessions()
+        publishUIState()
     }
 
     func applyTaskPatch(_ operations: [JSONValue]) {
@@ -472,6 +481,8 @@ struct TaskRow: Decodable, Sendable, Equatable {
     let forkedFromTitle: String?
     let delegatedFromId: String?
     let note: String?
+    /// The session icon's name; absent on a stream that does not carry it.
+    let icon: String?
 
     /// The desktop's archive is `status == "cancelled"` (use-archived-sessions.ts).
     static let archivedStatus = "cancelled"
@@ -498,6 +509,7 @@ struct TaskRow: Decodable, Sendable, Equatable {
             summary: lastSummary,
             agent: lastExecutor.flatMap(AgentKind.init(rawValue:)) ?? defaultAgent,
             branch: branch,
+            icon: icon,
             createdAt: createdAt,
             updatedAt: updatedAt
         )

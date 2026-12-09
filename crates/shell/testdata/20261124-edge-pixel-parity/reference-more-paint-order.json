@@ -1,0 +1,21 @@
+{
+  "reference_revision": "e3b820b7",
+  "component": {
+    "path": "/tmp/edge-parity/orig/apps/desktop/src/edge-toolbar/components/edge-more.tsx",
+    "sha256": "71517f2198e63b5a23da275d8e0de120ca06aedbb33328c6e0b211c8988ad171"
+  },
+  "dom_order": [
+    "dots",
+    "items"
+  ],
+  "compositor_order": [
+    "dots",
+    "items"
+  ],
+  "observed_opening_fraction": 0.25,
+  "source_order_counterfactual": {
+    "path": "/tmp/edge-parity/evidence/more-source-order-counterfactual-v1/result.json",
+    "sha256": "baea47d569bc7a7a95c7625e75f2bc4dc97c56cb92dbab7c91fc4288c3fc3d8f"
+  },
+  "scope": "OriginalDOM and samecohortCC source paintorder. Swapping onlythese2originaldraws reproduced completewrongnativeGPUhash. Shared normalUI childbuilder must retain referenceorder. No capturedreference/nativepixels or thresholds changed."
+}

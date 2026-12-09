@@ -1,7 +1,32 @@
 # Changelog
 
+## 0.1.65
+
+- The desktop app is now a native app. It replaces the previous web view based app and installs as an update over it. Installer download names stay the same, and release notes in the app come from this changelog
+- Run chro in your browser without the desktop app: `npx @chro-ai/cli` starts a local server and opens chro in your browser, and `chro web` opens a running chro there. The browser signs in with a one-time link, so the long-lived credential never appears in an address
+- Brought the latest desktop improvements into the native app: polished conversations and session pickers, agent launch settings and Ask questions, mobile pairing, and cloud sessions under Beta features
+- Unified the edge toolbar with the inbox: session icons and compact conversations now match, and tile positions stay with each workspace database. The All sessions list includes projects and chats
+- Connected the edge toolbar and region capture to the same on-device dictation as the composer, with shared language and model settings
+- Session deletion shows what will be removed while keeping branches, and archived worktrees have a size limit. Fixed pressing Return when saving that limit
+- Consolidated Beta features and the English and Japanese settings text
+- Restored native Windows window controls, per-machine installation, browser runtime setup and application identity resources
+- Fixed update checks showing errors at launch. Restarting for an update waits for pending writes and for the backend to stop
+- Fixed delayed handoffs to an already running chro, and kept the desktop API credential out of agent processes
+- The iPhone app catches up with the desktop: delete a session and undo an archive from the list, the reworked Settings › Agents with Ask questions, Cloud sign-in and Task references under Beta features, the new base branch, checkout and location pickers for a new session, and in conversations session links, images an agent wrote, nested lists, error details and Retry, plan cards and Allow / Deny cards for commands
+- The iPhone app draws Mermaid blocks in replies and Markdown files as diagrams, offline, in light and dark. Tap one to open it full screen and zoom
+- When a session's history cannot be loaded, the iPhone app says so and offers Retry. Reopening a session returns to where you left it, and a reconnect no longer clears what was loaded
+- Fixed the iPhone app's settings failing to load against chro 0.1.63, which no longer sends the usage analytics setting
+- Fixed a long iPhone conversation freezing when scrolled up
+- Fixed the delete confirmation counting the project folder as a worktree that would be removed
+- Fixed the iPhone session list sometimes showing “Show 1 more” after a session was deleted
+- A cloud session has a “Cloud machine” menu above the conversation. It shows whether Claude Code and Codex are signed in on the machine, and signs one in with that agent’s own sign-in page opened in your browser: for Claude Code you paste back the code the page shows, for Codex you enter the code chro shows on the page. One sign-in covers all of your cloud sessions. The menu also opens the machine’s screen, to watch the browser an agent drives
+- The first message of a cloud session no longer fails while its machine is still starting: chro waits until the machine answers before sending the repository
+- The iPhone app shows “Connecting to <desktop>…” with Retry and Desktops while the paired desktop cannot be reached, instead of a blank screen or “Open a workspace”. Switching to another desktop no longer shows the previous desktop's projects and sessions
+
 ## 0.1.63
 
+- Added dictation to the composer on Apple silicon Macs: press the microphone beside Send or ⇧⌘D, speak, and press it again to insert the text at the caret. ⌘Return while dictating sends with what you said, and Esc cancels. Speech is read on your Mac by Qwen3-ASR 1.7B, downloaded once (2.52 GB) when you first use it. Settings › General has the model and the spoken language
+- The edge toolbar’s talk and the ask field of a region capture now use the same speech recognition as dictation, with punctuation and mixed languages, and still show your words as you speak. Talking no longer asks for the Speech Recognition permission and needs an Apple silicon Mac. The talk language is now the one setting shared with dictation
 - Removed usage telemetry: chro no longer sends usage data anywhere, and the Usage Analytics switch is gone from Settings on the desktop and on the phone
 - Changed cloud sessions, still a beta, to sign in from Settings › Beta features: turning the switch on starts the browser sign-in, which you can finish from a copied link or cancel, and turning it off signs out. Your account email shows while signed in, and connection problems, cancelled or timed-out sign-ins, and accounts without access each show their own message. A build that carries no cloud service address says that cloud sessions are not available and offers no sign-in
 - Restyled the pickers above a new session's prompt: the base branch, worktree or current checkout, and location menus now share one look, with a search field at the top, an icon on each row and the same size and motion as the composer's "+" menu, and the worktree chip shows an icon for the mode in use
@@ -337,7 +362,7 @@
 
 ## 0.1.31
 
-- Unified the desktop userData directory with the Rust server's default DB path so the desktop app and `chro` CLI now share a single SQLite database, with chained migrations that flatten earlier `Chronist/` → `Chro/chronist/` → `Chro/chro/` layouts down to `<appData>/chro/`
+- Unified the desktop userData directory with the Rust server's default DB path so the desktop app and `chro` CLI now share a single SQLite database, with chained migrations that flatten earlier legacy layouts down to `<appData>/chro/`
 - Made project switching (header tabs and project switcher dropdown) navigate to the project's persisted focused tab instead of overwriting the saved layout with a stray "new session" tab on every reopen
 - Introduced a shared `path_resolve` helper and reworked file/filesystem/task-run RPC endpoints to normalize absolute paths against project and task-run worktree roots, so URLs and docs pasted or emitted by agents now open correctly
 - Added a split-drop preview overlay while dragging a tab so the target split region is highlighted before the drop

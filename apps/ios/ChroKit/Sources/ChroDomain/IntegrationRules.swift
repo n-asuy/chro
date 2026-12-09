@@ -9,17 +9,22 @@ public struct IntegrationState: Equatable, Sendable {
     /// Against the target branch (not the upstream that drives Push/Pull).
     public var commitsAhead: Int
     public var commitsBehind: Int
+    /// Whether merging would change the target at all. Commits ahead can cancel
+    /// out or already be contained in the target; the server refuses such a
+    /// merge. nil while unknown, which does not block Merge.
+    public var hasChangesToMerge: Bool?
     public var conflictedFileCount: Int
     public var isRebaseInProgress: Bool
     public var isRebasing: Bool
     public var isMerging: Bool
     public var didMerge: Bool
 
-    public init(targetBranch: String?, commitsAhead: Int, commitsBehind: Int, conflictedFileCount: Int, isRebaseInProgress: Bool,
-                isRebasing: Bool = false, isMerging: Bool = false, didMerge: Bool = false) {
+    public init(targetBranch: String?, commitsAhead: Int, commitsBehind: Int, hasChangesToMerge: Bool? = nil, conflictedFileCount: Int,
+                isRebaseInProgress: Bool, isRebasing: Bool = false, isMerging: Bool = false, didMerge: Bool = false) {
         self.targetBranch = targetBranch
         self.commitsAhead = commitsAhead
         self.commitsBehind = commitsBehind
+        self.hasChangesToMerge = hasChangesToMerge
         self.conflictedFileCount = conflictedFileCount
         self.isRebaseInProgress = isRebaseInProgress
         self.isRebasing = isRebasing
@@ -30,14 +35,16 @@ public struct IntegrationState: Equatable, Sendable {
     /// A half-finished history rewrite makes integration unsafe.
     public var isBlocked: Bool { conflictedFileCount > 0 || isRebaseInProgress }
     private var base: String { targetBranch ?? "base" }
+    private var landsNothing: Bool { commitsAhead > 0 && hasChangesToMerge == false }
+    private var hasWorkToLand: Bool { commitsAhead > 0 && !landsNothing }
 
     public var canRebase: Bool { targetBranch != nil && !isBlocked && !isRebasing && commitsBehind > 0 }
-    public var canMerge: Bool { targetBranch != nil && !isBlocked && !isMerging && commitsAhead > 0 }
+    public var canMerge: Bool { targetBranch != nil && !isBlocked && !isMerging && hasWorkToLand }
 
     public var rebaseLabel: String { isRebasing ? "Rebasing…" : "Rebase onto \(base)" }
     public var mergeLabel: String { isMerging ? "Merging…" : didMerge ? "Merged" : "Merge into \(base)" }
     public var rebaseBadge: String? { commitsBehind > 0 ? "\(commitsBehind) behind" : nil }
-    public var mergeBadge: String? { commitsAhead > 0 ? "\(commitsAhead) ahead" : nil }
+    public var mergeBadge: String? { hasWorkToLand ? "\(commitsAhead) ahead" : nil }
 
     public var rebaseHint: String {
         if isBlocked { return "Resolve the in-progress rebase first" }
@@ -49,6 +56,7 @@ public struct IntegrationState: Equatable, Sendable {
         if isBlocked { return "Resolve the in-progress rebase first" }
         guard targetBranch != nil else { return "Waiting for the run's target branch" }
         if commitsAhead == 0 { return "No commits to merge yet" }
+        if landsNothing { return "These commits add no changes to \(base)" }
         return commitsBehind > 0 ? "Replay this branch on top of \(base), then merge it" : "Merge this branch into \(base)"
     }
 

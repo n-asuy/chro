@@ -1,0 +1,24 @@
+[package]
+name = "settings"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["native"]
+# Filesystem and process-environment services: profile directories, the
+# settings file, legacy layout migration, shell hooks and tool detection.
+native = ["dep:anyhow", "dep:directories", "dep:tempfile"]
+
+[dependencies]
+ui-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+anyhow = { workspace = true, optional = true }
+directories = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }

@@ -30,7 +30,7 @@ public struct PanelServices: Sendable {
     public static func fixture(_ scenario: FixtureScenario = .standard, options: PanelFixtureOptions = PanelFixtureOptions()) -> PanelServices {
         let checkouts = DockFixtureCheckouts()
         let sourceControl = SourceControlFixtureService(checkouts: checkouts, options: options)
-        let settings = SettingsFixtureService(scenario: scenario)
+        let settings = SettingsFixtureService(scenario: scenario, agents: options.agents)
         return PanelServices(
             files: FilesFixtureService(checkouts: checkouts),
             sourceControl: options.losingAnswers ? LostAnswerSourceControl(base: sourceControl) : sourceControl,
@@ -38,7 +38,7 @@ public struct PanelServices: Sendable {
             gallery: GalleryFixtureService(checkouts: checkouts),
             skills: SkillsFixtureService(scenario: scenario),
             settings: options.losingAnswers ? LostAnswerSettings(base: settings) : settings,
-            system: SystemFixtureService(scenario: scenario)
+            system: SystemFixtureService(scenario: scenario, agents: options.agents)
         )
     }
 }
@@ -71,10 +71,31 @@ public struct PanelFixtureOptions: Sendable, Equatable {
     /// The scripts the server appends to the HTML preview's document (the app bundles
     /// the server's own files, so the fixture's preview runs the real bridge).
     public var previewBridge: String
+    /// The state of the desktop's agents (Settings > Agents).
+    public var agents: AgentsFixture
 
-    public init(failingDiffLoad: Bool = false, losingAnswers: Bool = false, previewBridge: String = "") {
+    public init(failingDiffLoad: Bool = false, losingAnswers: Bool = false, previewBridge: String = "", agents: AgentsFixture = .captured) {
         self.failingDiffLoad = failingDiffLoad
         self.losingAnswers = losingAnswers
         self.previewBridge = previewBridge
+        self.agents = agents
     }
+}
+
+/// What Settings > Agents finds on the fixture's desktop.
+public enum AgentsFixture: String, Sendable {
+    /// Every agent is installed.
+    case captured
+    /// pi is not installed.
+    case missing
+    /// The CLI probe has not answered yet.
+    case probing
+    /// Nothing about the agents can be read.
+    case unreadable
+    /// The server does not offer the question tool setting to phones.
+    case olderHost = "older-host"
+    /// Every change to an agent is refused.
+    case refusing
+
+    static let unreadableError = ServiceError.unavailable("The desktop did not answer in time.")
 }

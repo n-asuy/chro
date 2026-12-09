@@ -694,29 +694,30 @@ template:
     }
 
     #[test]
-    fn rejects_missing_version() {
-        assert!(parse("name: Test").unwrap_err().contains("version"));
-    }
-
-    #[test]
-    fn rejects_unsupported_version() {
-        assert!(parse("version: 2\nname: Test")
-            .unwrap_err()
-            .contains("version"));
-    }
-
-    #[test]
-    fn rejects_missing_name() {
-        assert!(parse("version: 1\ndataset:\n  include: ['*']")
-            .unwrap_err()
-            .contains("name"));
-    }
-
-    #[test]
-    fn rejects_missing_dataset() {
-        assert!(parse("version: 1\nname: T\nproperties: {}\nviews: []")
-            .unwrap_err()
-            .contains("dataset"));
+    fn rejects_invalid_required_fields() {
+        for (case, yaml, field) in [
+            ("missing version", "name: Test", "version"),
+            (
+                "non-numeric version",
+                "version: unsupported\nname: Test",
+                "version",
+            ),
+            ("blank name", "version: 1\nname: '   '", "name"),
+            ("unsupported version", "version: 2\nname: Test", "version"),
+            (
+                "missing name",
+                "version: 1\ndataset:\n  include: ['*']",
+                "name",
+            ),
+            (
+                "missing dataset",
+                "version: 1\nname: T\nproperties: {}\nviews: []",
+                "dataset",
+            ),
+        ] {
+            let error = parse(yaml).unwrap_err();
+            assert!(error.contains(field), "{case}: {error}");
+        }
     }
 
     #[test]

@@ -215,8 +215,9 @@ public struct CGSizeValue: Equatable, Sendable {
     }
 }
 
-/// Zoom steps of the image viewer (image-zoom.ts: ×1.25 / ×0.8 within 25 %–800 %)
-/// and the PDF viewer (±25 % within 50 %–300 %), and the 90° rotation.
+/// Zoom steps of the image viewer (image-zoom.ts: ×1.25 / ×0.8 within 25 %–800 %),
+/// the PDF viewer (±25 % within 50 %–300 %) and the expanded diagram (±25 % within
+/// 25 %–500 %), and the 90° rotation.
 public struct ViewerZoom: Sendable {
     public let minimum: Double
     public let maximum: Double
@@ -224,6 +225,7 @@ public struct ViewerZoom: Sendable {
 
     public static let image = ViewerZoom(minimum: 0.25, maximum: 8, multiplicative: true)
     public static let pdf = ViewerZoom(minimum: 0.5, maximum: 3, multiplicative: false)
+    public static let diagram = ViewerZoom(minimum: 0.25, maximum: 5, multiplicative: false)
 
     public func zoomIn(_ zoom: Double) -> Double { clamp(multiplicative ? zoom * 1.25 : zoom + 0.25) }
     public func zoomOut(_ zoom: Double) -> Double { clamp(multiplicative ? zoom * 0.8 : zoom - 0.25) }

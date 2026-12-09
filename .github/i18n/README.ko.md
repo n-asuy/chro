@@ -86,20 +86,21 @@ IDE가 파일 트리를 앞세우는 이유는 파일이 조작 대상이기 때
 | macOS (Intel) | [.dmg 다운로드](https://github.com/n-asuy/chro/releases/latest) |
 | Windows | [.exe 다운로드](https://github.com/n-asuy/chro/releases/latest) |
 
-### CLI (브라우저 + 로컬 서버)
+### CLI (headless local server)
 
-데스크톱 앱 없이도 브라우저에서 Chro를 실행할 수 있습니다. 작업 관리 명령도 함께 제공합니다.
+The npm CLI runs the local server and provides operator commands. Use the
+native GPUI desktop for the workspace UI.
 
 ```bash
-npx @chro-ai/cli                # Chro 시작 (브라우저 + 로컬 서버)
+npx @chro-ai/cli                # Start the headless local server
 ```
 
 ```bash
-npx @chro-ai/cli task list                              # 태스크 목록
-npx @chro-ai/cli task create "인증 모듈 유닛 테스트 추가"  # 태스크 생성
-npx @chro-ai/cli task run <id>                          # 에이전트로 태스크 실행
-npx @chro-ai/cli task logs <id>                         # 실행 로그 스트리밍
-npx @chro-ai/cli task merge <id>                        # 에이전트 변경사항 머지
+npx @chro-ai/cli session list
+npx @chro-ai/cli session new --prompt "Add unit tests for auth"
+npx @chro-ai/cli session show <id>
+npx @chro-ai/cli session read <id>
+npx @chro-ai/cli session merge <id>
 ```
 
 전체 명령어는 `npx @chro-ai/cli --help`를 참고하세요.
@@ -126,65 +127,35 @@ Chro를 실행하고 아무 Git 저장소나 워크스페이스로 엽니다. �
 
 ```
 apps/
-  desktop/   → Electron + Vite + React + Markdown-first workspace UI
-  api/       → Cloudflare Workers (Rust → WASM, D1)
-  cli/       → CLI for browser mode + task management (Rust)
-packages/
-  ui/        → Shared UI components (Radix UI, Tailwind CSS)
-crates/      → Rust backend (17 crates)
-  server/    → Axum web server (JSON-RPC, WebSocket, worktrees, local DB)
-  db/        → SQLx + SQLite persistence layer
-  ...        → worktree, git, executors, events, etc.
-tooling/     → Build scripts, TS config, licenses
+  desktop/   → Native Rust + GPUI desktop (Cargo package: app)
+    packaging/ → Icons, entitlements, installer and updater public key
+  api/       → Independent Cloudflare Worker (excluded from Cargo workspace)
+  cli/       → npm distribution and operator command wrapper
+  ios/       → Native iOS client
+crates/      → Shared Rust services, views, embedded server, CLI and parity harness
 ```
 
-```
-┌──────────────────┐
-│  Electron Shell  │──────────┐
-│  (main process)  │   IPC    │
-└──────────────────┘          │
-                         ┌────▼─────────────┐
-┌──────────────────┐     │                  │
-│  CLI / Browser   │────>│    React SPA     │
-│  (npx @chro-ai)  │     │                  │
-└──────────────────┘     └────────┬─────────┘
-                                  │ JSON-RPC / WebSocket
-                         ┌────────▼─────────┐
-                         │  Rust Backend    │
-                         │   (Axum RPC)     │
-                         └───────┬────┬─────┘
-                                 │    │
-                  ┌──────────────▼────────┐  ┌▼───────────────┐
-                  │    Git Worktrees      │  │  SQLite / D1   │
-                  │   (agent sandboxes)   │  │ tasks, state,  │
-                  └───────────────────────┘  │  metadata      │
-                                             └────────────────┘
-```
-
-| 레이어 | 기술 스택 |
-|--------|----------|
-| 데스크톱 | Electron 38 |
-| 프론트엔드 | React 19, TanStack Router, Vite 7, Tailwind CSS, Zustand |
-| 콘텐츠 | Markdown 퍼스트 파일, frontmatter, CodeMirror 6 WYSIWYG, Monaco Editor |
-| 데이터 | 로컬은 SQLite + SQLx, 클라우드는 D1 |
-| 백엔드 | Rust, Axum 0.7, Tokio, JSON-RPC, WebSocket |
-| 빌드 | Bun, Turborepo, Biome |
+The GPUI desktop re-executes its own executable in an authenticated headless
+mode for the embedded backend. The desktop and backend share the root Cargo
+workspace and lockfile. Native editor, chat, terminal and browser views use
+GPUI; SQLite and SQLx persist local data.
 
 ## 개발
 
-**사전 요구 사항:** [Bun](https://bun.sh) v1.1+, [Rust](https://rustup.rs), [Git](https://git-scm.com)
+The Rust workspace uses the pinned toolchain in `rust-toolchain.toml`.
+See [the desktop guide](../../apps/desktop/README.md) for startup and
+[AGENTS.md](../../AGENTS.md) for the Spark build and test workflow.
 
 ```bash
-bun install          # 의존성 설치
-bun dev:desktop      # 전체 데스크톱 앱 시작 (Rust + Vite + Electron)
-bun dev:cli          # CLI 플로 시작 (브라우저 UI + 로컬 서버)
+opdev ~/.claude/skills/macos-cross/build.sh build -p app --profile preview --locked
+opdev bash scripts/speech-cross-build.sh test --workspace --all-targets --locked
+opdev bash scripts/speech-cross-build.sh clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-```bash
-bun test             # 테스트 실행
-bun lint             # Biome 린트
-bun typecheck        # TypeScript 타입 검사
-```
+Full workspace tests include the speech engine and require the CMake-enabled
+speech cross-build wrapper described in AGENTS.md. Commit before each build.
+The root workspace excludes `apps/api`; JavaScript tooling and iOS retain
+separate checks.
 
 ## 보안 및 개인정보
 

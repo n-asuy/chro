@@ -1,5 +1,6 @@
 import ChroAPI
 import ChroDomain
+import ChroLink
 import Foundation
 
 /// SettingsService over the paired desktop (lib/preferences-client.ts,
@@ -67,12 +68,50 @@ final class SettingsLiveService: SettingsService, @unchecked Sendable {
 
     func defaultAgent() async throws -> AgentKind {
         let wire = try calls.decode(ProfileEnvelope.self, try await calls.body(.get, ["rpc", "executor", "profile"]))
-        return AgentKind(rawValue: wire.profile.executor) ?? .claudeCode
+        return AgentKind(rawValue: wire.profile.executor)
     }
 
     /// The shared profile write, so the session list's default agent follows.
     func setDefaultAgent(_ agent: AgentKind) async throws {
         try await calls.workspace.setDefaultAgent(agent)
+    }
+
+    private static let questionToolPath = ["rpc", "executor", "question-tool"]
+
+    /// The status matters here, so the answer is read before it becomes a `ServiceError`.
+    func questionTool() async throws -> QuestionToolSettings? {
+        let response: RawResponse
+        do {
+            response = try await calls.workspace.link().send(RawRequest(path: RawRequest.path(Self.questionToolPath)))
+        } catch let error as APIError {
+            // Not on the server's list of routes for paired devices.
+            if error.code.rawValue == "forbidden" { return nil }
+            throw LiveWorkspace.serviceError(error, method: .get)
+        }
+        if response.status == 403 || response.status == 404 { return nil }
+        guard response.isSuccess, case .json(_, let body) = response else {
+            throw PanelLiveCalls.Failure.service.error(status: response.status, text: PanelLiveCalls.errorText(response))
+        }
+        return try calls.decode(QuestionToolWire.self, body).settings
+    }
+
+    func setQuestionTool(_ on: Bool, for agent: AgentKind) async throws -> QuestionToolSettings {
+        do {
+            let data = try await calls.body(.put, Self.questionToolPath, body: ["executor": agent.rawValue, "enabled": on])
+            return try calls.decode(QuestionToolWire.self, data).settings
+        } catch ServiceError.invalid(let text) {
+            throw Self.rejection(text) ?? ServiceError.invalid(text)
+        }
+    }
+
+    /// `{error: {code}}` of a refused change (executor-client.ts `parseLaunchArgsRejection`).
+    private static func rejection(_ text: String) -> (any Error)? {
+        struct Refusal: Decodable {
+            struct Reason: Decodable { let code: String }
+            let error: Reason
+        }
+        guard let refusal = try? JSONDecoder().decode(Refusal.self, from: Data(text.utf8)) else { return nil }
+        return QuestionToolRejected(rawValue: refusal.error.code)
     }
 
     func mcpConfig(for agent: AgentKind) async throws -> McpConfigFile {
@@ -144,6 +183,17 @@ final class SettingsLiveService: SettingsService, @unchecked Sendable {
     private struct ProfileEnvelope: Decodable {
         struct Profile: Decodable { let executor: String }
         let profile: Profile
+    }
+
+    private struct QuestionToolWire: Decodable {
+        let agents: [String]
+        let disabled: [String]
+
+        enum CodingKeys: String, CodingKey { case agents = "question_tool_agents", disabled = "question_tool_disabled" }
+
+        var settings: QuestionToolSettings {
+            QuestionToolSettings(agents: Set(agents.map(AgentKind.init(rawValue:)).filter { AgentKind.allCases.contains($0) }), disabled: Set(disabled.map(AgentKind.init(rawValue:)).filter { AgentKind.allCases.contains($0) }))
+        }
     }
 
     /// The `mcp_config` object (`McpConfig`); decoded without key conversion so

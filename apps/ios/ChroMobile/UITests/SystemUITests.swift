@@ -30,15 +30,6 @@ final class SystemUITests: XCTestCase {
         XCTAssertTrue(element("latest: v0.1.57").exists)
     }
 
-    func testAgentStatusShowsUsageOnlyForAgentsWithTokensInTheWindow() {
-        launch("agent-status")
-        // Claude Code reported tokens in the window; Codex keeps no logs and pi had none.
-        XCTAssertTrue(element("45.0k out · 83% cached · 3 sessions · $1.23").waitForExistence(timeout: 5))
-        XCTAssertTrue(element("1.2M").exists)
-        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "% cached · 0 sessions")).count, 0)
-        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "5h")).count, 1)
-    }
-
     func testAgentStatusRefreshShowsTheNewProbe() {
         launch("agent-status")
         XCTAssertTrue(element("latest: v0.1.57").waitForExistence(timeout: 5))
@@ -81,11 +72,19 @@ final class SystemUITests: XCTestCase {
         XCTAssertTrue(element("Thanks for your feedback!").waitForExistence(timeout: 5))
     }
 
+    /// The bundle changes with every release, so the row is recognised by its form.
+    private var newestRelease: XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", #"v\d+\.\d+\.\d+(, Current)?"#)).firstMatch
+    }
+
     func testReleaseNotesMarkTheCurrentVersion() {
         launch("release-notes")
         XCTAssertTrue(element("Release notes").waitForExistence(timeout: 5))
-        XCTAssertTrue(element("v0.1.58").waitForExistence(timeout: 3))
-        XCTAssertTrue(element("v0.1.57, Current").exists || element("Current").exists)
+        XCTAssertTrue(newestRelease.waitForExistence(timeout: 3))
+        // Releases newer than the build's own come first, so its row may start below the fold.
+        let current = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", #"v\d+\.\d+\.\d+, Current"#)).firstMatch
+        for _ in 0..<4 where !current.exists { app.swipeUp() }
+        XCTAssertTrue(current.exists)
         button("Back").tap()
         XCTAssertTrue(app.buttons["Release notes"].waitForExistence(timeout: 3))
     }
@@ -94,7 +93,7 @@ final class SystemUITests: XCTestCase {
         launch("list")
         XCTAssertTrue(button("Release notes").waitForExistence(timeout: 5))
         button("Release notes").tap()
-        XCTAssertTrue(element("v0.1.58").waitForExistence(timeout: 5))
+        XCTAssertTrue(newestRelease.waitForExistence(timeout: 5))
     }
 
     func testErrorPageRecovers() {

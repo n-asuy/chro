@@ -5,7 +5,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::slug::generate_slug;
-use crate::types::{ExecutionMode, RunStatus, TaskStatus};
+use crate::types::{ArchiveReason, ExecutionMode, MergeStatus, RunStatus, TaskStatus};
 
 /// A session's liveness as seen by whoever cleans up after its agents.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,18 +85,39 @@ pub struct TaskRecord {
     /// delegating task is deleted (the edge's target is nulled).
     #[sqlx(default)]
     pub delegated_from_id: Option<Uuid>,
-    /// Directory this task is addressed to, relative to the project root
-    /// (`""` is the root). Set when the session is dispatched from a directory,
-    /// otherwise derived after the first auto-commit as the lowest common
-    /// ancestor of the paths it touched. `None` until either happens.
+    #[serde(default)]
     pub home_dir: Option<String>,
     /// Short status line the session's agent or a person set ("fix
     /// implemented; running tests"). `None` until someone sets it.
+    #[serde(default)]
     pub note: Option<String>,
     /// Name of the session's icon (one of the desktop's line icons), picked
     /// by the call that titles the session or chosen by a person. `None`
     /// until either happens; the desktop then draws a neutral default.
     pub icon: Option<String>,
+    /// When the session was archived; `None` while it is not. Kept in step
+    /// with `status` by `update_status`, so it is set exactly when the status
+    /// is `cancelled`.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Where the session's latest merge stands: `Open` while its pull request
+    /// is open, `Merged` once that pull request or a local merge landed,
+    /// `None` otherwise. Denormalized from `task_merges` by every merge
+    /// write (see [`TaskRecord::refresh_merge_state`]).
+    #[sqlx(default)]
+    pub merge_state: Option<MergeStatus>,
+    /// Why the session was archived; set exactly while `status` is
+    /// `cancelled`.
+    #[sqlx(default)]
+    pub archive_reason: Option<ArchiveReason>,
+}
+
+/// A worktree only archived sessions use, as the archive limit sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedWorktree {
+    pub path: String,
+    pub git_repo_path: String,
+    /// The latest archive among the sessions that use it.
+    pub archived_at: DateTime<Utc>,
 }
 
 /// Selects every task column plus the fork and delegate edges' snapshot
@@ -139,6 +160,7 @@ impl TaskRecord {
             due_at: None,
             branch: None,
             worktree_path: None,
+            home_dir: None,
             worktree_deleted: false,
             active_session_id: None,
             awaiting_input: false,
@@ -151,9 +173,11 @@ impl TaskRecord {
             forked_from_title: None,
             delegated_from_title: None,
             delegated_from_id: None,
-            home_dir: None,
             note: None,
             icon: None,
+            archived_at: None,
+            merge_state: None,
+            archive_reason: None,
         }
     }
 
@@ -177,11 +201,16 @@ impl TaskRecord {
             .await
     }
 
-    /// Persist the task record.
-    pub async fn insert(&self, pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+    /// Persist the task record. Runtime state (`awaiting_input`) and the
+    /// denormalized merge state start at their defaults; the fork and
+    /// delegate labels live on context refs.
+    pub async fn insert<'e, E>(&self, executor: E) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
         sqlx::query(
-            "INSERT INTO task_records (id, slug, project_id, parent_task_id, title, description, prompt, status, due_at, branch, worktree_path, worktree_deleted, active_session_id, created_at, updated_at, sort_order, last_executor, last_summary, title_pinned, home_dir)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO task_records (id, slug, project_id, parent_task_id, title, description, prompt, status, due_at, branch, worktree_path, worktree_deleted, active_session_id, created_at, updated_at, sort_order, last_executor, last_summary, title_pinned, home_dir, note, icon, archived_at, archive_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(self.id)
         .bind(&self.slug)
@@ -203,7 +232,11 @@ impl TaskRecord {
         .bind(&self.last_summary)
         .bind(self.title_pinned)
         .bind(&self.home_dir)
-        .execute(pool)
+        .bind(&self.note)
+        .bind(&self.icon)
+        .bind(self.archived_at)
+        .bind(self.archive_reason)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -259,6 +292,21 @@ impl TaskRecord {
         sqlx::query_as::<_, Self>(SELECT_TASKS_WITH_FORK)
             .fetch_all(pool)
             .await
+    }
+
+    /// Every session that is not archived: the sidebar's list. Archived
+    /// sessions are read a page at a time instead, so this stays the size of
+    /// the live work however long the history grows.
+    pub async fn list_live(pool: &Pool<Sqlite>) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(&format!("{SELECT_TASKS_WITH_FORK} WHERE t.status != ?"))
+            .bind(super::session_list::ARCHIVED_STATUS)
+            .fetch_all(pool)
+            .await
+    }
+
+    /// Archiving a session is setting it to the archived status.
+    pub fn is_archived(&self) -> bool {
+        self.status == super::session_list::ARCHIVED_STATUS
     }
 
     /// Return all tasks for a project, ordered by sort_order ascending
@@ -389,15 +437,13 @@ impl TaskRecord {
         Ok(())
     }
 
-    /// Address the task to a directory. Like the other run-derived metadata
-    /// writers this leaves `updated_at` alone: a task settling on its address
-    /// must not re-order the session list. The update hook still streams it.
+    /// Preserve an explicit address, including root, when concurrent runs finish.
     pub async fn set_home_dir(
         pool: &Pool<Sqlite>,
         task_id: Uuid,
         home_dir: &str,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE task_records SET home_dir = ? WHERE id = ?")
+        sqlx::query("UPDATE task_records SET home_dir = ? WHERE id = ? AND home_dir IS NULL")
             .bind(home_dir)
             .bind(task_id)
             .execute(pool)
@@ -540,6 +586,86 @@ impl TaskRecord {
         .await
     }
 
+    /// Every path the session uses as a worktree: the one on its record and
+    /// every path its runs executed in, judged as in `exclusive_worktree_paths`
+    /// but without excluding paths other sessions share.
+    pub async fn worktree_paths_used_by(
+        pool: &Pool<Sqlite>,
+        task_id: Uuid,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT worktree_path FROM task_records
+            WHERE id = ?1 AND worktree_path IS NOT NULL AND worktree_deleted = 0
+            UNION
+            SELECT container_ref FROM task_runs WHERE task_id = ?1 AND container_ref IS NOT NULL
+            UNION
+            SELECT workspace_path FROM task_runs WHERE task_id = ?1 AND workspace_path IS NOT NULL
+            ORDER BY 1
+            "#,
+        )
+        .bind(task_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// Worktrees that only archived sessions use, oldest archive first: the
+    /// order the archive limit reclaims them in.
+    ///
+    /// Users are judged per path as in `exclusive_worktree_paths` (the path on
+    /// a session's record and every path its runs executed in), and a
+    /// worktree is listed only while a session still records it live. One
+    /// unarchived user, or an archived user with a queued or running run,
+    /// keeps the worktree off the list. A shared worktree is dated by the
+    /// latest archive among its users.
+    pub async fn archived_worktrees(
+        pool: &Pool<Sqlite>,
+    ) -> Result<Vec<ArchivedWorktree>, sqlx::Error> {
+        sqlx::query_as::<_, (String, String, DateTime<Utc>)>(
+            r#"
+            WITH uses AS (
+                SELECT worktree_path AS path, id AS task_id
+                FROM task_records
+                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
+                UNION
+                SELECT container_ref, task_id FROM task_runs WHERE container_ref IS NOT NULL
+                UNION
+                SELECT workspace_path, task_id FROM task_runs WHERE workspace_path IS NOT NULL
+            ),
+            sessions AS (
+                SELECT t.id AS task_id, t.project_id, datetime(t.archived_at) AS archived_at,
+                    EXISTS (
+                        SELECT 1 FROM task_runs run
+                        WHERE run.task_id = t.id AND run.status IN ('pending', 'running')
+                    ) AS busy
+                FROM task_records t
+            )
+            SELECT u.path, MAX(pr.git_repo_path), MAX(s.archived_at)
+            FROM uses u
+            JOIN sessions s ON s.task_id = u.task_id
+            JOIN project_records pr ON pr.id = s.project_id
+            WHERE u.path IN (
+                SELECT worktree_path FROM task_records
+                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
+            )
+            GROUP BY u.path
+            HAVING MIN(s.archived_at IS NOT NULL) = 1 AND MAX(s.busy) = 0
+            ORDER BY MAX(s.archived_at) ASC, u.path ASC
+            "#,
+        )
+        .fetch_all(pool)
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(path, git_repo_path, archived_at)| ArchivedWorktree {
+                    path,
+                    git_repo_path,
+                    archived_at,
+                })
+                .collect()
+        })
+    }
+
     /// What the session named `key` (its slug, or its id when it has none; the
     /// value agents receive as `CHRO_SESSION`) is doing now, for deciding
     /// whether processes its agents left behind may still be wanted.
@@ -577,6 +703,11 @@ impl TaskRecord {
     }
 
     /// Update the status of a task record.
+    ///
+    /// Archiving is the `cancelled` status, so this is also where `archived_at`
+    /// and `archive_reason` are kept: entering `cancelled` records the time
+    /// and, unless one is already recorded, [`ArchiveReason::Manual`]
+    /// (re-archiving keeps the first of both); leaving it clears both.
     pub async fn update_status(
         pool: &Pool<Sqlite>,
         task_id: Uuid,
@@ -584,14 +715,85 @@ impl TaskRecord {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE task_records
-             SET status = ?, updated_at = datetime('now')
-             WHERE id = ?",
+             SET status = ?1,
+                 archived_at = CASE WHEN ?1 = 'cancelled'
+                     THEN COALESCE(archived_at, datetime('now'))
+                     ELSE NULL END,
+                 archive_reason = CASE WHEN ?1 = 'cancelled'
+                     THEN COALESCE(archive_reason, ?3)
+                     ELSE NULL END,
+                 updated_at = datetime('now')
+             WHERE id = ?2",
         )
         .bind(status)
+        .bind(task_id)
+        .bind(ArchiveReason::Manual)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Archive the session (status `cancelled`) and record why, in one write,
+    /// so every reader that sees the archive also sees its reason.
+    pub async fn archive(
+        pool: &Pool<Sqlite>,
+        task_id: Uuid,
+        reason: ArchiveReason,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE task_records
+             SET status = ?1,
+                 archived_at = COALESCE(archived_at, datetime('now')),
+                 archive_reason = ?2,
+                 updated_at = datetime('now')
+             WHERE id = ?3",
+        )
+        .bind(TaskStatus::Cancelled)
+        .bind(reason)
         .bind(task_id)
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    /// Recompute `merge_state` from the session's latest merge record that
+    /// was not reverted. Every `task_merges` write calls this in the same
+    /// transaction.
+    pub async fn refresh_merge_state<'e, E>(executor: E, task_id: Uuid) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
+        sqlx::query(
+            "UPDATE task_records
+             SET merge_state = (
+                 SELECT CASE
+                     WHEN m.merge_type = 'direct' THEN 'merged'
+                     WHEN m.pr_status IN ('open', 'merged') THEN m.pr_status
+                 END
+                 FROM task_merges m
+                 WHERE m.task_id = task_records.id AND m.reverted_at IS NULL
+                 ORDER BY m.created_at DESC, m.rowid DESC
+                 LIMIT 1
+             )
+             WHERE id = ?",
+        )
+        .bind(task_id)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether a run of the session is queued or in progress.
+    pub async fn has_active_run(pool: &Pool<Sqlite>, task_id: Uuid) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM task_runs
+                 WHERE task_id = ? AND status IN ('pending', 'running')
+             )",
+        )
+        .bind(task_id)
+        .fetch_one(pool)
+        .await
     }
 
     /// Rename a task. A rename is a person's choice, so it pins the title
@@ -662,12 +864,14 @@ impl TaskRecord {
         let iconed = match icon {
             // An icon is not activity: `updated_at` (the session's order and
             // its read state) stays as it is.
-            Some(icon) => sqlx::query("UPDATE task_records SET icon = ? WHERE id = ? AND icon IS NULL")
-            .bind(icon)
-            .bind(task_id)
-            .execute(pool)
-            .await?
-            .rows_affected(),
+            Some(icon) => {
+                sqlx::query("UPDATE task_records SET icon = ? WHERE id = ? AND icon IS NULL")
+                    .bind(icon)
+                    .bind(task_id)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+            }
             None => 0,
         };
         Ok(titled + iconed > 0)
@@ -693,7 +897,7 @@ impl TaskRecord {
     /// Batch-update sort_order for a list of task IDs.
     /// Each entry is (task_id, new_sort_order).
     pub async fn reorder(pool: &Pool<Sqlite>, updates: &[(Uuid, i32)]) -> Result<(), sqlx::Error> {
-        let mut transaction = pool.begin().await?;
+        let mut transaction = crate::begin_write(pool).await?;
         for (task_id, sort_order) in updates {
             sqlx::query(
                 "UPDATE task_records SET sort_order = ?, updated_at = datetime('now') WHERE id = ?",
@@ -829,6 +1033,10 @@ fn normalize_prompt(
     normalize_optional_text(prompt).or_else(|| legacy_prompt_from_parts(title, description))
 }
 
+/// `app_meta` key listing the runs held open (see [`TaskRun::hold`]), as a
+/// JSON array of UUID strings.
+const HELD_RUN_IDS_KEY: &str = "held_run_ids";
+
 /// Task run (execution history)
 ///
 /// Represents a single execution of a task. Multiple runs can exist per task.
@@ -866,6 +1074,10 @@ pub struct TaskRun {
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Why chro failed the run itself (it never started the agent, or lost
+    /// it), shown as the conversation's last entry.
+    #[serde(default)]
+    pub failure: Option<String>,
 }
 
 impl TaskRun {
@@ -902,6 +1114,7 @@ impl TaskRun {
             completed_at: None,
             created_at: now,
             updated_at: now,
+            failure: None,
         }
     }
 
@@ -913,6 +1126,45 @@ impl TaskRun {
         run
     }
 
+    /// Record that `run_id` is held open: Running with no agent behind it,
+    /// so a starting runtime keeps it instead of failing it as orphaned.
+    /// Only a parity fixture writes this. Kept in `app_meta`, like the
+    /// general-project registry, so older binaries sharing the database keep
+    /// booting.
+    pub async fn hold<'e, E>(executor: E, run_id: Uuid) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
+        sqlx::query(
+            "INSERT INTO app_meta (key, value) VALUES (?1, json_array(?2))
+             ON CONFLICT(key) DO UPDATE SET value = json_insert(value, '$[#]', ?2)
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(app_meta.value) WHERE json_each.value = ?2)",
+        )
+        .bind(HELD_RUN_IDS_KEY)
+        .bind(run_id.to_string())
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    /// The runs recorded by [`TaskRun::hold`], in id order. Unparseable
+    /// entries are ignored.
+    pub async fn held_ids(pool: &Pool<Sqlite>) -> Result<Vec<Uuid>, sqlx::Error> {
+        let raw = sqlx::query_scalar::<_, String>("SELECT value FROM app_meta WHERE key = ?")
+            .bind(HELD_RUN_IDS_KEY)
+            .fetch_optional(pool)
+            .await?;
+        let entries: Vec<String> = raw
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut ids: Vec<Uuid> = entries
+            .iter()
+            .filter_map(|entry| Uuid::parse_str(entry).ok())
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Fetch a task run by id.
     pub async fn get(pool: &Pool<Sqlite>, run_id: Uuid) -> Result<Self, sqlx::Error> {
         sqlx::query_as::<_, Self>("SELECT * FROM task_runs WHERE id = ?")
@@ -921,8 +1173,27 @@ impl TaskRun {
             .await
     }
 
+    /// Record why chro failed the run itself. Written before the run turns
+    /// terminal, so a replay that the terminal status lets the server cache
+    /// already carries it.
+    pub async fn record_failure(
+        pool: &Pool<Sqlite>,
+        run_id: Uuid,
+        reason: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE task_runs SET failure = ? WHERE id = ?")
+            .bind(reason)
+            .bind(run_id)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
     /// Persist the task run row.
-    pub async fn insert(&self, pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+    pub async fn insert<'e, E>(&self, executor: E) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
         sqlx::query(
             "INSERT INTO task_runs (
                 id, slug, task_id, execution_mode, status, run_reason, executor_action, executor_action_type,
@@ -963,7 +1234,7 @@ impl TaskRun {
         .bind(self.executor_label.clone())
         .bind(self.resume_session_id.clone())
         .bind(self.worktree_deleted as i32)
-        .execute(pool)
+        .execute(executor)
         .await?;
 
         Ok(())
@@ -1103,7 +1374,210 @@ impl TaskRun {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn directory_address_preserves_root_and_lists_exact_project_newest_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::DBService::new_with_path(temp.path().join("home.db"))
+            .await
+            .unwrap();
+        let project = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO project_records (id, name, git_repo_path) VALUES (?, 'test', '/tmp')",
+        )
+        .bind(project)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut old = TaskRecord::new(project, "old", None);
+        old.home_dir = Some("src".into());
+        old.updated_at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .into();
+        old.insert(db.pool()).await.unwrap();
+        let mut new = TaskRecord::new(project, "new", None);
+        new.home_dir = Some("src".into());
+        new.insert(db.pool()).await.unwrap();
+        let mut nested = TaskRecord::new(project, "nested", None);
+        nested.home_dir = Some("src/nested".into());
+        nested.insert(db.pool()).await.unwrap();
+        let mut root = TaskRecord::new(project, "root", None);
+        root.home_dir = Some(String::new());
+        root.insert(db.pool()).await.unwrap();
+        let unaddressed = TaskRecord::new(project, "unaddressed", None);
+        unaddressed.insert(db.pool()).await.unwrap();
+        TaskRecord::set_home_dir(db.pool(), root.id, "other")
+            .await
+            .unwrap();
+        assert_eq!(
+            TaskRecord::get(db.pool(), root.id)
+                .await
+                .unwrap()
+                .home_dir
+                .as_deref(),
+            Some("")
+        );
+        TaskRecord::set_home_dir(db.pool(), unaddressed.id, "src")
+            .await
+            .unwrap();
+        TaskRecord::set_home_dir(db.pool(), unaddressed.id, "other")
+            .await
+            .unwrap();
+        assert_eq!(
+            TaskRecord::get(db.pool(), unaddressed.id)
+                .await
+                .unwrap()
+                .home_dir
+                .as_deref(),
+            Some("src")
+        );
+        let homed = TaskRecord::list_by_home_dir(db.pool(), project, "src")
+            .await
+            .unwrap();
+        assert_eq!(homed.len(), 3);
+        assert_eq!(homed.last().unwrap().id, old.id);
+        assert_eq!(
+            TaskRecord::list_by_home_dir(db.pool(), project, "")
+                .await
+                .unwrap()[0]
+                .id,
+            root.id
+        );
+        assert!(
+            TaskRecord::list_by_home_dir(db.pool(), Uuid::new_v4(), "src")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     use super::*;
+
+    fn at(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value).unwrap().into()
+    }
+
+    /// Every insert writes each column it is given, verbatim, and all of
+    /// them run on one transaction so an import lands whole or not at all.
+    #[tokio::test]
+    async fn inserts_keep_given_ids_timestamps_and_columns_inside_one_transaction() {
+        use crate::models::{AgentProfile, ProjectRecord, TaskSession};
+        use crate::types::ArchiveReason;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::DBService::new_with_path(temp.path().join("db.sqlite"))
+            .await
+            .unwrap();
+
+        let mut project = ProjectRecord::new("Fixture", "/profile/repo");
+        project.id = Uuid::from_u128(1);
+        project.slug = Some("fixture".into());
+        project.badge_color = Some("teal".into());
+        project.created_at = at("2026-12-01T08:00:00Z");
+        project.updated_at = project.created_at;
+
+        let profile = AgentProfile::default_desktop(at("2026-12-04T09:00:00Z"));
+
+        let mut task = TaskRecord::new_with_prompt(project.id, "Archived", None, None);
+        task.id = Uuid::from_u128(11);
+        task.slug = Some("archived".into());
+        task.status = TaskStatus::Cancelled;
+        task.note = Some("note".into());
+        task.icon = Some("sparkle".into());
+        task.archived_at = Some(at("2026-12-03T11:00:00Z"));
+        task.archive_reason = Some(ArchiveReason::Manual);
+        task.created_at = at("2026-12-03T10:00:00Z");
+        task.updated_at = at("2026-12-03T11:00:00Z");
+
+        let mut run = TaskRun::new_local(task.id, Some("desktop".into()));
+        run.id = Uuid::from_u128(21);
+        run.slug = Some("archived-1".into());
+        run.status = RunStatus::Completed;
+        run.completed_at = Some(at("2026-12-03T10:30:00Z"));
+        run.created_at = at("2026-12-03T10:00:00Z");
+        run.updated_at = at("2026-12-03T10:30:00Z");
+
+        let mut session = TaskSession::new(task.id, profile.id, Some("prompt".into()));
+        session.id = Uuid::from_u128(31);
+        session.task_run_id = Some(run.id);
+        session.external_session_id = Some("external".into());
+        session.summary = Some("summary".into());
+        session.created_at = at("2026-12-03T10:00:00Z");
+        session.updated_at = at("2026-12-03T10:30:00Z");
+
+        let insert_all = || async {
+            let mut tx = db.pool().begin().await.unwrap();
+            project.insert(&mut *tx).await.unwrap();
+            profile.insert(&mut *tx).await.unwrap();
+            task.insert(&mut *tx).await.unwrap();
+            run.insert(&mut *tx).await.unwrap();
+            session.insert(&mut *tx).await.unwrap();
+            tx
+        };
+
+        insert_all().await.rollback().await.unwrap();
+        assert!(ProjectRecord::list_all(db.pool()).await.unwrap().is_empty());
+
+        insert_all().await.commit().await.unwrap();
+        let stored_project = ProjectRecord::get(db.pool(), project.id).await.unwrap();
+        assert_eq!(stored_project.slug.as_deref(), Some("fixture"));
+        assert_eq!(stored_project.badge_color.as_deref(), Some("teal"));
+        assert_eq!(stored_project.created_at, project.created_at);
+
+        let stored_task = TaskRecord::get(db.pool(), task.id).await.unwrap();
+        assert_eq!(stored_task.note.as_deref(), Some("note"));
+        assert_eq!(stored_task.icon.as_deref(), Some("sparkle"));
+        assert_eq!(stored_task.archived_at, task.archived_at);
+        assert_eq!(stored_task.archive_reason, Some(ArchiveReason::Manual));
+        assert_eq!(stored_task.updated_at, task.updated_at);
+
+        let stored_run = TaskRun::get(db.pool(), run.id).await.unwrap();
+        assert_eq!(stored_run.completed_at, run.completed_at);
+        assert_eq!(stored_run.updated_at, run.updated_at);
+
+        let stored_session = &TaskSession::list_by_task_id(db.pool(), task.id)
+            .await
+            .unwrap()[0];
+        assert_eq!(stored_session.id, session.id);
+        assert_eq!(stored_session.summary.as_deref(), Some("summary"));
+        assert_eq!(stored_session.updated_at, session.updated_at);
+
+        let profile_created: DateTime<Utc> =
+            sqlx::query_scalar("SELECT created_at FROM agent_profiles WHERE id = ?")
+                .bind(AgentProfile::DEFAULT_DESKTOP_ID)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(profile_created, profile.created_at);
+        assert_eq!(
+            AgentProfile::ensure_default_desktop_profile(db.pool())
+                .await
+                .unwrap(),
+            AgentProfile::DEFAULT_DESKTOP_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn held_runs_are_recorded_once_each_inside_a_transaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::DBService::new_with_path(temp.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        assert!(TaskRun::held_ids(db.pool()).await.unwrap().is_empty());
+
+        let (first, second) = (Uuid::from_u128(2), Uuid::from_u128(1));
+        let mut tx = db.pool().begin().await.unwrap();
+        TaskRun::hold(&mut *tx, first).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(TaskRun::held_ids(db.pool()).await.unwrap().is_empty());
+
+        for run in [first, second, first] {
+            TaskRun::hold(db.pool(), run).await.unwrap();
+        }
+        assert_eq!(
+            TaskRun::held_ids(db.pool()).await.unwrap(),
+            vec![second, first]
+        );
+    }
 
     #[test]
     fn test_task_creation() {
@@ -1232,21 +1706,43 @@ mod tests {
         let task = inserted_task(&pool, "fix the bug", Some("fix the bug")).await;
         assert!(task.icon.is_none());
 
-        assert!(TaskRecord::adopt_session_name(&pool, task.id, "Login bug fix", Some("bug"))
-            .await
-            .unwrap());
-        assert_eq!(TaskRecord::get(&pool, task.id).await.unwrap().icon.as_deref(), Some("bug"));
+        assert!(
+            TaskRecord::adopt_session_name(&pool, task.id, "Login bug fix", Some("bug"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            TaskRecord::get(&pool, task.id)
+                .await
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some("bug")
+        );
 
         // A person's choice is never replaced by a later run's name.
-        TaskRecord::set_icon(&pool, task.id, Some("rocket")).await.unwrap();
+        TaskRecord::set_icon(&pool, task.id, Some("rocket"))
+            .await
+            .unwrap();
         TaskRecord::adopt_session_name(&pool, task.id, "Login bug fix", Some("key"))
             .await
             .unwrap();
-        assert_eq!(TaskRecord::get(&pool, task.id).await.unwrap().icon.as_deref(), Some("rocket"));
+        assert_eq!(
+            TaskRecord::get(&pool, task.id)
+                .await
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some("rocket")
+        );
 
         // Clearing returns the session to the default.
         TaskRecord::set_icon(&pool, task.id, None).await.unwrap();
-        assert!(TaskRecord::get(&pool, task.id).await.unwrap().icon.is_none());
+        assert!(TaskRecord::get(&pool, task.id)
+            .await
+            .unwrap()
+            .icon
+            .is_none());
     }
 
     #[tokio::test]
@@ -1260,7 +1756,9 @@ mod tests {
             .unwrap();
         let before = TaskRecord::get(&pool, task.id).await.unwrap().updated_at;
 
-        TaskRecord::set_icon(&pool, task.id, Some("leaf")).await.unwrap();
+        TaskRecord::set_icon(&pool, task.id, Some("leaf"))
+            .await
+            .unwrap();
         // The title is pinned to the same value, so only the icon changes.
         TaskRecord::adopt_session_name(&pool, task.id, "fix the bug", Some("bug"))
             .await
@@ -1284,9 +1782,11 @@ mod tests {
         let mut task = TaskRecord::new_with_prompt(project.id, "Chosen name", None, None);
         task.title_pinned = true;
         task.insert(&pool).await.unwrap();
-        assert!(TaskRecord::adopt_session_name(&pool, task.id, "Other", Some("leaf"))
-            .await
-            .unwrap());
+        assert!(
+            TaskRecord::adopt_session_name(&pool, task.id, "Other", Some("leaf"))
+                .await
+                .unwrap()
+        );
         let stored = TaskRecord::get(&pool, task.id).await.unwrap();
         assert_eq!(stored.title, "Chosen name");
         assert_eq!(stored.icon.as_deref(), Some("leaf"));
@@ -1557,50 +2057,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_dir_is_settable_and_lists_homed_tasks_only() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db_path = temp_dir.path().join("home.db");
-        let service = crate::DBService::new_with_path(&db_path).await.unwrap();
-
-        let project_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO project_records (id, name, git_repo_path, created_at, updated_at)
-             VALUES (?, 'proj', '/tmp', datetime('now'), datetime('now'))",
-        )
-        .bind(project_id)
-        .execute(service.pool())
-        .await
-        .unwrap();
-
-        let desktop = TaskRecord::new(project_id, "desktop work", None);
-        desktop.insert(service.pool()).await.unwrap();
-        let mut root = TaskRecord::new(project_id, "root work", None);
-        root.home_dir = Some(String::new());
-        root.insert(service.pool()).await.unwrap();
-        let unhomed = TaskRecord::new(project_id, "not yet", None);
-        unhomed.insert(service.pool()).await.unwrap();
-
-        let before = TaskRecord::get(service.pool(), desktop.id).await.unwrap();
-        assert_eq!(before.home_dir, None);
-
-        TaskRecord::set_home_dir(service.pool(), desktop.id, "apps/desktop")
-            .await
-            .unwrap();
-        let after = TaskRecord::get(service.pool(), desktop.id).await.unwrap();
-        assert_eq!(after.home_dir.as_deref(), Some("apps/desktop"));
-        assert_eq!(after.updated_at, before.updated_at, "address must not reorder");
-
-        let homed = TaskRecord::list_by_home_dir(service.pool(), project_id, "apps/desktop")
-            .await
-            .unwrap();
-        assert_eq!(homed.iter().map(|t| t.id).collect::<Vec<_>>(), vec![desktop.id]);
-        let at_root = TaskRecord::list_by_home_dir(service.pool(), project_id, "")
-            .await
-            .unwrap();
-        assert_eq!(at_root.iter().map(|t| t.id).collect::<Vec<_>>(), vec![root.id]);
-    }
-
-    #[tokio::test]
     async fn set_awaiting_input_toggles_without_reordering() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("awaiting.db");
@@ -1810,89 +2266,33 @@ mod tests {
             vec![SHARED_WORKTREE.to_string()]
         );
     }
-
-    async fn archive(pool: &Pool<Sqlite>, task_id: Uuid) {
-        TaskRecord::update_status(pool, task_id, TaskStatus::Cancelled)
-            .await
-            .unwrap();
-    }
-
-    /// Archiving promises the session can be restored as it was, and the
-    /// worktree's uncommitted files exist nowhere else.
-    #[tokio::test]
-    async fn an_archived_sessions_worktree_never_expires() {
-        let pool = migrated_pool().await;
-        let task = task_in_worktree(&pool, SHARED_WORKTREE, Some(80)).await;
-        archive(&pool, task).await;
-
-        assert!(expired_paths(&pool).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_shared_worktree_stays_while_any_session_on_it_is_archived() {
-        let pool = migrated_pool().await;
-        task_in_worktree(&pool, SHARED_WORKTREE, Some(90)).await;
-        let archived = task_in_worktree(&pool, SHARED_WORKTREE, Some(80)).await;
-        archive(&pool, archived).await;
-
-        assert!(expired_paths(&pool).await.is_empty());
-    }
-
-    const OWN_WORKTREE: &str = "/tmp/worktrees/ch/own";
-
-    #[tokio::test]
-    async fn exclusive_worktrees_are_those_no_other_session_uses() {
-        let pool = migrated_pool().await;
-        let task = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
-
-        assert_eq!(
-            TaskRecord::exclusive_worktree_paths(&pool, task).await.unwrap(),
-            vec![OWN_WORKTREE.to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_worktree_another_session_ran_in_is_not_exclusive() {
-        let pool = migrated_pool().await;
-        let task = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
-        let visitor = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
-        TaskRecord::update_worktree_state(&pool, visitor, None, false, false)
-            .await
-            .unwrap();
-
-        assert!(TaskRecord::exclusive_worktree_paths(&pool, task)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_worktree_recorded_before_any_run_is_exclusive() {
-        let pool = migrated_pool().await;
-        let task = inserted_task(&pool, "fresh", None).await;
-        TaskRecord::update_worktree_state(&pool, task.id, Some(OWN_WORKTREE.to_string()), false, false)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            TaskRecord::exclusive_worktree_paths(&pool, task.id).await.unwrap(),
-            vec![OWN_WORKTREE.to_string()]
-        );
-    }
-
     /// Every single-row read carries the delegate edge, not only the list
     /// queries: the event stream re-reads a task by rowid on each update and
     /// ships the whole row, so a lookup without the join would erase the
     /// provenance from the live session list on the task's first update.
     #[tokio::test]
     async fn single_row_reads_carry_the_delegating_task() {
-        use crate::models::{TaskContextRef, TaskContextRefInput};
+        use crate::models::task_context_ref::{TaskContextRef, TaskContextRefInput};
 
-        let pool = migrated_pool().await;
-        let source = inserted_task(&pool, "billing revamp", None).await;
-        let child = inserted_task(&pool, "schema migration", None).await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let service = crate::DBService::new_with_path(temp_dir.path().join("delegate.db"))
+            .await
+            .unwrap();
+        let pool = service.pool();
+        let project_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO project_records (id, name, git_repo_path) VALUES (?, 'proj', '/tmp/delegate')",
+        )
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let source = TaskRecord::new(project_id, "billing revamp", None);
+        source.insert(pool).await.unwrap();
+        let child = TaskRecord::new(project_id, "schema migration", None);
+        child.insert(pool).await.unwrap();
         TaskContextRef::insert_for_task(
-            &pool,
+            pool,
             child.id,
             None,
             None,
@@ -1904,33 +2304,53 @@ mod tests {
 
         let rowid: i64 = sqlx::query_scalar("SELECT rowid FROM task_records WHERE id = ?")
             .bind(child.id)
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
+        let slug = child.slug.clone().unwrap();
         let reads = [
-            TaskRecord::get(&pool, child.id).await.unwrap(),
-            TaskRecord::find_by_id(&pool, child.id).await.unwrap().unwrap(),
-            TaskRecord::find_by_rowid(&pool, rowid).await.unwrap().unwrap(),
+            TaskRecord::get(pool, child.id).await.unwrap(),
+            TaskRecord::find_by_id(pool, child.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            TaskRecord::find_by_rowid(pool, rowid)
+                .await
+                .unwrap()
+                .unwrap(),
+            TaskRecord::find_by_slug(pool, &slug)
+                .await
+                .unwrap()
+                .unwrap(),
         ];
         for read in reads {
             assert_eq!(read.delegated_from_id, Some(source.id));
             assert_eq!(read.delegated_from_title.as_deref(), Some("billing revamp"));
         }
 
-        let listed = TaskRecord::list_all(&pool).await.unwrap();
+        let listed = TaskRecord::list_all(pool).await.unwrap();
         let source_row = listed.iter().find(|task| task.id == source.id).unwrap();
-        assert_eq!(source_row.delegated_from_id, None, "the delegating task has no delegate edge of its own");
+        assert_eq!(
+            source_row.delegated_from_id, None,
+            "the delegating task has no delegate edge of its own"
+        );
     }
-
-    async fn inserted_run(pool: &Pool<Sqlite>, task_id: Uuid, status: &str, completed_at: Option<&str>) {
-        sqlx::query("INSERT INTO task_runs (id, task_id, status, completed_at) VALUES (?, ?, ?, ?)")
-            .bind(Uuid::new_v4())
-            .bind(task_id)
-            .bind(status)
-            .bind(completed_at)
-            .execute(pool)
-            .await
-            .unwrap();
+    async fn inserted_run(
+        pool: &Pool<Sqlite>,
+        task_id: Uuid,
+        status: &str,
+        completed_at: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO task_runs (id, task_id, status, completed_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(task_id)
+        .bind(status)
+        .bind(completed_at)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1948,11 +2368,16 @@ mod tests {
         let task = inserted_task(&pool, "dev server", None).await;
         let slug = task.slug.clone().expect("inserted tasks carry a slug");
 
-        assert!(TaskRecord::find_session_activity(&pool, &slug).await.unwrap().is_some());
-        assert!(TaskRecord::find_session_activity(&pool, &task.id.to_string())
+        assert!(TaskRecord::find_session_activity(&pool, &slug)
             .await
             .unwrap()
             .is_some());
+        assert!(
+            TaskRecord::find_session_activity(&pool, &task.id.to_string())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2000,7 +2425,12 @@ mod tests {
         .to_std()
         .unwrap();
         let drift = since_latest.abs_diff(activity.idle);
-        assert!(drift < std::time::Duration::from_secs(60), "idle {:?} vs {:?}", activity.idle, since_latest);
+        assert!(
+            drift < std::time::Duration::from_secs(60),
+            "idle {:?} vs {:?}",
+            activity.idle,
+            since_latest
+        );
     }
 
     #[tokio::test]
@@ -2037,5 +2467,328 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(activity.closed);
+    }
+    #[tokio::test]
+    async fn an_archive_carries_its_reason_until_the_status_changes() {
+        let pool = migrated_pool().await;
+        let task = inserted_task(&pool, "merged work", None).await;
+        TaskRecord::archive(&pool, task.id, ArchiveReason::Merged)
+            .await
+            .unwrap();
+        let archived = TaskRecord::get(&pool, task.id).await.unwrap();
+        assert_eq!(archived.status, TaskStatus::Cancelled);
+        assert!(archived.archived_at.is_some());
+        assert_eq!(archived.archive_reason, Some(ArchiveReason::Merged));
+
+        TaskRecord::update_status(&pool, task.id, TaskStatus::Completed)
+            .await
+            .unwrap();
+        let restored = TaskRecord::get(&pool, task.id).await.unwrap();
+        assert_eq!(restored.archived_at, None);
+        assert_eq!(restored.archive_reason, None);
+
+        TaskRecord::update_status(&pool, task.id, TaskStatus::Cancelled)
+            .await
+            .unwrap();
+        let archived_by_hand = TaskRecord::get(&pool, task.id).await.unwrap();
+        assert_eq!(archived_by_hand.archive_reason, Some(ArchiveReason::Manual));
+
+        TaskRecord::archive(&pool, task.id, ArchiveReason::Merged)
+            .await
+            .unwrap();
+        TaskRecord::update_status(&pool, task.id, TaskStatus::Cancelled)
+            .await
+            .unwrap();
+        let archived_again = TaskRecord::get(&pool, task.id).await.unwrap();
+        assert_eq!(archived_again.archive_reason, Some(ArchiveReason::Merged));
+    }
+
+    #[tokio::test]
+    async fn worktree_paths_used_by_a_session_include_shared_ones() {
+        let pool = migrated_pool().await;
+        let task = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+
+        assert_eq!(
+            TaskRecord::worktree_paths_used_by(&pool, task)
+                .await
+                .unwrap(),
+            vec![SHARED_WORKTREE.to_string()]
+        );
+    }
+
+    async fn archive(pool: &Pool<Sqlite>, task_id: Uuid) {
+        TaskRecord::update_status(pool, task_id, TaskStatus::Cancelled)
+            .await
+            .unwrap();
+    }
+
+    /// Archiving promises the session can be restored as it was, and the
+    /// worktree's uncommitted files exist nowhere else.
+    #[tokio::test]
+    async fn an_archived_sessions_worktree_never_expires() {
+        let pool = migrated_pool().await;
+        let task = task_in_worktree(&pool, SHARED_WORKTREE, Some(80)).await;
+        archive(&pool, task).await;
+
+        assert!(expired_paths(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_worktree_stays_while_any_session_on_it_is_archived() {
+        let pool = migrated_pool().await;
+        task_in_worktree(&pool, SHARED_WORKTREE, Some(90)).await;
+        let archived = task_in_worktree(&pool, SHARED_WORKTREE, Some(80)).await;
+        archive(&pool, archived).await;
+
+        assert!(expired_paths(&pool).await.is_empty());
+    }
+
+    const OWN_WORKTREE: &str = "/tmp/worktrees/ch/own";
+
+    #[tokio::test]
+    async fn exclusive_worktrees_are_those_no_other_session_uses() {
+        let pool = migrated_pool().await;
+        let task = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
+
+        assert_eq!(
+            TaskRecord::exclusive_worktree_paths(&pool, task)
+                .await
+                .unwrap(),
+            vec![OWN_WORKTREE.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_another_session_ran_in_is_not_exclusive() {
+        let pool = migrated_pool().await;
+        let task = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        let visitor = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        TaskRecord::update_worktree_state(&pool, visitor, None, false, false)
+            .await
+            .unwrap();
+
+        assert!(TaskRecord::exclusive_worktree_paths(&pool, task)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_recorded_before_any_run_is_exclusive() {
+        let pool = migrated_pool().await;
+        let task = inserted_task(&pool, "fresh", None).await;
+        TaskRecord::update_worktree_state(
+            &pool,
+            task.id,
+            Some(OWN_WORKTREE.to_string()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            TaskRecord::exclusive_worktree_paths(&pool, task.id)
+                .await
+                .unwrap(),
+            vec![OWN_WORKTREE.to_string()]
+        );
+    }
+    async fn archived_at(pool: &Pool<Sqlite>, task_id: Uuid) -> Option<DateTime<Utc>> {
+        TaskRecord::get(pool, task_id).await.unwrap().archived_at
+    }
+
+    /// Sets when the session was archived, for ordering tests.
+    async fn archived_days_ago(pool: &Pool<Sqlite>, task_id: Uuid, days: i64) {
+        archive(pool, task_id).await;
+        sqlx::query("UPDATE task_records SET archived_at = datetime('now', ?) WHERE id = ?")
+            .bind(format!("-{days} days"))
+            .bind(task_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn archiving_records_when_and_restoring_forgets_it() {
+        let pool = migrated_pool().await;
+        let task = inserted_task(&pool, "archived", None).await;
+        assert_eq!(archived_at(&pool, task.id).await, None);
+
+        archived_days_ago(&pool, task.id, 3).await;
+        let first = archived_at(&pool, task.id)
+            .await
+            .expect("archived_at is set");
+
+        archive(&pool, task.id).await;
+        assert_eq!(
+            archived_at(&pool, task.id).await,
+            Some(first),
+            "archiving an archived session keeps the original time"
+        );
+
+        TaskRecord::update_status(&pool, task.id, TaskStatus::Pending)
+            .await
+            .unwrap();
+        assert_eq!(archived_at(&pool, task.id).await, None);
+    }
+
+    /// Sessions archived before `archived_at` existed date from their last
+    /// update, written in the same format new archives use so the two order
+    /// together.
+    #[tokio::test]
+    async fn archived_at_backfill_dates_old_archives_from_their_last_update() {
+        const ARCHIVED_AT_MIGRATION: i64 = 20261123000002;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|migration| migration.version < ARCHIVED_AT_MIGRATION)
+            .cloned()
+            .collect();
+        before.run(&pool).await.unwrap();
+        let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
+            .await
+            .unwrap();
+        for (title, status) in [("archived", "cancelled"), ("open", "completed")] {
+            sqlx::query(
+                "INSERT INTO task_records (id, project_id, title, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, datetime('now'), '2026-11-19T08:30:00.123Z')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(project.id)
+            .bind(title)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT title, archived_at FROM task_records ORDER BY title")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "archived".to_string(),
+                    Some("2026-11-19 08:30:00".to_string())
+                ),
+                ("open".to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn other_status_changes_leave_a_session_unarchived() {
+        let pool = migrated_pool().await;
+        let task = inserted_task(&pool, "working", None).await;
+        for status in [
+            TaskStatus::InProgress,
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+        ] {
+            TaskRecord::update_status(&pool, task.id, status)
+                .await
+                .unwrap();
+            assert_eq!(archived_at(&pool, task.id).await, None, "{status:?}");
+        }
+    }
+
+    async fn archived_worktree_paths(pool: &Pool<Sqlite>) -> Vec<String> {
+        TaskRecord::archived_worktrees(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|worktree| worktree.path)
+            .collect()
+    }
+
+    const OLD_WORKTREE: &str = "/tmp/worktrees/ch/old";
+
+    #[tokio::test]
+    async fn archived_worktrees_come_oldest_archive_first() {
+        let pool = migrated_pool().await;
+        let recent = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
+        let old = task_in_worktree(&pool, OLD_WORKTREE, Some(1)).await;
+        archived_days_ago(&pool, recent, 1).await;
+        archived_days_ago(&pool, old, 5).await;
+
+        let worktrees = TaskRecord::archived_worktrees(&pool).await.unwrap();
+
+        assert_eq!(
+            worktrees
+                .iter()
+                .map(|w| w.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![OLD_WORKTREE, OWN_WORKTREE]
+        );
+        assert_eq!(worktrees[0].git_repo_path, "/tmp/repo");
+        assert!(worktrees[0].archived_at < worktrees[1].archived_at);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_an_unarchived_session_uses_is_not_archived() {
+        let pool = migrated_pool().await;
+        let archived = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        archived_days_ago(&pool, archived, 5).await;
+        let visitor = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        TaskRecord::update_worktree_state(&pool, visitor, None, false, false)
+            .await
+            .unwrap();
+
+        assert!(archived_worktree_paths(&pool).await.is_empty());
+    }
+
+    /// A worktree several archived sessions share is as old as its most
+    /// recent archive: that session was the last to want it.
+    #[tokio::test]
+    async fn a_shared_archived_worktree_dates_from_its_latest_archive() {
+        let pool = migrated_pool().await;
+        let first = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        let second = task_in_worktree(&pool, SHARED_WORKTREE, Some(1)).await;
+        let other = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
+        archived_days_ago(&pool, first, 9).await;
+        archived_days_ago(&pool, second, 2).await;
+        archived_days_ago(&pool, other, 5).await;
+
+        assert_eq!(
+            archived_worktree_paths(&pool).await,
+            vec![OWN_WORKTREE.to_string(), SHARED_WORKTREE.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archived_session_with_a_queued_or_running_run_keeps_its_worktree() {
+        let pool = migrated_pool().await;
+        let running = task_in_worktree(&pool, SHARED_WORKTREE, None).await;
+        archived_days_ago(&pool, running, 5).await;
+        let queued = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
+        archived_days_ago(&pool, queued, 5).await;
+        inserted_run(&pool, queued, "pending", None).await;
+
+        assert!(archived_worktree_paths(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_already_reclaimed_worktree_is_not_archived_any_more() {
+        let pool = migrated_pool().await;
+        let task = task_in_worktree(&pool, OWN_WORKTREE, Some(1)).await;
+        archived_days_ago(&pool, task, 5).await;
+        TaskRecord::mark_worktree_deleted(&pool, task, false)
+            .await
+            .unwrap();
+
+        assert!(archived_worktree_paths(&pool).await.is_empty());
     }
 }

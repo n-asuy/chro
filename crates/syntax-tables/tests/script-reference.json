@@ -1,0 +1,90 @@
+{
+  "source": "// Folding and line number reference\nexport function greet(name: string) {\n  if (name.length > 0) {\n    return { message: `Hello ${name}`, count: 42 };\n  }\n  return null;\n}\n\n// End of code fixture\n",
+  "tokens": [
+    {
+      "start": 0,
+      "end": 36,
+      "tag": "Comment"
+    },
+    {
+      "start": 37,
+      "end": 43,
+      "tag": "Keyword"
+    },
+    {
+      "start": 44,
+      "end": 52,
+      "tag": "Keyword"
+    },
+    {
+      "start": 53,
+      "end": 58,
+      "tag": "Definition"
+    },
+    {
+      "start": 59,
+      "end": 63,
+      "tag": "Definition"
+    },
+    {
+      "start": 65,
+      "end": 71,
+      "tag": "Type"
+    },
+    {
+      "start": 77,
+      "end": 79,
+      "tag": "Keyword"
+    },
+    {
+      "start": 95,
+      "end": 96,
+      "tag": "Number"
+    },
+    {
+      "start": 104,
+      "end": 110,
+      "tag": "Keyword"
+    },
+    {
+      "start": 113,
+      "end": 120,
+      "tag": "PropertyDefinition"
+    },
+    {
+      "start": 122,
+      "end": 129,
+      "tag": "SpecialString"
+    },
+    {
+      "start": 136,
+      "end": 137,
+      "tag": "SpecialString"
+    },
+    {
+      "start": 139,
+      "end": 144,
+      "tag": "PropertyDefinition"
+    },
+    {
+      "start": 146,
+      "end": 148,
+      "tag": "Number"
+    },
+    {
+      "start": 158,
+      "end": 164,
+      "tag": "Keyword"
+    },
+    {
+      "start": 165,
+      "end": 169,
+      "tag": "Keyword"
+    },
+    {
+      "start": 174,
+      "end": 196,
+      "tag": "Comment"
+    }
+  ]
+}

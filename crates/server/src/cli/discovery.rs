@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use server_contract::{
+use server_contract::operator::{
     runtime_file::{self, RuntimeFile, RUNTIME_FILE_NAME},
     ErrorBody, ErrorCode,
 };
@@ -184,7 +184,7 @@ mod tests {
                 url: "http://127.0.0.1:1".into(),
                 owner_token: "t".into(),
                 version: "0".into(),
-                contract_rev: server_contract::CONTRACT_REV.into(),
+                contract_rev: server_contract::operator::CONTRACT_REV.into(),
                 started_at: Utc::now(),
             },
         )

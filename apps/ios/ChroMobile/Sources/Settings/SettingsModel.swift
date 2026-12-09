@@ -29,9 +29,17 @@ final class SettingsModel {
     private(set) var lineHeight: Double?
     // Agents.
     private(set) var defaultAgent: AgentKind?
+    /// True while the default agent loads or saves.
+    private(set) var defaultAgentBusy = false
+    private(set) var defaultAgentError: String?
     private(set) var cliStatus: CliStatus?
     private(set) var cliLoading = false
     private(set) var cliError = false
+    /// nil while it loads, and for good on a server that does not offer it to phones.
+    private(set) var questionTool: QuestionToolSettings?
+    private(set) var questionToolLoadError = false
+    /// The last refused change per agent.
+    private(set) var questionToolErrors: [AgentKind: String] = [:]
     // MCP.
     private(set) var mcpTarget = AgentKind.claudeCode
     private var mcpTargetChosen = false
@@ -71,12 +79,14 @@ final class SettingsModel {
         case .notifications, .developer:
             break
         case .mcp:
-            if defaultAgent == nil { defaultAgent = try? await settings.defaultAgent() }
+            await loadDefaultAgent()
             if !mcpTargetChosen, let defaultAgent { mcpTarget = defaultAgent }
             if mcpFile == nil { await loadMcp() }
         case .agents:
-            if defaultAgent == nil { defaultAgent = try? await settings.defaultAgent() }
-            if cliStatus == nil { await refreshCli() }
+            async let agent: Void = loadDefaultAgent()
+            async let questions: Void = loadQuestionTool()
+            async let cli: Void = refreshCli()
+            _ = await (agent, questions, cli)
         }
     }
 
@@ -177,22 +187,72 @@ final class SettingsModel {
 
     // MARK: - Agents
 
-    func setDefaultAgent(_ agent: AgentKind) async {
-        let previous = defaultAgent
-        defaultAgent = agent
+    private func loadDefaultAgent() async {
+        guard defaultAgent == nil, !defaultAgentBusy else { return }
+        defaultAgentBusy = true
+        defer { defaultAgentBusy = false }
         do {
-            try await settings.setDefaultAgent(agent)
+            defaultAgent = try await settings.defaultAgent()
+            defaultAgentError = nil
         } catch {
-            defaultAgent = await reread(after: error) { try await self.settings.defaultAgent() } ?? previous
+            defaultAgentError = Self.message(error)
         }
     }
 
+    /// Shown once the desktop has it: the buttons wait for the save, as on the desktop.
+    func setDefaultAgent(_ agent: AgentKind) async {
+        guard agent != defaultAgent, !defaultAgentBusy else { return }
+        defaultAgentBusy = true
+        defaultAgentError = nil
+        defer { defaultAgentBusy = false }
+        do {
+            try await settings.setDefaultAgent(agent)
+            defaultAgent = agent
+        } catch {
+            let actual = await reread(after: error) { try await self.settings.defaultAgent() }
+            defaultAgent = actual ?? defaultAgent
+            defaultAgentError = actual == agent ? nil : Self.message(error)
+        }
+    }
+
+    private func loadQuestionTool() async {
+        do {
+            questionTool = try await settings.questionTool()
+            questionToolLoadError = false
+        } catch {
+            questionToolLoadError = true
+        }
+    }
+
+    /// Optimistic, then the server's answer; a failure restores what was saved.
+    func setQuestionTool(_ on: Bool, for agent: AgentKind) async {
+        guard let previous = questionTool, previous.isOn(agent) == !on else { return }
+        questionTool = previous.setting(agent, on: on)
+        do {
+            questionTool = try await settings.setQuestionTool(on, for: agent)
+            questionToolErrors[agent] = nil
+        } catch {
+            let actual = await reread(after: error) { try await self.settings.questionTool() } ?? nil
+            questionTool = actual ?? previous
+            questionToolErrors[agent] = actual?.isOn(agent) == on ? nil : Self.questionToolMessage(error)
+        }
+    }
+
+    /// agent-list.tsx `rejectionMessage`.
+    private static func questionToolMessage(_ error: any Error) -> String {
+        error as? QuestionToolRejected == .managedByArguments
+            ? "Turn questions on or off with the Ask questions switch above."
+            : "Could not save the arguments."
+    }
+
+    /// The last probe's rows stay while the next one runs.
     func refreshCli() async {
+        guard !cliLoading else { return }
         cliLoading = true
+        cliError = false
         defer { cliLoading = false }
         do {
             cliStatus = try await services.system.cliStatus()
-            cliError = false
         } catch {
             cliError = true
         }

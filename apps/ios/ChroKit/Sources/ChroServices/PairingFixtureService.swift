@@ -33,6 +33,7 @@ extension FixtureWorkspace: PairingService {
                             paired = host
                         }
                         state.activeHostID = id
+                        state.connection = .connected
                     }
                     continuation.yield(.paired(paired!))
                     continuation.finish()
@@ -50,9 +51,10 @@ extension FixtureWorkspace: PairingService {
         }
     }
 
-    /// The fixture's host never refuses: Retry finds it connected.
+    /// The fixture's host never refuses: Retry finds it connected, with its workspace.
     public func reconnect() async {
         pairingState.update { $0.connection = .connected }
+        projectState.update { $0.isLoaded = true }
     }
 
     public func remove(hostID: String) async {
