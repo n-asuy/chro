@@ -477,7 +477,7 @@ mod release_tests {
             releases.first().map(|release| release.version.as_str()),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        for expected in ["0.1.58", "0.1.59", "0.1.61", "0.1.62", "0.1.63", "0.1.65"] {
+        for expected in ["0.1.58", "0.1.59", "0.1.61", "0.1.62", "0.1.63"] {
             assert!(
                 releases
                     .iter()

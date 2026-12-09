@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.65
+## 0.1.66
 
 - The desktop app is now a native app. It replaces the previous web view based app and installs as an update over it. Installer download names stay the same, and release notes in the app come from this changelog
 - Run chro in your browser without the desktop app: `npx @chro-ai/cli` starts a local server and opens chro in your browser, and `chro web` opens a running chro there. The browser signs in with a one-time link, so the long-lived credential never appears in an address

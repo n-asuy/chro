@@ -19,7 +19,6 @@ native-surface = [
 ]
 
 [dependencies]
-process = { workspace = true }
 gpui.workspace = true
 fluid-ui.workspace = true
 ui-core.workspace = true
@@ -37,6 +36,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [dev-dependencies]
 # Platform-independent IPC and URL validation tests also run on Linux.
 reqwest.workspace = true
+# The script tests run the bridge under node.
+process.workspace = true
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
