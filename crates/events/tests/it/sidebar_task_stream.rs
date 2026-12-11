@@ -243,6 +243,9 @@ async fn one_huge_session_cannot_outgrow_a_message() {
         .await
         .unwrap();
     let path = format!("/tasks/{}", huge.id);
+    // The stream subscribes before it reads its snapshot, so the insert's own
+    // change can still arrive after the snapshot. Every change to the session
+    // must fit a message; the rename is the one that ends the wait.
     loop {
         let entry = tokio::time::timeout(Duration::from_secs(5), stream.next())
             .await
@@ -252,9 +255,12 @@ async fn one_huge_session_cannot_outgrow_a_message() {
         let LogEntry::JsonPatch(patch) = entry else {
             continue;
         };
-        if patch.to_string().contains(&path) {
-            assert!(patch.to_string().len() <= log_types::SNAPSHOT_PART_BYTES);
-            assert!(patch.to_string().contains("bbbb"));
+        let patch = patch.to_string();
+        if !patch.contains(&path) {
+            continue;
+        }
+        assert!(patch.len() <= log_types::SNAPSHOT_PART_BYTES);
+        if patch.contains("bbbb") {
             break;
         }
     }

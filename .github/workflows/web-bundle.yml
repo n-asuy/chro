@@ -34,7 +34,11 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # WEB_BUNDLE_RUNNER (labels as JSON) moves the build to a self-hosted
+    # runner; unset, it runs on a hosted one. The hosted runner's 16 GB cannot
+    # hold the grammar C build: the Lean parser alone takes about 19 GB to
+    # compile, and the whole build peaks near 44 GB.
+    runs-on: ${{ vars.WEB_BUNDLE_RUNNER && fromJSON(vars.WEB_BUNDLE_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       - name: Require a release version
@@ -71,9 +75,16 @@ jobs:
       - name: Install zig for the wasm C sources
         env:
           ZIG_VERSION: 0.16.0
-          ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+          ZIG_SHA256_X86_64: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+          ZIG_SHA256_AARCH64: ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17
         run: |
-          name="zig-x86_64-linux-$ZIG_VERSION"
+          arch=$(uname -m)
+          case $arch in
+            x86_64) ZIG_SHA256=$ZIG_SHA256_X86_64 ;;
+            aarch64) ZIG_SHA256=$ZIG_SHA256_AARCH64 ;;
+            *) echo "::error::no pinned zig for $arch"; exit 1 ;;
+          esac
+          name="zig-$arch-linux-$ZIG_VERSION"
           curl -fsSL -o "$RUNNER_TEMP/$name.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           echo "$ZIG_SHA256  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"

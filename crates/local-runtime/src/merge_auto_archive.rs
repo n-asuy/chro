@@ -97,12 +97,18 @@ pub struct GhCli {
     /// The `gh` to run; `None` looks it up on `PATH` for every call, so a
     /// `gh` installed while chro runs is picked up.
     program: Option<PathBuf>,
+    /// Arguments that precede every call's own.
+    leading: Vec<PathBuf>,
 }
 
 impl GhCli {
-    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+    /// Runs a stand-in shell script in place of `gh`, through `/bin/sh`.
+    /// Executing a just-written script directly fails with ETXTBSY on Linux
+    /// while a fork elsewhere in the process still holds it open for writing.
+    pub fn stand_in(script: impl Into<PathBuf>) -> Self {
         Self {
-            program: Some(program.into()),
+            program: Some(PathBuf::from("/bin/sh")),
+            leading: vec![script.into()],
         }
     }
 
@@ -121,6 +127,7 @@ impl GhCli {
         );
         let mut command = process::tokio_command(program);
         command
+            .args(&self.leading)
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
@@ -541,7 +548,7 @@ mod tests {
             r#"[ "$1 $2 $3" = "pr view https://github.com/o/r/pull/1" ] || exit 3
 echo '{"state":"MERGED","mergeCommit":{"oid":"f00d"}}'"#,
         );
-        let state = GhCli::with_program(gh)
+        let state = GhCli::stand_in(gh)
             .state("https://github.com/o/r/pull/1")
             .await;
         assert_eq!(
@@ -557,7 +564,7 @@ echo '{"state":"MERGED","mergeCommit":{"oid":"f00d"}}'"#,
     async fn gh_cli_reports_a_failing_gh() {
         let dir = tempfile::tempdir().unwrap();
         let gh = fake_gh(dir.path(), "echo 'no such pull request' >&2; exit 1");
-        let error = GhCli::with_program(gh).state("url").await.unwrap_err();
+        let error = GhCli::stand_in(gh).state("url").await.unwrap_err();
         assert!(error.contains("no such pull request"), "{error}");
     }
 }

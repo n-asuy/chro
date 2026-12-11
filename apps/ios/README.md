@@ -79,10 +79,6 @@ command. They do not sign or upload. To validate a built archive, use
   Add `apps/ios/scripts/assets/bundled-licenses/yaml-parser-license.txt` to
   the `paths` of `diagram-library-browser-build` in
   `tooling/provenance/third-party.json`, retaining the phone bundle notices.
-- Release owner: replace the version extraction in
-  `.github/workflows/ios-testflight.yml` with
-  `version="$(python3 apps/ios/scripts/release-version.py)"` and update its error
-  text to name `apps/desktop/Cargo.toml`.
 - Release owner: extend `ios-check.yml` path filters to root `CHANGELOG.md`,
   `apps/desktop/Cargo.toml`, root `package.json`/`bun.lock`,
   `crates/{server,server-contract,config,executors,log-types,mobile-link}/**`.

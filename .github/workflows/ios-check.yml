@@ -5,7 +5,7 @@ name: iOS Check
 on:
   push:
     branches:
-      - "**"
+      - main
     paths:
       - "apps/ios/**"
       - "crates/mobile-link/**"

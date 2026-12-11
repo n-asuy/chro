@@ -47,6 +47,16 @@ pub async fn current(repo: &Path) -> Result<Parts> {
     let copy = scratch.path().join("index");
     if Path::new(&index).exists() {
         tokio::fs::copy(&index, &copy).await?;
+        // Git re-reads files whose entries are not older than the index file
+        // and trusts the stat of the rest. A copy stamped now would make every
+        // entry look older, so a same-size edit made as recently as the index
+        // would be missed. Linux copies take a fresh timestamp; keep the
+        // original's.
+        let modified = tokio::fs::metadata(&index).await?.modified()?;
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)?
+            .set_modified(modified)?;
     }
     let copy = copy.to_str().context("Invalid scratch index path")?;
     let env = [("GIT_INDEX_FILE", copy)];
@@ -332,6 +342,44 @@ mod tests {
         git(&path, &["add", "-A"]).await.unwrap();
         git(&path, &["commit", "-q", "-m", "base"]).await.unwrap();
         path
+    }
+
+    /// An edit that keeps the size and lands in the same timestamp as the
+    /// index entry is only told apart by content. Git does that for entries
+    /// not older than the index file, so the copy capture reads must keep the
+    /// index's timestamp. `checkStat=minimal` (size and whole-second mtime
+    /// only) makes the collision certain instead of depending on the clock.
+    #[tokio::test]
+    async fn an_edit_as_recent_as_the_index_is_captured() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repo(temp.path()).await;
+        git(&repo, &["config", "core.checkStat", "minimal"])
+            .await
+            .unwrap();
+        let file = repo.join("kept.txt");
+        let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        let touch = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        // An entry recorded long after the file's timestamp is trusted by stat
+        // (git writes racy entries with no size, which would hide the case).
+        touch(&file);
+        git(&repo, &["update-index", "--refresh"]).await.unwrap();
+        std::fs::write(&file, "edit\n").unwrap();
+        touch(&file);
+        // The index is as old as the entry: git treats the entry as racy.
+        touch(&repo.join(".git/index"));
+        let state = capture(&repo).await.unwrap();
+        let work_tree = parts(&repo, &state).await.unwrap().work_tree;
+        let captured = git(&repo, &["cat-file", "-p", &format!("{work_tree}:kept.txt")])
+            .await
+            .unwrap();
+        assert_eq!(captured.trim(), "edit");
     }
 
     async fn write(repo: &Path, name: &str, content: &str) {

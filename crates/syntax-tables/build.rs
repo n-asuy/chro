@@ -1,5 +1,9 @@
 use std::{env, fs, path::PathBuf};
 
+// compile_tables.py reads this crate's external scanner source from the
+// Cargo registry; the dependency exists so Cargo downloads it.
+use arborium_cmake as _;
+
 fn main() {
     println!("cargo:rerun-if-changed=compile_tables.py");
     println!("cargo:rerun-if-changed=grammars.json");

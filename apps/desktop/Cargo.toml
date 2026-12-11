@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.66"
+version = "0.1.67"
 description = "Chro is an AI-powered productivity desktop application."
 edition.workspace = true
 license.workspace = true
@@ -62,7 +62,6 @@ file-index.workspace = true
 terminal-core = { workspace = true, features = ["native-pty"] }
 terminal-view.workspace = true
 directories.workspace = true
-chat-core.workspace = true
 chat-view.workspace = true
 agent.workspace = true
 local-api.workspace = true
@@ -109,7 +108,6 @@ fs2.workspace = true
 minisign-verify = "0.2"
 semver = "1"
 sysinfo = "0.31"
-tar = "0.4"
 once_cell = "1"
 resvg = "0.43"
 usvg = "0.43"
@@ -136,6 +134,8 @@ x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = "=0.26.3"
+# The updater unpacks the .app from its .tar.gz package.
+tar = "0.4"
 dispatch = "0.2"
 objc2 = "0.6"
 block2 = "0.6"

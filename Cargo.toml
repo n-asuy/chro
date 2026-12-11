@@ -74,7 +74,6 @@ workspace = { path = "crates/workspace" }
 settings = { path = "crates/settings", default-features = false }
 terminal-core = { path = "crates/terminal-core", default-features = false }
 file-index = { path = "crates/file-index" }
-chat-core = { path = "crates/chat-core" }
 knowledge-view = { path = "crates/knowledge-view" }
 indexmap = "2"
 agent = { path = "crates/agent" }
@@ -114,7 +113,6 @@ editor-api = { git = "ssh://git@github.com/n-asuy/vorpal.git", rev = "d2059a6a99
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "net", "time", "io-util"] }
 futures = "0.3"
 axum = "0.7"
-tower = "0.4"
 # Loopback-only HTTP client for the backend bridge (no TLS features on purpose).
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }

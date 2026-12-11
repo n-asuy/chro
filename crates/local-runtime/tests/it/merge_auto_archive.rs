@@ -399,7 +399,7 @@ async fn the_pull_request_poller_archives_a_session_once_its_pull_request_merges
     );
 
     let state = fixture.temp.path().join("pr-state.json");
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &state));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &state));
     let poller = fixture.runtime.merge_auto_archive();
 
     std::fs::write(&state, r#"{"state":"OPEN","mergeCommit":null}"#).unwrap();
@@ -451,7 +451,7 @@ async fn a_closed_pull_request_stops_being_watched_without_an_archive() {
         .unwrap();
     let state = fixture.temp.path().join("pr-state.json");
     std::fs::write(&state, r#"{"state":"CLOSED","mergeCommit":null}"#).unwrap();
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &state));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &state));
 
     let open = fixture
         .runtime
@@ -483,7 +483,7 @@ async fn a_failing_gh_keeps_the_pull_request_watched() {
     .await
     .unwrap();
     let missing = fixture.temp.path().join("missing-state.json");
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &missing));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &missing));
 
     let open = fixture
         .runtime
@@ -511,7 +511,7 @@ async fn a_pull_request_an_agent_opened_is_tracked_once_after_its_run() {
         r#"[{"number":21,"url":"https://github.com/o/r/pull/21","state":"OPEN","baseRefName":"main","mergeCommit":null}]"#,
     )
     .unwrap();
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
     let auto = fixture.runtime.merge_auto_archive();
 
     let created = auto
@@ -558,7 +558,7 @@ async fn a_pull_request_found_already_merged_archives_the_session() {
         r#"[{"number":22,"url":"https://github.com/o/r/pull/22","state":"MERGED","baseRefName":"main","mergeCommit":{"oid":"cafe"}}]"#,
     )
     .unwrap();
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
 
     let created = fixture
         .runtime
@@ -582,7 +582,7 @@ async fn a_branch_without_a_pull_request_records_nothing() {
     let (task, run, _) = fixture.session("ch/no-pr", RunStatus::Completed).await;
     std::env::set_var("FAKE_BRANCH", "ch/no-pr");
     std::fs::write(fixture.temp.path().join("pr-list.json"), "[]").unwrap();
-    let gh = GhCli::with_program(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
+    let gh = GhCli::stand_in(fake_gh(fixture.temp.path(), &fixture.temp.path().join("s")));
 
     let created = fixture
         .runtime

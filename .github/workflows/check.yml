@@ -1,14 +1,29 @@
 name: Check
 on:
+  # Branches are checked through their pull request, so a push to one does not
+  # run the same commit twice.
   push:
+    branches: [main]
     paths:
       - '**'
       - '!apps/lp/**'
+      # Documentation does not reach a build; the parity gate reads these.
+      - '!docs/**'
+      - 'docs/parity/**'
+      - 'docs/20260801_chro-orig-to-gpui-fidelity-port-plan.md'
   pull_request:
     paths:
       - '**'
       - '!apps/lp/**'
+      # Documentation does not reach a build; the parity gate reads these.
+      - '!docs/**'
+      - 'docs/parity/**'
+      - 'docs/20260801_chro-orig-to-gpui-fidelity-port-plan.md'
   workflow_dispatch:
+# A newer push to the same ref supersedes the run in progress.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
