@@ -47,7 +47,7 @@ regexes = ['''"[^"\r\n]+"\s*:\s*"[0-9a-f]{64}"''']
 [[allowlists]]
 condition = "AND"
 description = "Public mobile handshake key-derivation vectors"
-paths = ['''^crates/mobile-link/testdata/e2ee-v2-vectors\.json$''', '''^\.claude/upstream-port/mobile-pairing/e2ee-v2-vectors\.json$''']
+paths = ['''^crates/mobile-link/testdata/e2ee-v[23]-vectors\.json$''', '''^\.claude/upstream-port/mobile-pairing/e2ee-v2-vectors\.json$''']
 regexTarget = "line"
 regexes = ['''"(?:mobileToDesktopKeyHex|desktopToMobileKeyHex)"\s*:\s*"[0-9a-f]{64}"''']
 
