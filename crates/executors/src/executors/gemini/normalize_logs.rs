@@ -8,8 +8,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 use events::MsgStore;
-use futures::StreamExt;
-use json_patch::Patch;
 use log_types::{
     ActionType, CommandExitStatus, CommandRunResult, ConversationPatch, EntryIndexProvider,
     FileChange, LogEntry, NormalizedEntry, NormalizedEntryError, NormalizedEntryType, ToolResult,
@@ -17,13 +15,9 @@ use log_types::{
 };
 use serde_json::Value;
 
-use super::protocol::GeminiEvent;
+use crate::normalization::{self, Emit, Normalizer};
 
-/// A single emission from the line processor.
-enum Emit {
-    Patch(Patch),
-    SessionId(String),
-}
+use super::protocol::GeminiEvent;
 
 #[derive(Default)]
 struct LogState {
@@ -44,87 +38,52 @@ impl LogState {
     }
 }
 
-/// Stream-process the live message store into conversation patches.
-pub fn normalize_logs(msg_store: Arc<MsgStore>, worktree_path: &Path) {
-    let history = msg_store.history();
-    let entry_index = EntryIndexProvider::start_from_history(&history);
-    let worktree = worktree_path.to_string_lossy().into_owned();
-    tokio::spawn(async move {
-        let mut state = LogState::default();
-        let mut stream = msg_store.history_plus_stream();
-
-        while let Some(entry) = stream.next().await {
-            let line = match &entry {
-                LogEntry::Stdout(line) => line.clone(),
-                LogEntry::UserPrompt(prompt) => {
-                    let idx = entry_index.next();
-                    msg_store.push_patch(ConversationPatch::add_normalized_entry(
-                        idx,
-                        user_entry(prompt.clone()),
-                    ));
-                    continue;
-                }
-                LogEntry::Finished => break,
-                _ => continue,
-            };
-
-            for chunk in line.lines() {
-                for emit in process_line(chunk, &mut state, &entry_index, &worktree) {
-                    match emit {
-                        Emit::Patch(patch) => msg_store.push_patch(patch),
-                        Emit::SessionId(session_id) => msg_store.push_session_id(session_id),
-                    }
-                }
-            }
-        }
-    });
+struct GeminiNormalizer {
+    state: LogState,
+    entry_index: EntryIndexProvider,
+    worktree: String,
 }
 
-/// Reconstruct conversation patches from persisted log entries (history replay).
-pub fn replay_log_entries(entries: &[LogEntry], worktree_path: &Path) -> Vec<LogEntry> {
-    let entry_index = EntryIndexProvider::new();
-    let worktree = worktree_path.to_string_lossy().into_owned();
-    let mut state = LogState::default();
-    let mut result = log_types::ReplayLog::new();
-
-    for entry in entries {
-        let line = match entry {
-            LogEntry::Stdout(line) => line.clone(),
+impl Normalizer for GeminiNormalizer {
+    fn process(&mut self, entry: &LogEntry) -> Vec<Emit> {
+        match entry {
+            LogEntry::Stdout(line) => line
+                .lines()
+                .flat_map(|line| {
+                    process_line(line, &mut self.state, &self.entry_index, &self.worktree)
+                })
+                .collect(),
             LogEntry::UserPrompt(prompt) => {
-                let idx = entry_index.next();
-                result.push(patch_entry(ConversationPatch::add_normalized_entry(
-                    idx,
+                vec![Emit::Patch(ConversationPatch::add_normalized_entry(
+                    self.entry_index.next(),
                     user_entry(prompt.clone()),
-                )));
-                continue;
+                ))]
             }
-            LogEntry::SessionId(id) => {
-                result.push(LogEntry::SessionId(id.clone()));
-                continue;
-            }
-            LogEntry::Finished => {
-                result.push(LogEntry::Finished);
-                break;
-            }
-            _ => continue,
-        };
-
-        for chunk in line.lines() {
-            for emit in process_line(chunk, &mut state, &entry_index, &worktree) {
-                match emit {
-                    Emit::Patch(patch) => result.push(patch_entry(patch)),
-                    Emit::SessionId(session_id) => result.push(LogEntry::SessionId(session_id)),
-                }
-            }
+            _ => Vec::new(),
         }
     }
-
-    result.into_entries()
 }
 
-fn patch_entry(patch: Patch) -> LogEntry {
-    let value = serde_json::to_value(&patch).unwrap_or(Value::Null);
-    LogEntry::JsonPatch(value)
+/// Stream-process the live message store into conversation patches.
+pub fn normalize_logs(msg_store: Arc<MsgStore>, worktree_path: &Path) {
+    let normalizer = GeminiNormalizer {
+        state: LogState::default(),
+        entry_index: EntryIndexProvider::start_from_history(&msg_store.history()),
+        worktree: worktree_path.to_string_lossy().into_owned(),
+    };
+    drop(normalization::live(normalizer, msg_store));
+}
+
+/// Reconstruct conversation patches from persisted log entries.
+pub fn replay_log_entries(entries: &[LogEntry], worktree_path: &Path) -> Vec<LogEntry> {
+    normalization::replay(
+        GeminiNormalizer {
+            state: LogState::default(),
+            entry_index: EntryIndexProvider::new(),
+            worktree: worktree_path.to_string_lossy().into_owned(),
+        },
+        entries,
+    )
 }
 
 /// Turn one raw stdout line into zero or more emissions.
@@ -477,7 +436,31 @@ fn make_path_relative(path: &str, worktree: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use json_patch::Patch;
     use log_types::extract_normalized_entry_from_patch;
+
+    #[tokio::test]
+    async fn live_and_replay_share_entry_and_terminal_handling() {
+        let entries = vec![
+            LogEntry::UserPrompt("read it".into()),
+            LogEntry::SessionId("session".into()),
+            LogEntry::Stdout(r#"{"type":"init","session_id":"session","model":"auto"}"#.into()),
+            LogEntry::Stdout(concat!(
+                "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Hello\",\"delta\":true}\n",
+                "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"!\",\"delta\":true}"
+            ).into()),
+            LogEntry::Stdout("CLI chatter".into()),
+            LogEntry::Stderr("ignored stderr".into()),
+            LogEntry::Finished,
+            LogEntry::Stdout(r#"{"type":"message","role":"assistant","content":"must not render","delta":true}"#.into()),
+        ];
+        crate::normalization::tests::assert_live_replay(&entries, || GeminiNormalizer {
+            state: LogState::default(),
+            entry_index: EntryIndexProvider::new(),
+            worktree: "/workspace".into(),
+        })
+        .await;
+    }
 
     fn run(lines: &[&str], worktree: &str) -> (Vec<(usize, NormalizedEntry)>, Vec<String>) {
         let mut state = LogState::default();

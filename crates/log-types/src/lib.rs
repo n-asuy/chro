@@ -21,7 +21,10 @@ pub use entry_index::*;
 pub use normalized::*;
 pub use patch::*;
 pub use replay_log::{Fold, PatchFolder, ReplayLog, fold_value_into};
-pub use snapshot::{SNAPSHOT_PART_BYTES, SNAPSHOT_PENDING_PATH, collection_snapshot};
+pub use snapshot::{
+    RUN_WINDOW_PATH, SNAPSHOT_PART_BYTES, SNAPSHOT_PENDING_PATH, collection_snapshot,
+    collection_snapshot_with_meta,
+};
 
 /// Trait for pushing log entries to a message store.
 pub trait LogEntryPusher: Send + Sync {

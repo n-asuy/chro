@@ -1,12 +1,13 @@
-//! One session's conversation over the link (SwiftUI app:
-//! ChroServices/ConversationLiveFeed.swift and ConversationLiveService.swift).
+//! One session's conversation over the link.
 //!
 //! A `ConversationFeed` follows the streams the desktop's session view reads:
 //! the runs, their task sessions (each turn's prompt), the queue, each shown
 //! run's log (entries and approvals), and for the selected run its branch.
-//! Live runs stream; finished runs are replayed as they come to be shown,
-//! three at a time ("Load earlier history"). The session's own facts, its
-//! references and the actions (send, stop, answer) use the operator API.
+//! The run streams open on a window of the newest runs and then change run by
+//! run; runs older than the window are read a page at a time as the reader
+//! goes back. Live runs stream; finished runs are replayed as they come to be
+//! shown, three at a time ("Load earlier history"). The session's own facts,
+//! its references and the actions (send, stop, answer) use the operator API.
 pub mod cloud_result;
 pub mod images;
 pub mod links;
@@ -17,10 +18,13 @@ pub mod wire;
 pub use model::*;
 
 use super::checkout::PanelCalls;
-use super::Client;
+use super::{stream_frame, Client};
 use crate::api::ApiError;
+use backend_protocol::{PatchDocument, StreamFrame};
 use futures::future::join_all;
-use mobile_link::client::{HttpMethod, LinkError, RawRequest, StreamEvent, Subscription};
+use mobile_link::client::{LinkError, RawRequest, StreamEvent, Subscription};
+use mobile_link::routes;
+use serde::Serialize;
 use serde_json::{json, Value};
 use server_contract::operator::{
     api::{MessageAccepted, Refs, SendMessage, SessionState, SessionView, UpdateSession, WhenBusy},
@@ -30,7 +34,10 @@ use server_contract::operator::{
     },
     ErrorCode,
 };
-use server_contract::{ForkRequest, ForkWorkspace};
+use server_contract::{
+    ForkRequest, ForkWorkspace, KeyedEvent, KeyedPatchReader, RunWindow, RunWindowMeta,
+    RUN_WINDOW_PATH, TURN_PAGE_SIZE,
+};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
@@ -38,7 +45,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
-use wire::{LogMessage, Run, RunLog, StreamMessage};
+use wire::{Run, RunLog, TaskSession};
 
 const RUNS_STREAM: &str = "/streams/tasks/:task_id/runs";
 const SESSIONS_STREAM: &str = "/streams/tasks/:task_id/sessions";
@@ -156,22 +163,14 @@ impl ConversationService {
         run_id: &str,
         is_scratch: bool,
     ) -> impl Future<Output = Result<String, ApiError>> + 'static {
-        let request = ForkRequest {
+        let request = RawRequest::route(&routes::RUN_FORK, &[run_id]).body(&ForkRequest {
             workspace: (!is_scratch).then_some(ForkWorkspace::Same),
-        };
-        let body = serde_json::to_value(request).expect("a fork request encodes");
-        let calls = self.calls.clone();
-        let run_id = run_id.to_owned();
-        let task = self.client.runtime().spawn(async move {
-            calls
-                .json::<Value>(
-                    HttpMethod::Post,
-                    &["rpc", "task-runs", run_id.as_str(), "fork"],
-                    &[],
-                    Some(body),
-                )
-                .await
         });
+        let calls = self.calls.clone();
+        let task = self
+            .client
+            .runtime()
+            .spawn(async move { calls.json::<Value>(request).await });
         async move {
             let unreadable =
                 || ApiError::new(ErrorCode::Internal, "Could not continue in a new session");
@@ -194,26 +193,20 @@ impl ConversationService {
         prompt: String,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
         self.queue_call(
-            HttpMethod::Patch,
-            &["rpc", "tasks", session_id, "queue", item_id],
-            Some(json!({ "prompt": prompt })),
+            RawRequest::route(&routes::TASK_QUEUE_ITEM_UPDATE, &[session_id, item_id])
+                .body(&QueuedMessageEdit { prompt }),
         )
     }
 
-    /// Puts a waiting message at `index`: `PUT /rpc/tasks/:id/queue {item_ids}`, the whole order.
-    pub fn move_queued(
+    /// Puts the waiting messages in `item_ids`' order: `PUT /rpc/tasks/:id/queue {item_ids}`.
+    pub fn reorder_queue(
         &self,
         session_id: &str,
-        order: &[String],
-        item_id: &str,
-        index: usize,
+        item_ids: Vec<String>,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
-        let mut ids: Vec<String> = order.iter().filter(|id| *id != item_id).cloned().collect();
-        ids.insert(index.min(ids.len()), item_id.to_owned());
         self.queue_call(
-            HttpMethod::Put,
-            &["rpc", "tasks", session_id, "queue"],
-            Some(json!({ "item_ids": ids })),
+            RawRequest::route(&routes::TASK_QUEUE_REPLACE, &[session_id])
+                .body(&QueueOrder { item_ids }),
         )
     }
 
@@ -223,25 +216,21 @@ impl ConversationService {
         session_id: &str,
         item_id: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
-        self.queue_call(
-            HttpMethod::Post,
-            &["rpc", "tasks", session_id, "queue", item_id, "send"],
-            None,
-        )
+        self.queue_call(RawRequest::route(
+            &routes::TASK_QUEUE_ITEM_SEND,
+            &[session_id, item_id],
+        ))
     }
 
     fn queue_call(
         &self,
-        method: HttpMethod,
-        segments: &[&str],
-        body: Option<Value>,
+        request: RawRequest,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
         let calls = self.calls.clone();
-        let segments: Vec<String> = segments.iter().map(|s| (*s).to_owned()).collect();
         let task = self
             .client
             .runtime()
-            .spawn(async move { calls.send(method, &segments, &[], body).await.map(|_| ()) });
+            .spawn(async move { calls.send(request).await.map(|_| ()) });
         async move { task.await.expect("link tasks do not panic") }
     }
 
@@ -250,11 +239,7 @@ impl ConversationService {
         &self,
         run_id: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
-        self.queue_call(
-            HttpMethod::Post,
-            &["rpc", "task-runs", run_id, "conflicts", "abort"],
-            None,
-        )
+        self.queue_call(RawRequest::route(&routes::RUN_CONFLICTS_ABORT, &[run_id]))
     }
 
     /// Resolves the conversation's path references (path links).
@@ -283,6 +268,18 @@ impl ConversationService {
     }
 }
 
+/// A waiting message's new text (`PATCH /rpc/tasks/:id/queue/:item_id`).
+#[derive(Serialize)]
+struct QueuedMessageEdit {
+    prompt: String,
+}
+
+/// Every waiting message in its new order (`PUT /rpc/tasks/:id/queue`).
+#[derive(Serialize)]
+struct QueueOrder {
+    item_ids: Vec<String>,
+}
+
 /// How a shown run's log is being read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reading {
@@ -296,13 +293,17 @@ enum Reading {
 
 /// The documents and logs one feed holds, and the tasks reading them.
 struct FeedState {
-    runs_document: Value,
-    /// `runs_document`'s runs, oldest first.
+    /// The runs the run stream's window and older pages delivered.
+    window: RunWindow<Run>,
+    /// `window`'s runs, oldest first.
     runs: Vec<Run>,
     runs_ready: bool,
     sessions_ready: bool,
-    sessions_document: Value,
-    queue_document: Value,
+    /// The sessions (each turn's prompt) of the runs held.
+    sessions: Vec<TaskSession>,
+    /// A page of runs older than the window is being read.
+    reading_older: bool,
+    queue_document: PatchDocument,
     /// Why the runs or their prompts cannot be read now, by stream.
     document_errors: HashMap<&'static str, String>,
     logs: HashMap<String, RunLog>,
@@ -334,12 +335,13 @@ struct FeedState {
 impl FeedState {
     fn new() -> Self {
         Self {
-            runs_document: wire::empty_document(),
+            window: RunWindow::default(),
             runs: Vec::new(),
             runs_ready: false,
             sessions_ready: false,
-            sessions_document: wire::empty_document(),
-            queue_document: wire::empty_document(),
+            sessions: Vec::new(),
+            reading_older: false,
+            queue_document: wire::queue_document(),
             document_errors: HashMap::new(),
             logs: HashMap::new(),
             reading: HashMap::new(),
@@ -360,6 +362,92 @@ impl FeedState {
             origin_asked: false,
             tasks: Vec::new(),
             closed: false,
+        }
+    }
+
+    /// Applies what the run stream changed.
+    fn apply_runs(&mut self, changes: Vec<KeyedEvent>) {
+        for change in changes {
+            match change {
+                KeyedEvent::Snapshot { rows, meta } => {
+                    let has_older = meta
+                        .and_then(|meta| serde_json::from_value::<RunWindowMeta>(meta).ok())
+                        .is_some_and(|meta| meta.has_older);
+                    self.window
+                        .reset(rows.iter().filter_map(Run::parse).collect(), has_older);
+                }
+                KeyedEvent::Upsert(row) => {
+                    if let Some(run) = Run::parse(&row) {
+                        self.window.upsert(run);
+                    }
+                }
+                KeyedEvent::Remove(id) => {
+                    self.window.remove(&id);
+                }
+                KeyedEvent::Meta(_) => {}
+            }
+        }
+        self.runs = self.window.rows().iter().rev().cloned().collect();
+        self.runs_ready = true;
+    }
+
+    /// Applies what the session stream changed. A session of a run the window
+    /// does not reach is left out, like its run.
+    fn apply_sessions(&mut self, changes: Vec<KeyedEvent>) {
+        for change in changes {
+            match change {
+                KeyedEvent::Snapshot { rows, .. } => {
+                    let next: Vec<TaskSession> =
+                        rows.iter().filter_map(TaskSession::parse).collect();
+                    // Sessions of runs read by pages stay: the snapshot only
+                    // covers the window it opens with.
+                    let kept: Vec<TaskSession> = self
+                        .sessions
+                        .iter()
+                        .filter(|held| {
+                            !next.iter().any(|session| session.id == held.id)
+                                && held
+                                    .run_id
+                                    .as_ref()
+                                    .is_some_and(|run| self.runs.iter().any(|r| &r.id == run))
+                        })
+                        .cloned()
+                        .collect();
+                    self.sessions = next;
+                    self.sessions.extend(kept);
+                }
+                KeyedEvent::Upsert(row) => {
+                    let Some(session) = TaskSession::parse(&row) else {
+                        continue;
+                    };
+                    if let Some(held) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                        *held = session;
+                    } else if session.created_at.is_some_and(|at| self.window.reaches(at))
+                        || session
+                            .run_id
+                            .as_ref()
+                            .is_none_or(|run| self.runs.iter().any(|r| &r.id == run))
+                    {
+                        self.sessions.push(session);
+                    }
+                }
+                KeyedEvent::Remove(id) => self.sessions.retain(|s| s.id != id),
+                KeyedEvent::Meta(_) => {}
+            }
+        }
+        self.sessions_ready = true;
+    }
+
+    /// Adds a page of runs read just older than the window, with their prompts.
+    fn apply_older_page(&mut self, page: TurnsPage) {
+        let runs = page.runs.iter().filter_map(Run::parse).collect();
+        self.window.extend_older(runs, page.has_older);
+        self.runs = self.window.rows().iter().rev().cloned().collect();
+        for session in page.sessions.iter().filter_map(TaskSession::parse) {
+            match self.sessions.iter_mut().find(|s| s.id == session.id) {
+                Some(held) => *held = session,
+                None => self.sessions.push(session),
+            }
         }
     }
 
@@ -416,7 +504,7 @@ impl FeedState {
     /// The conversation as it stands.
     fn snapshot(&mut self, session_id: &str) -> SessionConversation {
         let shown = self.shown_runs();
-        let sessions = wire::sessions(&self.sessions_document);
+        let sessions = &self.sessions;
         self.live_run = wire::live_run(&self.runs, &self.logs, self.live_run.as_deref());
         let mut entries = Vec::new();
         // A finished run is shown with its history, prompt and all, once that is loaded.
@@ -450,7 +538,8 @@ impl FeedState {
             entries,
             is_loaded: self.runs_ready,
             history: self.history(),
-            has_earlier_history: self.runs.iter().any(|r| self.is_unloaded(r)),
+            has_earlier_history: self.window.has_older()
+                || self.runs.iter().any(|r| self.is_unloaded(r)),
             pending_approval: selected
                 .and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id)),
             queue: wire::queue(&self.queue_document),
@@ -506,6 +595,53 @@ impl Shared {
     fn subscribe(&self, stream: &str, key: &'static str, value: &str) -> Subscription {
         self.client.subscribe(stream, self.params(key, value))
     }
+
+    /// One of the session's run streams, opening on its newest runs.
+    fn subscribe_window(&self, stream: &str) -> Subscription {
+        let session = self.session_id.clone();
+        self.client.subscribe(
+            stream,
+            move || json!({ "task_id": session, "window": TURN_PAGE_SIZE }),
+        )
+    }
+}
+
+/// A page of a session's turns (`GET /rpc/tasks/:id/turns`).
+#[derive(serde::Deserialize)]
+struct TurnsPage {
+    runs: Vec<Value>,
+    sessions: Vec<Value>,
+    has_older: bool,
+}
+
+/// Where a page of turns starts: at the newest run, just older than a run,
+/// or at a run (`TurnPageStart` over the phone's run ids).
+#[derive(Clone, Copy, Debug)]
+enum TurnCursor<'a> {
+    Newest,
+    Before(&'a str),
+    Through(&'a str),
+}
+
+/// Reads a page of `session`'s turns.
+async fn read_turns(
+    client: &Client,
+    session: &str,
+    start: TurnCursor<'_>,
+    limit: usize,
+) -> Option<TurnsPage> {
+    let request =
+        RawRequest::route(&routes::TASK_TURNS, &[session]).query("limit", limit.to_string());
+    let request = match start {
+        TurnCursor::Newest => request,
+        TurnCursor::Before(run) => request.query("before", run),
+        TurnCursor::Through(run) => request.query("through", run),
+    };
+    client
+        .json::<TurnsPage>(request)
+        .await
+        .inspect_err(|error| tracing::warn!(session, ?start, %error, "turn page unavailable"))
+        .ok()
 }
 
 /// One session's conversation, kept current while it is held. Dropping it
@@ -540,20 +676,17 @@ impl ConversationFeed {
         });
         let weak = Arc::downgrade(&shared);
         let tasks = vec![
-            shared.spawn(follow_document(weak.clone(), RUNS_STREAM, |state, ops| {
-                wire::apply_patch(&mut state.runs_document, ops)?;
-                state.runs = wire::runs(&state.runs_document);
-                state.runs_ready = true;
-                Ok(())
-            })),
+            shared.spawn(follow_document(
+                weak.clone(),
+                RUNS_STREAM,
+                || KeyedPatchReader::new("task_runs", Some(RUN_WINDOW_PATH)),
+                FeedState::apply_runs,
+            )),
             shared.spawn(follow_document(
                 weak.clone(),
                 SESSIONS_STREAM,
-                |state, ops| {
-                    wire::apply_patch(&mut state.sessions_document, ops)?;
-                    state.sessions_ready = true;
-                    Ok(())
-                },
+                || KeyedPatchReader::new("task_sessions", None),
+                FeedState::apply_sessions,
             )),
             shared.spawn(follow_queue(weak.clone())),
             shared.spawn(load_facts(weak.clone())),
@@ -579,43 +712,59 @@ impl ConversationFeed {
     }
 
     /// Loads the newest page of finished runs that are not loaded: the ones that
-    /// failed and those before the window, which widens to hold them. Resolves
-    /// once each of them arrived or failed.
+    /// failed and those before the window, which widens to hold them. When every
+    /// run held is loaded and older ones exist, a page of them is read first.
+    /// Resolves once each of them arrived or failed.
     pub fn load_earlier_history(&self) -> impl Future<Output = ()> + 'static {
-        let page = {
-            let mut state = self.shared.state.lock().unwrap();
-            let finished: Vec<Run> = state
-                .runs
-                .iter()
-                .filter(|r| !r.is_active())
-                .cloned()
-                .collect();
-            let candidates: Vec<&Run> = finished
-                .iter()
-                .filter(|r| state.is_unloaded(r) && !state.reading.contains_key(&r.id))
-                .collect();
-            let page: Vec<String> = candidates
-                .iter()
-                .skip(candidates.len().saturating_sub(wire::HISTORY_PAGE))
-                .map(|r| r.id.clone())
-                .collect();
-            if let Some(first) = page.first() {
-                let index = finished.iter().position(|r| &r.id == first).unwrap_or(0);
-                state.history_limit = state.history_limit.max(finished.len() - index);
-                for id in &page {
-                    state.reading.insert(id.clone(), Reading::Requested);
-                    if let Some(task) = state.run_tasks.remove(id) {
-                        task.abort();
-                    }
-                }
-            }
-            page
-        };
-        follow_runs(&self.shared);
-        self.shared.publish();
         let weak = Arc::downgrade(&self.shared);
         let mut changes = self.receiver.clone();
         async move {
+            let mut page = match weak.upgrade() {
+                Some(shared) => reveal_earlier(&shared),
+                None => return,
+            };
+            if page.is_empty() {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let floor = {
+                    let mut state = shared.state.lock().unwrap();
+                    let floor = state
+                        .window
+                        .has_older()
+                        .then(|| state.window.floor_id())
+                        .flatten()
+                        .filter(|_| !state.reading_older);
+                    state.reading_older |= floor.is_some();
+                    floor
+                };
+                if let Some(floor) = floor {
+                    shared.publish();
+                    let client = shared.client.clone();
+                    let session = shared.session_id.clone();
+                    drop(shared);
+                    let read = read_turns(
+                        &client,
+                        &session,
+                        TurnCursor::Before(&floor),
+                        TURN_PAGE_SIZE,
+                    )
+                    .await;
+                    let Some(shared) = weak.upgrade() else {
+                        return;
+                    };
+                    {
+                        let mut state = shared.state.lock().unwrap();
+                        state.reading_older = false;
+                        if let Some(read) = read {
+                            state.apply_older_page(read);
+                        }
+                    }
+                    page = reveal_earlier(&shared);
+                    follow_runs(&shared);
+                    shared.publish();
+                }
+            }
             // Done once no run of the page is still being read.
             loop {
                 let pending = match weak.upgrade() {
@@ -669,21 +818,22 @@ enum StreamEnd {
     Gone,
 }
 
-/// Follows one of the documents the history is made from. A failure is said
-/// until data flows again; a stream that never answers is one, and is
-/// subscribed again.
+/// Follows one of the collections the history is made from, row by row. A
+/// failure is said until data flows again; a stream that never answers is
+/// one, and is subscribed again.
 async fn follow_document(
     feed: Weak<Shared>,
     stream: &'static str,
-    apply: fn(&mut FeedState, &[Value]) -> Result<(), String>,
+    reader: fn() -> KeyedPatchReader,
+    apply: fn(&mut FeedState, Vec<KeyedEvent>),
 ) {
     loop {
-        let Some(mut subscription) = feed
-            .upgrade()
-            .map(|shared| shared.subscribe(stream, "task_id", &shared.session_id))
+        let Some(mut subscription) = feed.upgrade().map(|shared| shared.subscribe_window(stream))
         else {
             return;
         };
+        // Each subscription opens with its own snapshot.
+        let mut reader = reader();
         let mut started = false;
         let mut deadline = Some(Instant::now() + FIRST_MESSAGE_LIMIT);
         let end = loop {
@@ -718,22 +868,21 @@ async fn follow_document(
                 }
                 Some(Ok(StreamEvent::Message(message))) => {
                     deadline = None;
-                    match StreamMessage::parse(&message) {
-                        StreamMessage::Failure(error) => say(&feed, stream, &error),
-                        StreamMessage::Patch(operations) => {
+                    match stream_frame(message) {
+                        StreamFrame::Error(error) => say(&feed, stream, &error),
+                        StreamFrame::JsonPatch(patch) => {
+                            let changes = reader.read(patch);
                             {
                                 let mut state = shared.state.lock().unwrap();
                                 state.document_errors.remove(stream);
-                                if let Err(error) = apply(&mut state, &operations) {
-                                    tracing::error!(stream, %error, "patch not applied");
-                                }
+                                apply(&mut state, changes);
                             }
                             if stream == RUNS_STREAM {
                                 follow_runs(&shared);
                             }
                             shared.publish();
                         }
-                        StreamMessage::Other => {}
+                        _ => {}
                     }
                 }
             }
@@ -783,11 +932,9 @@ async fn follow_queue(feed: Weak<Shared>) {
             };
             match next {
                 Some(Ok(StreamEvent::Message(message))) => {
-                    if let StreamMessage::Patch(operations) = StreamMessage::parse(&message) {
+                    if let StreamFrame::JsonPatch(patch) = stream_frame(message) {
                         let mut state = shared.state.lock().unwrap();
-                        if let Err(error) =
-                            wire::apply_patch(&mut state.queue_document, &operations)
-                        {
+                        if let Err(error) = state.queue_document.apply(&patch) {
                             tracing::error!(%error, "queue patch not applied");
                         }
                     }
@@ -801,6 +948,47 @@ async fn follow_queue(feed: Weak<Shared>) {
         drop(subscription);
         tokio::time::sleep(RESUBSCRIBE_DELAY).await;
     }
+}
+
+/// Picks the newest finished runs that are not loaded (the ones that failed
+/// and those before the shown history, which widens to hold them), marks them
+/// asked for and starts reading them. Their ids; empty when every run held is
+/// loaded.
+fn reveal_earlier(shared: &Arc<Shared>) -> Vec<String> {
+    let page = {
+        let mut state = shared.state.lock().unwrap();
+        let finished: Vec<Run> = state
+            .runs
+            .iter()
+            .filter(|r| !r.is_active())
+            .cloned()
+            .collect();
+        let candidates: Vec<&Run> = finished
+            .iter()
+            .filter(|r| state.is_unloaded(r) && !state.reading.contains_key(&r.id))
+            .collect();
+        let page: Vec<String> = candidates
+            .iter()
+            .skip(candidates.len().saturating_sub(wire::HISTORY_PAGE))
+            .map(|r| r.id.clone())
+            .collect();
+        if let Some(first) = page.first() {
+            let index = finished.iter().position(|r| &r.id == first).unwrap_or(0);
+            state.history_limit = state.history_limit.max(finished.len() - index);
+            for id in &page {
+                state.reading.insert(id.clone(), Reading::Requested);
+                if let Some(task) = state.run_tasks.remove(id) {
+                    task.abort();
+                }
+            }
+        }
+        page
+    };
+    if !page.is_empty() {
+        follow_runs(shared);
+        shared.publish();
+    }
+    page
 }
 
 /// Follows the logs of active runs and loads those of finished ones as they
@@ -917,24 +1105,24 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
                 Some(Ok(StreamEvent::Message(message))) => {
                     let ended = {
                         let mut state = shared.state.lock().unwrap();
-                        match LogMessage::parse(&message) {
-                            LogMessage::Patch(operations) => {
+                        match stream_frame(message) {
+                            StreamFrame::JsonPatch(patch) => {
                                 state
                                     .logs
                                     .entry(run_id.to_owned())
                                     .or_default()
-                                    .apply(&operations);
+                                    .apply(&patch);
                                 false
                             }
-                            LogMessage::Finished => {
+                            StreamFrame::Finished => {
                                 state.logs.entry(run_id.to_owned()).or_default().finish();
                                 true
                             }
-                            LogMessage::Failure(error) => {
+                            StreamFrame::Error(error) => {
                                 tracing::error!(run_id, %error, "run log failed");
                                 continue;
                             }
-                            LogMessage::ReplayStarted | LogMessage::Ignored => continue,
+                            _ => continue,
                         }
                     };
                     shared.publish();
@@ -1014,17 +1202,17 @@ async fn replay_from(mut subscription: Subscription, run_id: &str) -> Option<(Ru
         };
         match next {
             Some(Ok(StreamEvent::Started)) => log = RunLog::default(),
-            Some(Ok(StreamEvent::Message(message))) => match LogMessage::parse(&message) {
-                LogMessage::Patch(operations) => log.apply(&operations),
-                LogMessage::Finished => {
+            Some(Ok(StreamEvent::Message(message))) => match stream_frame(message) {
+                StreamFrame::JsonPatch(patch) => log.apply(&patch),
+                StreamFrame::Finished => {
                     log.finish();
                     return Some((log, true));
                 }
-                LogMessage::Failure(error) => {
+                StreamFrame::Error(error) => {
                     tracing::error!(run_id, %error, "replay failed");
                     return Some((log, false));
                 }
-                LogMessage::ReplayStarted | LogMessage::Ignored => {}
+                _ => {}
             },
             None => return Some((log, true)),
             Some(Err(error)) if gone(&error) => return None,
@@ -1098,8 +1286,9 @@ async fn load_branch(feed: &Weak<Shared>, run_id: &str) {
     let Some(shared) = feed.upgrade() else {
         return;
     };
-    let path = RawRequest::path(&["rpc", "task-runs", run_id, "branch-status"]);
-    let status = shared.client.json::<Value>(RawRequest::get(&path));
+    let status = shared
+        .client
+        .json::<Value>(RawRequest::route(&routes::RUN_BRANCH_STATUS, &[run_id]));
     let diff = shared
         .client
         .route(&SESSION_DIFF, &[&shared.session_id], &[], None);
@@ -1269,12 +1458,9 @@ async fn load_origin(feed: Weak<Shared>) {
     let session = shared.session_id.clone();
     drop(shared);
     let refs = client
-        .json::<server_contract::TaskContextRefsEnvelope>(RawRequest::get(RawRequest::path(&[
-            "rpc",
-            "tasks",
-            &session,
-            "context-refs",
-        ])))
+        .json::<server_contract::TaskContextRefsEnvelope>(
+            RawRequest::route(&routes::TASK_CONTEXT_REFS, &[&session]).query("per", "counterpart"),
+        )
         .await;
     let Ok(refs) = refs else {
         if let Some(shared) = feed.upgrade() {
@@ -1292,24 +1478,26 @@ async fn load_origin(feed: Weak<Shared>) {
         return;
     };
     let history = if edge.mode == "native" {
-        #[derive(serde::Deserialize)]
-        struct Runs {
-            runs: Vec<Value>,
-        }
-        let runs = client
-            .json::<Runs>(RawRequest::get(RawRequest::path(&[
-                "rpc", "tasks", &source, "runs",
-            ])))
-            .await
-            .map(|r| r.runs)
-            .unwrap_or_default();
-        let mut runs: Vec<Run> = runs.iter().filter_map(Run::parse).collect();
-        runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         let anchor = edge
             .metadata_json
             .as_deref()
             .and_then(|m| serde_json::from_str::<Value>(m).ok())
             .and_then(|m| m.get("run_id").and_then(Value::as_str).map(str::to_owned));
+        // The runs up to the anchor: a page reading back through it.
+        let start = anchor
+            .as_deref()
+            .map_or(TurnCursor::Newest, TurnCursor::Through);
+        let runs = read_turns(
+            &client,
+            &source,
+            start,
+            ContinuationOrigin::MAX_INLINED_RUNS,
+        )
+        .await
+        .map(|page| page.runs)
+        .unwrap_or_default();
+        let mut runs: Vec<Run> = runs.iter().filter_map(Run::parse).collect();
+        runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
         let mut entries = Vec::new();
         for id in ContinuationOrigin::inlined_runs(&ids, anchor.as_deref()) {
@@ -1330,12 +1518,7 @@ async fn load_origin(feed: Weak<Shared>) {
             assistant: Option<String>,
         }
         let last = client
-            .json::<LastMessage>(RawRequest::get(RawRequest::path(&[
-                "rpc",
-                "tasks",
-                &source,
-                "last-message",
-            ])))
+            .json::<LastMessage>(RawRequest::route(&routes::TASK_LAST_MESSAGE, &[&source]))
             .await
             .ok();
         OriginHistory::Digest {

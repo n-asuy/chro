@@ -27,6 +27,8 @@ pub struct CliManifest {
     /// Environment variable that holds the CLI's config root (e.g.
     /// `CODEX_HOME`). Resolved with [`resolve_home`].
     pub home_env: Option<&'static str>,
+    /// Override for the parent of `default_home` (Gemini uses `GEMINI_CLI_HOME`).
+    pub parent_home_env: Option<&'static str>,
     /// Path under `$HOME` to fall back to when `home_env` is unset (e.g.
     /// `".codex"` → `~/.codex`).
     pub default_home: Option<&'static str>,
@@ -187,6 +189,7 @@ pub const CODEX: CliManifest = CliManifest {
     command: "codex",
     env_override: Some("CODEX_BIN"),
     home_env: Some("CODEX_HOME"),
+    parent_home_env: None,
     default_home: Some(".codex"),
     candidates: CODEX_CANDIDATES,
     install_hint: "Install Codex CLI: `npm install -g @openai/codex` (macOS: `brew install --cask codex`), then run `codex login` in a terminal.",
@@ -197,7 +200,8 @@ pub const CLAUDE: CliManifest = CliManifest {
     name: "claude",
     command: "claude",
     env_override: Some("CLAUDE_BIN"),
-    home_env: Some("CLAUDE_HOME"),
+    home_env: Some("CLAUDE_CONFIG_DIR"),
+    parent_home_env: None,
     default_home: Some(".claude"),
     candidates: CLAUDE_CANDIDATES,
     install_hint: "Install Claude Code CLI: `npm install -g @anthropic-ai/claude-code` (macOS/Linux: `curl -fsSL https://claude.ai/install.sh | bash`), then run `claude` in a terminal and sign in with `/login`.",
@@ -212,6 +216,7 @@ pub const PI: CliManifest = CliManifest {
     command: "pi",
     env_override: Some("PI_BIN"),
     home_env: Some("PI_CODING_AGENT_DIR"),
+    parent_home_env: None,
     default_home: Some(".pi/agent"),
     candidates: PI_CANDIDATES,
     install_hint: "Install pi: `npm install -g @earendil-works/pi-coding-agent`, then run `pi` in a terminal and sign in with `/login`.",
@@ -221,12 +226,13 @@ pub const PI: CliManifest = CliManifest {
 ///
 /// Gemini keeps its config under `~/.gemini`; `GEMINI_CLI_HOME` relocates the
 /// *home* directory the CLI derives that from (so the config root becomes
-/// `$GEMINI_CLI_HOME/.gemini`), which is why it is not modelled as `home_env`.
+/// `$GEMINI_CLI_HOME/.gemini`), modelled by `parent_home_env`.
 pub const GEMINI: CliManifest = CliManifest {
     name: "gemini",
     command: "gemini",
     env_override: Some("GEMINI_BIN"),
     home_env: None,
+    parent_home_env: Some("GEMINI_CLI_HOME"),
     default_home: Some(".gemini"),
     candidates: GEMINI_CANDIDATES,
     install_hint: "Install Gemini CLI: `npm install -g @google/gemini-cli` (macOS: `brew install gemini-cli`), then run `gemini` in a terminal and sign in with `/auth`.",
@@ -241,6 +247,7 @@ pub const GROK: CliManifest = CliManifest {
     command: "grok",
     env_override: Some("GROK_BIN"),
     home_env: Some("GROK_HOME"),
+    parent_home_env: None,
     default_home: Some(".grok"),
     candidates: GROK_CANDIDATES,
     install_hint: "Install Grok CLI: `curl -fsSL https://x.ai/cli/install.sh | bash`, then run `grok` in a terminal and sign in.",
@@ -255,6 +262,7 @@ pub const ANTIGRAVITY: CliManifest = CliManifest {
     command: "agy",
     env_override: Some("AGY_BIN"),
     home_env: None,
+    parent_home_env: None,
     default_home: Some(".gemini/antigravity-cli"),
     candidates: ANTIGRAVITY_CANDIDATES,
     install_hint: "Install Antigravity CLI: `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS: `brew install --cask antigravity-cli`, Windows: `winget install Google.AntigravityCLI`), then run `agy` in a terminal and sign in with Google.",
@@ -269,6 +277,7 @@ pub const HERMES: CliManifest = CliManifest {
     command: "hermes",
     env_override: Some("HERMES_BIN"),
     home_env: Some("HERMES_HOME"),
+    parent_home_env: None,
     default_home: Some(".hermes"),
     candidates: HERMES_CANDIDATES,
     install_hint: "Install Hermes Agent: `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`, then run `hermes model` in a terminal to choose a model provider.",
@@ -307,8 +316,8 @@ pub fn manifest_path_dirs(manifest: &CliManifest) -> Vec<std::path::PathBuf> {
 
 /// Resolve a manifest's config home directory.
 ///
-/// Honors `home_env` when set and non-empty, otherwise joins the user's home
-/// with `default_home`. Returns `None` only when the manifest declares no
+/// Honors `home_env` when set and non-empty, otherwise joins `default_home`
+/// under `parent_home_env` or the user's home. Returns `None` only when the manifest declares no
 /// home at all or when the user has no home directory.
 pub fn resolve_home(manifest: &CliManifest) -> Option<std::path::PathBuf> {
     if let Some(env_name) = manifest.home_env
@@ -318,7 +327,13 @@ pub fn resolve_home(manifest: &CliManifest) -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(value));
     }
     let default = manifest.default_home?;
-    dirs::home_dir().map(|home| home.join(default))
+    manifest
+        .parent_home_env
+        .and_then(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(default))
 }
 
 #[cfg(test)]

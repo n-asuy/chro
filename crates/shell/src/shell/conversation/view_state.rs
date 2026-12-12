@@ -150,6 +150,9 @@ pub(in crate::shell) struct ConversationViewState {
     pub(super) list_views: RefCell<HashMap<TabId, Entity<ConversationListView>>>,
     pub(super) message_nav_views: RefCell<HashMap<TabId, Entity<ConversationMessageNavView>>>,
     pub(super) row_projections: RefCell<HashMap<TabId, ConversationRowProjection>>,
+    /// How many times a tab's rows were projected from its entries; the
+    /// performance reports and tests watch that unrelated data leaves it.
+    pub(in crate::shell) row_projection_builds: Cell<u64>,
     pub(super) entry_projections: RefCell<HashMap<TabId, chat_view::ConversationProjection>>,
     pub(super) markdown_cache: RefCell<HashMap<u64, Arc<ConversationMarkdownDocument>>>,
     pub(super) message_markdown_cache: RefCell<HashMap<String, Arc<ConversationMarkdownDocument>>>,
@@ -202,6 +205,8 @@ pub(in crate::shell) struct ConversationViewState {
     pub(in crate::shell) mermaid_render_pending: RefCell<HashSet<(String, bool)>>,
     pub(in crate::shell) mermaid_active_renders: Cell<usize>,
     pub(in crate::shell) expanded_mermaid: Option<ExpandedMermaidState>,
+    /// The transcript's type scale, which View > Zoom steps.
+    pub(in crate::shell) scale: crate::pane_zoom::ConversationScale,
     pub(in crate::shell) expanded_long_messages: HashSet<String>,
     pub(in crate::shell) measured_long_messages: HashMap<String, f32>,
     pub(in crate::shell) copied_messages: HashMap<String, u64>,
@@ -229,6 +234,11 @@ impl ConversationViewState {
 
     pub(in crate::shell) fn invalidate_row_projections(&self) {
         self.row_projections.borrow_mut().clear();
+    }
+
+    /// Projects the rows of `tab` again on their next read.
+    pub(in crate::shell) fn invalidate_row_projection(&self, tab: TabId) {
+        self.row_projections.borrow_mut().remove(&tab);
     }
 
     pub(in crate::shell) fn retain_tabs(&mut self, live_tabs: &HashSet<TabId>) {

@@ -1,43 +1,21 @@
-//! The waiting messages above the prompt (SwiftUI app: Session/SessionPromptArea.swift
-//! `QueueList`, ChroDomain/QueueRules.swift; desktop: session-queue-list.tsx):
+//! The waiting messages above the prompt (desktop: session-queue-list.tsx):
 //! each can be edited, sent now (stopping the running turn), removed, or
 //! dragged by its grip to another place in the queue.
 use super::colors::alpha;
-use super::composer::QueuePreview;
-use super::prompt_content::PromptContent;
 use super::SessionScreen;
 use crate::services::conversation::{QueuedPrompt, SessionConversation};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::icon;
 use crate::ui::text_area::TextArea;
+use domain_rules::queue::{
+    move_queue_item, queued_message_preview, rewrite_queued_text, split_queued_message,
+};
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, IntoElement, SharedString, Window};
 
 /// A queued message being rewritten.
 pub struct QueueEdit {
     pub id: String,
     pub field: Entity<TextArea>,
-}
-
-/// The markup the composer put in front, and the text the person wrote.
-pub fn split(prompt: &str) -> (String, String) {
-    let text = PromptContent::parse(prompt).text;
-    if text.is_empty() {
-        return (prompt.to_owned(), String::new());
-    }
-    match prompt.strip_suffix(text.as_str()) {
-        Some(prefix) => (prefix.to_owned(), text),
-        None => (String::new(), prompt.to_owned()),
-    }
-}
-
-/// The queued message with its written text replaced; attachments stay.
-pub fn rewrite(prompt: &str, text: &str) -> String {
-    let (prefix, _) = split(prompt);
-    if prefix.is_empty() || prefix.ends_with('\n') {
-        format!("{prefix}{text}")
-    } else {
-        format!("{prefix}\n{text}")
-    }
 }
 
 /// `{count} in queue`
@@ -207,7 +185,7 @@ fn row(
             )
             .into_any_element();
     }
-    let preview = QueuePreview::of(&item.prompt);
+    let preview = queued_message_preview(&item.prompt);
     let counts = [
         ("image", preview.images),
         ("link-2", preview.references),
@@ -228,8 +206,9 @@ fn row(
         .rounded(px(6.))
         .drag_over::<DraggedItem>(move |style, _, _, _| style.bg(alpha(p.primary, 0.08)))
         .on_drop(cx.listener(move |this, dragged: &DraggedItem, _, cx| {
-            if dragged.id != drop_order[index] {
-                this.move_queued(drop_order.clone(), dragged.id.clone(), index, cx);
+            let moved = move_queue_item(&drop_order, dragged.id.clone(), drop_order[index].clone());
+            if let Some(order) = moved {
+                this.reorder_queue(order, cx);
             }
         }))
         .child(
@@ -314,7 +293,7 @@ impl SessionScreen {
         cx: &mut Context<Self>,
     ) {
         let field = TextArea::build(cx);
-        let (_, text) = split(prompt);
+        let (_, text) = split_queued_message(prompt);
         field.update(cx, |field, cx| field.set_content(text, cx));
         cx.observe(&field, |_, _, cx| cx.notify()).detach();
         // The person just asked to edit this row: the field takes the keyboard.
@@ -337,9 +316,11 @@ impl SessionScreen {
         if text.is_empty() {
             return;
         }
-        let call =
-            self.service
-                .update_queued(&self.session_id, &item.id, rewrite(&item.prompt, &text));
+        let call = self.service.update_queued(
+            &self.session_id,
+            &item.id,
+            rewrite_queued_text(&item.prompt, &text),
+        );
         self.queue_call(call, true, cx);
     }
 
@@ -348,8 +329,8 @@ impl SessionScreen {
         self.queue_call(call, false, cx);
     }
 
-    fn move_queued(&mut self, order: Vec<String>, id: String, to: usize, cx: &mut Context<Self>) {
-        let call = self.service.move_queued(&self.session_id, &order, &id, to);
+    fn reorder_queue(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
+        let call = self.service.reorder_queue(&self.session_id, order);
         self.queue_call(call, false, cx);
     }
 
@@ -382,16 +363,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_edit_keeps_the_attachments_and_replaces_the_text() {
-        let prompt = "<context>\n<file path=\"a.rs\" />\n</context>\nFix it";
-        let (prefix, text) = split(prompt);
-        assert_eq!(text, "Fix it");
-        assert_eq!(prefix, "<context>\n<file path=\"a.rs\" />\n</context>\n");
-        assert_eq!(
-            rewrite(prompt, "Fix it properly"),
-            "<context>\n<file path=\"a.rs\" />\n</context>\nFix it properly"
-        );
-        assert_eq!(rewrite("Plain", "Other"), "Other");
+    fn the_headline_counts_the_queue() {
         assert_eq!(headline(2), "2 in queue");
     }
 }

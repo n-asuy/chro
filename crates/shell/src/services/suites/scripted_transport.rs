@@ -2,11 +2,11 @@
 //! frame, so feed protocols and deadlines run deterministically under paused
 //! time.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::StreamExt as _;
 use ui_core::host::{
     FeedFrame, Handle, HostError, HostFuture, HostStream, Request, Response, Transport,
@@ -32,6 +32,11 @@ impl Peer {
 
     /// End the stream the way a normal close does.
     pub(super) fn close(self) {}
+
+    /// The client has dropped this connection.
+    pub(super) fn is_closed(&self) -> bool {
+        self.frames.is_closed()
+    }
 }
 
 enum Script {
@@ -45,6 +50,10 @@ pub(super) struct ScriptedTransport {
     pub(super) opened: RefCell<Vec<String>>,
     pub(super) sent: RefCell<Vec<(Handle, FeedFrame)>>,
     pub(super) requests: RefCell<Vec<Request>>,
+    pub(super) reply: RefCell<Option<Response>>,
+    /// Requests wait for [`ScriptedTransport::answer`], in order.
+    pub(super) hold: Cell<bool>,
+    held: RefCell<VecDeque<oneshot::Sender<Response>>>,
 }
 
 impl ScriptedTransport {
@@ -62,6 +71,12 @@ impl ScriptedTransport {
     /// Queue a connection attempt that fails.
     pub(super) fn refuse(&self, error: HostError) {
         self.scripts.borrow_mut().push_back(Script::Refuse(error));
+    }
+
+    /// Answer the oldest held request.
+    pub(super) fn answer(&self, response: Response) {
+        let held = self.held.borrow_mut().pop_front().expect("a held request");
+        let _ = held.send(response);
     }
 
     pub(super) fn opened_count(&self) -> usize {
@@ -88,7 +103,19 @@ impl Transport for ScriptedTransport {
     /// Requests never answer: deadline tests observe the caller giving up.
     fn request(&self, request: Request) -> HostFuture<Response> {
         self.requests.borrow_mut().push(request);
-        Box::pin(std::future::pending())
+        if self.hold.get() {
+            let (answer, answered) = oneshot::channel();
+            self.held.borrow_mut().push_back(answer);
+            return Box::pin(async move {
+                answered
+                    .await
+                    .map_err(|_| HostError::Io("the test dropped the request".into()))
+            });
+        }
+        match self.reply.borrow().clone() {
+            Some(response) => Box::pin(async move { Ok(response) }),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn subscribe(&self, path_and_query: String) -> HostFuture<HostStream<FeedFrame>> {

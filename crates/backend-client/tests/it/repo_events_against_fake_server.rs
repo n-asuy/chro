@@ -7,9 +7,7 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use backend_client::{
-    BackendClient, GitScope, GitStateKind, ProjectId, RepoEventPayload, RepoEventStreamEvent,
-};
+use backend_client::{GitScope, GitStateKind, ProjectId, RepoEventPayload, RepoEventStreamEvent};
 
 #[derive(Clone, Default)]
 struct ServerState {
@@ -53,7 +51,7 @@ async fn repo_events(
 }
 
 async fn recv(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<RepoEventStreamEvent>,
+    rx: &mut backend_api::rt::sync::mpsc::UnboundedReceiver<RepoEventStreamEvent>,
 ) -> RepoEventStreamEvent {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -63,53 +61,58 @@ async fn recv(
 
 #[tokio::test]
 async fn typed_project_stream_decodes_frames_and_marks_reconnect() {
-    let state = ServerState::default();
-    let router = Router::new()
-        .route(
-            "/streams/projects/:project_id/repo-events",
-            get(repo_events),
-        )
-        .with_state(state.clone());
-    let (addr, _server) = super::support::serve(router).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let state = ServerState::default();
+            let router = Router::new()
+                .route(
+                    "/streams/projects/:project_id/repo-events",
+                    get(repo_events),
+                )
+                .with_state(state.clone());
+            let (addr, _server) = super::support::serve(router).await;
 
-    let project_id = ProjectId::from_uuid(
-        uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
-    );
-    let client = BackendClient::new(addr);
-    let mut events = client.subscribe_repo_events(GitScope::Project(project_id));
+            let project_id = ProjectId::from_uuid(
+                uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+            );
+            let client = backend_client::native_client(addr);
+            let mut events = client.subscribe_repo_events(GitScope::Project(project_id));
 
-    assert_eq!(
-        recv(&mut events).await,
-        RepoEventStreamEvent::Connected { reconnected: false }
-    );
-    assert_eq!(
-        recv(&mut events).await,
-        RepoEventStreamEvent::Event(RepoEventPayload::Files {
-            paths: Some(vec!["src/lib.rs".into()])
+            assert_eq!(
+                recv(&mut events).await,
+                RepoEventStreamEvent::Connected { reconnected: false }
+            );
+            assert_eq!(
+                recv(&mut events).await,
+                RepoEventStreamEvent::Event(RepoEventPayload::Files {
+                    paths: Some(vec!["src/lib.rs".into()])
+                })
+            );
+            assert!(matches!(
+                recv(&mut events).await,
+                RepoEventStreamEvent::Disconnected(_)
+            ));
+            assert_eq!(
+                recv(&mut events).await,
+                RepoEventStreamEvent::Connected { reconnected: true }
+            );
+            assert_eq!(
+                recv(&mut events).await,
+                RepoEventStreamEvent::Event(RepoEventPayload::Git {
+                    kinds: vec![GitStateKind::HeadMoved, GitStateKind::IndexChanged],
+                    refs: None,
+                })
+            );
+
+            assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                state.paths.lock().unwrap().as_slice(),
+                [
+                    "11111111-1111-1111-1111-111111111111",
+                    "11111111-1111-1111-1111-111111111111"
+                ]
+            );
         })
-    );
-    assert!(matches!(
-        recv(&mut events).await,
-        RepoEventStreamEvent::Disconnected(_)
-    ));
-    assert_eq!(
-        recv(&mut events).await,
-        RepoEventStreamEvent::Connected { reconnected: true }
-    );
-    assert_eq!(
-        recv(&mut events).await,
-        RepoEventStreamEvent::Event(RepoEventPayload::Git {
-            kinds: vec![GitStateKind::HeadMoved, GitStateKind::IndexChanged],
-            refs: None,
-        })
-    );
-
-    assert_eq!(state.connections.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        state.paths.lock().unwrap().as_slice(),
-        [
-            "11111111-1111-1111-1111-111111111111",
-            "11111111-1111-1111-1111-111111111111"
-        ]
-    );
+        .await;
 }

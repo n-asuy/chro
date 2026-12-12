@@ -16,6 +16,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::executors::RunOutcome;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum GeminiEvent {
@@ -78,10 +80,21 @@ pub struct GeminiResultError {
     pub message: String,
 }
 
-impl GeminiEvent {
-    pub fn is_error_result(&self) -> bool {
-        matches!(self, GeminiEvent::Result { status: Some(status), .. } if status == "error")
-    }
+/// The outcome a stdout line reports when it is the turn's `result`: an
+/// `error` status fails the turn with the CLI's message.
+pub fn turn_outcome(line: &str) -> Option<RunOutcome> {
+    let GeminiEvent::Result { status, error } = serde_json::from_str(line).ok()? else {
+        return None;
+    };
+    Some(match status.as_deref() {
+        Some("error") => RunOutcome::Failed {
+            reason: error
+                .map(|error| error.message)
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or_else(|| "Gemini reported an error.".to_string()),
+        },
+        _ => RunOutcome::Succeeded,
+    })
 }
 
 #[cfg(test)]
@@ -150,16 +163,28 @@ mod tests {
     }
 
     #[test]
-    fn result_status_error_is_detected() {
+    fn an_error_result_fails_the_turn_with_its_message() {
         let raw =
             r#"{"type":"result","status":"error","error":{"type":"auth","message":"no key"}}"#;
-        let event = serde_json::from_str::<GeminiEvent>(raw).unwrap();
-        assert!(event.is_error_result());
-        let ok = serde_json::from_str::<GeminiEvent>(
-            r#"{"type":"result","status":"success","stats":{}}"#,
-        )
-        .unwrap();
-        assert!(!ok.is_error_result());
+        assert_eq!(
+            turn_outcome(raw),
+            Some(RunOutcome::Failed {
+                reason: "no key".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_successful_result_ends_the_turn_and_other_events_do_not() {
+        assert_eq!(
+            turn_outcome(r#"{"type":"result","status":"success","stats":{}}"#),
+            Some(RunOutcome::Succeeded)
+        );
+        assert_eq!(
+            turn_outcome(r#"{"type":"message","role":"assistant","content":"x"}"#),
+            None
+        );
+        assert_eq!(turn_outcome("not json"), None);
     }
 
     #[test]

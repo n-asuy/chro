@@ -109,6 +109,10 @@ pub enum PiEvent {
     AgentEnd {
         #[serde(default, rename = "willRetry")]
         will_retry: bool,
+        /// The turn's messages; the last assistant one carries its
+        /// `stopReason` (and `errorMessage` when it failed).
+        #[serde(default)]
+        messages: Vec<Value>,
     },
     #[serde(other)]
     Other,
@@ -197,7 +201,7 @@ mod tests {
     fn agent_end_carries_will_retry() {
         let ev = serde_json::json!({ "type": "agent_end", "willRetry": false, "messages": [] });
         match serde_json::from_value::<PiEvent>(ev).unwrap() {
-            PiEvent::AgentEnd { will_retry } => assert!(!will_retry),
+            PiEvent::AgentEnd { will_retry, .. } => assert!(!will_retry),
             other => panic!("unexpected: {other:?}"),
         }
     }

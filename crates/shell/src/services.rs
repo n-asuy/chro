@@ -4,8 +4,8 @@
 //!
 //! [`SharedApiState`] is the thread-safe bridge between the (main-thread)
 //! workspace and the background drivers: request queues, optimistic state,
-//! projections and generation checks live here. Process supervision, the hook
-//! listener and the local operator API are desktop hosting in `crate::host::services`.
+//! projections and generation checks live here. Process supervision and the
+//! local operator API are desktop hosting in `crate::host::services`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -15,13 +15,11 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use backend_protocol::{
-    AppearanceConfig, DisplayEntry, ExecutorProfileId, NavProject, NotificationConfig,
-    PathProbeScope, PreferencesPayload, ProjectId, RunConversationState, RunId, Task, TaskId,
-    TaskSession, UpdateAppearanceConfigRequest, UpdateEditorConfigRequest,
-    UpdateExecutorProfileRequest, UpdateNotificationConfigRequest, UpdatePreferencesRequest,
-    WorkspaceScope,
+    AppearanceConfig, DisplayEntry, ExecutorProfileId, NotificationConfig, PathProbeScope,
+    PreferencesPayload, ProjectId, RunConversationState, RunId, Task, TaskId, TaskSession,
+    UpdateAppearanceConfigRequest, UpdateEditorConfigRequest, UpdateExecutorProfileRequest,
+    UpdateNotificationConfigRequest, UpdatePreferencesRequest, WorkspaceScope,
 };
-use ui_core::host_events::HookEvent;
 
 use crate::files_state::{
     FileDocumentState, FileResourceKey, ProjectSearchState, WorkspaceTreeState,
@@ -34,14 +32,24 @@ mod api_core;
 mod api_integrations;
 mod api_settings;
 mod api_ui;
+pub use api_ui::UiFeedReceiver;
 mod api_workspace;
 mod app_event_driver;
 pub(crate) mod backend;
 pub(crate) mod backend_drivers;
+#[cfg(not(target_arch = "wasm32"))]
+mod background;
 mod card_stats;
 mod cloud;
 mod composer_suggestions;
+mod delta;
+pub(crate) use delta::apply_map_delta;
+pub use delta::MapDelta;
+use delta::{Tracked, TrackedMap};
+mod documents;
+pub use documents::{DocumentSession, DocumentState, DocumentWriteResult};
 mod feeds;
+mod ui_state_writer;
 pub use cloud::{CloudAnswer, CloudOperation, CloudRequest};
 mod remote_hosts;
 pub use remote_hosts::{RemoteHostAnswer, RemoteHostOperation, RemoteHostRequest};
@@ -49,7 +57,7 @@ mod directory_map;
 mod path_probes;
 pub use directory_map::DirectorySnapshot;
 mod conversation_driver;
-mod nav_projection;
+mod relative_time_clock;
 mod repo_followers;
 mod request_handlers;
 mod review;
@@ -62,7 +70,11 @@ pub use types::*;
 
 // Drivers spawn, sleep and wait through this runtime; the host installs its
 // executor and clock on the drivers' thread.
-pub mod rt;
+pub mod rt {
+    pub use backend_api::rt::*;
+    #[cfg(test)]
+    pub(crate) use backend_api::test_support as testing;
+}
 
 const INITIAL_CONVERSATION_HISTORY_RUN_COUNT: usize = 3;
 // Historic replay health is measured as silence between frames. The server
@@ -99,20 +111,19 @@ struct CoreApiState {
     session_checks: Vec<SessionCheck>,
     /// Written by the backend supervisor task, not by the shell's `publish`,
     /// because backend state changes on the services thread.
-    backend_phase: BackendState,
+    backend_phase: Tracked<BackendState>,
     /// One-shot commands from the server-owned global event bus. The stream
     /// itself is shared for the whole app, matching the original registry.
     ui_events: Vec<backend_protocol::UiEventPayload>,
-    hook_events: Vec<HookEvent>,
-    /// The left-dock session list, projected from the backend's live task
-    /// stream on the services thread and pulled by the shell on its own.
-    nav: Vec<NavProject>,
+    /// A relative-time label of a listed session crossed a boundary since
+    /// the previous feed.
+    relative_times_elapsed: bool,
     /// Complete backend project list, including projects with zero tasks.
-    projects: Vec<backend_protocol::Project>,
+    projects: Tracked<Vec<backend_protocol::Project>>,
     pending_project_badge_colors: HashMap<ProjectId, Option<String>>,
     pending_path_probes: HashMap<PathProbeScope, Vec<String>>,
     path_probes: path_probes::PathProbeCache,
-    tasks: Vec<Task>,
+    tasks: Tracked<Vec<Task>>,
     task_stream_epoch: u64,
 }
 
@@ -134,11 +145,10 @@ struct ConversationApiState {
     resolved_prompt_runs: HashMap<Uuid, (TaskId, RunId)>,
     pending_prompt_cancels: Vec<PromptCancelRequest>,
     /// Full authoritative snapshots from each mounted task-runs stream.
-    task_runs: HashMap<TaskId, TaskRunsState>,
-    /// Run whose live log socket still owns the turn boundary for each task.
-    /// A terminal DB patch cannot clear this; only the log protocol's
-    /// `finished`, the socket ending, or a newer run taking ownership can.
-    streaming_run_ids: HashMap<TaskId, RunId>,
+    task_runs: TrackedMap<TaskId, TaskRunsState>,
+    /// The latest streaming run of each task. A transport disconnect does
+    /// not end a run; its follower survives until protocol completion.
+    streaming_run_ids: TrackedMap<TaskId, RunId>,
     /// One-shot acknowledgements that bind an optimistic blank session tab to
     /// the backend task created for its first prompt.
     task_promotions: Vec<TaskPromotion>,
@@ -154,6 +164,9 @@ struct ConversationApiState {
     historic_runs_loading: HashSet<RunId>,
     historic_runs_loaded: HashSet<RunId>,
     task_sessions: HashMap<TaskId, Vec<TaskSession>>,
+    /// Pages of turns past a session's run window, asked for by history
+    /// paging or a fork's anchor.
+    turn_pages: HashMap<(TaskId, backend_protocol::TurnPageStart), TurnPageState>,
     /// Each open session's `/streams/tasks/:id/queue`, in turn order.
     session_queues: HashMap<TaskId, Vec<backend_protocol::SessionQueueItem>>,
     pending_queue_withdrawals: Vec<(TaskId, Uuid)>,
@@ -163,20 +176,29 @@ struct ConversationApiState {
     /// from local tab prompt drafts: the backend collection represents task
     /// creation/retry/follow-up drafts produced by any connected client.
     task_drafts: HashMap<ProjectId, TaskDraftsState>,
-    task_context_refs: HashMap<TaskId, Vec<backend_protocol::TaskContextRef>>,
-    task_references: HashMap<TaskId, TaskReferencesState>,
+    /// The projects whose drafts the window reads; `None` until it says.
+    task_draft_projects: Option<HashSet<ProjectId>>,
+    task_draft_projects_changed: bool,
+    task_context_refs: TrackedMap<TaskId, Vec<backend_protocol::TaskContextRef>>,
+    task_references: TrackedMap<TaskId, TaskReferencesState>,
     pending_reference_refreshes: HashSet<TaskId>,
-    task_last_messages: HashMap<TaskId, backend_protocol::TaskLastMessageResponse>,
+    task_last_messages: TrackedMap<TaskId, backend_protocol::TaskLastMessageResponse>,
     conversation_entries: HashMap<TaskId, Arc<Vec<DisplayEntry>>>,
     dirty_conversation_entries: HashSet<TaskId>,
-    conversation_streams: HashMap<TaskId, ConversationStreamState>,
-    approvals: HashMap<TaskId, Vec<backend_protocol::ApprovalRecord>>,
+    conversation_streams: TrackedMap<TaskId, ConversationStreamState>,
+    approvals: TrackedMap<TaskId, Vec<backend_protocol::ApprovalRecord>>,
     approval_runs: HashMap<TaskId, HashMap<RunId, Vec<backend_protocol::ApprovalRecord>>>,
     pending_approval_responses: Vec<PendingApprovalResponse>,
     approval_response_results: Vec<ApprovalResponseResult>,
     /// Tasks newly mounted by the shell. The services loop installs one
     /// independent follower per task, so split panes never evict each other.
     pending_open_tasks: Vec<TaskId>,
+    /// The sessions the window last reported showing (tabs and cards).
+    shown_tasks: HashSet<TaskId>,
+    /// Sessions that left `shown_tasks`, for the services loop to release.
+    released_tasks: Vec<TaskId>,
+    /// Tasks forgotten since the last feed, for the window to drop.
+    forgotten_tasks: Vec<TaskId>,
     /// One-shot deep-link resolutions for runs whose owning task is not yet
     /// mounted. The server returns run, task, and project atomically.
     pending_run_lookups: HashSet<RunId>,
@@ -185,11 +207,11 @@ struct ConversationApiState {
     pending_task_previews: Vec<TaskPreviewKey>,
     /// Cached preview states, keyed by task and guarded by its backend
     /// revision so an older response can never replace a newer selection.
-    task_previews: HashMap<TaskId, TaskPreview>,
+    task_previews: TrackedMap<TaskId, TaskPreview>,
     /// Past preview turns are immutable and loaded only when the rail selects
     /// them. A pair is enough to key both pending work and the cache.
     pending_task_session_previews: HashSet<(TaskId, Uuid)>,
-    task_session_previews: HashMap<(TaskId, Uuid), TaskSessionPreviewState>,
+    task_session_previews: TrackedMap<(TaskId, Uuid), TaskSessionPreviewState>,
     /// Folder paths chosen from the project switcher and awaiting the
     /// idempotent `/rpc/projects/ensure` call.
     pending_project_paths: Vec<String>,
@@ -245,48 +267,52 @@ struct IntegrationApiState {
     image_upload_results: Vec<ImageUploadResult>,
     pending_image_deletes: Vec<Uuid>,
     pending_image_metadata: HashSet<String>,
-    image_metadata: HashMap<String, ImageMetadataState>,
+    image_metadata: TrackedMap<String, ImageMetadataState>,
     pending_review_refreshes: HashMap<backend_protocol::GitScope, u64>,
     pending_review_actions: Vec<PendingReviewAction>,
     review_action_results: Vec<ReviewActionResult>,
     review_subscription_scope: Option<backend_protocol::GitScope>,
     review_subscription_changed: bool,
+    /// A surface listing the subscribed scope's diffs is on screen.
+    review_diffs_visible: bool,
+    /// When each scope's diffs were last fetched.
+    review_diffs_loaded_at: HashMap<backend_protocol::GitScope, ui_core::host::Tick>,
     run_diff_subscription: Option<RunId>,
     run_diff_subscription_changed: bool,
     review_store: ReviewStore,
-    executor_catalog: ExecutorCatalogState,
-    executor_profile_update: ExecutorProfileUpdateState,
+    executor_catalog: Tracked<ExecutorCatalogState>,
+    executor_profile_update: Tracked<ExecutorProfileUpdateState>,
     pending_agent_models_refresh: bool,
     agent_models_refreshing: bool,
     pending_executor_profile_update: Option<UpdateExecutorProfileRequest>,
     /// The default agent changed elsewhere (`chro settings`); read it again.
     executor_profile_reload: bool,
-    task_executor_profiles: HashMap<TaskId, ExecutorProfileId>,
-    cli_status: CliStatusState,
+    task_executor_profiles: TrackedMap<TaskId, ExecutorProfileId>,
+    cli_status: Tracked<CliStatusState>,
     pending_cli_status_refresh: bool,
     launch_requests: Vec<crate::agent_launch_settings::LaunchRequest>,
     launch_results: Vec<crate::agent_launch_settings::LaunchResult>,
-    executor_install_status: ExecutorInstallStatusState,
+    executor_install_status: Tracked<ExecutorInstallStatusState>,
     pending_executor_install_status_refresh: bool,
 }
 
 struct SettingsApiState {
-    appearance_config: AppearanceConfigState,
+    appearance_config: Tracked<AppearanceConfigState>,
     pending_appearance_config_refresh: bool,
     pending_appearance_config_update: Option<UpdateAppearanceConfigRequest>,
     appearance_config_rollback: Option<AppearanceConfig>,
     appearance_in_flight: bool,
-    editor_config: EditorConfigState,
+    editor_config: Tracked<EditorConfigState>,
     pending_editor_config_refresh: bool,
     pending_editor_config_update: Option<UpdateEditorConfigRequest>,
     editor_config_rollback: Option<backend_protocol::EditorConfig>,
     editor_in_flight: bool,
     editor_in_flight_update: bool,
-    preferences: PreferencesState,
+    preferences: Tracked<PreferencesState>,
     pending_preferences_refresh: bool,
     pending_preferences_update: Option<UpdatePreferencesRequest>,
     preferences_rollback: Option<PreferencesPayload>,
-    notification_config: NotificationConfigState,
+    notification_config: Tracked<NotificationConfigState>,
     pending_notification_config_refresh: bool,
     pending_notification_config_update: Option<UpdateNotificationConfigRequest>,
     notification_config_rollback: Option<NotificationConfig>,
@@ -294,11 +320,6 @@ struct SettingsApiState {
 
 #[derive(Default)]
 struct WorkspaceApiState {
-    cdp_browser_desired: HashMap<Uuid, CdpBrowserSpec>,
-    cdp_browser_desired_changed: bool,
-    pending_cdp_browser_commands: Vec<CdpBrowserCommand>,
-    cdp_browser_statuses: HashMap<Uuid, CdpBrowserStatus>,
-    cdp_browser_frames: HashMap<Uuid, CdpBrowserFrame>,
     attached_workspace_roots:
         HashMap<WorkspaceScope, Vec<crate::files_state::AttachedWorkspaceRoot>>,
     workspace_tree_subscription: Option<WorkspaceScope>,
@@ -323,10 +344,10 @@ struct WorkspaceApiState {
     open_document_subscriptions_changed: bool,
     open_document_invalidations: Vec<OpenDocumentInvalidation>,
     cbase_invalidations: Vec<CbaseInvalidation>,
-    project_searches: HashMap<ProjectId, ProjectSearchState>,
+    project_searches: TrackedMap<ProjectId, ProjectSearchState>,
     project_search_generations: HashMap<ProjectId, u64>,
     pending_project_searches: HashMap<ProjectId, FileSearchRequest>,
-    project_folder_suggestions: HashMap<ProjectId, FolderSuggestions>,
+    project_folder_suggestions: TrackedMap<ProjectId, FolderSuggestions>,
     project_folder_suggestion_generations: HashMap<ProjectId, u64>,
     pending_project_folder_suggestions: HashMap<ProjectId, FolderSuggestionRequest>,
     pending_editor_link_searches: Vec<EditorLinkSearchRequest>,
@@ -335,20 +356,43 @@ struct WorkspaceApiState {
     /// Operations queued or in flight: requested and not yet published.
     unsettled_workspace_file_operations: HashSet<Uuid>,
     workspace_file_operation_results: Vec<WorkspaceFileOperationResult>,
-    workspace_file_operation_progress: HashMap<Uuid, WorkspaceFileOperationProgress>,
+    workspace_file_operation_progress: TrackedMap<Uuid, WorkspaceFileOperationProgress>,
+    /// Documents a save was asked for, waiting for the drivers to start
+    /// their writer.
+    pending_document_saves: Vec<DocumentSession>,
+    /// Documents with a save asked for that their writer has not finished.
+    unsettled_documents: HashMap<FileResourceKey, DocumentSession>,
+    document_write_results: Vec<DocumentWriteResult>,
 }
 
 #[derive(Default)]
 struct UiApiState {
-    /// Backend-owned UI state loaded after readiness, polled for attached-root
-    /// changes and refreshed after every successful patch. `None` distinguishes
-    /// not-yet-hydrated from an intentionally empty document.
+    /// Backend-owned UI state loaded after readiness and polled for changes
+    /// other clients make. `None` distinguishes not-yet-hydrated from an
+    /// intentionally empty document.
     ui_state: Option<Map<String, Value>>,
     /// None until an envelope arrives; Some(None) is a legacy backend.
     database: Option<Option<String>>,
+    /// The backend revision `ui_state` mirrors, plus this window's writes.
+    /// A poll that passes it back costs a 304 while nothing else changed;
+    /// `None` makes the next poll read the whole document.
+    known_revision: Option<String>,
     /// Coalesced renderer writes. A newer value for the same key replaces an
     /// older value before the 500 ms parity debounce expires.
     pending_ui_writes: Map<String, Value>,
+    /// All unacknowledged local edits, including the writer's in-flight batch.
+    local_ui_writes: Map<String, Value>,
+    local_ui_revisions: HashMap<String, u64>,
+    write_revision: u64,
+    persisted_revision: u64,
+    write_error: Option<WriteFailure>,
+    /// The keys of `ui_state` that changed since the window's last feed.
+    ui_state_changes: HashSet<String>,
+    /// The window has been sent the loaded document; later feeds carry only
+    /// `ui_state_changes`.
+    ui_state_sent: bool,
+    writer_owners: usize,
+    writer_running: bool,
     /// Monotonic change token for the UI-facing feed. The shell checks this
     /// before cloning nav/conversation payloads.
     revision: u64,
@@ -359,8 +403,13 @@ struct UiApiState {
 struct WriteFlush {
     /// File operations queued or in flight when the flush was asked for.
     awaiting: HashSet<Uuid>,
-    ui_state_written: bool,
-    done: rt::sync::oneshot::Sender<()>,
+    /// Documents with a save asked for, each until its writer has written
+    /// that revision or stopped.
+    documents: HashMap<FileResourceKey, u64>,
+    revision: u64,
+    ui_state_result: Option<Result<(), String>>,
+    errors: Vec<String>,
+    done: rt::sync::oneshot::Sender<WriteFlushResult>,
 }
 
 impl Default for CoreApiState {
@@ -373,15 +422,14 @@ impl Default for CoreApiState {
             accessibility: None,
             pending_session_checks: HashSet::new(),
             session_checks: Vec::new(),
-            backend_phase: BackendState::Idle,
+            backend_phase: Tracked::new(BackendState::Idle),
             ui_events: Vec::new(),
-            hook_events: Vec::new(),
-            nav: Vec::new(),
-            projects: Vec::new(),
+            relative_times_elapsed: false,
+            projects: Tracked::default(),
             pending_project_badge_colors: HashMap::new(),
             pending_path_probes: HashMap::new(),
             path_probes: path_probes::PathProbeCache::default(),
-            tasks: Vec::new(),
+            tasks: Tracked::default(),
             task_stream_epoch: 0,
         }
     }
@@ -428,27 +476,29 @@ impl Default for IntegrationApiState {
             image_upload_results: Vec::new(),
             pending_image_deletes: Vec::new(),
             pending_image_metadata: HashSet::new(),
-            image_metadata: HashMap::new(),
+            image_metadata: TrackedMap::default(),
             pending_review_refreshes: HashMap::new(),
             pending_review_actions: Vec::new(),
             review_action_results: Vec::new(),
             review_subscription_scope: None,
             review_subscription_changed: false,
+            review_diffs_visible: false,
+            review_diffs_loaded_at: HashMap::new(),
             run_diff_subscription: None,
             run_diff_subscription_changed: false,
             review_store: ReviewStore::default(),
-            executor_catalog: ExecutorCatalogState::Loading,
-            executor_profile_update: ExecutorProfileUpdateState::Idle,
+            executor_catalog: Tracked::new(ExecutorCatalogState::Loading),
+            executor_profile_update: Tracked::new(ExecutorProfileUpdateState::Idle),
             pending_agent_models_refresh: false,
             agent_models_refreshing: false,
             pending_executor_profile_update: None,
             executor_profile_reload: false,
-            task_executor_profiles: HashMap::new(),
-            cli_status: CliStatusState::NotLoaded,
+            task_executor_profiles: TrackedMap::default(),
+            cli_status: Tracked::new(CliStatusState::NotLoaded),
             pending_cli_status_refresh: false,
             launch_requests: Vec::new(),
             launch_results: Vec::new(),
-            executor_install_status: ExecutorInstallStatusState::NotLoaded,
+            executor_install_status: Tracked::new(ExecutorInstallStatusState::NotLoaded),
             pending_executor_install_status_refresh: false,
         }
     }
@@ -457,22 +507,22 @@ impl Default for IntegrationApiState {
 impl Default for SettingsApiState {
     fn default() -> Self {
         Self {
-            appearance_config: AppearanceConfigState::NotLoaded,
+            appearance_config: Tracked::new(AppearanceConfigState::NotLoaded),
             pending_appearance_config_refresh: false,
             pending_appearance_config_update: None,
             appearance_config_rollback: None,
             appearance_in_flight: false,
-            editor_config: EditorConfigState::NotLoaded,
+            editor_config: Tracked::new(EditorConfigState::NotLoaded),
             pending_editor_config_refresh: false,
             pending_editor_config_update: None,
             editor_config_rollback: None,
             editor_in_flight: false,
             editor_in_flight_update: false,
-            preferences: PreferencesState::NotLoaded,
+            preferences: Tracked::new(PreferencesState::NotLoaded),
             pending_preferences_refresh: false,
             pending_preferences_update: None,
             preferences_rollback: None,
-            notification_config: NotificationConfigState::NotLoaded,
+            notification_config: Tracked::new(NotificationConfigState::NotLoaded),
             pending_notification_config_refresh: false,
             pending_notification_config_update: None,
             notification_config_rollback: None,
@@ -482,7 +532,7 @@ impl Default for SettingsApiState {
 
 /// Thread-safe bridge: the shell `publish`es a snapshot and `drain_commands`,
 /// while the background API reads the snapshot and enqueues commands.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SharedApiState {
     inner: Arc<Mutex<ApiInner>>,
     launch_metrics: Option<crate::metrics::LaunchMetrics>,
@@ -491,6 +541,7 @@ pub struct SharedApiState {
     /// latest snapshot, so one outstanding permit is sufficient.
     ui_feed_notify: Arc<rt::sync::Notify>,
     ui_flush_notify: Arc<rt::sync::Notify>,
+    command_flush_notify: Arc<rt::sync::Notify>,
 }
 
 #[cfg(test)]

@@ -20,11 +20,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use browser_view::SurfaceInbox;
 use browser_view::documents::{
-    AssetSource, WORKSPACE_FOCUS_SCRIPT, code_editor_html, drawing_html, isolated_html_document,
-    media_html,
+    AssetSource, MediaKind, WORKSPACE_FOCUS_SCRIPT, code_editor_html, drawing_html,
+    isolated_html_document, media_html,
 };
-use browser_view::{NativeContentKind, SurfaceInbox};
 use futures::channel::mpsc;
 use ui_core::host::{
     HostError, Method, Request, SurfaceEvent, SurfaceKind, SurfaceSpec, Transport,
@@ -175,16 +175,11 @@ pub(crate) async fn plan(
             // viewer resolves its URL against; the app origin makes it whole.
             let path = format!("{}{}", js::window()?.origin(), served_path(&spec.resource)?);
             let kind = match spec.kind {
-                SurfaceKind::Pdf => NativeContentKind::Pdf,
-                SurfaceKind::Video => NativeContentKind::Video,
-                _ => NativeContentKind::Audio,
+                SurfaceKind::Pdf => MediaKind::Pdf,
+                SurfaceKind::Video => MediaKind::Video,
+                _ => MediaKind::Audio,
             };
-            let document = if kind == NativeContentKind::Audio {
-                browser_view::documents::audio_html(&path)
-            } else {
-                media_html(AssetSource::Served, kind, &path)
-            };
-            Ok(inline(document))
+            Ok(inline(media_html(AssetSource::Served, kind, &path)))
         }
         SurfaceKind::Html => match spec.resource.strip_prefix(OFFLINE_HTML_PREFIX) {
             Some(html) => sandboxed(FrameDocument::Inline(with_shim(

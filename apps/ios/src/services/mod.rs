@@ -25,6 +25,7 @@ pub mod system;
 pub mod ui_state;
 
 use crate::api::{envelope_result, ApiError};
+use backend_protocol::StreamFrame;
 use mobile_link::client::{Link, RawRequest, RawResponse, Subscription};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -94,8 +95,9 @@ impl Client {
         self.run(async move { link.send(&request, timeout).await.map_err(ApiError::from) })
     }
 
-    /// A `/rpc/*` call whose 2xx answer is a JSON body of type `T`; any other
-    /// answer is an `ApiError` carrying the status and the server's message.
+    /// A router call (`RawRequest::route` over `mobile_link::routes`) whose 2xx
+    /// answer is a JSON body of type `T`; any other answer is an `ApiError`
+    /// carrying the status and the server's message.
     pub fn json<T: DeserializeOwned + Send + 'static>(
         &self,
         request: RawRequest,
@@ -104,22 +106,18 @@ impl Client {
         async move { decode_json(response.await?) }
     }
 
-    /// An image upload (`/rpc/images/upload` and the task and run variants).
+    /// An image upload to an upload route (`routes::IMAGES_UPLOAD`).
     pub fn upload(
         &self,
-        path: &str,
+        request: RawRequest,
         file_name: &str,
         content_type: &str,
         data: Vec<u8>,
     ) -> impl Future<Output = Result<RawResponse, ApiError>> + 'static {
         let link = self.link.clone();
-        let (path, file_name, content_type) = (
-            path.to_owned(),
-            file_name.to_owned(),
-            content_type.to_owned(),
-        );
+        let (file_name, content_type) = (file_name.to_owned(), content_type.to_owned());
         self.run(async move {
-            link.upload(&path, &file_name, &content_type, &data, None)
+            link.upload(&request, &file_name, &content_type, &data, None)
                 .await
                 .map_err(ApiError::from)
         })
@@ -134,34 +132,19 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&Req>,
     ) -> impl Future<Output = Result<Res, ApiError>> + 'static {
-        let mut request = RawRequest::new(method(route.method), route.path(params));
+        let mut request = RawRequest::operator(method(route.method), route.path(params));
         for (key, value) in query {
             request = request.query(*key, *value);
         }
-        let encoded = if route.is_mutating() {
-            let body = body
-                .map(serde_json::to_value)
-                .transpose()
-                .map(|b| b.unwrap_or_else(|| Value::Object(Default::default())));
-            Some(body)
-        } else {
-            None
-        };
-        let response = match encoded {
-            Some(Err(error)) => {
-                let message = error.to_string();
-                return futures::future::Either::Left(async move {
-                    Err(ApiError::new(ErrorCode::InvalidRequest, message))
-                });
+        if route.is_mutating() {
+            request = match body {
+                Some(body) => request.body(body),
+                None => request.body(&serde_json::Map::new()),
             }
-            Some(Ok(body)) => self.send(
-                request
-                    .body(body)
-                    .request_id(uuid::Uuid::new_v4().to_string()),
-            ),
-            None => self.send(request),
-        };
-        futures::future::Either::Right(async move { envelope_result(response.await?) })
+            .request_id(uuid::Uuid::new_v4().to_string());
+        }
+        let response = self.send(request);
+        async move { envelope_result(response.await?) }
     }
 
     /// A desktop stream (`/streams/...`), kept across reconnects.
@@ -183,6 +166,12 @@ fn method(method: server_contract::operator::routes::Method) -> mobile_link::cli
         Method::Patch => HttpMethod::Patch,
         Method::Delete => HttpMethod::Delete,
     }
+}
+
+/// One message of a `/streams/*` or `/rpc/*` stream, decoded as the desktop
+/// decodes it.
+pub fn stream_frame(message: Value) -> StreamFrame {
+    StreamFrame::from_value(message)
 }
 
 /// A 2xx JSON answer as `T`; anything else as the error it reports.
@@ -228,6 +217,7 @@ fn status_code(status: u16) -> ErrorCode {
 mod tests {
     use super::*;
     use mobile_link::client::testing::{default_answer, ok, FakeDesk};
+    use mobile_link::routes;
     use serde_json::json;
 
     async fn client(desk: &FakeDesk) -> Client {
@@ -246,17 +236,20 @@ mod tests {
                     json!({"status": 200, "body": {"projects": [{"id": "p1"}]}}),
                 )]
             }
-            ("request", Some("/rpc/missing")) => vec![ok(
+            ("request", Some("/rpc/projects/missing")) => vec![ok(
                 &r.id,
                 json!({"status": 404, "contentType": "text/plain", "text": "Project not found"}),
             )],
             _ => default_answer(r),
         });
         let client = client(&desk).await;
-        let projects: Value = client.json(RawRequest::get("/rpc/projects")).await.unwrap();
+        let projects: Value = client
+            .json(RawRequest::route(&routes::PROJECTS, &[]))
+            .await
+            .unwrap();
         assert_eq!(projects["projects"][0]["id"], "p1");
         let missing = client
-            .json::<Value>(RawRequest::get("/rpc/missing"))
+            .json::<Value>(RawRequest::route(&routes::PROJECT, &["missing"]))
             .await
             .unwrap_err();
         assert!(missing.is(ErrorCode::NotFound));

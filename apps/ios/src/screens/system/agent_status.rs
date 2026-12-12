@@ -1,6 +1,5 @@
-//! workspace-layout/components/agent-status-menu.tsx as a sheet (the SwiftUI
-//! app's AgentStatusSheet.swift): chro's server and release, the agent skill,
-//! and each agent CLI. Registering the command and installing
+//! workspace-layout/components/agent-status-menu.tsx as a sheet: chro's server
+//! and release, the agent skill, and each agent CLI. Registering the command and installing
 //! the skill write to the desktop computer, so the phone shows the commands
 //! the desktop's web build shows.
 use super::SystemContext;

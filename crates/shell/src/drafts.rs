@@ -3,9 +3,11 @@
 //! document so switching projects, closing windows, and restarting the app do
 //! not merge or discard independent composers.
 
+use domain_rules::prompt_markup::{
+    compose_prompt, file_tag, session_tag, skill_tag, PageAnnotations,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use server_contract::util::escape_xml_attr;
 use workspace::TabId;
 
 use backend_protocol::ContextRefRequest;
@@ -108,107 +110,6 @@ pub struct PreparedPromptPayload {
     pub prompt: String,
     pub context_refs: Vec<ContextRefRequest>,
     pub selected_skill_ids: Vec<String>,
-}
-
-/// CSS-pixel box of an annotated element, relative to the page viewport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnnotationRect {
-    pub x: i64,
-    pub y: i64,
-    pub width: i64,
-    pub height: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnnotationViewport {
-    pub width: i64,
-    pub height: i64,
-}
-
-/// One comment the user pinned on an element of a rendered page.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageAnnotation {
-    /// CSS selector that resolves to the element within the page.
-    pub selector: String,
-    /// Short human label, e.g. `button "Start trial"`.
-    pub element: String,
-    /// Visible text of the element, trimmed, when it has any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    pub rect: AnnotationRect,
-    pub comment: String,
-}
-
-/// Every comment made on one rendered document in a single annotation pass.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageAnnotations {
-    /// Path of the annotated document, as the editor names it.
-    pub path: String,
-    pub viewport: Option<AnnotationViewport>,
-    pub notes: Vec<PageAnnotation>,
-}
-
-impl PageAnnotations {
-    pub fn tooltip_content(&self) -> String {
-        self.notes
-            .iter()
-            .enumerate()
-            .map(|(index, note)| format!("{}. {}", index + 1, note.comment))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Label shown on the composer pill for an annotation pass.
-    pub fn display_content(&self) -> String {
-        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        let count = self.notes.len();
-        format!(
-            "{name} · {count} {}",
-            if count == 1 { "note" } else { "notes" }
-        )
-    }
-
-    fn context_tag(&self) -> String {
-        const DESCRIPTION: &str = "Comments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.";
-        let viewport = self
-            .viewport
-            .map(|viewport| format!(" viewport=\"{}x{}\"", viewport.width, viewport.height))
-            .unwrap_or_default();
-        let mut lines = vec![
-            format!(
-                "<page_annotations path=\"{}\"{viewport}>",
-                escape_xml_attr(&self.path)
-            ),
-            DESCRIPTION.to_string(),
-        ];
-        for (index, note) in self.notes.iter().enumerate() {
-            let AnnotationRect {
-                x,
-                y,
-                width,
-                height,
-            } = note.rect;
-            lines.push(format!(
-                "<annotation n=\"{}\" selector=\"{}\" rect=\"{x},{y},{width},{height}\">",
-                index + 1,
-                escape_xml_attr(&note.selector)
-            ));
-            lines.push(format!(
-                "<element>{}</element>",
-                escape_xml_attr(&note.element)
-            ));
-            if let Some(text) = &note.text {
-                lines.push(format!("<text>{}</text>", escape_xml_attr(text)));
-            }
-            lines.push(format!(
-                "<comment>{}</comment>",
-                escape_xml_attr(&note.comment)
-            ));
-            lines.push("</annotation>".to_string());
-        }
-        lines.push("</page_annotations>".to_string());
-        lines.join("\n")
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,15 +382,7 @@ impl StoredPromptDraft {
                     ..
                 } if seen_files.insert(path.clone()) => {
                     let kind = if *is_file { "file" } else { "directory" };
-                    let branch_attr = branch
-                        .as_deref()
-                        .filter(|branch| !branch.is_empty())
-                        .map(|branch| format!(" branch=\"{}\"", escape_xml_attr(branch)))
-                        .unwrap_or_default();
-                    context_tags.push(format!(
-                        "<{kind} path=\"{}\"{branch_attr} />",
-                        escape_xml_attr(path)
-                    ));
+                    context_tags.push(file_tag(path, *is_file, branch.as_deref()));
                     context_refs.push(context_ref(
                         kind,
                         None,
@@ -501,15 +394,7 @@ impl StoredPromptDraft {
                 PromptPart::Session {
                     task_id, branch, ..
                 } if seen_sessions.insert(task_id.clone()) => {
-                    let branch_attr = branch
-                        .as_deref()
-                        .filter(|branch| !branch.is_empty())
-                        .map(|branch| format!(" branch=\"{}\"", escape_xml_attr(branch)))
-                        .unwrap_or_default();
-                    context_tags.push(format!(
-                        "<past_session task_id=\"{}\"{branch_attr}>\nReferenced session. A summary is injected at execution time; run `chro session read {task_id} --format markdown` for the full transcript.\n</past_session>",
-                        escape_xml_attr(task_id)
-                    ));
+                    context_tags.push(session_tag(task_id, branch.as_deref()));
                     context_refs.push(context_ref(
                         "session",
                         Some(task_id.clone()),
@@ -533,37 +418,17 @@ impl StoredPromptDraft {
                 }
                 PromptPart::Skill { id, name, .. } if seen_skills.insert(id.clone()) => {
                     selected_skill_ids.push(id.clone());
-                    skill_tags.push(format!(
-                        "<skill id=\"{}\" name=\"{}\" />",
-                        escape_xml_attr(id),
-                        escape_xml_attr(name)
-                    ));
+                    skill_tags.push(skill_tag(id, name));
                 }
                 _ => {}
             }
         }
 
-        let context = (!context_tags.is_empty())
-            .then(|| format!("<context>\n{}\n</context>", context_tags.join("\n")));
-        let skills = (!skill_tags.is_empty()).then(|| {
-            format!(
-                "<skills_context>\n{}\n</skills_context>",
-                skill_tags.join("\n")
-            )
-        });
-        let images = server_contract::image_lines(
-            uploaded_images
-                .iter()
-                .map(|(name, path)| (name.as_str(), path.as_str())),
-        );
-        let text = self.text_content().trim().to_string();
-        let prompt = [context, skills, images, (!text.is_empty()).then_some(text)]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
+        let images: Vec<(&str, &str)> = uploaded_images
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_str()))
+            .collect();
+        let prompt = compose_prompt(&context_tags, &skill_tags, &images, &self.text_content());
 
         (!prompt.is_empty()).then_some(PreparedPromptPayload {
             prompt,
@@ -683,6 +548,7 @@ pub fn storage_key(tab_id: TabId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain_rules::prompt_markup::{AnnotationRect, AnnotationViewport, PageAnnotation};
 
     #[test]
     fn key_and_json_match_the_original_v1_contract() {
@@ -1068,11 +934,12 @@ mod tests {
         let stored = serde_json::to_value(&draft).unwrap();
         assert_eq!(StoredPromptDraft::from_value(&stored), Some(draft.clone()));
 
-        let parsed =
-            crate::user_content::parse_context_from_content(&draft.prepare().unwrap().prompt);
+        let parsed = domain_rules::prompt_markup::parse_context_from_content(
+            &draft.prepare().unwrap().prompt,
+        );
         assert_eq!(
             parsed.context_entries,
-            vec![crate::user_content::ContextEntry::Annotations(page)]
+            vec![domain_rules::prompt_markup::ContextEntry::Annotations(page)]
         );
     }
 

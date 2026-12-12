@@ -1,16 +1,4 @@
-/// `error` of an `ok:false` RPC response.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RpcError {
-    pub code: String,
-    pub message: String,
-    /// `error.data`, when present and not null.
-    pub data: Option<serde_json::Value>,
-}
-
-impl RpcError {
-    pub const UNAUTHORIZED: &'static str = "unauthorized";
-    pub const INCOMPATIBLE_API: &'static str = "incompatible_api";
-}
+use crate::wire::ReplyError;
 
 /// Failures of link calls that are not the server's answer, and the server's
 /// `ok:false` answer itself.
@@ -26,8 +14,9 @@ pub enum LinkError {
     IncompatibleApi,
     #[error("The connection was closed.")]
     Stopped,
+    /// The host answered `ok: false`.
     #[error("{}", .0.message)]
-    Rpc(RpcError),
+    Rpc(ReplyError),
     /// Larger than the host accepts (a 1 MiB message, a 20 MiB upload); nothing was sent.
     #[error("The request is too large to send to the desktop.")]
     RequestTooLarge,

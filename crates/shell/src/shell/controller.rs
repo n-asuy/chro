@@ -2,19 +2,11 @@
 
 use super::*;
 use crate::motion::tailwind_ease_out;
-use crate::session_queue::ComposerSubmitIntent;
+use domain_rules::queue::ComposerSubmitIntent;
 
 impl ChroShell {
     pub(super) fn locale(&self) -> Locale {
-        match self
-            .settings_state
-            .preferences
-            .current()
-            .map(|value| value.language)
-        {
-            Some(backend_protocol::LanguagePreference::Ja) => Locale::Ja,
-            Some(backend_protocol::LanguagePreference::En) | None => Locale::En,
-        }
+        self.locale
     }
 
     pub(super) fn text(&self, key: T) -> &'static str {
@@ -31,7 +23,7 @@ impl ChroShell {
 
     pub(super) fn configure_palette_input(
         input: &Entity<TextInput>,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) {
         let change_target = shell.clone();
@@ -39,21 +31,21 @@ impl ChroShell {
             input.set_bare(true);
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_target.update(cx, |shell, cx| {
+                let _ = change_target.update(cx, |shell, cx| {
                     shell.workspace.command_palette.set_query(query);
                     shell.schedule_palette_preview(cx);
                     cx.notify();
                 });
             });
             input.set_on_submit(move |_query, window, cx| {
-                shell.update(cx, |shell, cx| shell.activate_palette_selection(window, cx));
+                let _ = shell.update(cx, |shell, cx| shell.activate_palette_selection(window, cx));
             });
         });
     }
 
     pub(super) fn configure_file_search_input(
         input: &Entity<TextInput>,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) {
         let change_target = shell.clone();
@@ -61,14 +53,15 @@ impl ChroShell {
             input.set_bare(true);
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_target.update(cx, |shell, cx| shell.file_search_query_changed(query, cx));
+                let _ = change_target
+                    .update(cx, |shell, cx| shell.file_search_query_changed(query, cx));
             });
             // Enter reaches the input as its submit action, never as a key
             // event, so choosing the selected suggestion happens here.
             input.set_on_submit(move |query, _window, cx| {
                 let query = query.to_string();
-                shell.update(cx, |shell, cx| {
-                    let Some(next) = shell.selected_file_search_completion(&query) else {
+                let _ = shell.update(cx, |shell, cx| {
+                    let Some(next) = shell.selected_file_search_completion(&query, cx) else {
                         shell.commit_file_search_history(&query);
                         shell.run_file_search(query, cx);
                         return;
@@ -76,10 +69,11 @@ impl ChroShell {
                     // The input is still handling its submit; write its text
                     // once that returns.
                     let input = shell.file_search_input.clone();
-                    let target = cx.entity();
+                    let target = cx.weak_entity();
                     cx.defer(move |cx| {
                         input.update(cx, |input, cx| input.set_content(next.clone(), cx));
-                        target.update(cx, |shell, cx| shell.file_search_query_changed(next, cx));
+                        let _ = target
+                            .update(cx, |shell, cx| shell.file_search_query_changed(next, cx));
                     });
                 });
             });
@@ -104,7 +98,7 @@ impl ChroShell {
 
     fn build_overview_project_search_input(
         locale: Locale,
-        this: Entity<Self>,
+        this: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
         let overview_project_search_input =
@@ -116,14 +110,14 @@ impl ChroShell {
                 input.set_bare(true);
                 input.set_on_change(move |query, _window, cx| {
                     let query = query.to_string();
-                    change_target.update(cx, |shell, cx| {
+                    let _ = change_target.update(cx, |shell, cx| {
                         shell.overview_project_switcher_query = query;
                         shell.overview_project_switcher_active_index = 0;
                         cx.notify();
                     });
                 });
                 input.set_on_submit(move |_query, _window, cx| {
-                    submit_target.update(cx, |shell, cx| {
+                    let _ = submit_target.update(cx, |shell, cx| {
                         shell.activate_overview_project_switcher_selection(cx)
                     });
                 });
@@ -140,7 +134,7 @@ impl ChroShell {
             .content()
             .to_owned();
         self.overview_project_search_input =
-            Self::build_overview_project_search_input(locale, cx.entity(), cx);
+            Self::build_overview_project_search_input(locale, cx.weak_entity(), cx);
         if !overview_query.is_empty() {
             self.overview_project_search_input.update(cx, |input, cx| {
                 input.set_content(overview_query, cx);
@@ -156,7 +150,7 @@ impl ChroShell {
             cx,
             locale.original_text(T::CommandPalettePlaceholder),
         );
-        Self::configure_palette_input(&palette_input, cx.entity(), cx);
+        Self::configure_palette_input(&palette_input, cx.weak_entity(), cx);
         if !palette_query.is_empty() {
             palette_input.update(cx, |input, cx| input.set_content(palette_query, cx));
         }
@@ -164,7 +158,7 @@ impl ChroShell {
 
         let file_query = self.file_search_input.read(cx).content().to_owned();
         let file_search_input = crate::input_chrome::build_text_input(cx, FILE_SEARCH_PLACEHOLDER);
-        Self::configure_file_search_input(&file_search_input, cx.entity(), cx);
+        Self::configure_file_search_input(&file_search_input, cx.weak_entity(), cx);
         if !file_query.is_empty() {
             file_search_input.update(cx, |input, cx| input.set_content(file_query, cx));
         }
@@ -192,7 +186,7 @@ impl ChroShell {
         for tab_id in branch_tabs {
             let input = Self::build_branch_search(
                 tab_id,
-                cx.entity(),
+                cx.weak_entity(),
                 locale.original_text(T::BranchSelectorSearchPlaceholder),
                 cx,
             );
@@ -215,7 +209,7 @@ impl ChroShell {
         for tab_id in model_tabs {
             let input = Self::build_runtime_model_search(
                 tab_id,
-                cx.entity(),
+                cx.weak_entity(),
                 locale.original_text(T::ModelSelectorSearchPlaceholder),
                 cx,
             );
@@ -325,7 +319,7 @@ impl ChroShell {
             metrics.mark("workspace_local_layout_restored_ms");
         }
 
-        let this = cx.entity();
+        let this = cx.weak_entity();
         let composers = workspace
             .layout
             .tabs()
@@ -367,12 +361,12 @@ impl ChroShell {
             archive_search_input.update(cx, |input, _cx| {
                 input.set_bare(true);
                 input.set_on_change(move |query, _window, cx| {
-                    change_target.update(cx, |shell, cx| {
+                    let _ = change_target.update(cx, |shell, cx| {
                         shell.search_archive(query.to_string(), cx);
                     });
                 });
                 input.set_on_submit(move |_query, _window, cx| {
-                    submit_target
+                    let _ = submit_target
                         .update(cx, |shell, cx| shell.restore_selected_archived_session(cx));
                 });
             });
@@ -391,13 +385,13 @@ impl ChroShell {
                 input.set_submit_on_control_enter(true, cx);
                 input.set_on_submit(move |value, _window, cx| {
                     let message = value.to_string();
-                    submit_target
+                    let _ = submit_target
                         .update(cx, |shell, cx| shell.submit_feedback_message(message, cx));
                 });
                 input.set_min_height(104.0, cx);
                 input.set_max_height(180.0, cx);
                 input.set_on_document_change(move |_text, _atoms, _cursor, _window, cx| {
-                    change_target.update(cx, |_shell, cx| cx.notify());
+                    let _ = change_target.update(cx, |_shell, cx| cx.notify());
                 });
             });
         }
@@ -411,7 +405,7 @@ impl ChroShell {
             skills_search_input.update(cx, |input, _cx| {
                 input.set_bare(true);
                 input.set_on_change(move |_query, _window, cx| {
-                    change_target.update(cx, |_shell, cx| cx.notify());
+                    let _ = change_target.update(cx, |_shell, cx| cx.notify());
                 });
             });
         }
@@ -424,11 +418,11 @@ impl ChroShell {
             let change_target = this.clone();
             mobile_address_input.update(cx, |input, _cx| {
                 input.set_on_change(move |_text, _window, cx| {
-                    change_target.update(cx, |_shell, cx| cx.notify());
+                    let _ = change_target.update(cx, |_shell, cx| cx.notify());
                 });
                 let submit_target = this.clone();
                 input.set_on_submit(move |_text, _window, cx| {
-                    submit_target.update(cx, |shell, cx| {
+                    let _ = submit_target.update(cx, |shell, cx| {
                         if shell.settings_state.mobile_address_dialog {
                             shell.add_mobile_address(cx);
                         }
@@ -441,11 +435,16 @@ impl ChroShell {
             let change_target = this.clone();
             mcp_editor.update(cx, |input, cx| {
                 input.set_json_editor(cx);
-                input.set_editor_presentation(true, 12.5, 18.0, cx);
+                input.set_editor_presentation(
+                    true,
+                    crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                    18.0,
+                    cx,
+                );
                 input.set_element_id("mcp-json-editor", cx);
                 input.set_on_change(move |content, _window, cx| {
                     let content = content.to_string();
-                    change_target.update(cx, |shell, cx| {
+                    let _ = change_target.update(cx, |shell, cx| {
                         shell.on_mcp_editor_change(&content, cx);
                     });
                 });
@@ -459,11 +458,17 @@ impl ChroShell {
             pi_custom_provider_input.update(cx, |input, cx| {
                 input.set_single_line(true);
                 input.set_submit_on_plain_enter(true);
+                input.set_editor_presentation(
+                    false,
+                    crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                    18.0,
+                    cx,
+                );
                 input.set_max_height(32.0, cx);
                 input.set_element_id("pi-custom-provider", cx);
                 input.set_on_change(move |provider, _window, cx| {
                     let provider = provider.to_string();
-                    change_target.update(cx, |shell, cx| {
+                    let _ = change_target.update(cx, |shell, cx| {
                         shell.settings_state.pi_credentials_panel.custom_provider = provider;
                         if !matches!(
                             shell.settings_state.pi_credentials_panel.mutation,
@@ -487,10 +492,16 @@ impl ChroShell {
                 input.set_single_line(true);
                 input.set_submit_on_plain_enter(true);
                 input.set_masked(true, cx);
+                input.set_editor_presentation(
+                    false,
+                    crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                    18.0,
+                    cx,
+                );
                 input.set_max_height(32.0, cx);
                 input.set_element_id("pi-api-key", cx);
                 input.set_on_submit(move |_key, _window, cx| {
-                    submit_target.update(cx, |shell, cx| shell.save_pi_api_key(cx));
+                    let _ = submit_target.update(cx, |shell, cx| shell.save_pi_api_key(cx));
                 });
             });
         }
@@ -499,12 +510,18 @@ impl ChroShell {
         {
             let change_target = this.clone();
             merge_commit_template_input.update(cx, |input, cx| {
+                input.set_editor_presentation(
+                    false,
+                    crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                    18.0,
+                    cx,
+                );
                 input.set_min_height(72.0, cx);
                 input.set_max_height(180.0, cx);
                 input.set_element_id("merge-commit-template", cx);
                 input.set_on_change(move |template, _window, cx| {
                     let template = template.to_string();
-                    change_target.update(cx, |shell, cx| {
+                    let _ = change_target.update(cx, |shell, cx| {
                         shell.settings_state.merge_settings_panel.dirty =
                             template != shell.settings_state.merge_settings_panel.initial_template;
                         if !matches!(
@@ -535,7 +552,7 @@ impl ChroShell {
         // Nothing is dispatched in that state, so macOS beeps at every key.
         let focus_recovery_subscription = cx.on_focus_lost(window, |shell, _window, cx| {
             Self::defer_focus(
-                cx.entity(),
+                cx.weak_entity(),
                 shell.window_handle,
                 Self::recover_lost_focus,
                 cx,
@@ -591,7 +608,7 @@ impl ChroShell {
                     _ => {}
                 }
             }
-            shell.refresh_tray();
+            shell.refresh_tray(cx);
             cx.notify();
         });
         let window_active = window.is_window_active();
@@ -625,8 +642,35 @@ impl ChroShell {
                 regions: HashSet::new(),
             });
         });
-        let api = SharedApiState::new()
-            .with_launch_metrics(metrics.is_enabled().then(|| metrics.clone()));
+        let sessions = cx.new(|_| session::SessionStore::new(canonical_path));
+        let workspace_store = cx.new(|_| WorkspaceStore::default());
+        let documents = cx.new(|_| DocumentStore::default());
+        let settings = cx.new(|_| settings::SettingsStore::default());
+        let agents = cx.new(|_| settings::AgentStore::default());
+        // Session views subscribe to the store themselves; the shell's own
+        // preparation (accessibility, host publication) follows every change.
+        let sessions_subscription =
+            cx.subscribe(&sessions, |shell, _, _: &session::SessionChanges, _| {
+                shell.root_work.changed();
+            });
+        let workspace_subscription =
+            cx.subscribe(&workspace_store, |shell, _, _: &WorkspaceChanges, _| {
+                shell.root_work.changed();
+            });
+        let documents_subscription =
+            cx.subscribe(&documents, |shell, _, _: &DocumentChanges, _| {
+                shell.root_work.changed();
+            });
+        let settings_subscription =
+            cx.subscribe(&settings, |shell, _, _: &settings::SettingsChanges, _| {
+                shell.root_work.changed();
+            });
+        let agents_subscription =
+            cx.subscribe(&agents, |shell, _, _: &settings::AgentChanges, _| {
+                shell.root_work.changed();
+            });
+        let (api, feed) =
+            SharedApiState::with_launch_metrics(metrics.is_enabled().then(|| metrics.clone()));
         api.request_appearance_config();
         api.request_editor_config();
         api.request_preferences();
@@ -634,18 +678,17 @@ impl ChroShell {
 
         let probe_shell = this.clone();
         cx.defer(move |cx| {
-            probe_shell.update(cx, |shell, cx| shell.probe_cli_registration(None, cx))
+            let _ = probe_shell.update(cx, |shell, cx| shell.probe_cli_registration(None, cx));
         });
         let flags_shell = this.clone();
         cx.defer(move |cx| {
-            flags_shell.update(cx, |shell, cx| {
+            let _ = flags_shell.update(cx, |shell, cx| {
                 shell.ensure_feature_flags_loaded(false, cx);
-            })
+            });
         });
         Self {
             region_views: RefCell::default(),
             root_work: Default::default(),
-            applied_feed_ui_state: None,
             workspace,
             hydration: HydrationState::ShellOnly,
             api,
@@ -661,16 +704,11 @@ impl ChroShell {
             window_closed: false,
             backend_ready: false,
             backend_drivers: None,
-            keep_backend_drivers: false,
             pending_deep_links: VecDeque::new(),
             settings_state: settings::SettingsState {
                 agent_launch: Default::default(),
                 app_settings,
-                appearance_config: AppearanceConfigState::NotLoaded,
                 project_picker: Default::default(),
-                editor_config: EditorConfigState::NotLoaded,
-                preferences: PreferencesState::NotLoaded,
-                notification_config: NotificationConfigState::NotLoaded,
                 settings_section: crate::settings_view::SettingsSection::General,
                 settings_modal_open: false,
                 settings_focus: cx.focus_handle(),
@@ -694,6 +732,8 @@ impl ChroShell {
                 feature_flags_panel: FeatureFlagsPanelState::default(),
             },
             edge: crate::edge::State::new(ShellHost::clock(cx), edge_preferences),
+            edge_driver: None,
+            this: cx.weak_entity(),
             clock: ShellHost::clock(cx),
             task_notification_tracker: TaskNotificationTracker::default(),
             task_notification_epoch: 0,
@@ -723,18 +763,15 @@ impl ChroShell {
             gallery_list_states: RefCell::new(HashMap::new()),
             gallery_tile_focus_handles: RefCell::new(HashMap::new()),
             image_uploads: HashMap::new(),
-            image_metadata: HashMap::new(),
-            review_store: ReviewStore::default(),
+            workspace_store,
             review_commit_inputs: HashMap::new(),
-            review_commit_focus_subscriptions: HashMap::new(),
+            commit_message_generations: HashMap::new(),
             source_control_all_scopes: HashMap::new(),
             source_control_tree_mode: false,
             source_control_lists: RefCell::new(HashMap::new()),
-            workspace_trees: HashMap::new(),
             changed_file_trees: Default::default(),
-            workspace_tree_epochs: HashMap::new(),
             file_tree_rows_cache: Default::default(),
-            file_documents: HashMap::new(),
+            documents,
             file_editor_sessions: HashMap::new(),
             file_editor_preview: HashSet::new(),
             file_html_initialized: HashSet::new(),
@@ -758,13 +795,10 @@ impl ChroShell {
             file_excalidraw_sessions: HashMap::new(),
             pending_excalidraw_asset_uploads: HashMap::new(),
             browser_sessions: HashMap::new(),
-            cdp_browser_sessions: HashMap::new(),
             terminal_sessions,
             pending_codemirror_find_requests: HashSet::new(),
             current_dark: false,
             file_document_list_states: RefCell::new(HashMap::new()),
-            project_searches: HashMap::new(),
-            project_folder_suggestions: HashMap::new(),
             file_search_input,
             file_search_match_case: false,
             file_search_sort: SearchSort::default(),
@@ -812,7 +846,6 @@ impl ChroShell {
             file_tree_active_file: None,
             file_tree_drag_hover: None,
             pending_workspace_file_operations: HashMap::new(),
-            workspace_file_operation_progress: HashMap::new(),
             expanded_diff_files: HashSet::new(),
             unified_diff_scopes: HashSet::new(),
             diff_render_cache: RefCell::new(crate::diff_model::DiffCache::default()),
@@ -838,14 +871,11 @@ impl ChroShell {
             conflict_menu: None,
             conflict_files_expanded: HashSet::new(),
             references_popover: None,
-            executor_catalog: ExecutorCatalogState::Loading,
-            executor_profile_update: ExecutorProfileUpdateState::Idle,
             cli_status_menu_open: false,
             cli_status_anchor: Default::default(),
             cli_registration: crate::agent_status::NativeState::empty(),
             agent_skill: crate::agent_status::NativeState::empty(),
             cli_install_copied_until: None,
-            cli_status: CliStatusState::NotLoaded,
             release_notes_open: false,
             title_bar_more_open: false,
             title_bar_lane: Default::default(),
@@ -856,9 +886,7 @@ impl ChroShell {
             feedback_sending: false,
             feedback_error: None,
             feedback_include_diagnostics: false,
-            executor_install_status: ExecutorInstallStatusState::NotLoaded,
             session_profile_overrides: HashMap::new(),
-            applied_task_executor_profiles: HashMap::new(),
             runtime_menu: None,
             runtime_model_queries: HashMap::new(),
             composer_setting_search_inputs: HashMap::new(),
@@ -877,9 +905,6 @@ impl ChroShell {
             archive_search_input,
             overview_project_search_input,
             conversation_model: cx.new(|_| conversation::ConversationModel::default()),
-            task_context_refs: HashMap::new(),
-            task_references: HashMap::new(),
-            task_last_messages: HashMap::new(),
             conversation_views: conversation::ConversationViewState::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(SIDEBAR_LIST_OVERDRAW)),
             sidebar_row_cache: RefCell::new(Rc::new(Vec::new())),
@@ -892,7 +917,11 @@ impl ChroShell {
             sidebar_row_ancestry: RefCell::default(),
             sidebar_visible_tasks: session::TaskListMemo::default(),
             sidebar_sorted_tasks: session::TaskListMemo::default(),
-            session_state: session::SessionState::new(canonical_path),
+            sessions,
+            settings,
+            agents,
+            locale: Locale::En,
+            session_ui: session::SessionUi::default(),
             session_cards: session_cards::SessionCards::default(),
             automations: automations::AutomationsUi::default(),
             inbox_panel: session_cards::InboxPanelState {
@@ -914,7 +943,7 @@ impl ChroShell {
             settings_document,
             original_workspace_ui_migration_pending,
             project_persistence_key,
-            feed_revision: 0,
+            feed,
             #[cfg(feature = "parity-probe")]
             parity: Default::default(),
             startup_metadata_applied: false,
@@ -985,6 +1014,11 @@ impl ChroShell {
             focus: cx.focus_handle(),
             _subscriptions: vec![
                 model_change_subscription,
+                sessions_subscription,
+                workspace_subscription,
+                documents_subscription,
+                settings_subscription,
+                agents_subscription,
                 focus_recovery_subscription,
                 appearance_subscription,
                 bounds_subscription,
@@ -1164,12 +1198,6 @@ impl ChroShell {
         }
     }
 
-    /// Keeps this window's drivers running after the window closes, for
-    /// host services that read its bridge for the life of the process.
-    pub fn keep_backend_drivers(&mut self) {
-        self.keep_backend_drivers = true;
-    }
-
     /// The wall-clock time now, from the host clock.
     pub(crate) fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
         crate::shell::host::utc_now(&*self.clock)
@@ -1345,13 +1373,14 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn refresh_tray(&self) {
+    pub(super) fn refresh_tray(&self, cx: &App) {
         let _profile = crate::metrics::idle::detail("housekeeping.tray");
         let count = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
-            .filter(|task| matches!(task.status, TaskStatus::InProgress))
+            .filter(|task| self.session_activity(task, cx).is_busy())
             .count()
             .min(u32::MAX as usize) as u32;
         if let Err(error) = self.host.window_status(ui_core::host::WindowStatus {
@@ -1400,6 +1429,7 @@ impl ChroShell {
                     Some((ticket, _)) => self.settle_view_command(
                         ticket,
                         Err(crate::services::CommandError::NotFound(message)),
+                        cx,
                     ),
                     None => self.show_toast(message, true, cx),
                 }
@@ -1510,23 +1540,25 @@ impl ChroShell {
         match target {
             DeepLinkTarget::Home => {
                 self.show_project_overview(cx);
-                self.session_state.active_task = None;
+                self.session_ui.active_task = None;
                 self.persist_workspace_ui();
                 cx.notify();
                 true
             }
             DeepLinkTarget::Project(project_id) => {
-                let exists =
-                    self.session_state.backend_projects.iter().any(|project| {
-                        project.id == project_id && !project.git_repo_path.is_empty()
-                    });
+                let exists = self
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
+                    .iter()
+                    .any(|project| project.id == project_id && !project.git_repo_path.is_empty());
                 if exists {
                     self.open_project(project_id, cx);
                 }
                 exists
             }
             DeepLinkTarget::Task(task_id) => {
-                let Some(task) = self.task_for_ui(task_id) else {
+                let Some(task) = self.sessions.read(cx).display_task(task_id) else {
                     return false;
                 };
                 self.open_session(task.id, task.title, cx);
@@ -1541,16 +1573,19 @@ impl ChroShell {
             }
             DeepLinkTarget::Run(run_id) => {
                 let Some((task_id, title)) =
-                    self.session_state
-                        .task_runs
+                    self.sessions
+                        .read(cx)
+                        .task_runs()
                         .iter()
                         .find_map(|(task_id, state)| {
                             state
-                                .runs
+                                .runs()
                                 .iter()
                                 .any(|run| run.id == run_id)
                                 .then(|| {
-                                    self.task_for_ui(*task_id)
+                                    self.sessions
+                                        .read(cx)
+                                        .display_task(*task_id)
                                         .map(|task| (*task_id, task.title))
                                 })
                                 .flatten()
@@ -1569,7 +1604,7 @@ impl ChroShell {
                     )
                     .then_some(tab.id)
                 }) {
-                    self.set_tab_run_id(tab_id, task_id, Some(run_id));
+                    self.set_tab_run_id(tab_id, task_id, Some(run_id), cx);
                     self.persist_workspace_ui();
                     cx.notify();
                 }
@@ -1597,8 +1632,9 @@ impl ChroShell {
             return;
         };
         let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| {
                 project.id.to_string() == *project_key
@@ -1630,7 +1666,7 @@ impl ChroShell {
                     .chrome
                     .right_dock
                     .set_active_panel(Some(RightDockPanel::FileTree));
-                self.ensure_active_workspace_tree(false);
+                self.ensure_active_workspace_tree(false, cx);
                 true
             }
             ["gallery"] => {
@@ -1651,8 +1687,9 @@ impl ChroShell {
             }
             ["session", task_key] | ["session", task_key, _] => {
                 let Some(task) = self
-                    .session_state
-                    .backend_tasks
+                    .sessions
+                    .read(cx)
+                    .backend_tasks()
                     .iter()
                     .find(|task| {
                         task.project_id == project.id
@@ -1677,17 +1714,18 @@ impl ChroShell {
                 }
                 if let ["session", _, run_key] = remaining {
                     let Some(run_id) = crate::session_run_state::route_run_id(
-                        self.session_state
-                            .task_runs
+                        self.sessions
+                            .read(cx)
+                            .task_runs()
                             .get(&task.id)
-                            .map(|state| &*state.runs)
+                            .map(|state| state.runs())
                             .unwrap_or(&[]),
                         run_key,
                     ) else {
                         return;
                     };
                     if let Some(tab_id) = self.active_surface_tab().map(|tab| tab.id) {
-                        self.set_tab_run_id(tab_id, task.id, Some(run_id));
+                        self.set_tab_run_id(tab_id, task.id, Some(run_id), cx);
                     }
                 }
                 true
@@ -1710,14 +1748,15 @@ impl ChroShell {
         target: SessionNotificationTarget,
         cx: &mut Context<Self>,
     ) -> bool {
-        let task = self.session_state.backend_tasks.iter().find(|task| {
+        let task = self.sessions.read(cx).backend_tasks().iter().find(|task| {
             let task_matches = task.id.to_string() == target.task_id
                 || task.slug.as_deref() == Some(target.task_id.as_str());
             if !task_matches {
                 return false;
             }
-            self.session_state
-                .backend_projects
+            self.sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| project.id == task.project_id)
                 .is_none_or(|project| {
@@ -1818,10 +1857,20 @@ impl ChroShell {
         self.api.request_executor_profile();
     }
 
-    pub(super) fn apply_ui_feed(&mut self, feed: UiFeedSnapshot, cx: &mut Context<Self>) {
-        let invalidation = self.feed_region_invalidation(&feed, cx);
-        self.applied_feed_ui_state = feed.ui_state.clone();
-        self.feed_revision = feed.revision;
+    pub(super) fn apply_ui_feed(&mut self, mut feed: UiFeedSnapshot, cx: &mut Context<Self>) {
+        let session = self.sessions.update(cx, |sessions, cx| {
+            sessions.apply_feed(std::mem::take(&mut feed.session), cx)
+        });
+        let workspace = self.workspace_store.update(cx, |workspace, cx| {
+            workspace.apply_feed(std::mem::take(&mut feed.workspace), cx)
+        });
+        let settings = self.settings.update(cx, |settings, cx| {
+            settings.apply_feed(std::mem::take(&mut feed.settings), cx)
+        });
+        let agents = self.agents.update(cx, |agents, cx| {
+            agents.apply_feed(std::mem::take(&mut feed.agents), cx)
+        });
+        let invalidation = self.feed_region_invalidation(&feed);
         self.startup_metadata_applied |= feed.startup_metadata_received;
         for event in feed.ui_events {
             match event.kind {
@@ -1830,31 +1879,11 @@ impl ChroShell {
                 backend_protocol::UiEventKind::SettingsChanged => self.reload_settings(),
             }
         }
-        for event in feed.hook_events {
-            if event.kind.eq_ignore_ascii_case("server_error") {
-                self.show_toast(
-                    event
-                        .message
-                        .unwrap_or_else(|| "Agent hook server stopped.".into()),
-                    true,
-                    cx,
-                );
-            } else {
-                tracing::debug!(
-                    target: "agent",
-                    session = %event.session,
-                    kind = %event.kind,
-                    "applied agent hook lifecycle event"
-                );
-            }
+        if let Some(phase) = &feed.backend_phase {
+            self.backend_ready = *phase == BackendState::Ready;
         }
-        let backend_phase = feed.backend_phase.clone();
-        self.backend_ready = backend_phase == BackendState::Ready;
-        let nav_changed = self.session_state.nav != feed.nav;
-        self.session_state.nav = feed.nav;
-        self.session_state.backend_projects = feed.projects;
-        self.session_state.project_paths.prepare(
-            &self.session_state.backend_projects,
+        self.sessions.read(cx).project_paths().prepare(
+            self.sessions.read(cx).backend_projects(),
             self.workspace_ui
                 .layouts
                 .keys()
@@ -1867,15 +1896,19 @@ impl ChroShell {
                 )
                 .chain(std::iter::once(Path::new(&self.project_persistence_key))),
         );
-        self.session_state.open_project_tabs = crate::open_projects::refresh(
-            &self.session_state.open_project_tabs,
-            &self.session_state.backend_projects,
+        let open_project_tabs = crate::open_projects::refresh(
+            &self.session_ui.open_project_tabs,
+            self.sessions.read(cx).backend_projects(),
         );
-        self.session_state.path_probes = feed.path_probes;
+        if open_project_tabs != self.session_ui.open_project_tabs {
+            self.session_ui.open_project_tabs = open_project_tabs;
+            self.store_open_projects();
+        }
         if let Some(workspace_path) = self.initial_workspace_path.clone() {
             if let Some(project) = self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| {
                     crate::workspace_shell::normalize_workspace_path_for_key(&project.git_repo_path)
@@ -1887,170 +1920,47 @@ impl ChroShell {
                 self.switch_to_project(project.id, project.git_repo_path, cx);
             }
         }
-        let raw_task_ids = feed
-            .tasks
-            .iter()
-            .map(|task| task.id)
-            .collect::<HashSet<_>>();
-        self.session_state
-            .promoted_tasks
-            .retain(|task_id, _| !raw_task_ids.contains(task_id));
-        self.session_state.title_overrides.retain(|task_id, title| {
-            feed.tasks
-                .iter()
-                .find(|task| task.id == *task_id)
-                .is_none_or(|task| task.title != *title)
-        });
-        self.session_state.set_backend_tasks(feed.tasks);
-        self.admit_session_projects();
+        self.admit_session_projects(cx);
         self.apply_initial_route(cx);
-        let previous_locale = self.locale();
-        let hidden_entries_changed = self
-            .settings_state
-            .preferences
-            .current()
-            .map(|p| p.show_hidden_entries)
-            != feed.preferences.current().map(|p| p.show_hidden_entries);
-        self.settings_state.preferences = feed.preferences;
-        let locale_changed = previous_locale != self.locale();
-        if locale_changed {
+        if settings.locale {
+            self.locale = self.settings.read(cx).locale();
             self.refresh_localized_inputs(cx);
         }
-        self.settings_state.notification_config = feed.notification_config;
-        if hidden_entries_changed && self.settings_state.preferences.current().is_some() {
-            if let Some(scope) = self.active_workspace_scope() {
-                self.workspace_trees.remove(&scope);
+        if settings.show_hidden_entries && self.settings.read(cx).preferences().current().is_some()
+        {
+            // The services keep showing the listed tree until the new one
+            // with or without hidden entries arrives.
+            if let Some(scope) = self.active_workspace_scope(cx) {
                 self.api.request_workspace_tree(scope, None, true);
             }
         }
         crate::session_read_state::merge_shared(&mut self.draft_ui_state);
-        if self.task_notification_epoch != feed.task_stream_epoch {
+        let epoch_changed = self.task_notification_epoch != feed.task_stream_epoch;
+        if epoch_changed {
             self.task_notification_epoch = feed.task_stream_epoch;
             self.task_notification_tracker.reset();
         }
         self.observe_automation_tasks(cx);
         self.ensure_open_session_timelines(cx);
-        if self.is_edge() {
-            let completed = self
-                .edge
-                .observe_flashes(&self.session_state.backend_tasks, feed.task_stream_epoch);
-            for task in completed {
-                self.tell_unless_quiet(task, automations::Tell::Flash, cx);
-            }
+        // Completions and questions are transitions of the session list; a
+        // feed that leaves it as it was has none to tell.
+        if session.task_list || epoch_changed || settings.notifications {
+            self.observe_task_transitions(feed.task_stream_epoch, cx);
         }
-        let notifications = self.task_notification_tracker.observe(
-            &self.session_state.backend_tasks,
-            &self.session_state.backend_projects,
-            self.settings_state.notification_config.current(),
-            self.window_active,
-        );
-        for (id, kind) in self.task_notification_tracker.take_ended() {
-            crate::edge::end_attention(&id, kind);
+        if session.task_list {
+            let current_task_ids = self
+                .sessions
+                .read(cx)
+                .backend_tasks()
+                .iter()
+                .map(|task| task.id)
+                .collect::<HashSet<_>>();
+            self.conversation_views
+                .sidebar_session_focus_handles
+                .borrow_mut()
+                .retain(|task_id, _| current_task_ids.contains(task_id));
         }
-        for notification in notifications {
-            let notification = notification.with_locale(self.locale());
-            let task = notification.target.task_id.parse::<TaskId>().ok();
-            match (notification.kind, task) {
-                // A question needs the user whatever the run comes to.
-                (crate::task_notifications::TaskNotificationKind::InputNeeded, _) | (_, None) => {
-                    self.deliver_task_notification(notification, cx)
-                }
-                (_, Some(task)) => {
-                    self.tell_unless_quiet(task, automations::Tell::Notification(notification), cx)
-                }
-            }
-        }
-        let current_task_ids = self
-            .session_state
-            .backend_tasks
-            .iter()
-            .map(|task| task.id)
-            .collect::<HashSet<_>>();
-        self.conversation_views
-            .sidebar_session_focus_handles
-            .borrow_mut()
-            .retain(|task_id, _| current_task_ids.contains(task_id));
-        let mut cdp_page_urls = Vec::new();
-        let mut cdp_connected = Vec::new();
-        for (tab_id, status) in feed.cdp_browser_statuses {
-            let tab_id = TabId(tab_id);
-            let Some(session) = self.cdp_browser_sessions.get_mut(&tab_id) else {
-                continue;
-            };
-            if session.status.state != CdpBrowserConnectionState::Open
-                && status.state == CdpBrowserConnectionState::Open
-            {
-                cdp_connected.push((tab_id, *session.last_viewport.borrow()));
-            }
-            if let Some(page) = &status.page {
-                if !session.address_editing.get()
-                    && session.address_input.read(cx).content() != page.url
-                {
-                    session.address_syncing.set(true);
-                    session
-                        .address_input
-                        .update(cx, |input, cx| input.set_content(page.url.clone(), cx));
-                    session.address_syncing.set(false);
-                }
-                cdp_page_urls.push((tab_id, page.url.clone(), page.title.clone()));
-            }
-            session.status = status;
-        }
-        for frame in feed.cdp_browser_frames {
-            let tab_id = TabId(frame.tab_id);
-            let Some(session) = self.cdp_browser_sessions.get_mut(&tab_id) else {
-                continue;
-            };
-            let Some(bytes) =
-                decode_base64(&frame.data).filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
-            else {
-                continue;
-            };
-            let Some(dimensions) = jpeg_dimensions(&bytes) else {
-                continue;
-            };
-            session.frame = Some(Arc::new(GpuiImage::from_bytes(ImageFormat::Jpeg, bytes)));
-            session.frame_dimensions = Some(dimensions);
-            session.frame_metadata = Some(frame.metadata);
-        }
-        let mut cdp_layout_changed = false;
-        for (tab_id, url, title) in cdp_page_urls {
-            cdp_layout_changed |= self.update_cdp_browser_tab_url(tab_id, url);
-            // A page without a title falls back to the generic label rather
-            // than keeping the title of whatever was open before.
-            let title = if title.trim().is_empty() {
-                self.surface_tab(tab_id).map(|tab| tab.kind.default_title())
-            } else {
-                Some(title)
-            };
-            if let Some(title) = title {
-                cdp_layout_changed |= self.workspace.layout.set_tab_title(tab_id, title);
-            }
-        }
-        if cdp_layout_changed {
-            self.persist_workspace_ui();
-        }
-        for (tab_id, viewport) in cdp_connected {
-            self.send_cdp_browser_command(tab_id, backend_protocol::BrowserInboundFrame::ListTabs);
-            if let Some((width, height)) = viewport {
-                self.send_cdp_browser_command(
-                    tab_id,
-                    backend_protocol::BrowserInboundFrame::Resize { width, height },
-                );
-            }
-        }
-        self.session_state.task_runs = feed.task_runs;
-        self.session_state.streaming_run_ids = feed.streaming_run_ids;
         self.apply_deep_links(cx);
-        let next_task_drafts = self
-            .workspace
-            .active_project()
-            .and_then(|project| project.server_project_id)
-            .and_then(|project_id| self.api.task_drafts_state(project_id));
-        if self.session_state.active_task_drafts != next_task_drafts {
-            self.session_state.active_task_drafts = next_task_drafts;
-        }
-        self.session_state.approvals = feed.approvals;
         let open_task_ids = self
             .workspace
             .layout
@@ -2067,7 +1977,7 @@ impl ChroShell {
         for task_id in open_task_ids {
             self.ensure_title_edit_input(task_id, cx);
         }
-        let display_tasks = self.session_state.display_tasks().tasks;
+        let display_tasks = self.sessions.read(cx).display_tasks().tasks;
         let title_updates = self
             .workspace
             .layout
@@ -2094,15 +2004,13 @@ impl ChroShell {
         if titles_changed {
             self.persist_workspace_ui();
         }
-        self.executor_catalog = feed.executor_catalog;
-        self.reconcile_onboarding_agent_save(&feed.executor_profile_update, cx);
-        self.executor_profile_update = feed.executor_profile_update;
+        if agents.profile_update {
+            let update = self.agents.read(cx).profile_update().clone();
+            self.reconcile_onboarding_agent_save(&update, cx);
+        }
         // A new run reports what the task actually ran with, which supersedes
         // whatever the composer was holding for the next turn.
-        for (task_id, profile) in &feed.task_executor_profiles {
-            if self.applied_task_executor_profiles.get(task_id) == Some(profile) {
-                continue;
-            }
+        for task_id in &session.executor_profiles {
             for tab in self.workspace.layout.tabs() {
                 if matches!(tab.kind, TabKind::Session { task_id: Some(id), .. } if id == *task_id)
                 {
@@ -2110,56 +2018,57 @@ impl ChroShell {
                 }
             }
         }
-        self.applied_task_executor_profiles = feed.task_executor_profiles;
         for result in feed.launch_results {
             self.apply_launch_result(result, cx);
         }
-        self.cli_status = feed.cli_status;
-        if self.cli_status_menu_open
-            && self.cli_status.status().is_none()
-            && !self.cli_status.is_loading()
-        {
+        let cli_status = self.agents.read(cx).cli_status();
+        if self.cli_status_menu_open && cli_status.status().is_none() && !cli_status.is_loading() {
             self.api.request_cli_status();
         }
-        self.executor_install_status = feed.executor_install_status;
-        let previous_appearance = self.settings_state.appearance_config.current().cloned();
-        self.settings_state.appearance_config = feed.appearance_config;
-        if previous_appearance != self.settings_state.appearance_config.current().cloned() {
-            if let Some(appearance) = self.settings_state.appearance_config.current() {
-                self.settings_state.app_settings.appearance.theme = match appearance.theme {
-                    backend_protocol::AppTheme::System => ui_core::ThemeMode::System,
-                    backend_protocol::AppTheme::Light => ui_core::ThemeMode::Light,
-                    backend_protocol::AppTheme::Dark => ui_core::ThemeMode::Dark,
-                };
-                let settings = self.settings_state.app_settings.clone();
-                self.settings_document.update(|stored| *stored = settings);
-            }
-        }
-        let previous_editor_config = self.settings_state.editor_config.current().cloned();
-        self.settings_state.editor_config = feed.editor_config;
-        let editor_config_changed =
-            previous_editor_config != self.settings_state.editor_config.current().cloned();
-        for (scope, tree) in feed.workspace_trees {
-            let epoch = self.workspace_tree_epochs.entry(scope).or_default();
-            *epoch = epoch.wrapping_add(1);
-            self.workspace_trees.insert(scope, tree);
+        // A state can move (loading, saving) while the configuration it holds
+        // stays; only a changed configuration is applied.
+        let theme = settings
+            .appearance
+            .then(|| {
+                self.settings
+                    .read(cx)
+                    .appearance()
+                    .current()
+                    .map(|appearance| appearance.theme)
+            })
+            .flatten();
+        if let Some(theme) = theme {
+            self.settings_state.app_settings.appearance.theme = match theme {
+                backend_protocol::AppTheme::System => ui_core::ThemeMode::System,
+                backend_protocol::AppTheme::Light => ui_core::ThemeMode::Light,
+                backend_protocol::AppTheme::Dark => ui_core::ThemeMode::Dark,
+            };
+            let app_settings = self.settings_state.app_settings.clone();
+            self.settings_document
+                .update(|stored| *stored = app_settings);
         }
         if self.metrics.is_enabled()
-            && self.active_workspace_scope().is_some_and(|scope| {
+            && self.active_workspace_scope(cx).is_some_and(|scope| {
                 matches!(
-                    self.workspace_trees.get(&scope),
+                    self.workspace_store.read(cx).trees().get(&scope),
                     Some(WorkspaceTreeState::Ready(_))
                 )
             })
         {
             self.metrics.mark("active_file_tree_ready_ms");
         }
-        self.hydrate_expanded_file_tree_directories();
+        self.hydrate_expanded_file_tree_directories(cx);
         self.advance_pending_file_tree_reveal(cx);
         for outcome in feed.editor_link_search_results {
             self.apply_editor_link_search_result(outcome, cx);
         }
-        self.file_documents.extend(feed.file_documents);
+        let documents = self.documents.update(cx, |documents, cx| {
+            documents.apply_feed(
+                std::mem::take(&mut feed.file_documents),
+                std::mem::take(&mut feed.image_metadata),
+                cx,
+            )
+        });
         self.ensure_file_editor_sessions(cx);
         for outcome in feed.cbase_query_results {
             self.apply_cbase_query_result(outcome, cx);
@@ -2174,15 +2083,15 @@ impl ChroShell {
             self.apply_cbase_invalidation(invalidation, cx);
         }
         for invalidation in feed.open_document_invalidations {
-            self.apply_open_document_invalidation(invalidation);
+            self.apply_open_document_invalidation(invalidation, cx);
         }
-        if editor_config_changed {
+        if settings.editor {
             self.apply_editor_presentation_to_fallbacks(cx);
             for (resource, session) in &mut self.file_codemirror_sessions {
                 if let Some(content) = self
                     .file_editor_sessions
                     .get(resource)
-                    .map(|editor| editor.buffer.content())
+                    .map(|editor| editor.doc().buffer.content())
                 {
                     session.initial_frontmatter_body =
                         editor_view::FrontmatterDocument::parse(&content)
@@ -2196,38 +2105,43 @@ impl ChroShell {
                 }
             }
         }
-        self.project_searches = feed.project_searches;
-        self.project_folder_suggestions = feed.project_folder_suggestions;
-        self.workspace_file_operation_progress = feed.workspace_file_operation_progress;
         for outcome in feed.workspace_file_operation_results {
             self.apply_workspace_file_operation_result(outcome, cx);
         }
-        self.ensure_open_file_documents();
+        for write in feed.document_write_results {
+            self.apply_document_write_result(write, cx);
+        }
+        self.ensure_open_file_documents(cx);
         self.ensure_open_file_images(cx);
         if self.workspace.chrome.right_dock.active_panel == Some(RightDockPanel::FileTree)
             && !self.workspace.chrome.right_dock.collapsed
         {
-            self.ensure_active_workspace_tree(false);
+            self.ensure_active_workspace_tree(false, cx);
         }
         self.close_newly_archived_session_tabs(cx);
         self.reconcile_session_tabs(feed.task_stream_epoch, feed.session_checks, cx);
         if self.sidebar_preview_visible.is_some_and(|task_id| {
-            self.session_state
+            self.sessions
+                .read(cx)
                 .backend_task(task_id)
                 .is_none_or(|task| matches!(task.status, TaskStatus::Cancelled))
         }) {
             self.dismiss_sidebar_preview();
         }
-        self.session_state.task_previews = feed.task_previews;
         if let Some(task_id) = self.sidebar_preview_visible {
-            self.request_sidebar_preview(task_id);
+            self.request_sidebar_preview(task_id, cx);
         }
-        self.session_state.task_session_previews = feed.task_session_previews;
-        if let Some(ui_state) = feed.ui_state {
-            if self.drafts_hydrated {
-                self.reconcile_attached_workspace_roots(&ui_state);
+        if let Some(changes) = feed.ui_state {
+            for (key, value) in changes {
+                match value {
+                    Some(value) => self.draft_ui_state.insert(key, value),
+                    None => self.draft_ui_state.remove(&key),
+                };
             }
-            self.hydrate_composer_drafts(ui_state, cx);
+            if self.drafts_hydrated {
+                self.reconcile_attached_workspace_roots(cx);
+            }
+            self.hydrate_composer_drafts(cx);
             self.sync_edge(cx);
         }
         self.resolve_startup_workspace(cx);
@@ -2239,52 +2153,79 @@ impl ChroShell {
         }) {
             if active_project.server_project_id.is_none() {
                 active_project.server_project_id = self
-                    .session_state
+                    .sessions
+                    .read(cx)
                     .backend_project_at(&active_project.root)
                     .map(|project| project.id);
             }
         }
         self.conversation_model.update(cx, |model, _cx| {
             model.apply_feed(feed.conversation_entries, feed.conversation_streams);
+            model.forget(&feed.forgotten_tasks);
         });
-        self.task_context_refs = feed.task_context_refs;
-        self.task_references = feed.task_references;
-        self.task_last_messages = feed.task_last_messages;
-        self.sync_directory_ui();
+        self.sync_directory_ui(cx);
         self.sync_conversation_list_states(cx);
-        let image_metadata_changed = self.image_metadata != feed.image_metadata;
-        self.image_metadata = feed.image_metadata;
-        if locale_changed || image_metadata_changed {
+        if settings.locale {
             self.conversation_views.invalidate_row_projections();
+        } else if !documents.images.is_empty() {
+            // Rows show an image as the backend described it: only the
+            // conversations that show an image it answered for project again.
+            let model = self.conversation_model.read(cx);
+            let showing = self
+                .surface_tabs()
+                .into_iter()
+                .filter(|tab| {
+                    self.task_id_for_tab(tab.id)
+                        .is_some_and(|task| model.shows_any_image(task, &documents.images))
+                })
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>();
+            for tab in showing {
+                self.conversation_views.invalidate_row_projection(tab);
+            }
         }
-        self.sync_diff_list_states(&feed.review_store);
-        self.review_store = feed.review_store;
-        self.changed_file_trees.sync(&self.review_store);
-        self.sync_changed_file_trees();
-        if let Some(scope) = self.active_review_scope() {
-            if self.review_store.state(scope).is_none() {
+        if !workspace.reviews.is_empty() {
+            self.sync_diff_list_states(&workspace.reviews, cx);
+            self.changed_file_trees
+                .sync(self.workspace_store.read(cx).reviews());
+        }
+        self.sync_changed_file_trees(cx);
+        if let Some(scope) = self.active_review_scope(cx) {
+            if self
+                .workspace_store
+                .read(cx)
+                .reviews()
+                .state(scope)
+                .is_none()
+            {
                 self.api
                     .request_review_refresh(scope, crate::review_state::RefreshTrigger::Background);
             }
         }
-        self.sync_workspace_git_runtime();
+        self.sync_workspace_git_runtime(cx);
         self.resolve_pending_diff_reveal(cx);
         for result in feed.review_action_results {
             self.apply_review_action_result(result, cx);
         }
-        if let Some(scope) = self.visible_review_scope() {
+        if let Some(scope) = self.visible_review_scope(cx) {
             if self.workspace.chrome.right_dock.active_panel == Some(RightDockPanel::SourceControl)
             {
                 self.ensure_review_commit_input(scope, cx);
             }
-            if self.review_store.state(scope).is_none() {
+            if self
+                .workspace_store
+                .read(cx)
+                .reviews()
+                .state(scope)
+                .is_none()
+            {
                 self.api
                     .request_review_refresh(scope, crate::review_state::RefreshTrigger::Background);
             }
         }
         let local_image_paths = conversation::local_image_paths(self.conversation_model.read(cx));
         for path in local_image_paths {
-            if !self.image_metadata.contains_key(path) {
+            if !self.documents.read(cx).images().contains_key(path) {
                 self.api.request_image_metadata(path.clone());
             }
         }
@@ -2295,26 +2236,31 @@ impl ChroShell {
         for promotion in feed.task_promotions {
             let tab_id = TabId(promotion.origin_tab);
             let had_pending_overlay = self
-                .session_state
+                .sessions
+                .read(cx)
+                .local()
                 .pending_task_rows
-                .remove(&tab_id)
-                .is_some();
+                .contains_key(&tab_id);
             let is_blank_session = self
                 .surface_tab(tab_id)
                 .is_some_and(|tab| matches!(tab.kind, TabKind::Session { task_id: None, .. }));
             if !is_blank_session {
                 if had_pending_overlay {
-                    self.session_state
-                        .promoted_tasks
-                        .insert(promotion.task.id, promotion.task);
+                    self.write_local(cx, |local| {
+                        local.pending_task_rows.remove(&tab_id);
+                        local
+                            .promoted_tasks
+                            .insert(promotion.task.id, promotion.task);
+                    });
                 }
                 continue;
             }
             let task_id = promotion.task.id;
             let task_title = promotion.task.title.clone();
-            self.session_state
-                .promoted_tasks
-                .insert(task_id, promotion.task.clone());
+            self.write_local(cx, |local| {
+                local.pending_task_rows.remove(&tab_id);
+                local.promoted_tasks.insert(task_id, promotion.task.clone());
+            });
             if let Some(surface) = self
                 .session_cards
                 .surfaces
@@ -2338,29 +2284,23 @@ impl ChroShell {
             promoted |= self.workspace.layout.set_tab_title(tab_id, task_title);
             let pending_key = PromptQueueKey::Pending(tab_id);
             let task_key = PromptQueueKey::Task(task_id);
-            if let Some(mut pending_item) = self.session_state.prompt_queues.remove(&pending_key) {
+            if let Some(mut pending_item) = self.session_ui.prompt_queues.remove(&pending_key) {
                 pending_item.request.task_id = Some(task_id);
                 pending_item.request.project_id = None;
                 pending_item.request.project_path = None;
                 let keep_pending = self
-                    .session_state
+                    .session_ui
                     .prompt_queues
                     .get(&task_key)
                     .is_none_or(|task_item| pending_item.created_at >= task_item.created_at);
                 if keep_pending {
-                    self.session_state
-                        .prompt_queues
-                        .insert(task_key, pending_item);
+                    self.session_ui.prompt_queues.insert(task_key, pending_item);
                 }
-                if self
-                    .session_state
-                    .blocked_prompt_queues
-                    .remove(&pending_key)
-                {
-                    self.session_state.blocked_prompt_queues.insert(task_key);
+                if self.session_ui.blocked_prompt_queues.remove(&pending_key) {
+                    self.session_ui.blocked_prompt_queues.insert(task_key);
                 }
             }
-            for send_now in self.session_state.send_now_prompt_items.values_mut() {
+            for send_now in self.session_ui.send_now_prompt_items.values_mut() {
                 if send_now.queue_key == pending_key {
                     send_now.queue_key = task_key;
                     send_now.item.request.task_id = Some(task_id);
@@ -2369,7 +2309,7 @@ impl ChroShell {
                 }
             }
             if self.active_surface_tab().map(|tab| tab.id) == Some(tab_id) {
-                self.session_state.active_task = Some(task_id);
+                self.session_ui.active_task = Some(task_id);
             }
         }
         if promoted {
@@ -2385,20 +2325,20 @@ impl ChroShell {
         self.prune_session_queue_ui();
         for result in feed.approval_response_results {
             let approval_id = result.approval_id;
-            self.session_state.approval_submitting.remove(&approval_id);
-            if let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) {
+            self.session_ui.approval_submitting.remove(&approval_id);
+            if let Some(flow) = self.session_ui.approval_flows.get_mut(&approval_id) {
                 flow.submitting = false;
             }
             match result.result {
                 Ok(_) => {
-                    self.session_state
+                    self.session_ui
                         .approval_completed
                         .insert(approval_id.clone());
-                    self.session_state.approval_errors.remove(&approval_id);
+                    self.session_ui.approval_errors.remove(&approval_id);
                 }
                 Err(error) => {
                     if let Some(input) = self
-                        .session_state
+                        .session_ui
                         .approval_other_inputs
                         .get(&approval_id)
                         .cloned()
@@ -2407,41 +2347,39 @@ impl ChroShell {
                             input.update(cx, |input, cx| input.set_disabled(false, cx))
                         });
                     }
-                    if let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) {
+                    if let Some(flow) = self.session_ui.approval_flows.get_mut(&approval_id) {
                         flow.error = Some(error.clone());
                     }
-                    self.session_state
-                        .approval_errors
-                        .insert(approval_id, error);
+                    self.session_ui.approval_errors.insert(approval_id, error);
                 }
             }
         }
         for result in feed.task_title_results {
-            if self.session_state.title_saves.get(&result.task_id) != Some(&result.requested_title)
-            {
+            if self.session_ui.title_saves.get(&result.task_id) != Some(&result.requested_title) {
                 continue;
             }
-            self.session_state.title_saves.remove(&result.task_id);
+            self.session_ui.title_saves.remove(&result.task_id);
             match result.result {
                 Ok(task) => {
-                    self.session_state.title_editing = self
-                        .session_state
+                    self.session_ui.title_editing = self
+                        .session_ui
                         .title_editing
                         .filter(|editing| *editing != result.task_id);
-                    self.session_state.title_save_errors.remove(&result.task_id);
+                    self.session_ui.title_save_errors.remove(&result.task_id);
                     let title = task.title.clone();
-                    if self
-                        .session_state
-                        .backend_tasks
+                    let listed = self
+                        .sessions
+                        .read(cx)
+                        .backend_tasks()
                         .iter()
-                        .any(|raw| raw.id == result.task_id && raw.title == title)
-                    {
-                        self.session_state.title_overrides.remove(&result.task_id);
-                    } else {
-                        self.session_state
-                            .title_overrides
-                            .insert(result.task_id, title.clone());
-                    }
+                        .any(|raw| raw.id == result.task_id && raw.title == title);
+                    self.write_local(cx, |local| {
+                        if listed {
+                            local.title_overrides.remove(&result.task_id);
+                        } else {
+                            local.title_overrides.insert(result.task_id, title.clone());
+                        }
+                    });
                     let updates = self
                         .workspace
                         .layout
@@ -2467,16 +2405,16 @@ impl ChroShell {
                     }
                 }
                 Err(error) => {
-                    self.session_state
+                    self.session_ui
                         .title_save_errors
                         .insert(result.task_id, error);
-                    self.session_state.title_editing = Some(result.task_id);
+                    self.session_ui.title_editing = Some(result.task_id);
                 }
             }
         }
         self.sync_approval_state(cx);
-        self.reconcile_task_run_state();
-        self.resume_image_uploads();
+        self.reconcile_task_run_state(cx);
+        self.resume_image_uploads(cx);
         self.process_ready_prompt_queues(cx);
         for result in feed.project_open_results {
             self.apply_project_open_result(result, cx);
@@ -2547,7 +2485,7 @@ impl ChroShell {
             .iter()
             .any(|tab| matches!(tab.kind, TabKind::Skills))
         {
-            self.ensure_skills_panel_loaded(false);
+            self.ensure_skills_panel_loaded(false, cx);
         }
         if self.settings_state.settings_modal_open
             || self
@@ -2560,35 +2498,38 @@ impl ChroShell {
             self.ensure_active_settings_section_loaded(false, cx);
         }
         self.ensure_open_galleries();
-        let palette_items = self.palette_items().len();
+        self.sync_followed_feeds();
+        let palette_items = self.palette_items(cx).len();
         self.workspace.command_palette.clamp(palette_items);
-        if nav_changed && self.workspace.command_palette.open {
+        if session.lists() && self.workspace.command_palette.open {
             self.schedule_palette_preview(cx);
         }
-        self.hydration = match backend_phase {
-            BackendState::Idle => {
-                self.attention = ui_core::host::AttentionStatus::Waiting;
-                HydrationState::ShellOnly
-            }
-            BackendState::Starting => {
-                self.attention = ui_core::host::AttentionStatus::Waiting;
-                HydrationState::LoadingMetadata
-            }
-            BackendState::Ready => {
-                self.attention = ui_core::host::AttentionStatus::Connected;
-                HydrationState::Ready
-            }
-            BackendState::Failed(error) => {
-                self.attention = ui_core::host::AttentionStatus::Error;
-                HydrationState::Degraded(error)
-            }
-        };
-        self.refresh_tray();
+        if let Some(phase) = feed.backend_phase {
+            self.hydration = match phase {
+                BackendState::Idle => {
+                    self.attention = ui_core::host::AttentionStatus::Waiting;
+                    HydrationState::ShellOnly
+                }
+                BackendState::Starting => {
+                    self.attention = ui_core::host::AttentionStatus::Waiting;
+                    HydrationState::LoadingMetadata
+                }
+                BackendState::Ready => {
+                    self.attention = ui_core::host::AttentionStatus::Connected;
+                    HydrationState::Ready
+                }
+                BackendState::Failed(error) => {
+                    self.attention = ui_core::host::AttentionStatus::Error;
+                    HydrationState::Degraded(error)
+                }
+            };
+        }
+        self.refresh_tray(cx);
         if self.hydration.is_ready() {
             self.metrics.mark("interactive_ready_ms");
             self.start_performance_script_if_requested(cx);
         }
-        self.mark_active_terminal_viewed();
+        self.mark_active_terminal_viewed(cx);
         #[cfg(feature = "edge-parity")]
         if let Some(config) = self
             .is_edge()
@@ -2600,6 +2541,7 @@ impl ChroShell {
             // after ordinary backend reconciliation/notification observation.
             self.edge_apply_probe_config(&config, cx);
         }
+        self.edge_apply_data(cx);
         self.apply_api_commands(feed.api_commands, cx);
         if invalidation.all || !invalidation.regions.is_empty() {
             self.root_work.changed();
@@ -2607,7 +2549,42 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn api_snapshot(&self) -> ApiSnapshot {
+    /// Flashes completed sessions on the edge and notifies about finished
+    /// sessions and questions, from how the session list moved.
+    fn observe_task_transitions(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        if self.is_edge() {
+            let completed = self
+                .edge
+                .observe_flashes(self.sessions.read(cx).backend_tasks(), epoch);
+            for task in completed {
+                self.tell_unless_quiet(task, automations::Tell::Flash, cx);
+            }
+        }
+        let notifications = self.task_notification_tracker.observe(
+            self.sessions.read(cx).backend_tasks(),
+            self.sessions.read(cx).backend_projects(),
+            self.settings.read(cx).notifications().current(),
+            self.window_active,
+        );
+        for (id, kind) in self.task_notification_tracker.take_ended() {
+            crate::edge::end_attention(&id, kind);
+        }
+        for notification in notifications {
+            let notification = notification.with_locale(self.locale());
+            let task = notification.target.task_id.parse::<TaskId>().ok();
+            match (notification.kind, task) {
+                // A question needs the user whatever the run comes to.
+                (crate::task_notifications::TaskNotificationKind::InputNeeded, _) | (_, None) => {
+                    self.deliver_task_notification(notification, cx)
+                }
+                (_, Some(task)) => {
+                    self.tell_unless_quiet(task, automations::Tell::Notification(notification), cx)
+                }
+            }
+        }
+    }
+
+    pub(super) fn api_snapshot(&self, cx: &App) -> ApiSnapshot {
         let panes = self
             .workspace
             .layout
@@ -2631,18 +2608,7 @@ impl ChroShell {
             focused_pane_id: Some(self.workspace.layout.focused_pane_id),
             panes,
             git: self.workspace.git.clone(),
-            providers: ::settings::ProviderKind::ALL
-                .iter()
-                .map(|provider| {
-                    (
-                        *provider,
-                        self.settings_state
-                            .app_settings
-                            .tools
-                            .is_available(*provider),
-                    )
-                })
-                .collect(),
+            providers: self.agents.read(cx).cli_status().providers(),
         }
     }
 
@@ -2671,8 +2637,8 @@ impl ChroShell {
             "backend": {
                 "hydration": self.hydration.label(),
                 "connected": self.backend_ready,
-                "project_count": self.session_state.backend_projects.len(),
-                "task_count": self.session_state.backend_tasks.len(),
+                "project_count": self.sessions.read(cx).backend_projects().len(),
+                "task_count": self.sessions.read(cx).backend_tasks().len(),
                 "conversation_count": conversation_count,
                 "conversation_stream_count": conversation_stream_count,
             },
@@ -2682,11 +2648,10 @@ impl ChroShell {
                 "file_editor_count": self.file_editor_sessions.len(),
                 "cbase_count": self.knowledge_views.sessions.len(),
                 "browser_count": self.browser_sessions.len(),
-                "cdp_browser_count": self.cdp_browser_sessions.len(),
                 "terminal_count": self.terminal_sessions.len(),
             },
             "pending": {
-                "prompt_count": self.session_state.pending_prompts.len(),
+                "prompt_count": self.sessions.read(cx).local().pending_prompts.len(),
                 "file_operation_count": self.pending_workspace_file_operations.len(),
                 "deep_link_count": self.pending_deep_links.len(),
             },
@@ -2742,9 +2707,9 @@ impl ChroShell {
     }
 
     /// Publish the window state and the command's outcome together.
-    fn settle_view_command(&self, ticket: u64, outcome: crate::services::CommandOutcome) {
+    fn settle_view_command(&self, ticket: u64, outcome: crate::services::CommandOutcome, cx: &App) {
         self.api
-            .settle_view_command(self.api_snapshot(), ticket, outcome);
+            .settle_view_command(self.api_snapshot(cx), ticket, outcome);
     }
 
     /// An opened target is reported once its panel is showing too. Choosing
@@ -2756,20 +2721,20 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = panel else {
-            self.settle_view_command(ticket, Ok(()));
+            self.settle_view_command(ticket, Ok(()), cx);
             return;
         };
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let handle = self.window_handle;
         cx.defer(move |cx| {
             let shown = handle.update(cx, |_, window, cx| {
-                shell.update(cx, |shell, cx| shell.select_right_panel(panel, window, cx))
+                let _ = shell.update(cx, |shell, cx| shell.select_right_panel(panel, window, cx));
             });
-            shell.update(cx, |shell, _| {
+            let _ = shell.update(cx, |shell, cx| {
                 let outcome = shown.map_err(|error| {
                     crate::services::CommandError::Failed(format!("the window is gone: {error}"))
                 });
-                shell.settle_view_command(ticket, outcome);
+                shell.settle_view_command(ticket, outcome, cx);
             });
         });
     }
@@ -2791,6 +2756,7 @@ impl ChroShell {
                     Err(crate::services::CommandError::Failed(format!(
                         "cannot run it here: {error}"
                     ))),
+                    cx,
                 );
                 return;
             }
@@ -2800,13 +2766,13 @@ impl ChroShell {
         cx.defer(move |cx| {
             let dispatched = handle.update(cx, |_, window, cx| window.dispatch_action(built, cx));
             cx.defer(move |cx| {
-                let _ = shell.update(cx, |shell, _| {
+                let _ = shell.update(cx, |shell, cx| {
                     let outcome = dispatched.map_err(|error| {
                         crate::services::CommandError::Failed(format!(
                             "the window is gone: {error}"
                         ))
                     });
-                    shell.settle_view_command(ticket, outcome);
+                    shell.settle_view_command(ticket, outcome, cx);
                 });
             });
         });
@@ -2826,91 +2792,83 @@ impl ChroShell {
     }
 
     pub(super) fn prompt_queue_item_for_tab(&self, tab_id: TabId) -> Option<&PromptQueueItem> {
-        self.session_state
+        self.session_ui
             .prompt_queues
             .get(&self.prompt_queue_key_for_tab(tab_id))
     }
 
-    pub(super) fn pending_submission(&self, tab_id: TabId) -> Option<PendingSubmission> {
-        let pending = self.session_state.pending_prompts.get(&tab_id)?;
-        let run_id = match pending.phase {
-            PendingPromptPhase::Running { run_id }
-            | PendingPromptPhase::Stopping {
-                run_id: Some(run_id),
-            } => Some(run_id),
-            PendingPromptPhase::Creating
-            | PendingPromptPhase::CancellingCreate
-            | PendingPromptPhase::Stopping { run_id: None } => None,
-        };
-        Some(PendingSubmission {
-            request_id: tab_id.as_uuid(),
-            run_id,
-        })
+    /// Edits the session writes in flight as one change.
+    pub(super) fn write_local<R>(
+        &self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut session::LocalWrites) -> R,
+    ) -> R {
+        self.sessions
+            .update(cx, |sessions, cx| sessions.write_local(cx, edit))
     }
 
-    pub(super) fn tab_run_state(&self, tab_id: TabId) -> SessionRunState {
-        let pending = self.pending_submission(tab_id);
-        let task_id = self
-            .session_state
-            .pending_prompts
-            .get(&tab_id)
-            .and_then(|pending| pending.task_id)
-            .or_else(|| self.task_id_for_tab(tab_id));
-        let stream = task_id.and_then(|task_id| self.session_state.task_runs.get(&task_id));
-        let active_session_hint = task_id.is_some_and(|task_id| {
-            self.session_state
-                .backend_task(task_id)
-                .is_some_and(|task| task.active_session_id.is_some())
-        });
-        derive_session_run_state(
-            stream.map(|state| &*state.runs).unwrap_or(&[]),
-            task_id.is_some() && stream.is_none_or(|state| state.loading),
-            pending.as_ref(),
-            active_session_hint,
-            task_id.and_then(|task_id| self.session_state.streaming_run_ids.get(&task_id).copied()),
-        )
+    /// The session a tab shows, with the tab's own send or stop in flight.
+    pub(super) fn tab_session(&self, tab_id: TabId, cx: &App) -> SessionProjection {
+        self.sessions
+            .read(cx)
+            .tab_projection(tab_id, self.task_id_for_tab(tab_id))
     }
 
-    pub(super) fn tab_is_sending(&self, tab_id: TabId) -> bool {
-        self.tab_run_state(tab_id).is_running
+    /// What the session listed as `task` is doing.
+    pub(super) fn session_activity(
+        &self,
+        task: &backend_protocol::Task,
+        cx: &App,
+    ) -> SessionActivity {
+        self.sessions.read(cx).activity(task)
     }
 
-    pub(super) fn tab_is_stopping(&self, tab_id: TabId) -> bool {
-        self.session_state
-            .pending_prompts
-            .get(&tab_id)
-            .is_some_and(|pending| pending.phase.is_stopping())
+    pub(super) fn tab_is_sending(&self, tab_id: TabId, cx: &App) -> bool {
+        self.tab_session(tab_id, cx).activity.is_busy()
     }
 
-    pub(super) fn tab_worktree_cleaned_up(&self, tab_id: TabId) -> bool {
+    /// A stop was asked for here, or the run records one, and its process
+    /// has not exited yet.
+    pub(super) fn tab_is_stopping(&self, tab_id: TabId, cx: &App) -> bool {
+        self.tab_session(tab_id, cx).activity == SessionActivity::Stopping
+    }
+
+    pub(super) fn tab_worktree_cleaned_up(&self, tab_id: TabId, cx: &App) -> bool {
         let Some(task_id) = self.task_id_for_tab(tab_id) else {
             return false;
         };
         let task_deleted = self
-            .session_state
+            .sessions
+            .read(cx)
             .backend_task(task_id)
             .is_some_and(|task| task.worktree_deleted);
         selected_worktree_cleaned(
-            self.session_state
-                .task_runs
+            self.sessions
+                .read(cx)
+                .task_runs()
                 .get(&task_id)
-                .map(|state| &*state.runs)
+                .map(|state| state.runs())
                 .unwrap_or(&[]),
-            self.selected_run_id_for_tab(tab_id),
+            self.selected_run_id_for_tab(tab_id, cx),
             task_deleted,
         )
     }
 
-    pub(super) fn selected_run_id_for_tab(&self, tab_id: TabId) -> Option<backend_protocol::RunId> {
+    pub(super) fn selected_run_id_for_tab(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> Option<backend_protocol::RunId> {
         match self.surface_tab(tab_id).map(|tab| &tab.kind) {
             Some(TabKind::Session {
                 task_id: Some(task_id),
                 run_id,
             }) => self
-                .session_state
-                .task_runs
+                .sessions
+                .read(cx)
+                .task_runs()
                 .get(task_id)
-                .and_then(|state| select_target_run_id(&state.runs, *run_id)),
+                .and_then(|state| select_target_run_id(state.runs(), *run_id)),
             _ => None,
         }
     }
@@ -2920,6 +2878,7 @@ impl ChroShell {
         tab_id: TabId,
         task_id: TaskId,
         run_id: Option<backend_protocol::RunId>,
+        cx: &App,
     ) {
         let Some(kind) = self.surface_tab(tab_id).map(|tab| tab.kind.clone()) else {
             return;
@@ -2944,8 +2903,13 @@ impl ChroShell {
             // claims it. A task the backend has not described yet falls back
             // to the title the pending row derived from the prompt.
             let title = [
-                self.task_for_ui(task_id).map(|task| task.title),
-                self.session_state
+                self.sessions
+                    .read(cx)
+                    .display_task(task_id)
+                    .map(|task| task.title),
+                self.sessions
+                    .read(cx)
+                    .local()
                     .pending_task_rows
                     .get(&tab_id)
                     .map(|pending| pending.task.title.clone()),
@@ -2964,8 +2928,9 @@ impl ChroShell {
         {
             surface.tab.kind = next;
             if let Some(task) = self
-                .session_state
-                .backend_tasks
+                .sessions
+                .read(cx)
+                .backend_tasks()
                 .iter()
                 .find(|t| t.id == task_id)
             {
@@ -2976,7 +2941,7 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn reconcile_task_run_state(&mut self) {
+    pub(super) fn reconcile_task_run_state(&mut self, cx: &mut Context<Self>) {
         let tabs = self
             .surface_tabs()
             .into_iter()
@@ -2990,14 +2955,18 @@ impl ChroShell {
             .collect::<Vec<_>>();
 
         for (tab_id, task_id) in tabs {
-            let Some(stream) = self.session_state.task_runs.get(&task_id) else {
+            let Some(stream) = self.sessions.read(cx).task_runs().get(&task_id) else {
                 continue;
             };
             let pending_run_id = self
-                .pending_submission(tab_id)
-                .and_then(|pending| pending.run_id);
+                .sessions
+                .read(cx)
+                .local()
+                .pending_prompts
+                .get(&tab_id)
+                .and_then(|pending| pending.phase.run_id());
             let pending_is_terminal = pending_run_id.is_some_and(|run_id| {
-                stream.runs.iter().any(|run| {
+                stream.runs().iter().any(|run| {
                     run.id == run_id
                         && !matches!(
                             run.status,
@@ -3008,8 +2977,7 @@ impl ChroShell {
             });
             if pending_is_terminal {
                 self.end_conversation_anchor(tab_id);
-                self.session_state.pending_prompts.remove(&tab_id);
-                self.session_state.pending_task_rows.remove(&tab_id);
+                self.write_local(cx, |local| local.end_send(tab_id));
             }
         }
     }
@@ -3041,7 +3009,7 @@ impl ChroShell {
                 });
             }
         }
-        self.session_state.prompt_errors.insert(tab_id, error);
+        self.session_ui.prompt_errors.insert(tab_id, error);
     }
 
     pub(super) fn apply_prompt_dispatch_result(
@@ -3052,49 +3020,47 @@ impl ChroShell {
         let tab_id = TabId(result.origin_tab);
         if self.surface_tab(tab_id).is_none() {
             self.end_conversation_anchor(tab_id);
-            self.session_state.pending_prompts.remove(&tab_id);
-            self.session_state.pending_task_rows.remove(&tab_id);
-            self.session_state.prompt_errors.remove(&tab_id);
+            self.write_local(cx, |local| local.end_send(tab_id));
+            self.session_ui.prompt_errors.remove(&tab_id);
             return;
         }
         match result.status {
             PromptDispatchStatus::Accepted { task_id, run_id } => {
-                let was_stopping =
-                    self.session_state
-                        .pending_prompts
-                        .get(&tab_id)
-                        .is_some_and(|pending| {
-                            matches!(
-                                pending.phase,
-                                PendingPromptPhase::Stopping { .. }
-                                    | PendingPromptPhase::CancellingCreate
-                            )
-                        });
-                if let Some(pending) = self.session_state.pending_prompts.get_mut(&tab_id) {
-                    pending.task_id = Some(task_id);
-                    pending.phase = if was_stopping {
+                let was_stopping = self.write_local(cx, |local| {
+                    let was_stopping = local.pending_prompts.get(&tab_id).is_some_and(|pending| {
+                        matches!(
+                            pending.phase,
+                            PendingPromptPhase::Stopping { .. }
+                                | PendingPromptPhase::CancellingCreate
+                        )
+                    });
+                    let phase = if was_stopping {
                         PendingPromptPhase::Stopping {
                             run_id: Some(run_id),
                         }
                     } else {
                         PendingPromptPhase::Running { run_id }
                     };
-                } else {
-                    self.session_state.pending_prompts.insert(
-                        tab_id,
-                        PendingPromptState {
-                            task_id: Some(task_id),
-                            phase: PendingPromptPhase::Running { run_id },
-                            restoration: None,
-                            retry_queue_item: None,
-                        },
-                    );
-                }
-                if let Some(overlay) = self.session_state.pending_task_rows.get_mut(&tab_id) {
-                    overlay.run_id = Some(run_id);
-                }
-                self.set_tab_run_id(tab_id, task_id, None);
-                self.session_state.prompt_errors.remove(&tab_id);
+                    let pending =
+                        local
+                            .pending_prompts
+                            .entry(tab_id)
+                            .or_insert_with(|| PendingPromptState {
+                                task_id: None,
+                                phase: phase.clone(),
+                                restoration: None,
+                                retry_queue_item: None,
+                            });
+                    pending.task_id = Some(task_id);
+                    pending.phase = phase;
+                    // Only the create result names the task a new session became.
+                    if let Some(overlay) = local.pending_task_rows.get_mut(&tab_id) {
+                        overlay.target = Some(task_id);
+                    }
+                    was_stopping
+                });
+                self.set_tab_run_id(tab_id, task_id, None, cx);
+                self.session_ui.prompt_errors.remove(&tab_id);
                 if was_stopping {
                     self.api.request_prompt_cancel(PromptCancelRequest {
                         origin_tab: tab_id.as_uuid(),
@@ -3105,49 +3071,53 @@ impl ChroShell {
             }
             PromptDispatchStatus::Failed(error) => {
                 self.end_conversation_anchor(tab_id);
-                self.session_state.pending_task_rows.remove(&tab_id);
-                if let Some(pending) = self.session_state.pending_prompts.remove(&tab_id) {
+                let pending = self.write_local(cx, |local| {
+                    local.pending_task_rows.remove(&tab_id);
+                    local.pending_prompts.remove(&tab_id)
+                });
+                if let Some(pending) = pending {
                     if let Some(retry_item) = pending.retry_queue_item.clone() {
                         let key = pending
                             .task_id
                             .or(retry_item.request.task_id)
                             .map(PromptQueueKey::Task)
                             .unwrap_or(PromptQueueKey::Pending(tab_id));
-                        self.session_state.prompt_queues.insert(key, retry_item);
-                        self.session_state.blocked_prompt_queues.insert(key);
-                        self.session_state
+                        self.session_ui.prompt_queues.insert(key, retry_item);
+                        self.session_ui.blocked_prompt_queues.insert(key);
+                        self.session_ui
                             .prompt_errors
                             .insert(tab_id, format!("Queued prompt could not be sent: {error}"));
                     } else {
                         self.restore_failed_prompt(tab_id, pending.restoration, error, cx);
                     }
                 } else {
-                    self.session_state.prompt_errors.insert(tab_id, error);
+                    self.session_ui.prompt_errors.insert(tab_id, error);
                 }
             }
             PromptDispatchStatus::Cancelled { task_id, run_id: _ } => {
                 self.end_conversation_anchor(tab_id);
-                self.session_state.pending_task_rows.remove(&tab_id);
-                self.session_state.pending_prompts.remove(&tab_id);
+                self.write_local(cx, |local| local.end_send(tab_id));
                 if let Some(task_id) = task_id.or_else(|| self.task_id_for_tab(tab_id)) {
-                    self.set_tab_run_id(tab_id, task_id, None);
+                    self.set_tab_run_id(tab_id, task_id, None, cx);
                 }
-                self.session_state.prompt_errors.remove(&tab_id);
+                self.session_ui.prompt_errors.remove(&tab_id);
             }
             PromptDispatchStatus::CancelFailed {
                 task_id,
                 run_id,
                 error,
             } => {
-                if let Some(pending) = self.session_state.pending_prompts.get_mut(&tab_id) {
-                    pending.task_id = task_id.or(pending.task_id);
-                    pending.phase = if let Some(run_id) = run_id {
-                        PendingPromptPhase::Running { run_id }
-                    } else {
-                        PendingPromptPhase::Creating
-                    };
-                }
-                self.session_state
+                self.write_local(cx, |local| {
+                    if let Some(pending) = local.pending_prompts.get_mut(&tab_id) {
+                        pending.task_id = task_id.or(pending.task_id);
+                        pending.phase = if let Some(run_id) = run_id {
+                            PendingPromptPhase::Running { run_id }
+                        } else {
+                            PendingPromptPhase::Creating
+                        };
+                    }
+                });
+                self.session_ui
                     .prompt_errors
                     .insert(tab_id, format!("Failed to stop the run: {error}"));
             }
@@ -3155,15 +3125,11 @@ impl ChroShell {
     }
 
     pub(super) fn cancel_tab_prompt(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let pending_submission = self.pending_submission(tab_id);
-        let state = self.tab_run_state(tab_id);
-        let action = resolve_cancel_action(
-            state,
-            pending_submission.as_ref(),
-            self.tab_is_stopping(tab_id),
-        );
+        let action = self.tab_session(tab_id, cx).cancel;
         let task_id = self
-            .session_state
+            .sessions
+            .read(cx)
+            .local()
             .pending_prompts
             .get(&tab_id)
             .and_then(|pending| pending.task_id)
@@ -3189,24 +3155,26 @@ impl ChroShell {
                 },
             ),
         };
-        if let Some(pending) = self.session_state.pending_prompts.get_mut(&tab_id) {
-            pending.phase = if cancelling_create {
-                PendingPromptPhase::CancellingCreate
+        self.write_local(cx, |local| {
+            if let Some(pending) = local.pending_prompts.get_mut(&tab_id) {
+                pending.phase = if cancelling_create {
+                    PendingPromptPhase::CancellingCreate
+                } else {
+                    PendingPromptPhase::Stopping { run_id }
+                };
             } else {
-                PendingPromptPhase::Stopping { run_id }
-            };
-        } else {
-            self.session_state.pending_prompts.insert(
-                tab_id,
-                PendingPromptState {
-                    task_id,
-                    phase: PendingPromptPhase::Stopping { run_id },
-                    restoration: None,
-                    retry_queue_item: None,
-                },
-            );
-        }
-        self.session_state.prompt_errors.remove(&tab_id);
+                local.pending_prompts.insert(
+                    tab_id,
+                    PendingPromptState {
+                        task_id,
+                        phase: PendingPromptPhase::Stopping { run_id },
+                        restoration: None,
+                        retry_queue_item: None,
+                    },
+                );
+            }
+        });
+        self.session_ui.prompt_errors.remove(&tab_id);
         self.api.request_prompt_cancel(request);
         cx.notify();
     }
@@ -3230,8 +3198,8 @@ impl ChroShell {
     }
 
     pub(super) fn enqueue_prompt_queue_item(&mut self, key: PromptQueueKey, item: PromptQueueItem) {
-        self.session_state.blocked_prompt_queues.remove(&key);
-        self.session_state.prompt_queues.insert(key, item);
+        self.session_ui.blocked_prompt_queues.remove(&key);
+        self.session_ui.prompt_queues.insert(key, item);
     }
 
     pub(super) fn dispatch_prompt_queue_item(
@@ -3269,18 +3237,21 @@ impl ChroShell {
             task_id,
             item.request.project_id,
             item.request.prompt.clone(),
+            cx,
         );
-        self.session_state.pending_prompts.insert(
-            tab_id,
-            PendingPromptState {
-                task_id,
-                phase: PendingPromptPhase::Creating,
-                restoration: Some(item.restoration.clone()),
-                retry_queue_item: Some(item.clone()),
-            },
-        );
+        self.write_local(cx, |local| {
+            local.pending_prompts.insert(
+                tab_id,
+                PendingPromptState {
+                    task_id,
+                    phase: PendingPromptPhase::Creating,
+                    restoration: Some(item.restoration.clone()),
+                    retry_queue_item: Some(item.clone()),
+                },
+            )
+        });
         self.begin_conversation_anchor(tab_id);
-        self.session_state.prompt_errors.remove(&tab_id);
+        self.session_ui.prompt_errors.remove(&tab_id);
         self.api.enqueue_prompt(item.request);
         cx.notify();
         true
@@ -3288,32 +3259,32 @@ impl ChroShell {
 
     pub(super) fn process_ready_prompt_queues(&mut self, cx: &mut Context<Self>) {
         let ready = self
-            .session_state
+            .session_ui
             .prompt_queues
             .iter()
             .filter_map(|(key, item)| {
                 let send_now_in_flight = self
-                    .session_state
+                    .session_ui
                     .send_now_prompt_items
                     .values()
                     .any(|send_now| send_now.queue_key == *key);
                 let tab_id = self.tab_for_prompt_queue_item(item)?;
                 prompt_queue_may_auto_dispatch(
-                    self.session_state.blocked_prompt_queues.contains(key),
+                    self.session_ui.blocked_prompt_queues.contains(key),
                     send_now_in_flight,
-                    self.tab_is_sending(tab_id),
+                    self.tab_is_sending(tab_id, cx),
                     self.task_id_for_tab(tab_id).is_some(),
                 )
                 .then_some((*key, item.id))
             })
             .collect::<Vec<_>>();
         for (key, item_id) in ready {
-            let Some(item) = self.session_state.prompt_queues.remove(&key) else {
+            let Some(item) = self.session_ui.prompt_queues.remove(&key) else {
                 continue;
             };
             if item.id != item_id || !self.dispatch_prompt_queue_item(item.clone(), cx) {
-                self.session_state.prompt_queues.insert(key, item);
-                self.session_state.blocked_prompt_queues.insert(key);
+                self.session_ui.prompt_queues.insert(key, item);
+                self.session_ui.blocked_prompt_queues.insert(key);
             }
         }
     }
@@ -3326,13 +3297,13 @@ impl ChroShell {
     ) {
         let key = self.prompt_queue_key_for_tab(tab_id);
         if self
-            .session_state
+            .session_ui
             .prompt_queues
             .get(&key)
             .is_some_and(|item| item.id == item_id)
         {
-            self.session_state.prompt_queues.remove(&key);
-            self.session_state.blocked_prompt_queues.remove(&key);
+            self.session_ui.prompt_queues.remove(&key);
+            self.session_ui.blocked_prompt_queues.remove(&key);
             cx.notify();
         }
     }
@@ -3344,19 +3315,19 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let key = self.prompt_queue_key_for_tab(tab_id);
-        let Some(item) = self.session_state.prompt_queues.remove(&key) else {
+        let Some(item) = self.session_ui.prompt_queues.remove(&key) else {
             return;
         };
         if item.id != item_id {
-            self.session_state.prompt_queues.insert(key, item);
+            self.session_ui.prompt_queues.insert(key, item);
             return;
         }
-        self.session_state.blocked_prompt_queues.remove(&key);
-        match send_now_start(self.tab_is_sending(tab_id)) {
+        self.session_ui.blocked_prompt_queues.remove(&key);
+        match send_now_start(self.tab_is_sending(tab_id, cx)) {
             SendNowStart::DispatchImmediately => {
                 if !self.dispatch_prompt_queue_item(item.clone(), cx) {
-                    self.session_state.prompt_queues.insert(key, item);
-                    self.session_state.blocked_prompt_queues.insert(key);
+                    self.session_ui.prompt_queues.insert(key, item);
+                    self.session_ui.blocked_prompt_queues.insert(key);
                     cx.notify();
                 }
                 return;
@@ -3364,7 +3335,7 @@ impl ChroShell {
             SendNowStart::CancelAndPoll => {}
         }
 
-        self.session_state.send_now_prompt_items.insert(
+        self.session_ui.send_now_prompt_items.insert(
             item_id,
             SendNowPromptItem {
                 queue_key: key,
@@ -3395,16 +3366,11 @@ impl ChroShell {
         item_id: Uuid,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(send_now) = self
-            .session_state
-            .send_now_prompt_items
-            .get(&item_id)
-            .cloned()
-        else {
+        let Some(send_now) = self.session_ui.send_now_prompt_items.get(&item_id).cloned() else {
             return true;
         };
         let tab_id = self.tab_for_prompt_queue_item(&send_now.item);
-        let is_sending = tab_id.is_some_and(|tab_id| self.tab_is_sending(tab_id));
+        let is_sending = tab_id.is_some_and(|tab_id| self.tab_is_sending(tab_id, cx));
         match send_now_poll(
             tab_id.is_some(),
             is_sending,
@@ -3413,22 +3379,22 @@ impl ChroShell {
             SendNowPoll::Wait => false,
             SendNowPoll::Dispatch => {
                 let tab_id = tab_id.expect("dispatch requires an available queue tab");
-                self.session_state.send_now_prompt_items.remove(&item_id);
+                self.session_ui.send_now_prompt_items.remove(&item_id);
                 if !self.dispatch_prompt_queue_item(send_now.item.clone(), cx) {
                     let key = self.prompt_queue_key_for_tab(tab_id);
-                    self.session_state.prompt_queues.insert(key, send_now.item);
-                    self.session_state.blocked_prompt_queues.insert(key);
+                    self.session_ui.prompt_queues.insert(key, send_now.item);
+                    self.session_ui.blocked_prompt_queues.insert(key);
                     cx.notify();
                 }
                 true
             }
             SendNowPoll::RestoreBlocked => {
-                self.session_state.send_now_prompt_items.remove(&item_id);
+                self.session_ui.send_now_prompt_items.remove(&item_id);
                 let key = tab_id
                     .map(|tab_id| self.prompt_queue_key_for_tab(tab_id))
                     .unwrap_or(send_now.queue_key);
-                self.session_state.prompt_queues.insert(key, send_now.item);
-                self.session_state.blocked_prompt_queues.insert(key);
+                self.session_ui.prompt_queues.insert(key, send_now.item);
+                self.session_ui.blocked_prompt_queues.insert(key);
                 cx.notify();
                 true
             }
@@ -3514,17 +3480,17 @@ impl ChroShell {
             return false;
         };
         let waiting = task_id.map_or(0, |task_id| self.api.session_queue(task_id).len());
-        let intent = crate::session_queue::composer_submit_intent(
+        let intent = domain_rules::queue::composer_submit_intent(
             task_id.is_some(),
-            self.tab_is_sending(origin_tab),
+            self.tab_is_sending(origin_tab, cx),
             waiting,
         );
         tracing::debug!(target: "composer", tab = %origin_tab, ?task_id, ?intent, text_bytes = draft.text_content().len(), "prompt submission evaluated");
         if intent == ComposerSubmitIntent::Hold {
             return false;
         }
-        if !self.composer_destination_available(origin_tab) {
-            self.session_state
+        if !self.composer_destination_available(origin_tab, cx) {
+            self.session_ui
                 .prompt_errors
                 .insert(origin_tab, self.text(T::WorkspaceNotSetError).to_string());
             cx.notify();
@@ -3564,7 +3530,7 @@ impl ChroShell {
         };
         // Capture the same per-composer destination used by the availability
         // gate and execution tray before promoting a draft into a real tab.
-        let destination = self.composer_project_context(origin_tab);
+        let destination = self.composer_project_context(origin_tab, cx);
         self.promote_empty_pane_draft(origin_tab);
         self.force_conversation_to_bottom(origin_tab, cx);
         let title = infer_task_title(&draft.text_content(), self.utc_now());
@@ -3585,7 +3551,7 @@ impl ChroShell {
         } else {
             (None, None)
         };
-        let executor_profile_id = self.profile_for_tab(origin_tab).cloned();
+        let executor_profile_id = self.profile_for_tab(origin_tab, cx).cloned();
         let (use_worktree, target_branch) = self.execution_payload(origin_tab);
         let request = QueuedPrompt {
             origin_tab: Some(origin_tab.as_uuid()),
@@ -3598,13 +3564,13 @@ impl ChroShell {
             selected_skill_ids: prepared.selected_skill_ids,
             image_ids: (!image_ids.is_empty()).then_some(image_ids),
             mode: composer_task_message_mode(
-                self.selected_run_id_for_tab(origin_tab),
-                self.task_runs_loading_for_tab(origin_tab),
+                self.selected_run_id_for_tab(origin_tab, cx),
+                self.task_runs_loading_for_tab(origin_tab, cx),
             ),
             executor_profile_id,
             use_worktree,
             target_branch,
-            execution_location: self.cloud_submission_location(origin_tab),
+            execution_location: self.cloud_submission_location(origin_tab, cx),
         };
         let restoration = PromptRestoration {
             draft: draft.clone(),
@@ -3639,21 +3605,24 @@ impl ChroShell {
                     task_id,
                     request.project_id,
                     request.prompt.clone(),
+                    cx,
                 );
-                self.session_state.pending_prompts.insert(
-                    origin_tab,
-                    PendingPromptState {
-                        task_id,
-                        phase: PendingPromptPhase::Creating,
-                        restoration: Some(restoration),
-                        retry_queue_item: None,
-                    },
-                );
+                self.write_local(cx, |local| {
+                    local.pending_prompts.insert(
+                        origin_tab,
+                        PendingPromptState {
+                            task_id,
+                            phase: PendingPromptPhase::Creating,
+                            restoration: Some(restoration),
+                            retry_queue_item: None,
+                        },
+                    )
+                });
                 self.begin_conversation_anchor(origin_tab);
                 self.api.enqueue_prompt(request);
             }
         }
-        self.session_state.prompt_errors.remove(&origin_tab);
+        self.session_ui.prompt_errors.remove(&origin_tab);
         self.composer_popovers.remove(&origin_tab);
         self.composer_tools_menu = None;
         self.runtime_menu = None;
@@ -3670,7 +3639,7 @@ impl ChroShell {
         prompt: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.tab_is_sending(origin_tab) {
+        if self.tab_is_sending(origin_tab, cx) {
             return;
         }
         let Some(task_id) = self.task_id_for_tab(origin_tab) else {
@@ -3692,23 +3661,25 @@ impl ChroShell {
             // The original malformed/error retry explicitly bypasses the
             // new-attempt selection and always continues the existing task.
             mode: backend_protocol::TaskMessageMode::Auto,
-            executor_profile_id: self.profile_for_tab(origin_tab).cloned(),
+            executor_profile_id: self.profile_for_tab(origin_tab, cx).cloned(),
             use_worktree,
             target_branch,
-            execution_location: self.cloud_submission_location(origin_tab),
+            execution_location: self.cloud_submission_location(origin_tab, cx),
         };
-        self.begin_pending_task_overlay(origin_tab, Some(task_id), None, prompt.to_string());
-        self.session_state.pending_prompts.insert(
-            origin_tab,
-            PendingPromptState {
-                task_id: Some(task_id),
-                phase: PendingPromptPhase::Creating,
-                restoration: Some(PromptRestoration { draft, optimistic }),
-                retry_queue_item: None,
-            },
-        );
+        self.begin_pending_task_overlay(origin_tab, Some(task_id), None, prompt.to_string(), cx);
+        self.write_local(cx, |local| {
+            local.pending_prompts.insert(
+                origin_tab,
+                PendingPromptState {
+                    task_id: Some(task_id),
+                    phase: PendingPromptPhase::Creating,
+                    restoration: Some(PromptRestoration { draft, optimistic }),
+                    retry_queue_item: None,
+                },
+            )
+        });
         self.begin_conversation_anchor(origin_tab);
-        self.session_state.prompt_errors.remove(&origin_tab);
+        self.session_ui.prompt_errors.remove(&origin_tab);
         self.api.enqueue_prompt(request);
         self.force_conversation_to_bottom(origin_tab, cx);
         self.recompute_conversation_find(origin_tab, cx);
@@ -3716,9 +3687,8 @@ impl ChroShell {
     }
 
     pub(super) fn open_session(&mut self, task_id: TaskId, title: String, cx: &mut Context<Self>) {
-        self.apply_native_pane_focus(cx);
         self.ensure_session_timeline(task_id, cx);
-        if let Some((tab_id, _)) = self.pending_task_route(task_id) {
+        if let Some((tab_id, _)) = self.pending_task_route(task_id, cx) {
             let pane_id = self.workspace.layout.leaves().into_iter().find_map(|pane| {
                 pane.tabs
                     .iter()
@@ -3730,23 +3700,30 @@ impl ChroShell {
                 return;
             }
             if !self
-                .session_state
-                .backend_tasks
+                .sessions
+                .read(cx)
+                .backend_tasks()
                 .iter()
                 .any(|task| task.id == task_id)
             {
                 return;
             }
         }
-        if let Some(project_id) = self.task_for_ui(task_id).map(|task| task.project_id) {
+        if let Some(project_id) = self
+            .sessions
+            .read(cx)
+            .display_task(task_id)
+            .map(|task| task.project_id)
+        {
             let active_project_id = self
                 .workspace
                 .active_project()
                 .and_then(|project| project.server_project_id);
             if active_project_id != Some(project_id) {
                 if let Some(project) = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == project_id)
                     .cloned()
@@ -3770,10 +3747,10 @@ impl ChroShell {
         self.defer_restore_focus(cx);
         self.sync_cloud(cx);
         self.sync_execution_options(cx);
-        self.session_state.active_task = Some(task_id);
-        self.sync_directory_ui();
+        self.session_ui.active_task = Some(task_id);
+        self.sync_directory_ui(cx);
         self.api.select_task(task_id);
-        self.mark_active_terminal_viewed();
+        self.mark_active_terminal_viewed(cx);
         self.persist_workspace_ui();
         cx.notify();
     }
@@ -3798,7 +3775,7 @@ impl ChroShell {
         if system_path.is_absolute() {
             // A folder opens in the file manager; anything else opens as a file.
             let scope = task_run_id
-                .and_then(|run| self.run_by_id(run).map(|run| run.task_id))
+                .and_then(|run| self.run_by_id(run, cx).map(|run| run.task_id))
                 .map(backend_protocol::PathProbeScope::Task)
                 .or_else(|| {
                     self.active_server_project_id()
@@ -3864,7 +3841,7 @@ impl ChroShell {
         task_run_id: Option<backend_protocol::RunId>,
         cx: &mut Context<Self>,
     ) {
-        let (path, task_run_id) = self.resolve_conversation_file_target(path, task_run_id);
+        let (path, task_run_id) = self.resolve_conversation_file_target(path, task_run_id, cx);
         if let (Some(line), Some(resource)) = (line, self.file_resource(&path, task_run_id)) {
             if let Some(column) = column {
                 self.file_reveal_columns
@@ -3912,19 +3889,6 @@ impl ChroShell {
         cx.notify();
     }
 
-    pub(super) fn open_cdp_browser_tab(&mut self, cx: &mut Context<Self>) {
-        self.workspace.layout.open_tab(
-            TabKind::CdpBrowser {
-                browser_id: Some(BrowserViewId::new()),
-                url: Some("about:blank".into()),
-            },
-            OpenTabOptions::default(),
-        );
-        self.ensure_cdp_browser_sessions(cx);
-        self.persist_workspace_ui();
-        cx.notify();
-    }
-
     pub(super) fn open_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The host starts it in its default folder when the project's is
         // unknown or gone.
@@ -3957,14 +3921,14 @@ impl ChroShell {
     }
 
     pub(super) fn open_general_chat(&mut self, cx: &mut Context<Self>) {
-        if self.session_state.general_chat_pending {
+        if self.session_ui.general_chat_pending {
             return;
         }
         // Always go through the ensure endpoint: several general projects can
         // exist (one per legacy chats root), and only the backend knows which
         // one is keyed on the current chats root. Picking any general project
         // from the local list could root new chats in a stale directory.
-        self.session_state.general_chat_pending = true;
+        self.session_ui.general_chat_pending = true;
         self.api.request_general_chat();
         cx.notify();
     }
@@ -4000,7 +3964,7 @@ impl ChroShell {
                 self.empty_pane_drafts.retain(|_, tab| tab.id != id);
             }
         }
-        let reusable = (!fresh).then(|| self.unsent_session_draft()).flatten();
+        let reusable = (!fresh).then(|| self.unsent_session_draft(cx)).flatten();
         let tab_id = if let Some((draft_pane, tab_id)) = reusable {
             self.workspace.layout.activate_tab(draft_pane, tab_id);
             tab_id
@@ -4024,7 +3988,7 @@ impl ChroShell {
         self.defer_restore_focus(cx);
         self.sync_cloud(cx);
         self.sync_execution_options(cx);
-        self.session_state.active_task = None;
+        self.session_ui.active_task = None;
         self.persist_workspace_ui();
         cx.notify();
     }
@@ -4033,25 +3997,30 @@ impl ChroShell {
     /// prompt. A tab whose prompt was sent keeps the draft kind until the
     /// backend names its task, but it is a session in creation, so starting
     /// a new session must not reuse it.
-    pub(super) fn is_unsent_session_draft(&self, tab: &Tab) -> bool {
+    pub(super) fn is_unsent_session_draft(&self, tab: &Tab, cx: &App) -> bool {
         matches!(tab.kind, TabKind::Session { task_id: None, .. })
-            && !self.session_state.pending_prompts.contains_key(&tab.id)
+            && !self
+                .sessions
+                .read(cx)
+                .local()
+                .pending_prompts
+                .contains_key(&tab.id)
     }
 
     /// The `New session` tab to bring forward instead of opening another,
     /// preferring the focused one.
-    fn unsent_session_draft(&self) -> Option<(PaneId, TabId)> {
+    fn unsent_session_draft(&self, cx: &App) -> Option<(PaneId, TabId)> {
         let layout = &self.workspace.layout;
         let focused = layout.focused_leaf();
         focused
             .active_tab()
-            .filter(|tab| self.is_unsent_session_draft(tab))
+            .filter(|tab| self.is_unsent_session_draft(tab, cx))
             .map(|tab| (focused.id, tab.id))
             .or_else(|| {
                 layout.leaves().into_iter().find_map(|leaf| {
                     leaf.tabs
                         .iter()
-                        .find(|tab| self.is_unsent_session_draft(tab))
+                        .find(|tab| self.is_unsent_session_draft(tab, cx))
                         .map(|tab| (leaf.id, tab.id))
                 })
             })
@@ -4062,19 +4031,22 @@ impl ChroShell {
         result: Result<backend_protocol::Project, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.session_state.general_chat_pending {
+        if !self.session_ui.general_chat_pending {
             return;
         }
-        self.session_state.general_chat_pending = false;
+        self.session_ui.general_chat_pending = false;
         match result {
             Ok(general) => {
                 if !self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .any(|project| project.id == general.id)
                 {
-                    self.session_state.backend_projects.push(general.clone());
+                    let general = general.clone();
+                    self.sessions
+                        .update(cx, |sessions, cx| sessions.upsert_project(general, cx));
                 }
                 if self.is_edge() {
                     // The edge shows new chats as a card, not a workspace tab.
@@ -4119,11 +4091,12 @@ impl ChroShell {
 
     pub(super) fn active_project_destination(
         &self,
+        cx: &App,
     ) -> (Option<backend_protocol::ProjectId>, Option<String>) {
         resolve_active_project_destination(
             self.workspace.active_project(),
             &self.project_persistence_key,
-            &self.session_state.project_paths,
+            self.sessions.read(cx).project_paths(),
         )
     }
 
@@ -4156,19 +4129,24 @@ impl ChroShell {
         self.navigation_landing = false;
     }
 
-    fn backend_project_for_key(&self, key: &str) -> Option<&backend_protocol::Project> {
-        self.session_state.backend_project_at(Path::new(key))
+    fn backend_project_for_key<'a>(
+        &self,
+        key: &str,
+        cx: &'a App,
+    ) -> Option<&'a backend_protocol::Project> {
+        self.sessions.read(cx).backend_project_at(Path::new(key))
     }
 
     /// Whether a history entry still names a surface this window can restore.
     /// Tabs of the active project are held against the live layout; other
     /// projects are held against their persisted layout, and only count while
     /// the backend still knows the project.
-    fn navigation_entry_is_live(&self, entry: &NavigationEntry) -> bool {
+    fn navigation_entry_is_live(&self, entry: &NavigationEntry, cx: &App) -> bool {
         if entry.project_key == self.project_persistence_key {
             return self.surface_tab(entry.tab).is_some();
         }
-        self.backend_project_for_key(&entry.project_key).is_some()
+        self.backend_project_for_key(&entry.project_key, cx)
+            .is_some()
             && self
                 .workspace_ui
                 .layouts
@@ -4205,17 +4183,17 @@ impl ChroShell {
         true
     }
 
-    pub(super) fn can_navigate_back(&self) -> bool {
+    pub(super) fn can_navigate_back(&self, cx: &App) -> bool {
         self.workspace
             .navigation
-            .back_target(|entry| self.navigation_entry_is_live(entry))
+            .back_target(|entry| self.navigation_entry_is_live(entry, cx))
             .is_some()
     }
 
-    pub(super) fn can_navigate_forward(&self) -> bool {
+    pub(super) fn can_navigate_forward(&self, cx: &App) -> bool {
         self.workspace
             .navigation
-            .forward_target(|entry| self.navigation_entry_is_live(entry))
+            .forward_target(|entry| self.navigation_entry_is_live(entry, cx))
             .is_some()
     }
 
@@ -4223,7 +4201,7 @@ impl ChroShell {
         let target = self
             .workspace
             .navigation
-            .back_target(|entry| self.navigation_entry_is_live(entry));
+            .back_target(|entry| self.navigation_entry_is_live(entry, cx));
         self.restore_navigation_entry(target, cx);
     }
 
@@ -4231,7 +4209,7 @@ impl ChroShell {
         let target = self
             .workspace
             .navigation
-            .forward_target(|entry| self.navigation_entry_is_live(entry));
+            .forward_target(|entry| self.navigation_entry_is_live(entry, cx));
         self.restore_navigation_entry(target, cx);
     }
 
@@ -4248,7 +4226,7 @@ impl ChroShell {
         };
         if entry.project_key != self.project_persistence_key {
             let Some((project_id, git_repo_path)) = self
-                .backend_project_for_key(&entry.project_key)
+                .backend_project_for_key(&entry.project_key, cx)
                 .map(|project| (project.id, project.git_repo_path.clone()))
             else {
                 return;
@@ -4262,60 +4240,9 @@ impl ChroShell {
         self.activate_tab(pane_id, entry.tab, cx);
     }
 
-    pub(super) fn apply_native_pane_focus(&mut self, cx: &mut Context<Self>) {
-        let mut focused_tabs = self
-            .browser_sessions
-            .iter()
-            .filter_map(|(id, session)| session.native_view.take_focus_request().then_some(*id))
-            .collect::<Vec<_>>();
-        let mut resources = self
-            .file_native_views
-            .borrow()
-            .iter()
-            .filter_map(|(resource, view)| view.take_focus_request().then_some(resource.clone()))
-            .collect::<HashSet<_>>();
-        for (resource, session) in &self.file_codemirror_sessions {
-            let focused = session.native_view.take_focus_request()
-                | session.frontmatter_native_view.take_focus_request()
-                | session
-                    .changes
-                    .as_ref()
-                    .is_some_and(|changes| changes.native_view.take_focus_request());
-            if focused {
-                resources.insert(resource.clone());
-            }
-        }
-        for (resource, session) in &self.file_excalidraw_sessions {
-            if session.native_view.take_focus_request() {
-                resources.insert(resource.clone());
-            }
-        }
-        focused_tabs.extend(self.workspace.layout.tabs().into_iter().filter_map(|tab| {
-            match &tab.kind {
-                TabKind::File { path, task_run_id }
-                    if self
-                        .file_resource(path, *task_run_id)
-                        .is_some_and(|resource| resources.contains(&resource)) =>
-                {
-                    Some(tab.id)
-                }
-                _ => None,
-            }
-        }));
-        if !focused_tabs.is_empty() {
-            self.document_selection.borrow_mut().clear();
-            self.conversation_views.clear_selections();
-        }
-        for tab in focused_tabs {
-            if let Some(pane) = self.workspace.layout.pane_of(tab) {
-                self.focus_pane(pane, cx);
-            }
-        }
-    }
-
     pub(super) fn focus_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         if self.workspace.layout.focus_pane(pane_id) {
-            self.sync_active_task_from_tab();
+            self.sync_active_task_from_tab(cx);
             self.persist_workspace_ui();
             cx.notify();
         }
@@ -4327,8 +4254,9 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == project_id && !project.git_repo_path.is_empty())
             .cloned()
@@ -4338,7 +4266,7 @@ impl ChroShell {
 
         self.switch_to_project(project.id, project.git_repo_path, cx);
         self.show_project_overview(cx);
-        self.sync_active_task_from_tab();
+        self.sync_active_task_from_tab(cx);
         self.defer_restore_focus(cx);
         self.persist_workspace_ui();
         cx.notify();
@@ -4359,13 +4287,14 @@ impl ChroShell {
         git_repo_path: String,
         cx: &mut Context<Self>,
     ) {
-        self.session_state.project_paths.prepare(
-            &self.session_state.backend_projects,
+        self.sessions.read(cx).project_paths().prepare(
+            self.sessions.read(cx).backend_projects(),
             [Path::new(&git_repo_path)],
         );
         if let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == project_id)
             .cloned()
@@ -4416,7 +4345,7 @@ impl ChroShell {
         self.workspace.layout = crate::open_projects::resource_layout(
             self.workspace_ui.layouts.get(&self.project_persistence_key),
         );
-        self.prune_closed_tab_state();
+        self.prune_closed_tab_state(cx);
         for tab_id in self
             .workspace
             .layout
@@ -4446,7 +4375,7 @@ impl ChroShell {
         }
         self.sync_cloud(cx);
         self.sync_execution_options(cx);
-        self.session_state.active_task = None;
+        self.session_ui.active_task = None;
         if self.metrics.is_enabled() {
             self.metrics.mark("project_layout_applied_ms");
         }
@@ -4455,14 +4384,12 @@ impl ChroShell {
     }
 
     pub(super) fn register_open_project(&mut self, project: &backend_protocol::Project) {
-        let next = crate::open_projects::sync_route_project(
-            &self.session_state.open_project_tabs,
-            project,
-        );
-        if next == self.session_state.open_project_tabs {
+        let next =
+            crate::open_projects::sync_route_project(&self.session_ui.open_project_tabs, project);
+        if next == self.session_ui.open_project_tabs {
             return;
         }
-        self.session_state.open_project_tabs = next;
+        self.session_ui.open_project_tabs = next;
         self.store_open_projects();
     }
 
@@ -4472,7 +4399,7 @@ impl ChroShell {
         if !self.drafts_hydrated {
             return;
         }
-        let value = serde_json::to_value(&self.session_state.open_project_tabs)
+        let value = serde_json::to_value(&self.session_ui.open_project_tabs)
             .expect("open project tabs are serializable");
         self.draft_ui_state
             .insert(crate::open_projects::STORAGE_KEY.into(), value.clone());
@@ -4482,18 +4409,18 @@ impl ChroShell {
 
     /// Projects that sessions started in without being open here join the
     /// sidebar, unless the user removed them before the session began.
-    pub(super) fn admit_session_projects(&mut self) {
+    pub(super) fn admit_session_projects(&mut self, cx: &App) {
         if !self.drafts_hydrated {
             return;
         }
         let next = crate::open_projects::admit_sessions(
-            &self.session_state.open_project_tabs,
+            &self.session_ui.open_project_tabs,
             &crate::open_projects::read_removals(&self.draft_ui_state),
-            &self.session_state.backend_projects,
-            &self.session_state.backend_tasks,
+            self.sessions.read(cx).backend_projects(),
+            self.sessions.read(cx).backend_tasks(),
         );
-        if next != self.session_state.open_project_tabs {
-            self.session_state.open_project_tabs = next;
+        if next != self.session_ui.open_project_tabs {
+            self.session_ui.open_project_tabs = next;
             self.store_open_projects();
         }
     }
@@ -4647,16 +4574,9 @@ impl ChroShell {
         let reopening = std::mem::take(&mut self.reopening_workspace);
         match result.result {
             Ok(project) => {
-                if let Some(existing) = self
-                    .session_state
-                    .backend_projects
-                    .iter_mut()
-                    .find(|candidate| candidate.id == project.id)
-                {
-                    *existing = project.clone();
-                } else {
-                    self.session_state.backend_projects.push(project.clone());
-                }
+                let opened = project.clone();
+                self.sessions
+                    .update(cx, |sessions, cx| sessions.upsert_project(opened, cx));
                 self.project_switcher_open = false;
                 self.project_open_error = None;
                 if self.settings_state.onboarding.workspace_open_pending {
@@ -4975,7 +4895,7 @@ impl ChroShell {
             ExecutorProfileUpdateState::Idle => {
                 let selected = self.settings_state.onboarding.selected_executor;
                 let saved = matches!(
-                    &self.executor_catalog,
+                    self.agents.read(cx).catalog(),
                     ExecutorCatalogState::Ready { envelope, .. }
                         if Some(envelope.profile.executor) == selected
                 );
@@ -5042,21 +4962,23 @@ impl ChroShell {
         cx.notify();
     }
 
-    pub(super) fn overview_project_targets(&self) -> Vec<backend_protocol::ProjectId> {
+    pub(super) fn overview_project_targets(&self, cx: &App) -> Vec<backend_protocol::ProjectId> {
         let active_project_id = self
             .workspace
             .active_project()
             .and_then(|project| project.server_project_id);
         let active_is_general = active_project_id.is_some_and(|project_id| {
-            self.session_state
-                .backend_projects
+            self.sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .any(|project| project.id == project_id && project.is_general)
         });
         let general = (!active_is_general)
             .then(|| {
-                self.session_state
-                    .backend_projects
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.is_general)
                     .map(|project| project.id)
@@ -5064,7 +4986,7 @@ impl ChroShell {
             .flatten();
         crate::open_projects::choices(
             general,
-            &self.session_state.open_project_tabs,
+            &self.session_ui.open_project_tabs,
             &self.overview_project_switcher_query,
         )
     }
@@ -5109,7 +5031,7 @@ impl ChroShell {
     }
 
     pub(super) fn activate_overview_project_switcher_selection(&mut self, cx: &mut Context<Self>) {
-        let targets = self.overview_project_targets();
+        let targets = self.overview_project_targets(cx);
         let Some(project_id) = targets
             .get(self.overview_project_switcher_active_index)
             .copied()
@@ -5164,9 +5086,9 @@ impl ChroShell {
             self.ensure_empty_pane_composers(cx);
             self.sync_cloud(cx);
             self.sync_execution_options(cx);
-            self.prune_closed_tab_state();
+            self.prune_closed_tab_state(cx);
             self.api.request_ui_flush();
-            self.sync_active_task_from_tab();
+            self.sync_active_task_from_tab(cx);
             self.defer_restore_focus(cx);
             self.persist_workspace_ui();
             cx.notify();
@@ -5202,7 +5124,7 @@ impl ChroShell {
         cx.notify();
     }
 
-    pub(super) fn prune_closed_tab_state(&mut self) {
+    pub(super) fn prune_closed_tab_state(&mut self, cx: &mut Context<Self>) {
         let live_region_tabs: HashSet<TabId> =
             self.surface_tabs().into_iter().map(|tab| tab.id).collect();
         regions::prune_region_views(&mut self.region_views.borrow_mut(), &live_region_tabs);
@@ -5230,30 +5152,29 @@ impl ChroShell {
         self.workspace
             .navigation
             .retain(|entry| entry.project_key != project_key || live_tabs.contains(&entry.tab));
-        self.session_state.retain_pending_prompt_tabs(&live_tabs);
-        self.session_state.prompt_queues.retain(|key, _| match key {
+        self.sessions
+            .update(cx, |sessions, cx| sessions.retain_send_tabs(&live_tabs, cx));
+        self.session_ui.prompt_queues.retain(|key, _| match key {
             PromptQueueKey::Pending(tab_id) => live_tabs.contains(tab_id),
             PromptQueueKey::Task(task_id) => live_tasks.contains(task_id),
         });
-        self.session_state
+        self.session_ui
             .blocked_prompt_queues
-            .retain(|key| self.session_state.prompt_queues.contains_key(key));
-        self.session_state
-            .send_now_prompt_items
-            .retain(|_, send_now| {
-                let origin_live = send_now
-                    .item
-                    .request
-                    .origin_tab
-                    .is_some_and(|tab_id| live_tabs.contains(&TabId(tab_id)));
-                let task_live = send_now
-                    .item
-                    .request
-                    .task_id
-                    .is_some_and(|task_id| live_tasks.contains(&task_id));
-                origin_live || task_live
-            });
-        self.session_state
+            .retain(|key| self.session_ui.prompt_queues.contains_key(key));
+        self.session_ui.send_now_prompt_items.retain(|_, send_now| {
+            let origin_live = send_now
+                .item
+                .request
+                .origin_tab
+                .is_some_and(|tab_id| live_tabs.contains(&TabId(tab_id)));
+            let task_live = send_now
+                .item
+                .request
+                .task_id
+                .is_some_and(|task_id| live_tasks.contains(&task_id));
+            origin_live || task_live
+        });
+        self.session_ui
             .prompt_errors
             .retain(|tab_id, _| live_tabs.contains(tab_id));
         self.composers
@@ -5287,21 +5208,21 @@ impl ChroShell {
             .collect::<HashSet<_>>();
         self.terminal_sessions
             .retain(|terminal_id, _| live_terminal_ids.contains(terminal_id));
-        self.session_state
+        self.session_ui
             .title_edit_inputs
             .retain(|task_id, _| live_tasks.contains(task_id));
-        self.session_state
+        self.session_ui
             .title_focus_out_subscriptions
             .retain(|task_id, _| live_tasks.contains(task_id));
-        self.session_state
+        self.session_ui
             .title_save_errors
             .retain(|task_id, _| live_tasks.contains(task_id));
         if self
-            .session_state
+            .session_ui
             .title_editing
             .is_some_and(|task_id| !live_tasks.contains(&task_id))
         {
-            self.session_state.title_editing = None;
+            self.session_ui.title_editing = None;
         }
         if self
             .composer_tools_menu
@@ -5331,6 +5252,8 @@ impl ChroShell {
         }
         self.changed_before_draft_hydration
             .retain(|tab_id| live_tabs.contains(tab_id));
+        // A document whose last tab closed goes with it once it is saved.
+        self.release_unused_documents(cx);
     }
 
     pub(super) fn apply_tab_menu_action(&mut self, action: TabMenuAction, cx: &mut Context<Self>) {
@@ -5403,8 +5326,8 @@ impl ChroShell {
             for resource in closing_resources {
                 self.save_file_editor_now(resource, cx);
             }
-            self.prune_closed_tab_state();
-            self.sync_active_task_from_tab();
+            self.prune_closed_tab_state(cx);
+            self.sync_active_task_from_tab(cx);
             self.persist_workspace_ui();
         }
         cx.notify();
@@ -5428,7 +5351,6 @@ impl ChroShell {
         selection: crate::tab_shortcuts::TabSelection,
         cx: &mut Context<Self>,
     ) {
-        self.apply_native_pane_focus(cx);
         let pane_id = self.workspace.layout.focused_pane_id;
         let Some(leaf) = self.workspace.layout.root.find_leaf_for_render(pane_id) else {
             return;
@@ -5471,7 +5393,7 @@ impl ChroShell {
     pub(super) fn activate_tab(&mut self, pane_id: PaneId, tab_id: TabId, cx: &mut Context<Self>) {
         if self.workspace.layout.activate_tab(pane_id, tab_id) {
             self.conversation_views.context_menu = None;
-            self.sync_active_task_from_tab();
+            self.sync_active_task_from_tab(cx);
             self.defer_restore_focus(cx);
             // Render consumes this after native content is visible, including
             // the closing animation of a palette command that selected a tab.
@@ -5480,7 +5402,7 @@ impl ChroShell {
                 .surface_tab(tab_id)
                 .is_some_and(|tab| matches!(tab.kind, TabKind::Skills))
             {
-                self.ensure_skills_panel_loaded(false);
+                self.ensure_skills_panel_loaded(false, cx);
             }
             if self
                 .surface_tab(tab_id)
@@ -5495,7 +5417,7 @@ impl ChroShell {
                 self.ensure_gallery_loaded(scope, false);
             }
             if self.workspace.chrome.right_dock.active_panel == Some(RightDockPanel::FileTree) {
-                self.ensure_active_workspace_tree(false);
+                self.ensure_active_workspace_tree(false, cx);
             }
             self.persist_workspace_ui();
             cx.notify();
@@ -5523,15 +5445,48 @@ impl ChroShell {
             if edge != DropEdge::Center {
                 self.pane_maximized = false;
             }
-            self.sync_active_task_from_tab();
+            self.sync_active_task_from_tab(cx);
             self.persist_workspace_ui();
             cx.notify();
         }
     }
 
-    pub(super) fn sync_active_task_from_tab(&mut self) {
+    /// Tells the services what this window reads, so they follow nothing
+    /// else: the sessions it shows (every session tab, open or in the
+    /// background, and the open session card) and the active project's
+    /// drafts.
+    pub(super) fn sync_followed_feeds(&self) {
+        let tabs = self.workspace.layout.tabs();
+        let tab_sessions = tabs.iter().filter_map(|tab| match tab.kind {
+            TabKind::Session {
+                task_id: Some(task_id),
+                ..
+            } => Some(task_id),
+            _ => None,
+        });
+        let card_session = self
+            .session_cards
+            .surfaces
+            .values()
+            .find(|surface| Some(surface.tab.id) == self.session_cards.active_card)
+            .and_then(|surface| match surface.target {
+                SessionCardTarget::Session(task_id) => Some(task_id),
+                SessionCardTarget::NewSession(_) => None,
+            });
+        self.api
+            .sync_shown_tasks(tab_sessions.chain(card_session).collect());
+        self.api.sync_task_draft_projects(
+            self.workspace
+                .active_project()
+                .and_then(|project| project.server_project_id)
+                .into_iter()
+                .collect(),
+        );
+    }
+
+    pub(super) fn sync_active_task_from_tab(&mut self, cx: &App) {
         let active_tab_id = self.active_surface_tab().map(|tab| tab.id);
-        self.session_state.active_task = match self.active_surface_tab().map(|tab| &tab.kind) {
+        self.session_ui.active_task = match self.active_surface_tab().map(|tab| &tab.kind) {
             Some(TabKind::Session {
                 task_id: Some(task_id),
                 ..
@@ -5540,14 +5495,14 @@ impl ChroShell {
         };
         self.conversation_views
             .deactivate_find_except(active_tab_id);
-        if let Some(task_id) = self.session_state.active_task {
+        if let Some(task_id) = self.session_ui.active_task {
             self.api.select_task(task_id);
         }
-        self.sync_directory_ui();
-        self.mark_active_terminal_viewed();
+        self.sync_directory_ui(cx);
+        self.mark_active_terminal_viewed(cx);
     }
 
-    pub(super) fn mark_active_terminal_viewed(&mut self) {
+    pub(super) fn mark_active_terminal_viewed(&mut self, cx: &App) {
         if self.is_edge()
             && (self.edge.hidden
                 || !matches!(
@@ -5561,15 +5516,16 @@ impl ChroShell {
             return;
         }
         let Some(task) = self
-            .session_state
+            .session_ui
             .active_task
-            .and_then(|task_id| self.session_state.backend_task(task_id))
+            .and_then(|task_id| self.sessions.read(cx).backend_task(task_id))
         else {
             return;
         };
-        if task.active_session_id.is_some()
-            || !matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
-        {
+        if !matches!(
+            self.session_activity(task, cx),
+            SessionActivity::Idle(SessionOutcome::Completed | SessionOutcome::Failed)
+        ) {
             return;
         }
         let task_id = task.id.to_string();
@@ -5635,7 +5591,7 @@ impl ChroShell {
         } else {
             self.workspace.chrome.left_dock.toggle_collapsed();
         }
-        self.sync_directory_ui();
+        self.sync_directory_ui(cx);
         self.begin_dock_visibility_transition(
             DockSide::Left,
             self.workspace.chrome.left_dock.collapsed,
@@ -5659,9 +5615,9 @@ impl ChroShell {
             dock.toggle_collapsed();
         }
         if dock.active_panel == Some(RightDockPanel::FileTree) && !dock.collapsed {
-            self.ensure_active_workspace_tree(false);
+            self.ensure_active_workspace_tree(false, cx);
             if let Some(backend_protocol::WorkspaceScope::Project(project_id)) =
-                self.active_workspace_scope()
+                self.active_workspace_scope(cx)
             {
                 self.api.request_review_refresh(
                     backend_protocol::GitScope::Project(project_id),
@@ -5701,9 +5657,9 @@ impl ChroShell {
         if panel == RightDockPanel::SourceControl {
             self.request_active_review_refresh(cx);
         } else if panel == RightDockPanel::FileTree {
-            self.ensure_active_workspace_tree(false);
+            self.ensure_active_workspace_tree(false, cx);
             if let Some(backend_protocol::WorkspaceScope::Project(project_id)) =
-                self.active_workspace_scope()
+                self.active_workspace_scope(cx)
             {
                 self.api.request_review_refresh(
                     backend_protocol::GitScope::Project(project_id),
@@ -5780,7 +5736,7 @@ impl ChroShell {
                 self.ensure_launch_settings_loaded(refresh_agents);
                 self.ensure_pi_credentials_loaded(false, cx);
                 // UI feeds also pass here; only entry events refresh an existing response.
-                if refresh_agents || self.cli_status.needs_initial_load() {
+                if refresh_agents || self.agents.read(cx).cli_status().needs_initial_load() {
                     self.api.request_cli_status();
                 }
                 if refresh_agents {
@@ -5825,7 +5781,7 @@ impl ChroShell {
         self.workspace
             .layout
             .open_tab(TabKind::Skills, OpenTabOptions::default());
-        self.ensure_skills_panel_loaded(false);
+        self.ensure_skills_panel_loaded(false, cx);
         self.persist_workspace_ui();
         cx.notify();
     }
@@ -5849,16 +5805,18 @@ impl ChroShell {
         self.release_notes_open = false;
         if self.cli_status_menu_open {
             self.probe_agent_skill(false, cx);
-            if self.cli_status.needs_initial_load() {
+            if self.agents.read(cx).cli_status().needs_initial_load() {
                 self.api.request_cli_status();
             }
         }
         cx.notify();
     }
 
-    pub(super) fn agent_status_badge(&self) -> bool {
+    pub(super) fn agent_status_badge(&self, cx: &App) -> bool {
         crate::agent_status::badge(
-            self.cli_status
+            self.agents
+                .read(cx)
+                .cli_status()
                 .status()
                 .is_some_and(|status| status.update_available),
             self.cli_registration.value.as_ref(),
@@ -6161,14 +6119,14 @@ impl ChroShell {
         .detach();
     }
 
-    pub(super) fn request_sidebar_preview(&self, task_id: TaskId) {
+    pub(super) fn request_sidebar_preview(&self, task_id: TaskId, cx: &App) {
         if self
-            .pending_task_route(task_id)
+            .pending_task_route(task_id, cx)
             .is_some_and(|(_, unresolved_temporary)| unresolved_temporary)
         {
             return;
         }
-        let Some(task) = self.task_for_ui(task_id) else {
+        let Some(task) = self.sessions.read(cx).display_task(task_id) else {
             return;
         };
         let key = TaskPreviewKey {
@@ -6177,8 +6135,9 @@ impl ChroShell {
             awaiting_input: task.awaiting_input,
         };
         if self
-            .session_state
-            .task_previews
+            .sessions
+            .read(cx)
+            .task_previews()
             .get(&task_id)
             .is_some_and(|preview| {
                 preview.updated_at == key.updated_at && preview.awaiting_input == key.awaiting_input
@@ -6246,7 +6205,7 @@ impl ChroShell {
         self.sidebar_preview_generation = self.sidebar_preview_generation.wrapping_add(1);
         let generation = self.sidebar_preview_generation;
         if hovered {
-            self.request_sidebar_preview(task_id);
+            self.request_sidebar_preview(task_id, cx);
             if self.sidebar_preview_target != Some(task_id) {
                 self.sidebar_preview_selected_session = None;
                 self.sidebar_preview_turn_generation =
@@ -6256,7 +6215,7 @@ impl ChroShell {
             self.sidebar_preview_anchor = anchor;
             if self.sidebar_preview_visible.is_some() {
                 self.sidebar_preview_visible = Some(task_id);
-                self.request_sidebar_preview(task_id);
+                self.request_sidebar_preview(task_id, cx);
                 cx.notify();
                 return;
             }
@@ -6269,7 +6228,7 @@ impl ChroShell {
                         && shell.sidebar_preview_target == Some(task_id)
                     {
                         shell.sidebar_preview_visible = Some(task_id);
-                        shell.request_sidebar_preview(task_id);
+                        shell.request_sidebar_preview(task_id, cx);
                         cx.notify();
                     }
                 });
@@ -6505,18 +6464,23 @@ impl ChroShell {
     /// tree; otherwise Command-W can fall through to AppKit's default Close
     /// Window command instead of Chro's Close Tab action.
     pub(super) fn defer_restore_focus(&self, cx: &mut Context<Self>) {
-        Self::defer_focus(cx.entity(), self.window_handle, Self::restore_focus, cx);
+        Self::defer_focus(
+            cx.weak_entity(),
+            self.window_handle,
+            Self::restore_focus,
+            cx,
+        );
     }
 
     fn defer_focus(
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         window_handle: AnyWindowHandle,
         move_focus: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) {
         cx.defer(move |cx| {
             let _ = window_handle.update(cx, |_view, window, app| {
-                shell.update(app, |shell, cx| move_focus(shell, window, cx));
+                let _ = shell.update(app, |shell, cx| move_focus(shell, window, cx));
             });
         });
     }
@@ -6542,12 +6506,12 @@ impl ChroShell {
                 .focus_handle()
                 .is_focused(window)
             || self
-                .session_state
+                .session_ui
                 .approval_other_inputs
                 .values()
                 .any(|input| input.read(cx).focus_handle().is_focused(window))
             || self
-                .session_state
+                .session_ui
                 .title_edit_inputs
                 .values()
                 .any(|input| input.read(cx).focus_handle().is_focused(window))
@@ -6656,7 +6620,12 @@ impl ChroShell {
         }
         let Some(tab_id) = self.active_surface_tab().and_then(|tab| {
             (self.task_id_for_tab(tab.id).is_some()
-                || self.session_state.pending_prompts.contains_key(&tab.id))
+                || self
+                    .sessions
+                    .read(cx)
+                    .local()
+                    .pending_prompts
+                    .contains_key(&tab.id))
             .then_some(tab.id)
         }) else {
             if let Some(tab) = self.active_surface_tab().map(|tab| tab.id) {
@@ -6684,8 +6653,8 @@ impl ChroShell {
         self.composers
             .values()
             .chain(std::iter::once(&self.feedback_input))
-            .chain(self.session_state.approval_other_inputs.values())
-            .chain(self.session_state.title_edit_inputs.values())
+            .chain(self.session_ui.approval_other_inputs.values())
+            .chain(self.session_ui.title_edit_inputs.values())
             .find(|input| input.read(cx).focus_handle().is_focused(window))
             .cloned()
     }
@@ -6807,7 +6776,6 @@ impl ChroShell {
     }
 
     pub fn close_active_tab_from_native_menu(&mut self, cx: &mut Context<Self>) {
-        self.apply_native_pane_focus(cx);
         if let Some(tab_id) = self.active_surface_tab().map(|tab| tab.id) {
             self.close_tab(tab_id, cx);
         }
@@ -6829,9 +6797,6 @@ impl ChroShell {
         self.save_unsaved_file_edits(cx);
         self.api.request_ui_flush();
         self.window_closed = true;
-        if self.keep_backend_drivers {
-            return;
-        }
         // The drivers write the saves and UI state queued on the way out,
         // then stop with every request they have in flight.
         if let Some(drivers) = self.backend_drivers.take() {
@@ -6850,7 +6815,7 @@ impl ChroShell {
     pub fn flush_writes_for_quit(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> futures::channel::oneshot::Receiver<()> {
+    ) -> futures::channel::oneshot::Receiver<crate::services::WriteFlushResult> {
         self.save_unsaved_file_edits(cx);
         self.api.flush_writes()
     }
@@ -6897,8 +6862,9 @@ impl ChroShell {
         self.initial_route_project_applied = false;
         let target_key = normalize_workspace_path_for_key(&action.workspace_path);
         if let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| normalize_workspace_path_for_key(&project.git_repo_path) == target_key)
             .cloned()
@@ -7097,7 +7063,6 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apply_native_pane_focus(cx);
         self.metrics.begin_input("key");
         self.accessibility_focus_control = None;
         let key = event.keystroke.key.to_lowercase();
@@ -7280,7 +7245,12 @@ impl ChroShell {
             }
             if let Some(tab_id) = active_tab_id.filter(|tab_id| {
                 self.task_id_for_tab(*tab_id).is_some()
-                    || self.session_state.pending_prompts.contains_key(tab_id)
+                    || self
+                        .sessions
+                        .read(cx)
+                        .local()
+                        .pending_prompts
+                        .contains_key(tab_id)
             }) {
                 self.open_conversation_find(tab_id, window, cx);
                 window.prevent_default();
@@ -7320,7 +7290,7 @@ impl ChroShell {
             return;
         }
         if let Some(task_id) =
-            self.session_state
+            self.session_ui
                 .title_edit_inputs
                 .iter()
                 .find_map(|(task_id, input)| {
@@ -7358,7 +7328,12 @@ impl ChroShell {
                 .then(|| {
                     active_tab_id.filter(|tab_id| {
                         self.task_id_for_tab(*tab_id).is_some()
-                            || self.session_state.pending_prompts.contains_key(tab_id)
+                            || self
+                                .sessions
+                                .read(cx)
+                                .local()
+                                .pending_prompts
+                                .contains_key(tab_id)
                     })
                 })
                 .flatten();
@@ -7386,7 +7361,7 @@ impl ChroShell {
                     true
                 }
                 "up" | "arrowup" => {
-                    let item_count = self.palette_items().len();
+                    let item_count = self.palette_items(cx).len();
                     self.workspace.command_palette.move_cursor(-1, item_count);
                     self.palette_reveal_active.set(true);
                     self.schedule_palette_preview(cx);
@@ -7394,7 +7369,7 @@ impl ChroShell {
                     true
                 }
                 "down" | "arrowdown" => {
-                    let item_count = self.palette_items().len();
+                    let item_count = self.palette_items(cx).len();
                     self.workspace.command_palette.move_cursor(1, item_count);
                     self.palette_reveal_active.set(true);
                     self.schedule_palette_preview(cx);
@@ -7420,7 +7395,7 @@ impl ChroShell {
             return;
         }
         if let Some(menu) = self.execution_menu {
-            let item_count = self.execution_menu_item_count(menu);
+            let item_count = self.execution_menu_item_count(menu, cx);
             let handled = match key.as_str() {
                 "escape" => {
                     self.execution_menu = None;
@@ -7458,7 +7433,7 @@ impl ChroShell {
             return;
         }
         if let Some(menu) = self.runtime_menu {
-            let items = self.runtime_menu_items(menu);
+            let items = self.runtime_menu_items(menu, cx);
             let handled = match key.as_str() {
                 "escape" => {
                     self.runtime_menu = None;
@@ -7529,7 +7504,7 @@ impl ChroShell {
             }
         }
         if self.overview_project_switcher_open {
-            let item_count = self.overview_project_targets().len();
+            let item_count = self.overview_project_targets(cx).len();
             let handled = match key.as_str() {
                 "escape" => self.dismiss_overview_project_switcher(window, cx),
                 "up" | "arrowup" if item_count > 0 => {
@@ -7737,9 +7712,7 @@ impl ChroShell {
         let leader_blocked = self.native_text_input_focused(window, cx)
             || matches!(
                 self.active_surface_tab().map(|tab| &tab.kind),
-                Some(
-                    TabKind::Browser { .. } | TabKind::CdpBrowser { .. } | TabKind::Terminal { .. }
-                )
+                Some(TabKind::Browser { .. } | TabKind::Terminal { .. })
             );
         if match_workspace_leader(
             &mut self.workspace_leader_deadline,
@@ -7847,8 +7820,9 @@ impl ChroShell {
         }
         let shown = crate::session_grouping::session_tab_ids(self.workspace.layout.tabs());
         let mut check = std::mem::take(&mut self.session_tab_check);
-        let (ask, gone) =
-            check.reconcile(epoch, answers, &shown, |id| self.task_for_ui(id).is_some());
+        let (ask, gone) = check.reconcile(epoch, answers, &shown, |id| {
+            self.sessions.read(cx).display_task(id).is_some()
+        });
         self.session_tab_check = check;
         if !ask.is_empty() {
             self.api.request_session_check(ask);
@@ -7869,7 +7843,7 @@ impl ChroShell {
     fn close_newly_archived_session_tabs(&mut self, cx: &mut Context<Self>) {
         let (observed, archived) = crate::session_grouping::observe_archive_transitions(
             &self.archive_observation,
-            &self.session_state.backend_tasks,
+            self.sessions.read(cx).backend_tasks(),
         );
         self.archive_observation = observed;
         if archived.is_empty() {
@@ -7879,8 +7853,9 @@ impl ChroShell {
         // offer the way back. Restoring it brings back the merged state; the
         // worktree is rebuilt from the branch on the next send.
         if let Some(task_id) = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .find(|task| {
                 archived.contains(&task.id)
@@ -7931,14 +7906,14 @@ impl ChroShell {
 
     pub(super) fn archive_session(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
         self.dismiss_sidebar_preview();
-        if let Some((tab_id, true)) = self.pending_task_route(task_id) {
+        if let Some((tab_id, true)) = self.pending_task_route(task_id, cx) {
             self.cancel_tab_prompt(tab_id, cx);
             return;
         }
-        let Some(task) = self.task_for_ui(task_id) else {
+        let Some(task) = self.sessions.read(cx).display_task(task_id) else {
             return;
         };
-        if task.active_session_id.is_some() {
+        if self.session_activity(&task, cx).is_busy() {
             self.polish_state.removal = Some(polish::SessionRemoval::Archive(Box::new(task)));
             self.confirmation_focus = ConfirmationButton::Cancel;
         } else {
@@ -8192,7 +8167,7 @@ impl ChroShell {
         if !self.collapsed_projects.remove(&project_id) {
             self.collapsed_projects.insert(project_id);
         }
-        self.sync_directory_ui();
+        self.sync_directory_ui(cx);
         cx.notify();
     }
 
@@ -8230,17 +8205,20 @@ impl ChroShell {
         let pinned = crate::session_preferences::read_pins(&self.draft_ui_state)
             .contains_key(&task_id.to_string());
         let can_use_worktree = self
-            .task_for_ui(task_id)
+            .sessions
+            .read(cx)
+            .display_task(task_id)
             .and_then(|task| {
-                self.session_state
-                    .backend_projects
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == task.project_id)
             })
             .is_some_and(|project| !project.is_general && !project.git_repo_path.is_empty());
         // One entry per application, then the copy-path entry.
         let applications = crate::open_in::options(self.platform()).len();
-        let open_in_entries = if applications > 0 && self.session_folder(task_id).is_some() {
+        let open_in_entries = if applications > 0 && self.session_folder(task_id, cx).is_some() {
             applications + 1
         } else {
             0
@@ -8351,8 +8329,9 @@ impl ChroShell {
         match action {
             SidebarProjectMenuAction::Reveal => {
                 if let Some(path) = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == menu.project_id)
                     .map(|project| std::path::PathBuf::from(&project.git_repo_path))
@@ -8363,11 +8342,11 @@ impl ChroShell {
             }
             SidebarProjectMenuAction::Remove => {
                 let next = crate::open_projects::close(
-                    &self.session_state.open_project_tabs,
+                    &self.session_ui.open_project_tabs,
                     &menu.project_id.to_string(),
                 );
-                if next != self.session_state.open_project_tabs {
-                    self.session_state.open_project_tabs = next;
+                if next != self.session_ui.open_project_tabs {
+                    self.session_ui.open_project_tabs = next;
                     self.collapsed_projects.remove(&menu.project_id);
                     let now = self.utc_now();
                     let removals = crate::open_projects::record_removal(
@@ -8394,13 +8373,17 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_project_menu = None;
-        if let Some(project) = self
-            .session_state
-            .backend_projects
-            .iter_mut()
+        if let Some(mut project) = self
+            .sessions
+            .read(cx)
+            .backend_projects()
+            .iter()
             .find(|project| project.id == project_id)
+            .cloned()
         {
             project.badge_color = badge_color.clone();
+            self.sessions
+                .update(cx, |sessions, cx| sessions.upsert_project(project, cx));
         }
         self.api
             .request_project_badge_color(project_id, badge_color);
@@ -8412,7 +8395,7 @@ impl ChroShell {
             != crate::session_grouping::SessionGroupMode::Project
         {
             let keys = self
-                .sidebar_session_groups()
+                .sidebar_session_groups(cx)
                 .into_iter()
                 .filter(|group| !group.name.is_empty())
                 .map(|group| group.key)
@@ -8430,7 +8413,7 @@ impl ChroShell {
             return;
         }
         let project_ids = self
-            .sidebar_project_groups()
+            .sidebar_project_groups(cx)
             .into_iter()
             .map(|group| group.id)
             .collect::<Vec<_>>();
@@ -8449,8 +8432,8 @@ impl ChroShell {
     }
 
     /// Visible sessions in the sidebar's sort order.
-    pub(super) fn sidebar_visible_tasks(&self) -> Rc<Vec<backend_protocol::Task>> {
-        let unordered = self.sidebar_visible_tasks_unordered_list();
+    pub(super) fn sidebar_visible_tasks(&self, cx: &App) -> Rc<Vec<backend_protocol::Task>> {
+        let unordered = self.sidebar_visible_tasks_unordered_list(cx);
         let mode = crate::session_preferences::read_sort_mode(&self.draft_ui_state);
         self.sidebar_sorted_tasks
             .get((unordered.generation, mode), || {
@@ -8464,8 +8447,8 @@ impl ChroShell {
     /// The sessions the left panel lists: the visible ones its filters keep,
     /// in its chat order. The inbox and the directory map keep reading every
     /// visible session.
-    pub(super) fn sidebar_listed_tasks(&self) -> Rc<Vec<backend_protocol::Task>> {
-        let visible = self.sidebar_visible_tasks();
+    pub(super) fn sidebar_listed_tasks(&self, cx: &App) -> Rc<Vec<backend_protocol::Task>> {
+        let visible = self.sidebar_visible_tasks(cx);
         let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
         let order = crate::sidebar_view::read_chat_order(&self.draft_ui_state);
         if !filters.is_active() && order == crate::sidebar_view::ChatOrder::Updated {
@@ -8473,57 +8456,71 @@ impl ChroShell {
         }
         let mut tasks = visible
             .iter()
-            .filter(|task| filters.matches(&self.sidebar_filter_facts(task)))
+            .filter(|task| filters.matches(&self.sidebar_filter_facts(task, cx)))
             .cloned()
             .collect::<Vec<_>>();
-        crate::sidebar_view::apply_chat_order(&mut tasks, order);
+        crate::sidebar_view::apply_chat_order(&mut tasks, order, |task| {
+            self.session_activity(task, cx)
+        });
         Rc::new(tasks)
     }
 
     fn sidebar_filter_facts(
         &self,
         task: &backend_protocol::Task,
+        cx: &App,
     ) -> crate::sidebar_view::FilterFacts {
         crate::sidebar_view::FilterFacts {
-            state: crate::session_grouping::derive_session_state(task),
-            unread: self.sidebar_task_unread(task),
+            state: crate::session_grouping::session_state_of(self.session_activity(task, cx)),
+            unread: self.sidebar_task_unread(task, cx),
             merge: task.merge_state,
             environment: crate::sidebar_view::environment_key(&self.session_environment(task.id)),
         }
     }
 
-    /// A finished session the user has not opened since it changed: the blue
-    /// dot, or the amber warning when it failed.
-    pub(super) fn sidebar_task_unread(&self, task: &backend_protocol::Task) -> bool {
-        matches!(
-            crate::session_read_state::marker(
-                task,
-                crate::session_read_state::last_viewed_at(
-                    &self.draft_ui_state,
-                    &task.id.to_string()
-                ),
-                self.automations.store.is_quiet(task.id),
-            ),
-            crate::session_read_state::TaskStatusMarker::CompletedUnread
-                | crate::session_read_state::TaskStatusMarker::FailedUnread
+    /// The session-list marker of `task`: unread, failed unread, cleaned or
+    /// none, from its activity and this machine's read state.
+    pub(super) fn session_marker(
+        &self,
+        task: &backend_protocol::Task,
+        cx: &App,
+    ) -> TaskStatusMarker {
+        crate::session_read_state::marker(
+            task,
+            self.session_activity(task, cx),
+            crate::session_read_state::last_viewed_at(&self.draft_ui_state, &task.id.to_string()),
+            self.automations.store.is_quiet(task.id),
         )
     }
 
-    pub(super) fn sidebar_visible_tasks_unordered(&self) -> Rc<Vec<backend_protocol::Task>> {
-        self.sidebar_visible_tasks_unordered_list().tasks
+    /// A finished session the user has not opened since it changed: the blue
+    /// dot, or the amber warning when it failed.
+    pub(super) fn sidebar_task_unread(&self, task: &backend_protocol::Task, cx: &App) -> bool {
+        matches!(
+            self.session_marker(task, cx),
+            TaskStatusMarker::CompletedUnread | TaskStatusMarker::FailedUnread
+        )
     }
 
-    fn sidebar_visible_tasks_unordered_list(&self) -> session::TaskList {
-        let display = self.session_state.display_tasks();
+    pub(super) fn sidebar_visible_tasks_unordered(
+        &self,
+        cx: &App,
+    ) -> Rc<Vec<backend_protocol::Task>> {
+        self.sidebar_visible_tasks_unordered_list(cx).tasks
+    }
+
+    fn sidebar_visible_tasks_unordered_list(&self, cx: &App) -> session::TaskList {
+        let display = self.sessions.read(cx).display_tasks();
         let open_ids = self
-            .session_state
+            .session_ui
             .open_project_tabs
             .iter()
             .filter_map(|tab| tab.id.parse::<backend_protocol::ProjectId>().ok())
             .collect::<HashSet<_>>();
         let scratch_ids = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .filter(|project| project.is_general)
             .map(|project| project.id)
@@ -8548,13 +8545,14 @@ impl ChroShell {
         })
     }
 
-    pub(super) fn sidebar_project_groups(&self) -> Vec<SidebarProjectGroup> {
+    pub(super) fn sidebar_project_groups(&self, cx: &App) -> Vec<SidebarProjectGroup> {
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
-        let visible = self.sidebar_listed_tasks();
+        let visible = self.sidebar_listed_tasks(cx);
         let mode = crate::session_preferences::read_sort_mode(&self.draft_ui_state);
         let scratch_ids = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .filter(|project| project.is_general)
             .map(|project| project.id)
@@ -8567,7 +8565,7 @@ impl ChroShell {
             .cloned()
             .collect::<Vec<_>>();
         let mut ordered_projects = self
-            .session_state
+            .session_ui
             .open_project_tabs
             .iter()
             .filter_map(|tab| {
@@ -8600,8 +8598,9 @@ impl ChroShell {
             }
         });
         let project_names = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .map(|project| (project.id, project.name.clone()))
             .chain(ordered_projects.iter().cloned())
@@ -8615,6 +8614,7 @@ impl ChroShell {
             now_millis: self.utc_now().timestamp_millis(),
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &|task| self.session_activity(task, cx),
         })
         .into_iter()
         .filter_map(|group| {
@@ -8622,8 +8622,9 @@ impl ChroShell {
                 id: group.project_id?,
                 name: group.label,
                 badge_color: self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| Some(project.id) == group.project_id)
                     .and_then(|project| project.badge_color.clone()),
@@ -8633,21 +8634,22 @@ impl ChroShell {
         .collect()
     }
 
-    pub(super) fn sidebar_session_groups(&self) -> Vec<SidebarSessionGroup> {
+    pub(super) fn sidebar_session_groups(&self, cx: &App) -> Vec<SidebarSessionGroup> {
         let mode = crate::session_grouping::read_group_mode(&self.draft_ui_state);
         if mode == crate::session_grouping::SessionGroupMode::Project {
             return Vec::new();
         }
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
         let tasks = self
-            .sidebar_listed_tasks()
+            .sidebar_listed_tasks(cx)
             .iter()
             .filter(|task| !pins.contains_key(&task.id.to_string()))
             .cloned()
             .collect::<Vec<_>>();
         let project_names = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .map(|project| (project.id, project.name.clone()))
             .collect::<HashMap<_, _>>();
@@ -8659,7 +8661,8 @@ impl ChroShell {
             pinned_projects: &[],
             now_millis: self.utc_now().timestamp_millis(),
             labels: &labels,
-            environments: &self.session_environments(),
+            environments: &self.session_environments(cx),
+            activity: &|task| self.session_activity(task, cx),
         })
         .into_iter()
         .map(|group| SidebarSessionGroup {
@@ -8676,8 +8679,9 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == project_id)
             .cloned()
@@ -8693,43 +8697,6 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn global_executor_profile(&self) -> Option<&ExecutorProfileId> {
-        match &self.executor_catalog {
-            ExecutorCatalogState::Ready { envelope, .. } => Some(&envelope.profile),
-            ExecutorCatalogState::Loading | ExecutorCatalogState::Failed(_) => None,
-        }
-    }
-
-    pub(super) fn runtime_models(&self) -> Vec<ModelOption> {
-        match &self.executor_catalog {
-            ExecutorCatalogState::Ready {
-                envelope,
-                pi_models,
-                agent_models,
-            } => {
-                let available = &envelope.profiles.executors;
-                runtime_options::with_catalog(pi_models, agent_models)
-                    .into_iter()
-                    .filter(|model| available.contains_key(&model.executor))
-                    .collect()
-            }
-            ExecutorCatalogState::Loading | ExecutorCatalogState::Failed(_) => Vec::new(),
-        }
-    }
-
-    pub(super) fn available_executors(&self) -> Vec<BaseCodingAgent> {
-        let Some(envelope) = (match &self.executor_catalog {
-            ExecutorCatalogState::Ready { envelope, .. } => Some(envelope),
-            _ => None,
-        }) else {
-            return Vec::new();
-        };
-        BaseCodingAgent::ALL
-            .into_iter()
-            .filter(|executor| envelope.profiles.executors.contains_key(executor))
-            .collect()
-    }
-
     /// Pick an agent on the onboarding agent step.
     pub(super) fn select_onboarding_agent(
         &mut self,
@@ -8741,24 +8708,40 @@ impl ChroShell {
         cx.notify();
     }
 
-    fn task_profile_for_tab(&self, tab_id: TabId) -> Option<&ExecutorProfileId> {
-        self.task_id_for_tab(tab_id)
-            .and_then(|task_id| self.applied_task_executor_profiles.get(&task_id))
+    fn task_profile_for_tab<'a>(
+        &self,
+        tab_id: TabId,
+        cx: &'a App,
+    ) -> Option<&'a ExecutorProfileId> {
+        self.task_id_for_tab(tab_id).and_then(|task_id| {
+            self.sessions
+                .read(cx)
+                .task_executor_profiles()
+                .get(&task_id)
+        })
     }
 
     /// The profile the next turn on this tab carries. A new session set to
     /// start on a remote host carries the host's agent (Hermes).
-    pub(super) fn profile_for_tab(&self, tab_id: TabId) -> Option<&ExecutorProfileId> {
-        self.fixed_profile_for_tab(tab_id)
-            .or_else(|| self.chosen_profile_for_tab(tab_id))
+    pub(super) fn profile_for_tab<'a>(
+        &'a self,
+        tab_id: TabId,
+        cx: &'a App,
+    ) -> Option<&'a ExecutorProfileId> {
+        self.fixed_profile_for_tab(tab_id, cx)
+            .or_else(|| self.chosen_profile_for_tab(tab_id, cx))
     }
 
     /// The profile picked for this tab, ignoring a location's fixed agent.
-    pub(super) fn chosen_profile_for_tab(&self, tab_id: TabId) -> Option<&ExecutorProfileId> {
+    pub(super) fn chosen_profile_for_tab<'a>(
+        &'a self,
+        tab_id: TabId,
+        cx: &'a App,
+    ) -> Option<&'a ExecutorProfileId> {
         runtime_options::session_profile(
             self.session_profile_overrides.get(&tab_id),
-            self.task_profile_for_tab(tab_id),
-            self.global_executor_profile(),
+            self.task_profile_for_tab(tab_id, cx),
+            self.agents.read(cx).global_executor_profile(),
         )
     }
 
@@ -8770,8 +8753,9 @@ impl ChroShell {
     pub(super) fn profile_override_for_tab(
         &mut self,
         tab_id: TabId,
+        cx: &App,
     ) -> Option<&mut ExecutorProfileId> {
-        let resolved = self.profile_for_tab(tab_id)?.clone();
+        let resolved = self.profile_for_tab(tab_id, cx)?.clone();
         Some(
             self.session_profile_overrides
                 .entry(tab_id)
@@ -8779,39 +8763,53 @@ impl ChroShell {
         )
     }
 
-    pub(super) fn executor_locks(&self, tab_id: TabId) -> runtime_options::ExecutorSettingLocks {
+    pub(super) fn executor_locks(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> runtime_options::ExecutorSettingLocks {
         let task_id = self.surface_tab(tab_id).and_then(|tab| match tab.kind {
             TabKind::Session { task_id, .. } => task_id,
             _ => None,
         });
         let has_task_run = task_id.is_some_and(|id| {
-            self.applied_task_executor_profiles.contains_key(&id)
+            self.sessions
+                .read(cx)
+                .task_executor_profiles()
+                .contains_key(&id)
                 || self
-                    .session_state
-                    .task_runs
+                    .sessions
+                    .read(cx)
+                    .task_runs()
                     .get(&id)
-                    .is_some_and(|state| !state.runs.is_empty())
+                    .is_some_and(|state| !state.runs().is_empty())
         });
-        let is_sending = self.tab_is_sending(tab_id);
+        let is_sending = self.tab_is_sending(tab_id, cx);
         runtime_options::resolve_locks(has_task_run, is_sending)
     }
 
-    pub(super) fn runtime_pill_labels(&self, tab_id: TabId) -> (String, Option<String>) {
-        match &self.executor_catalog {
+    pub(super) fn runtime_pill_labels(&self, tab_id: TabId, cx: &App) -> (String, Option<String>) {
+        match self.agents.read(cx).catalog() {
             ExecutorCatalogState::Loading => (self.text(T::LoadingMessage).into(), None),
             ExecutorCatalogState::Failed(_) => ("Unavailable".into(), None),
             ExecutorCatalogState::Ready { .. } => self
-                .profile_for_tab(tab_id)
-                .map(|profile| runtime_options::pill_labels(profile, &self.runtime_models()))
+                .profile_for_tab(tab_id, cx)
+                .map(|profile| {
+                    runtime_options::pill_labels(profile, &self.agents.read(cx).runtime_models())
+                })
                 .unwrap_or_else(|| (self.text(T::AgentProfileUnknown).into(), None)),
         }
     }
 
-    pub(super) fn runtime_menu_items(&self, state: RuntimeMenuState) -> Vec<RuntimeMenuItem> {
-        let Some(profile) = self.profile_for_tab(state.tab_id) else {
+    pub(super) fn runtime_menu_items(
+        &self,
+        state: RuntimeMenuState,
+        cx: &App,
+    ) -> Vec<RuntimeMenuItem> {
+        let Some(profile) = self.profile_for_tab(state.tab_id, cx) else {
             return Vec::new();
         };
-        let models = self.runtime_models();
+        let models = self.agents.read(cx).runtime_models();
         match state.view {
             RuntimeMenuView::Root => {
                 let mut items = vec![RuntimeMenuItem::Axis {
@@ -8840,7 +8838,7 @@ impl ChroShell {
                 std::iter::once(RuntimeMenuItem::Back(self.text(T::ModelAxisLabel)))
                     .chain(
                         runtime_options::picker_rows(
-                            &self.picker_models(state.tab_id),
+                            &self.picker_models(state.tab_id, cx),
                             state.runtime,
                             &query,
                         )
@@ -8879,9 +8877,11 @@ impl ChroShell {
 
     /// Models the tab's picker offers: a session going to Cloud can only pick
     /// an agent the cloud image carries.
-    pub(super) fn picker_models(&self, tab_id: TabId) -> Vec<ModelOption> {
-        let cloud_chosen = self.cloud_chosen(tab_id);
-        self.runtime_models()
+    pub(super) fn picker_models(&self, tab_id: TabId, cx: &App) -> Vec<ModelOption> {
+        let cloud_chosen = self.cloud_chosen(tab_id, cx);
+        self.agents
+            .read(cx)
+            .runtime_models()
             .into_iter()
             .filter(|model| runtime_options::offered(model.executor, cloud_chosen))
             .collect()
@@ -8908,8 +8908,10 @@ impl ChroShell {
         else {
             return;
         };
-        let current = self.profile_for_tab(tab_id).map(|profile| profile.executor);
-        if self.executor_locks(tab_id).runtime_locked && current != Some(runtime) {
+        let current = self
+            .profile_for_tab(tab_id, cx)
+            .map(|profile| profile.executor);
+        if self.executor_locks(tab_id, cx).runtime_locked && current != Some(runtime) {
             return;
         }
         if let Some(input) = self.runtime_model_search_inputs.get(&tab_id) {
@@ -8933,7 +8935,7 @@ impl ChroShell {
         else {
             return;
         };
-        let items = self.runtime_menu_items(menu);
+        let items = self.runtime_menu_items(menu, cx);
         self.runtime_menu = Some(RuntimeMenuState {
             active_index: runtime_menu_step(&items, 0, 1),
             ..menu
@@ -8948,10 +8950,10 @@ impl ChroShell {
         let Some(menu) = self.runtime_menu.filter(|menu| menu.tab_id == tab_id) else {
             return;
         };
-        if self.executor_locks(tab_id).runtime_locked {
+        if self.executor_locks(tab_id, cx).runtime_locked {
             return;
         }
-        let runtimes = runtime_options::picker_runtimes(&self.picker_models(tab_id));
+        let runtimes = runtime_options::picker_runtimes(&self.picker_models(tab_id, cx));
         if runtimes.is_empty() {
             return;
         }
@@ -8963,17 +8965,17 @@ impl ChroShell {
         self.select_runtime_menu_runtime(tab_id, runtimes[next], cx);
     }
 
-    pub(super) fn runtime_picker_enabled(&self, tab_id: TabId) -> bool {
+    pub(super) fn runtime_picker_enabled(&self, tab_id: TabId, cx: &App) -> bool {
         // A remote host runs its own agent and decides its model.
-        !self.tab_on_remote_host(tab_id)
+        !self.tab_on_remote_host(tab_id, cx)
             && runtime_options::picker_enabled(
-                !self.available_executors().is_empty(),
-                self.executor_locks(tab_id),
+                !self.agents.read(cx).available_executors().is_empty(),
+                self.executor_locks(tab_id, cx),
             )
     }
 
     pub(super) fn toggle_runtime_menu(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if !self.runtime_picker_enabled(tab_id) {
+        if !self.runtime_picker_enabled(tab_id, cx) {
             return;
         }
         self.composer_tools_menu = None;
@@ -8985,7 +8987,7 @@ impl ChroShell {
             self.api.request_agent_models_refresh();
         }
         let runtime = self
-            .profile_for_tab(tab_id)
+            .profile_for_tab(tab_id, cx)
             .map_or(BaseCodingAgent::ClaudeCode, |profile| profile.executor);
         self.runtime_menu = (self.runtime_menu.map(|menu| menu.tab_id) != Some(tab_id)).then_some(
             RuntimeMenuState {
@@ -9008,10 +9010,10 @@ impl ChroShell {
         match item {
             RuntimeMenuItem::Axis { view, .. } => {
                 self.runtime_model_queries.insert(tab_id, String::new());
-                let profile = self.profile_for_tab(tab_id).cloned();
+                let profile = self.profile_for_tab(tab_id, cx).cloned();
                 // The model view opens on the session's runtime with its
                 // current model highlighted and scrolled into view.
-                let runtimes = runtime_options::picker_runtimes(&self.picker_models(tab_id));
+                let runtimes = runtime_options::picker_runtimes(&self.picker_models(tab_id, cx));
                 let runtime = profile
                     .as_ref()
                     .map(|profile| profile.executor)
@@ -9025,7 +9027,7 @@ impl ChroShell {
                     runtime,
                 };
                 if view == RuntimeMenuView::Model {
-                    let items = self.runtime_menu_items(menu);
+                    let items = self.runtime_menu_items(menu, cx);
                     menu.active_index = items
                         .iter()
                         .position(|item| {
@@ -9066,11 +9068,13 @@ impl ChroShell {
             }
             RuntimeMenuItem::Heading(_) => {}
             RuntimeMenuItem::Model(model) => {
-                let locks = self.executor_locks(tab_id);
-                let Some(current) = self.profile_for_tab(tab_id).cloned() else {
+                let locks = self.executor_locks(tab_id, cx);
+                let Some(current) = self.profile_for_tab(tab_id, cx).cloned() else {
                     return;
                 };
                 let global = self
+                    .agents
+                    .read(cx)
                     .global_executor_profile()
                     .cloned()
                     .unwrap_or_else(|| current.clone());
@@ -9082,8 +9086,8 @@ impl ChroShell {
                 }
             }
             RuntimeMenuItem::Effort(effort) => {
-                if !self.executor_locks(tab_id).runtime_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id) {
+                if !self.executor_locks(tab_id, cx).runtime_locked {
+                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
                         profile.reasoning_effort = Some(effort);
                     }
                     self.runtime_menu = None;
@@ -9093,8 +9097,8 @@ impl ChroShell {
                 }
             }
             RuntimeMenuItem::Speed(speed) => {
-                if !self.executor_locks(tab_id).model_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id) {
+                if !self.executor_locks(tab_id, cx).model_locked {
+                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
                         profile.speed = Some(speed);
                     }
                     self.runtime_menu = None;
@@ -9119,10 +9123,10 @@ impl ChroShell {
         else {
             return;
         };
-        let locks = self.executor_locks(tab_id);
+        let locks = self.executor_locks(tab_id, cx);
         // The menu already hides runtimes this session cannot move to.
         let first = self
-            .runtime_menu_items(menu)
+            .runtime_menu_items(menu, cx)
             .into_iter()
             .find(|item| matches!(item, RuntimeMenuItem::Model(_) if !locks.model_locked));
         if let Some(item) = first {
@@ -9151,10 +9155,9 @@ const SETTINGS_KEY: &str = "settings/v1";
 /// The app settings as stored: the current document version and no
 /// recovery notice, which belongs to the load that found it.
 pub(super) fn encode_settings(settings: &::settings::AppSettings) -> Result<Vec<u8>, String> {
-    let mut stored = settings.clone();
-    stored.version = ::settings::migrations::CURRENT_VERSION;
-    stored.recovery_notice = None;
-    serde_json::to_vec_pretty(&stored).map_err(|error| error.to_string())
+    settings
+        .encode_for_storage()
+        .map_err(|error| error.to_string())
 }
 
 /// How long a closing window keeps its drivers for writes still on their way
@@ -9165,6 +9168,9 @@ const CLOSING_WINDOW_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 struct ForegroundSpawner(gpui::ForegroundExecutor);
 
 impl crate::services::rt::Spawner for ForegroundSpawner {
+    fn is_deterministic(&self) -> bool {
+        self.0.scheduler_executor().is_test()
+    }
     fn spawn_local(&self, future: futures::future::LocalBoxFuture<'static, ()>) {
         self.0.spawn(future).detach();
     }
@@ -9226,7 +9232,12 @@ mod new_session_tests {
         cx.update(|_, cx| {
             let shell = shell.read(cx);
             assert!(
-                shell.session_state.pending_prompts.contains_key(&sent),
+                shell
+                    .sessions
+                    .read(cx)
+                    .local()
+                    .pending_prompts
+                    .contains_key(&sent),
                 "the task is still being created"
             );
             assert_eq!(shell.task_id_for_tab(sent), None);
@@ -9238,15 +9249,126 @@ mod new_session_tests {
         assert_ne!(fresh, sent, "New opens another tab");
         cx.update(|_, cx| {
             let shell = shell.read(cx);
-            assert!(!shell.session_state.pending_prompts.contains_key(&fresh));
+            assert!(!shell
+                .sessions
+                .read(cx)
+                .local()
+                .pending_prompts
+                .contains_key(&fresh));
             assert!(
-                !shell.tab_is_sending(fresh),
+                !shell.tab_is_sending(fresh, cx),
                 "the new draft accepts a prompt"
             );
             assert!(
-                shell.session_state.pending_prompts.contains_key(&sent),
+                shell
+                    .sessions
+                    .read(cx)
+                    .local()
+                    .pending_prompts
+                    .contains_key(&sent),
                 "the sent prompt keeps its tab"
             );
+        });
+    }
+
+    /// A sent new session becomes the task its own create result names. A
+    /// task the stream shows in the same project before that result (another
+    /// send's, another client's) never takes over its row.
+    #[gpui::test]
+    fn a_sent_new_session_becomes_only_the_task_its_create_result_names(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut window_cx) = opened_window(cx);
+        let cx = &mut window_cx;
+        press_new_session(&shell, cx);
+        let sent = active_tab_id(&shell, cx);
+        let submitted = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.submit_tab_composer(sent, "Fix the build".into(), cx)
+            })
+        });
+        assert!(submitted, "the prompt was sent");
+        let provisional = TaskId::from_uuid(sent.as_uuid());
+        let row = |shell: &ChroShell, id: TaskId, cx: &App| {
+            shell
+                .sessions
+                .read(cx)
+                .display_tasks()
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .cloned()
+        };
+        let streamed = |shell: &ChroShell, id: u128, title: &str, age: i64, cx: &App| {
+            let project = shell.sessions.read(cx).local().pending_task_rows[&sent]
+                .task
+                .project_id;
+            optimistic_new_task_row(
+                TabId(Uuid::from_u128(id)),
+                project,
+                title.into(),
+                shell.utc_now() + chrono::Duration::seconds(age),
+            )
+        };
+        let activity = |shell: &ChroShell, id: TaskId, cx: &App| {
+            shell.session_activity(&row(shell, id, cx).unwrap(), cx)
+        };
+        let idle = SessionActivity::Idle(SessionOutcome::New);
+
+        // This send's own task, stamped when it was sent, and another
+        // client's task, the newest in the project, arrive before the create
+        // result.
+        let (own, foreign) = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let own = streamed(shell, 7, "Own", 0, cx);
+                let foreign = streamed(shell, 8, "Foreign", 1, cx);
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(vec![own.clone(), foreign.clone()], cx)
+                });
+                (own, foreign)
+            })
+        });
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert_eq!(activity(shell, foreign.id, cx), idle);
+            assert_eq!(activity(shell, own.id, cx), idle);
+            assert_eq!(
+                activity(shell, provisional, cx),
+                SessionActivity::Running,
+                "the send shows as its own provisional row"
+            );
+            assert_eq!(
+                shell.pending_task_route(provisional, cx),
+                Some((sent, true))
+            );
+            assert_eq!(shell.pending_task_route(foreign.id, cx), None);
+        });
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_prompt_dispatch_result(
+                    PromptDispatchResult {
+                        origin_tab: sent.as_uuid(),
+                        status: PromptDispatchStatus::Accepted {
+                            task_id: own.id,
+                            run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(9)),
+                        },
+                    },
+                    cx,
+                )
+            })
+        });
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert_eq!(
+                row(shell, provisional, cx),
+                None,
+                "the provisional row is gone"
+            );
+            assert_eq!(activity(shell, own.id, cx), SessionActivity::Running);
+            assert_eq!(activity(shell, foreign.id, cx), idle);
+            assert_eq!(shell.pending_task_route(own.id, cx), Some((sent, false)));
+            assert_eq!(shell.task_id_for_tab(sent), Some(own.id));
         });
     }
 

@@ -977,4 +977,20 @@ mod settings_parity_tests {
             );
         }
     }
+
+    #[test]
+    fn view_menu_zoom_labels_follow_the_platform_wording() {
+        for (key, en, ja) in [
+            (TranslationKey::ViewZoomIn, "Zoom In", "拡大"),
+            (TranslationKey::ViewZoomOut, "Zoom Out", "縮小"),
+            (
+                TranslationKey::ViewActualSize,
+                "Actual Size",
+                "実際のサイズ",
+            ),
+        ] {
+            assert_eq!(Locale::En.original_text(key), en);
+            assert_eq!(Locale::Ja.original_text(key), ja);
+        }
+    }
 }

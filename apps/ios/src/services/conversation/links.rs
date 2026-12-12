@@ -1,7 +1,5 @@
-//! What a reply's text names (SwiftUI app: ChroDomain/PathLink.swift,
-//! LinkDestination.swift; ChroServices/PathLinkResolver.swift; desktop:
-//! session/components/file-path-utils.ts, path-link.ts, web-address.ts,
-//! markdown-image-source.ts).
+//! What a reply's text names (desktop: session/components/file-path-utils.ts,
+//! path-link.ts, web-address.ts, markdown-image-source.ts).
 //!
 //! A path-like string becomes a link only once the desktop confirms it names
 //! something that exists, so a link that is shown always opens. The shape
@@ -10,6 +8,8 @@
 use super::super::checkout::CheckoutScope;
 use super::super::Client;
 use crate::api::ApiError;
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use regex::Regex;
 use server_contract::{PathProbe, PathProbeBatchResponse, PathProbeRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -498,32 +498,15 @@ impl PathLinks {
     }
 
     async fn probe(&self, texts: &[String]) -> Result<HashMap<String, PathTarget>, ApiError> {
-        let segments: Vec<String> = match &self.scope.session_id {
-            Some(session) => vec![
-                "rpc".into(),
-                "tasks".into(),
-                session.clone(),
-                "probe-paths".into(),
-            ],
-            None => vec![
-                "rpc".into(),
-                "projects".into(),
-                self.scope.project_id.clone(),
-                "probe-paths".into(),
-            ],
+        let request = match &self.scope.session_id {
+            Some(session) => RawRequest::route(&routes::TASK_PROBE_PATHS, &[session]),
+            None => RawRequest::route(&routes::PROBE_PATHS.project, &[&self.scope.project_id]),
         };
-        let body = serde_json::to_value(PathProbeRequest {
-            paths: texts.to_vec(),
-        })
-        .expect("a probe request encodes");
         let answer: PathProbeBatchResponse = self
             .calls
-            .json(
-                mobile_link::client::HttpMethod::Post,
-                &segments,
-                &[],
-                Some(body),
-            )
+            .json(request.body(&PathProbeRequest {
+                paths: texts.to_vec(),
+            }))
             .await?;
         if answer.results.len() != texts.len() {
             return Err(ApiError::new(

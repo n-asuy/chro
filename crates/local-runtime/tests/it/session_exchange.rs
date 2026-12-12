@@ -1,7 +1,6 @@
 use chrono::{Duration, Utc};
 use db::models::{AgentProfile, ProjectRecord, TaskRecord, TaskRun};
 use local_runtime::LocalRuntime;
-use runtime::Runtime;
 use uuid::Uuid;
 
 async fn insert_task(runtime: &LocalRuntime) -> Uuid {

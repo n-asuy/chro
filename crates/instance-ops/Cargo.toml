@@ -13,6 +13,7 @@ name = "chro-instance-ops"
 path = "src/main.rs"
 
 [dependencies]
+server-contract.workspace = true
 anyhow = "1"
 axum = "0.7"
 clap = { version = "4", features = ["derive"] }

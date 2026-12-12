@@ -1,5 +1,4 @@
-//! Launch arguments for simulator checks and screenshot comparison, named as
-//! the SwiftUI app names them (Shell/LaunchOptions.swift):
+//! Launch arguments for simulator checks and screenshot comparison:
 //!
 //!     -ChroScreen host-list|host-menu|session   (open on that screen)
 //!     -ChroScreen list|palette|home|new-session-model|onboarding-agent|new-chat|workspace-picker
@@ -223,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_swiftui_apps_argument_names() {
+    fn reads_the_argument_names() {
         let options = parse(&[
             "-ChroScreen",
             "host-menu",

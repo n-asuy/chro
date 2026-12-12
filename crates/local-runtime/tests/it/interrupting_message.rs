@@ -3,7 +3,7 @@
 
 use db::models::{ProjectRecord, SessionQueueItem, TaskRecord, TaskRun};
 use db::types::RunStatus;
-use runtime::{Runtime, SendTaskMessageParams, TaskService, WhenBusy};
+use local_runtime::{SendTaskMessageParams, TaskService, WhenBusy};
 
 #[tokio::test]
 async fn an_interrupting_message_stops_the_turn_and_goes_ahead_of_the_queue() {

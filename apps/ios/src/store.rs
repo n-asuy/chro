@@ -2,7 +2,8 @@
 //! secrets and live in the app's defaults (`chro.hosts`); device tokens live
 //! only in the token store (the Keychain on iOS) under the same host id.
 //!
-//! Both formats are the SwiftUI app's, so pairings survive the move to this app.
+//! Both formats are the ones the app's earlier releases wrote, so pairings
+//! survive an update.
 use mobile_link::client::{LinkHost, ProposalStore};
 use mobile_link::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -471,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_rows_the_swiftui_app_wrote() {
+    fn reads_rows_earlier_releases_wrote() {
         let (defaults, store) = store();
         // Foundation's JSONEncoder: URL as text, Date as seconds since 2001, nil omitted.
         let written = format!(

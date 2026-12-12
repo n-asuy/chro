@@ -6,7 +6,7 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use backend_client::{BackendClient, TaskId};
+use backend_client::TaskId;
 use serde_json::{json, Value};
 
 fn authenticated(headers: &HeaderMap) {
@@ -40,65 +40,75 @@ async fn merge_auto_archive(headers: HeaderMap, Json(body): Json<Value>) -> Json
 
 #[tokio::test]
 async fn shell_calls_use_authenticated_routes_and_preserve_the_wire_payload() {
-    let router = Router::new()
-        .route(
-            "/rpc/tasks/:id/cancel",
-            post(|| async { axum::http::StatusCode::NOT_FOUND }),
-        )
-        .route("/rpc/tasks/:id/delete-plan", get(plan))
-        .route("/rpc/developer/archived-worktrees", get(usage).put(save))
-        .route("/rpc/developer/merge-auto-archive", put(merge_auto_archive));
-    let (address, server) = super::support::serve(router).await;
-    let client = BackendClient::with_bearer_token(address, "shell-test-token");
-    let result = client
-        .task_delete_plan(TaskId::from(uuid::Uuid::from_u128(7)))
-        .await
-        .unwrap();
-    assert_eq!(result.worktrees, vec!["/tmp/task-only"]);
-    assert!(result.uncommitted_files.is_none());
-    let loaded = client.archived_worktrees().await.unwrap();
-    assert_eq!(loaded.limit_gb, 100);
-    assert!(
-        !loaded.auto_archive_after_merge,
-        "an older server without the setting reads as off"
-    );
-    assert!(
-        client
-            .update_merge_auto_archive(&server_contract::UpdateMergeAutoArchiveRequest {
-                enabled: true
-            })
-            .await
-            .unwrap()
-            .auto_archive_after_merge
-    );
-    assert_eq!(
-        client
-            .update_archived_worktree_limit(&server_contract::UpdateArchivedWorktreeLimitRequest {
-                limit_gb: 0
-            })
-            .await
-            .unwrap()
-            .limit_gb,
-        0
-    );
-    // Finishing between confirmation and cancellation must still permit archive.
-    client
-        .cancel_task(TaskId::from_uuid(uuid::Uuid::from_u128(7)))
-        .await
-        .unwrap();
-    server.abort();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let router = Router::new()
+                .route(
+                    "/rpc/tasks/:id/cancel",
+                    post(|| async { axum::http::StatusCode::NOT_FOUND }),
+                )
+                .route("/rpc/tasks/:id/delete-plan", get(plan))
+                .route("/rpc/developer/archived-worktrees", get(usage).put(save))
+                .route("/rpc/developer/merge-auto-archive", put(merge_auto_archive));
+            let (address, server) = super::support::serve(router).await;
+            let client = backend_client::native_client_with_bearer(address, "shell-test-token");
+            let result = client
+                .task_delete_plan(TaskId::from(uuid::Uuid::from_u128(7)))
+                .await
+                .unwrap();
+            assert_eq!(result.worktrees, vec!["/tmp/task-only"]);
+            assert!(result.uncommitted_files.is_none());
+            let loaded = client.archived_worktrees().await.unwrap();
+            assert_eq!(loaded.limit_gb, 100);
+            assert!(
+                !loaded.auto_archive_after_merge,
+                "an older server without the setting reads as off"
+            );
+            assert!(
+                client
+                    .update_merge_auto_archive(&server_contract::UpdateMergeAutoArchiveRequest {
+                        enabled: true
+                    })
+                    .await
+                    .unwrap()
+                    .auto_archive_after_merge
+            );
+            assert_eq!(
+                client
+                    .update_archived_worktree_limit(
+                        &server_contract::UpdateArchivedWorktreeLimitRequest { limit_gb: 0 }
+                    )
+                    .await
+                    .unwrap()
+                    .limit_gb,
+                0
+            );
+            // Finishing between confirmation and cancellation must still permit archive.
+            client
+                .cancel_task(TaskId::from_uuid(uuid::Uuid::from_u128(7)))
+                .await
+                .unwrap();
+            server.abort();
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn a_failed_stop_must_not_be_treated_as_an_already_finished_run() {
-    let router = Router::new().route(
-        "/rpc/tasks/:id/cancel",
-        post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
-    );
-    let (address, server) = super::support::serve(router).await;
-    assert!(BackendClient::new(address)
-        .cancel_task(TaskId::from_uuid(uuid::Uuid::from_u128(7)))
-        .await
-        .is_err());
-    server.abort();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let router = Router::new().route(
+                "/rpc/tasks/:id/cancel",
+                post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+            let (address, server) = super::support::serve(router).await;
+            assert!(backend_client::native_client(address)
+                .cancel_task(TaskId::from_uuid(uuid::Uuid::from_u128(7)))
+                .await
+                .is_err());
+            server.abort();
+        })
+        .await;
 }

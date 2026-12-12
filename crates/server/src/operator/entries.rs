@@ -17,7 +17,6 @@ use db::{
 };
 use futures::StreamExt;
 use log_types::{LogEntry, NormalizedEntry, NormalizedEntryType};
-use runtime::Runtime;
 use serde_json::Value;
 use server_contract::operator::api::{Entries, EntriesQuery, EntryKind, EntryView};
 
@@ -113,7 +112,8 @@ fn turn_entries(
             | NormalizedEntryType::SystemMessage
             | NormalizedEntryType::Thinking
             | NormalizedEntryType::Loading
-            | NormalizedEntryType::NextAction { .. } => continue,
+            | NormalizedEntryType::NextAction { .. }
+            | NormalizedEntryType::Unknown => continue,
         };
         out.push(EntryView {
             cursor: at(index as u64 + 1),

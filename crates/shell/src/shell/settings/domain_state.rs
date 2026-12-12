@@ -3,11 +3,7 @@ use super::super::*;
 pub(in crate::shell) struct SettingsState {
     pub(in crate::shell) agent_launch: super::AgentLaunchPanel,
     pub(in crate::shell) app_settings: ::settings::AppSettings,
-    pub(in crate::shell) appearance_config: AppearanceConfigState,
     pub(in crate::shell) project_picker: crate::color_picker::Selection,
-    pub(in crate::shell) editor_config: EditorConfigState,
-    pub(in crate::shell) preferences: PreferencesState,
-    pub(in crate::shell) notification_config: NotificationConfigState,
     pub(in crate::shell) settings_section: crate::settings_view::SettingsSection,
     pub(in crate::shell) settings_modal_open: bool,
     pub(in crate::shell) settings_focus: FocusHandle,

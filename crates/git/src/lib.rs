@@ -11,6 +11,8 @@ use thiserror::Error;
 mod home_dir;
 pub use home_dir::{common_ancestor_dir, normalize_home_dir};
 
+mod commit_message;
+pub use commit_message::CommitMessageContext;
 mod cli;
 pub mod decorated_tree;
 
@@ -22,6 +24,8 @@ pub use decorated_tree::{
 
 #[derive(Debug, Error)]
 pub enum GitServiceError {
+    #[error("no staged changes to generate a commit message from")]
+    NoStagedChanges,
     #[error(transparent)]
     Git(#[from] git2::Error),
     #[error(transparent)]
@@ -42,6 +46,8 @@ pub enum GitServiceError {
     NothingToMerge(String),
     #[error("{0} has uncommitted changes: {1}")]
     WorktreeDirty(String, String),
+    #[error("reference changed during merge: {0}")]
+    ReferenceChanged(String),
     #[error("repository has no working directory")]
     WorkdirMissing,
     #[error("repository has no HEAD commit")]
@@ -59,6 +65,26 @@ pub enum ConflictOp {
     Merge,
     CherryPick,
     Revert,
+}
+
+/// Whether an untracked entry contains only disposable Finder metadata.
+pub fn is_finder_metadata(path: &Path) -> bool {
+    if path.file_name().is_some_and(|name| name == ".DS_Store") {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        entry.is_ok_and(|entry| {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => is_finder_metadata(&path),
+                Ok(_) => path.file_name().is_some_and(|name| name == ".DS_Store"),
+                Err(_) => false,
+            }
+        })
+    })
 }
 
 /// High-level helper for performing Git operations needed by Chro services.
@@ -221,7 +247,7 @@ impl GitService {
         }
 
         let base_commit = if let Some(base) = base_branch {
-            self.resolve_branch_commit(&repo, base)?
+            repo.revparse_single(base)?.peel_to_commit()?
         } else {
             self.resolve_head_commit(&repo)?
         };
@@ -390,95 +416,161 @@ impl GitService {
         base_branch_name: &str,
         commit_message: &str,
     ) -> Result<String, GitServiceError> {
-        let task_repo = self.open_repo(task_worktree_path)?;
         let base_repo = self.open_repo(base_repo_path)?;
-
-        let (branch_ahead, branch_behind) =
-            self.get_branch_status(base_repo_path, task_branch_name, base_branch_name)?;
-
-        if branch_ahead == 0 {
-            return Err(GitServiceError::NothingToMerge(format!(
-                "Cannot merge: task branch '{task_branch_name}' has no commits ahead of base branch '{base_branch_name}'. There is nothing to merge.",
-            )));
+        // Resolve both inputs once. Ref locks below compare against these exact
+        // commits, rather than silently merging a branch that moved meanwhile.
+        let base = self
+            .find_branch(&base_repo, base_branch_name)?
+            .get()
+            .peel_to_commit()?;
+        let task = self
+            .find_branch(&base_repo, task_branch_name)?
+            .get()
+            .peel_to_commit()?;
+        let (ahead, behind) = base_repo.graph_ahead_behind(task.id(), base.id())?;
+        if ahead == 0 {
+            return Err(Self::nothing_to_merge_by_content(
+                task_branch_name,
+                base_branch_name,
+            ));
         }
-
-        if branch_behind > 0 {
+        if behind > 0 {
             return Err(GitServiceError::BranchesDiverged(format!(
-                "Cannot merge: base branch '{base_branch_name}' is {branch_behind} commits ahead of task branch '{task_branch_name}'. The base branch has moved forward since the task was created.",
+                "base branch '{base_branch_name}' moved forward by {behind} commits"
             )));
         }
+        let checkout = self.find_checkout_path_for_branch(base_repo_path, base_branch_name)?;
+        if let Some(path) = &checkout {
+            self.check_worktree_clean(&self.open_repo(path)?)?;
+        }
+        let signature = self.signature_with_fallback(&base_repo)?;
+        let squash = self
+            .perform_squash_merge(&base_repo, &base, &task, &signature, commit_message)?
+            .ok_or_else(|| Self::nothing_to_merge_by_content(task_branch_name, base_branch_name))?;
+        let base_ref = format!("refs/heads/{base_branch_name}");
+        let task_ref = format!("refs/heads/{task_branch_name}");
+        let mut transaction = base_repo.transaction()?;
+        // Stable ordering prevents two merges from acquiring the refs in
+        // opposite orders. A concurrent Git writer fails the compare below.
+        let mut refs = [&base_ref, &task_ref];
+        refs.sort();
+        for reference in refs {
+            transaction.lock_ref(reference)?;
+        }
+        for (reference, expected) in [(&base_ref, base.id()), (&task_ref, task.id())] {
+            if base_repo.refname_to_id(reference)? != expected {
+                return Err(GitServiceError::ReferenceChanged(reference.clone()));
+            }
+        }
+        if let Some(path) = &checkout {
+            let repo = self.open_repo(path)?;
+            self.check_worktree_clean(&repo)?;
+            if repo.head()?.name() != Some(base_ref.as_str()) {
+                return Err(GitServiceError::ReferenceChanged(base_ref));
+            }
+            self.check_checkout_collisions(&repo, base.id(), squash)?;
+            // Two-tree read updates index and files with Git's overwrite
+            // checks. It never switches branches or force-resets a checkout.
+            GitCli::new().run(
+                path,
+                &[
+                    "read-tree",
+                    "-m",
+                    "-u",
+                    &base.id().to_string(),
+                    &squash.to_string(),
+                ],
+            )?;
+        }
+        transaction.set_target(&base_ref, squash, Some(&signature), "Squash merge")?;
+        transaction.set_target(
+            &task_ref,
+            squash,
+            Some(&signature),
+            "Reset task branch after squash merge",
+        )?;
+        transaction.commit()?;
+        // The task tree is identical to the squash tree, so its checkout and
+        // any local edits need no rewriting.
+        let _ = task_worktree_path;
+        Ok(squash.to_string())
+    }
 
-        match self.find_checkout_path_for_branch(base_repo_path, base_branch_name)? {
-            Some(base_checkout_path) => {
-                let git_cli = GitCli::new();
-                if git_cli
-                    .has_staged_changes(&base_checkout_path)
-                    .map_err(|e| {
-                        GitServiceError::InvalidRepository(format!("git diff --cached failed: {e}"))
+    /// Git's read-tree overwrites ignored files by default. Inspect only local
+    /// entries whose paths intersect the incoming tree; unrelated untracked
+    /// files and directories remain allowed.
+    fn check_checkout_collisions(
+        &self,
+        repo: &Repository,
+        old: git2::Oid,
+        new: git2::Oid,
+    ) -> Result<(), GitServiceError> {
+        let old_tree = repo.find_commit(old)?.tree()?;
+        let new_tree = repo.find_commit(new)?.tree()?;
+        let diff = repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)?;
+        let statuses = repo.statuses(Some(
+            git2::StatusOptions::new()
+                .include_untracked(true)
+                .include_ignored(true)
+                .recurse_untracked_dirs(false)
+                .recurse_ignored_dirs(false),
+        ))?;
+        let root = repo.workdir().ok_or(GitServiceError::WorkdirMissing)?;
+        for entry in statuses
+            .iter()
+            .filter(|entry| entry.status().is_wt_new() || entry.status().is_ignored())
+        {
+            let local = Path::new(
+                entry
+                    .path()
+                    .ok_or_else(|| {
+                        GitServiceError::WorktreeDirty(
+                            "worktree".into(),
+                            "untracked path is not UTF-8".into(),
+                        )
                     })?
-                {
+                    .trim_end_matches('/'),
+            );
+            for delta in diff
+                .deltas()
+                .filter(|delta| delta.status() != git2::Delta::Deleted)
+            {
+                let Some(incoming) = delta.new_file().path() else {
+                    continue;
+                };
+                let mut collision = local.starts_with(incoming);
+                if incoming.starts_with(local) {
+                    let mut current = Some(incoming);
+                    while let Some(path) = current.filter(|path| path.starts_with(local)) {
+                        match fs::symlink_metadata(root.join(path)) {
+                            Ok(metadata) if path == incoming || !metadata.is_dir() => {
+                                collision = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::NotADirectory
+                                ) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        current = path.parent();
+                    }
+                }
+                if collision {
                     return Err(GitServiceError::WorktreeDirty(
-                        base_branch_name.to_string(),
-                        "staged changes present".to_string(),
+                        "worktree".into(),
+                        format!(
+                            "untracked or ignored path would be overwritten: {}",
+                            local.display()
+                        ),
                     ));
                 }
-
-                self.ensure_cli_commit_identity(&base_checkout_path)?;
-                let sha = git_cli
-                    .merge_squash_commit(
-                        &base_checkout_path,
-                        base_branch_name,
-                        task_branch_name,
-                        commit_message,
-                    )
-                    .map_err(|e| match e {
-                        GitCliError::NothingToCommit => {
-                            Self::nothing_to_merge_by_content(task_branch_name, base_branch_name)
-                        }
-                        other => {
-                            GitServiceError::InvalidRepository(format!("CLI merge failed: {other}"))
-                        }
-                    })?;
-
-                let task_refname = format!("refs/heads/{task_branch_name}");
-                git_cli
-                    .update_ref(base_repo_path, &task_refname, &sha)
-                    .map_err(|e| {
-                        GitServiceError::InvalidRepository(format!("git update-ref failed: {e}"))
-                    })?;
-
-                Ok(sha)
-            }
-            None => {
-                let task_branch = self.find_branch(&task_repo, task_branch_name)?;
-                let base_branch = self.find_branch(&task_repo, base_branch_name)?;
-                let base_commit = base_branch.get().peel_to_commit()?;
-                let task_commit = task_branch.get().peel_to_commit()?;
-                let signature = self.signature_with_fallback(&task_repo)?;
-                let squash_commit_id = self
-                    .perform_squash_merge(
-                        &task_repo,
-                        &base_commit,
-                        &task_commit,
-                        &signature,
-                        commit_message,
-                        base_branch_name,
-                    )?
-                    .ok_or_else(|| {
-                        Self::nothing_to_merge_by_content(task_branch_name, base_branch_name)
-                    })?;
-
-                let task_refname = format!("refs/heads/{task_branch_name}");
-                base_repo.reference(
-                    &task_refname,
-                    squash_commit_id,
-                    true,
-                    "Reset task branch after squash merge",
-                )?;
-
-                Ok(squash_commit_id.to_string())
             }
         }
+        Ok(())
     }
 
     /// Check that worktree has no uncommitted changes to tracked files.
@@ -492,16 +584,7 @@ impl GitService {
 
         for entry in statuses.iter() {
             let status = entry.status();
-            if status.is_index_new()
-                || status.is_index_modified()
-                || status.is_index_deleted()
-                || status.is_index_renamed()
-                || status.is_index_typechange()
-                || status.is_wt_modified()
-                || status.is_wt_deleted()
-                || status.is_wt_renamed()
-                || status.is_wt_typechange()
-            {
+            if status != git2::Status::CURRENT {
                 let path = entry.path().unwrap_or("<unknown>");
                 return Err(GitServiceError::WorktreeDirty(
                     "worktree".to_string(),
@@ -820,7 +903,6 @@ impl GitService {
         task_commit: &git2::Commit,
         signature: &git2::Signature,
         commit_message: &str,
-        base_branch_name: &str,
     ) -> Result<Option<git2::Oid>, GitServiceError> {
         let mut merge_opts = MergeOptions::new();
         merge_opts.find_renames(true);
@@ -849,9 +931,6 @@ impl GitService {
             &tree,
             &[base_commit],
         )?;
-
-        let refname = format!("refs/heads/{base_branch_name}");
-        repo.reference(&refname, squash_commit_id, true, "Squash merge")?;
 
         Ok(Some(squash_commit_id))
     }
@@ -948,19 +1027,6 @@ impl GitService {
         Ok(Repository::open(path)?)
     }
 
-    fn resolve_branch_commit<'repo>(
-        &self,
-        repo: &'repo Repository,
-        name: &str,
-    ) -> Result<git2::Commit<'repo>, GitServiceError> {
-        let branch = self.find_branch(repo, name)?;
-        let oid = branch
-            .get()
-            .target()
-            .ok_or_else(|| GitServiceError::ReferenceNotFound(name.to_string()))?;
-        Ok(repo.find_commit(oid)?)
-    }
-
     fn resolve_head_commit<'repo>(
         &self,
         repo: &'repo Repository,
@@ -997,6 +1063,34 @@ impl GitService {
     }
 
     /// Git-ignored files in the worktree; see [`GitCli::ignored_files`].
+    /// Unique staged, modified and untracked entries. Finder metadata is
+    /// disposable; ignored entries are classified separately by ignored_files.
+    pub fn count_uncommitted_files(&self, worktrees: &[String]) -> Result<usize, GitServiceError> {
+        let mut total = 0;
+        for worktree in worktrees {
+            let path = Path::new(worktree);
+            if !path.exists() {
+                continue;
+            }
+            let status = self.status(path)?;
+            let files: std::collections::HashSet<&str> = status
+                .staged
+                .iter()
+                .chain(&status.modified)
+                .map(|change| change.path.as_str())
+                .chain(
+                    status
+                        .untracked
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|entry| !is_finder_metadata(&path.join(entry))),
+                )
+                .collect();
+            total += files.len();
+        }
+        Ok(total)
+    }
+
     pub fn ignored_files(&self, repo_path: &Path) -> Result<Vec<String>, GitServiceError> {
         Ok(GitCli::new().ignored_files(repo_path)?)
     }
@@ -1774,6 +1868,192 @@ mod tests {
             "expected chro's own wording, got: {msg}"
         );
         drop(repo);
+    }
+
+    #[test]
+    fn merge_refuses_tracked_target_edits_without_losing_them() {
+        for staged in [false, true] {
+            let (tmp, repo) = init_repo();
+            let service = GitService::new();
+            let root = tmp.path();
+            write_file(root, "base.txt", "base\n");
+            service.commit_all(root, "base commit").unwrap();
+            let base = repo.head().unwrap().shorthand().unwrap().to_string();
+            service
+                .ensure_branch_exists(root, "ch/task", Some(&base))
+                .unwrap();
+            let task_dir = tempfile::tempdir().unwrap();
+            let task = task_dir.path().join("task");
+            GitCli::new()
+                .run(
+                    root,
+                    &["worktree", "add", task.to_str().unwrap(), "ch/task"],
+                )
+                .unwrap();
+            write_file(&task, "task.txt", "task\n");
+            service.commit_all(&task, "task commit").unwrap();
+            let before = service.head_commit(root).unwrap();
+            write_file(root, "base.txt", "user edit\n");
+            if staged {
+                GitCli::new().run(root, &["add", "base.txt"]).unwrap();
+            }
+            let result = service.merge_changes(root, &task, "ch/task", &base, "squash");
+            assert!(
+                matches!(result, Err(GitServiceError::WorktreeDirty(..))),
+                "{result:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("base.txt")).unwrap(),
+                "user edit\n"
+            );
+            assert_eq!(service.head_commit(root).unwrap().as_oid(), before.as_oid());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn squash_merge_updates_the_checkout_through_a_repository_path_alias() {
+        let (tmp, repo) = init_repo();
+        let root = tmp.path();
+        let service = GitService::new();
+        write_file(root, "base.txt", "base\n");
+        service.commit_all(root, "base").unwrap();
+        let base = repo.head().unwrap().shorthand().unwrap().to_string();
+        service
+            .ensure_branch_exists(root, "ch/alias", Some(&base))
+            .unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let task = extra.path().join("task");
+        GitCli::new()
+            .run(
+                root,
+                &["worktree", "add", task.to_str().unwrap(), "ch/alias"],
+            )
+            .unwrap();
+        write_file(&task, "notes/task.txt", "task\n");
+        service.commit_all(&task, "task").unwrap();
+        write_file(root, "notes/local.txt", "user\n");
+        let alias = extra.path().join("alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        let merged = service
+            .merge_changes(&alias, &task, "ch/alias", &base, "squash")
+            .unwrap();
+        assert_eq!(service.get_current_branch(root).unwrap(), base);
+        assert_eq!(
+            service.head_commit(root).unwrap().as_oid().to_string(),
+            merged
+        );
+        assert_eq!(
+            repo.refname_to_id("refs/heads/ch/alias")
+                .unwrap()
+                .to_string(),
+            merged
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("notes/local.txt")).unwrap(),
+            "user\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("notes/task.txt")).unwrap(),
+            "task\n"
+        );
+        let status = service.status(root).unwrap();
+        assert!(status.staged.is_empty() && status.modified.is_empty());
+    }
+
+    #[test]
+    fn merge_preserves_ignored_files_that_the_task_would_overwrite() {
+        let (tmp, repo) = init_repo();
+        let root = tmp.path();
+        let service = GitService::new();
+        write_file(root, "base.txt", "base\n");
+        write_file(root, ".gitignore", "private.txt\n");
+        service.commit_all(root, "base").unwrap();
+        let base = repo.head().unwrap().shorthand().unwrap().to_string();
+        service
+            .ensure_branch_exists(root, "ch/collision", Some(&base))
+            .unwrap();
+        let task_dir = tempfile::tempdir().unwrap();
+        let task = task_dir.path().join("task");
+        GitCli::new()
+            .run(
+                root,
+                &["worktree", "add", task.to_str().unwrap(), "ch/collision"],
+            )
+            .unwrap();
+        write_file(&task, "private.txt", "task value\n");
+        GitCli::new()
+            .run(&task, &["add", "-f", "private.txt"])
+            .unwrap();
+        service.commit_staged(&task, "task").unwrap();
+        write_file(root, "private.txt", "user value\n");
+        let before = service.head_commit(root).unwrap().as_oid();
+        let result = service.merge_changes(root, &task, "ch/collision", &base, "merge");
+        assert!(
+            matches!(result, Err(GitServiceError::WorktreeDirty(..))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("private.txt")).unwrap(),
+            "user value\n"
+        );
+        assert_eq!(service.head_commit(root).unwrap().as_oid(), before);
+    }
+
+    #[test]
+    fn merge_reports_an_unmerged_target_index_as_dirty() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let (tmp, repo) = init_repo();
+        let root = tmp.path();
+        let service = GitService::new();
+        write_file(root, "base.txt", "base\n");
+        service.commit_all(root, "base").unwrap();
+        let base = repo.head().unwrap().shorthand().unwrap().to_string();
+        service
+            .ensure_branch_exists(root, "ch/conflict", Some(&base))
+            .unwrap();
+        let task_dir = tempfile::tempdir().unwrap();
+        let task = task_dir.path().join("task");
+        GitCli::new()
+            .run(
+                root,
+                &["worktree", "add", task.to_str().unwrap(), "ch/conflict"],
+            )
+            .unwrap();
+        write_file(&task, "task.txt", "task\n");
+        service.commit_all(&task, "task").unwrap();
+        let oid = repo
+            .head()
+            .unwrap()
+            .peel_to_tree()
+            .unwrap()
+            .get_name("base.txt")
+            .unwrap()
+            .id();
+        let mut child = process::std_command("git")
+            .current_dir(root)
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!(
+            "0 {}\tbase.txt\n100644 {oid} 1\tbase.txt\n100644 {oid} 2\tbase.txt\n100644 {oid} 3\tbase.txt\n",
+            "0".repeat(40)
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let result = service.merge_changes(root, &task, "ch/conflict", &base, "merge");
+        assert!(
+            matches!(result, Err(GitServiceError::WorktreeDirty(..))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("base.txt")).unwrap(), "base\n");
     }
 
     /// Build a repo where the task branch is genuinely ahead of the base in

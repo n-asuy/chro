@@ -1,23 +1,26 @@
 //! Task CRUD and status update endpoints.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{delete, get, patch, post},
     Json, Router,
 };
-use db::{
-    models::{TaskContextRef, TaskRecord},
-    types::TaskStatus,
+use db::models::{TaskContextRef, TaskRecord};
+use local_runtime::TaskService;
+use server_contract::ContextRefsQuery;
+pub(crate) use server_contract::{
+    CreateTaskRequest, ReorderTasksRequest, SetTaskIconRequest, TaskContextRefsEnvelope,
+    TaskEnvelope, TaskLastMessageResponse, TaskPendingQuestionResponse, UpdateTaskStatusRequest,
+    UpdateTaskTitleRequest,
 };
-use runtime::{Runtime, SessionDeletePlan, TaskService};
-use serde::{Deserialize, Serialize};
+
 use server_contract::{
     PathProbeBatchResponse, PathProbeRequest, TaskExchangeTurn, TaskExchangeTurnsResponse,
 };
 use uuid::Uuid;
 
-use super::context_refs::{resolve_context_refs, ContextRefRequest};
+use super::context_refs::resolve_context_refs;
 use crate::{identifiers::resolve_task_id, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
@@ -60,26 +63,6 @@ async fn probe_task_paths(
     ))
 }
 
-#[derive(Debug, Serialize)]
-struct TaskEnvelope {
-    task: TaskRecord,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskContextRefsEnvelope {
-    refs: Vec<TaskContextRef>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateTaskRequest {
-    project_id: Uuid,
-    title: Option<String>,
-    description: Option<String>,
-    prompt: Option<String>,
-    #[serde(default)]
-    context_refs: Vec<ContextRefRequest>,
-}
-
 async fn create_task(
     State(state): State<AppState>,
     Json(payload): Json<CreateTaskRequest>,
@@ -97,27 +80,77 @@ async fn create_task(
         .unwrap_or_default();
     let context_refs = resolve_context_refs(state.pool(), prompt_for_refs, &context_refs).await?;
     let task = TaskService::new(state.runtime())
-        .create_task(project_id, title, description, prompt, context_refs)
+        .create_task(project_id.into(), title, description, prompt, context_refs)
         .await?;
-    Ok(Json(TaskEnvelope { task }))
+    Ok(Json(TaskEnvelope {
+        task: super::wire::response(task)?,
+    }))
+}
+
+fn per_counterpart(query: &ContextRefsQuery) -> Result<bool, ApiError> {
+    match query.per.as_deref() {
+        None => Ok(false),
+        Some("counterpart") => Ok(true),
+        Some(other) => Err(ApiError::BadRequest(format!(
+            "per must be `counterpart`, not {other:?}"
+        ))),
+    }
 }
 
 async fn list_task_context_refs(
     State(state): State<AppState>,
     Path(identifier): Path<String>,
+    Query(query): Query<ContextRefsQuery>,
 ) -> Result<Json<TaskContextRefsEnvelope>, ApiError> {
+    let per_counterpart = per_counterpart(&query)?;
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
-    let refs = TaskContextRef::list_by_task_id(state.pool(), task_id).await?;
-    Ok(Json(TaskContextRefsEnvelope { refs }))
+    let mut refs = TaskContextRef::list_by_task_id(state.pool(), task_id).await?;
+    if per_counterpart {
+        refs = one_edge_per_counterpart(refs, |edge| edge.target_task_id);
+    }
+    Ok(Json(TaskContextRefsEnvelope {
+        refs: super::wire::response(refs)?,
+    }))
 }
 
 async fn list_task_referenced_by(
     State(state): State<AppState>,
     Path(identifier): Path<String>,
+    Query(query): Query<ContextRefsQuery>,
 ) -> Result<Json<TaskContextRefsEnvelope>, ApiError> {
+    let per_counterpart = per_counterpart(&query)?;
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
-    let refs = TaskContextRef::list_referencing_task_id(state.pool(), task_id).await?;
-    Ok(Json(TaskContextRefsEnvelope { refs }))
+    let mut refs = TaskContextRef::list_referencing_task_id(state.pool(), task_id).await?;
+    if per_counterpart {
+        refs = one_edge_per_counterpart(refs, |edge| Some(edge.task_id));
+    }
+    Ok(Json(TaskContextRefsEnvelope {
+        refs: super::wire::response(refs)?,
+    }))
+}
+
+/// Keeps the first edge of each kind to each counterpart (a session, or a
+/// path when the edge names none), in the given order. A delegating session
+/// gains a handoff edge per delivery, so its history holds hundreds of edges
+/// to a handful of sessions; views that show one row per counterpart read
+/// this instead of the whole history.
+fn one_edge_per_counterpart(
+    refs: Vec<TaskContextRef>,
+    counterpart: impl Fn(&TaskContextRef) -> Option<Uuid>,
+) -> Vec<TaskContextRef> {
+    let mut seen = std::collections::HashSet::new();
+    refs.into_iter()
+        .filter(|edge| {
+            seen.insert((
+                edge.kind.clone(),
+                counterpart(edge),
+                counterpart(edge)
+                    .is_none()
+                    .then(|| edge.path.clone())
+                    .flatten(),
+            ))
+        })
+        .collect()
 }
 
 /// Responds once the delete has finished, worktree removal included. The
@@ -138,17 +171,12 @@ async fn delete_task(
 async fn get_task_delete_plan(
     State(state): State<AppState>,
     Path(identifier): Path<String>,
-) -> Result<Json<SessionDeletePlan>, ApiError> {
+) -> Result<Json<server_contract::SessionDeletePlan>, ApiError> {
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
     let plan = TaskService::new(state.runtime())
         .delete_plan(task_id)
         .await?;
-    Ok(Json(plan))
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateTaskStatusRequest {
-    status: TaskStatus,
+    Ok(Json(super::wire::response(plan)?))
 }
 
 async fn update_task_status(
@@ -158,15 +186,11 @@ async fn update_task_status(
 ) -> Result<Json<TaskEnvelope>, ApiError> {
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
     let task = TaskService::new(state.runtime())
-        .update_task_status(task_id, payload.status)
+        .update_task_status(task_id, super::wire::request(payload.status)?)
         .await?;
-    Ok(Json(TaskEnvelope { task }))
-}
-
-#[derive(Debug, Serialize)]
-struct TaskLastMessageResponse {
-    user: Option<String>,
-    assistant: Option<String>,
+    Ok(Json(TaskEnvelope {
+        task: super::wire::response(task)?,
+    }))
 }
 
 /// Return the most recent user prompt and assistant reply for a task, used by
@@ -239,11 +263,6 @@ async fn get_task_session_exchange(
     }))
 }
 
-#[derive(Debug, Serialize)]
-struct TaskPendingQuestionResponse {
-    approval: Option<approvals::ApprovalRequest>,
-}
-
 /// Return the approval request the task's running agent is currently blocked
 /// on, if any (`awaiting_input` on the task record signals its existence).
 /// Includes `tool_input`, so the hover preview can show the AskUserQuestion
@@ -263,18 +282,15 @@ async fn get_task_pending_question(
             .runtime()
             .approvals()
             .pending_request_for_run(run.id)
-            .await
+            .await?
         {
             approval = Some(request);
             break;
         }
     }
-    Ok(Json(TaskPendingQuestionResponse { approval }))
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateTaskTitleRequest {
-    title: String,
+    Ok(Json(TaskPendingQuestionResponse {
+        approval: super::wire::response(approval)?,
+    }))
 }
 
 async fn update_task_title(
@@ -286,14 +302,9 @@ async fn update_task_title(
     let task = TaskService::new(state.runtime())
         .update_task_title(task_id, payload.title)
         .await?;
-    Ok(Json(TaskEnvelope { task }))
-}
-
-#[derive(Debug, Deserialize)]
-struct SetTaskIconRequest {
-    /// One of the session icons (`executors::session_title::TASK_ICONS`);
-    /// `null` returns the session to the default.
-    icon: Option<String>,
+    Ok(Json(TaskEnvelope {
+        task: super::wire::response(task)?,
+    }))
 }
 
 /// A person chooses the session's icon (or clears it). Names outside the
@@ -312,19 +323,11 @@ async fn set_task_icon(
         }
     }
     TaskRecord::set_icon(state.pool(), task_id, payload.icon.as_deref()).await?;
+    state.runtime().events().task_changed(task_id).await;
     let task = TaskRecord::get(state.pool(), task_id).await?;
-    Ok(Json(TaskEnvelope { task }))
-}
-
-#[derive(Debug, Deserialize)]
-struct ReorderEntry {
-    id: Uuid,
-    sort_order: i32,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReorderTasksRequest {
-    tasks: Vec<ReorderEntry>,
+    Ok(Json(TaskEnvelope {
+        task: super::wire::response(task)?,
+    }))
 }
 
 async fn reorder_tasks(
@@ -334,7 +337,7 @@ async fn reorder_tasks(
     let updates: Vec<(Uuid, i32)> = payload
         .tasks
         .iter()
-        .map(|entry| (entry.id, entry.sort_order))
+        .map(|entry| (entry.id.into(), entry.sort_order))
         .collect();
     TaskService::new(state.runtime())
         .reorder_tasks(&updates)
@@ -413,5 +416,126 @@ mod icon_tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod context_ref_tests {
+    use axum::{body::Body, http::Request};
+    use db::models::{TaskContextRef, TaskContextRefInput};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::StatusCode;
+    use crate::{routes::api_router, test_support};
+
+    async fn get(app: &test_support::TestApp, path: String) -> (StatusCode, Value) {
+        let response = api_router(app.state.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn kinds_and_targets(body: &Value) -> Vec<(String, String)> {
+        body["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| {
+                (
+                    edge["kind"].as_str().unwrap().to_string(),
+                    edge["target_task_id"]
+                        .as_str()
+                        .or(edge["task_id"].as_str())
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// A delegating session gains a handoff edge per delivery; the
+    /// per-counterpart view keeps one edge per kind and session.
+    #[tokio::test]
+    async fn repeated_edges_to_one_session_collapse_per_counterpart() {
+        let app = test_support::app().await;
+        let project = app.project("repo").await;
+        let parent = app.task(&project, "Parent").await;
+        let first = app.task(&project, "First child").await;
+        let second = app.task(&project, "Second child").await;
+        let handoff = |child: uuid::Uuid| {
+            let info = db::models::HandoffInfo {
+                run_id: uuid::Uuid::new_v4(),
+                commit: None,
+                branch: None,
+                delivered: true,
+            };
+            TaskContextRefInput::handoff(child, info, Some("child".into()))
+        };
+        for (order, input) in [
+            handoff(first.id),
+            handoff(second.id),
+            handoff(first.id),
+            TaskContextRefInput::session(first.id, None),
+            handoff(second.id),
+        ]
+        .iter()
+        .enumerate()
+        {
+            TaskContextRef::insert_for_task(
+                app.pool(),
+                parent.id,
+                None,
+                None,
+                input,
+                i32::try_from(order).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let (status, all) = get(&app, format!("/rpc/tasks/{}/context-refs", parent.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(all["refs"].as_array().unwrap().len(), 5);
+
+        let (status, collapsed) = get(
+            &app,
+            format!("/rpc/tasks/{}/context-refs?per=counterpart", parent.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let first_id = first.id.to_string();
+        let second_id = second.id.to_string();
+        assert_eq!(
+            kinds_and_targets(&collapsed),
+            [
+                ("handoff".to_string(), first_id.clone()),
+                ("handoff".to_string(), second_id),
+                ("session".to_string(), first_id),
+            ]
+        );
+
+        let (status, incoming) = get(
+            &app,
+            format!("/rpc/tasks/{}/referenced-by?per=counterpart", first.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(incoming["refs"].as_array().unwrap().len(), 2);
+
+        let (status, _) = get(
+            &app,
+            format!("/rpc/tasks/{}/context-refs?per=edge", parent.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

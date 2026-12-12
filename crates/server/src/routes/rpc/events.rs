@@ -11,10 +11,7 @@ use axum::{
     Json, Router,
 };
 use futures::{SinkExt, StreamExt};
-use log_types::UiEventKind;
-use runtime::Runtime;
-use serde::Deserialize;
-use serde_json::Value;
+pub(crate) use server_contract::UiEventRequest;
 
 use crate::{ApiError, AppState};
 
@@ -28,44 +25,25 @@ async fn stream_app_events(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    let msg_store = state.runtime().events().msg_store().clone();
-    ws.on_upgrade(move |socket| handle_app_events_ws(socket, msg_store))
+    // UI events keep their own log, so an event raised before the window
+    // connected (a tray "open settings") still arrives.
+    let events = state.runtime().events().ui_events();
+    ws.on_upgrade(move |socket| handle_app_events_ws(socket, events))
 }
 
-async fn handle_app_events_ws(socket: WebSocket, msg_store: std::sync::Arc<events::MsgStore>) {
+async fn handle_app_events_ws(
+    socket: WebSocket,
+    mut events: futures::stream::BoxStream<'static, log_types::LogEntry>,
+) {
     let (mut sender, mut ws_receiver) = socket.split();
 
     tokio::spawn(async move { while let Some(Ok(_)) = ws_receiver.next().await {} });
 
-    let mut stream = app_events(&msg_store);
-    while let Some(entry) = stream.next().await {
+    while let Some(entry) = events.next().await {
         if sender.send(entry.to_ws_message_unchecked()).await.is_err() {
             break;
         }
     }
-}
-
-/// The app event bus: UI events only.
-///
-/// The global store also carries every database change patch, which each
-/// data stream filters and snapshots on its own. The desktop listens here only
-/// for UI events, and forwarding the rest made it clone and patch a document
-/// nobody reads on every database write. History is kept so an event raised
-/// before the window connected (a tray "open settings") still arrives.
-fn app_events(
-    msg_store: &events::MsgStore,
-) -> futures::stream::BoxStream<'static, log_types::LogEntry> {
-    msg_store
-        .history_plus_stream()
-        .filter(|entry| futures::future::ready(matches!(entry, log_types::LogEntry::UiEvent(_))))
-        .boxed()
-}
-
-#[derive(Debug, Deserialize)]
-struct UiEventRequest {
-    kind: UiEventKind,
-    #[serde(default)]
-    data: Option<Value>,
 }
 
 async fn trigger_ui_event(
@@ -82,19 +60,27 @@ async fn trigger_ui_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use log_types::UiEventKind;
     use log_types::{LogEntry, UiEventPayload};
 
+    /// An event raised before the window connected still reaches it.
     #[tokio::test]
-    async fn only_ui_events_reach_the_app_event_bus() {
-        let store = events::MsgStore::new();
-        store.push(LogEntry::JsonPatch(serde_json::json!([
-            { "op": "replace", "path": "/tasks", "value": {} }
-        ])));
-        let open_settings = LogEntry::UiEvent(UiEventPayload::new(UiEventKind::OpenSettings, None));
-        store.push(open_settings.clone());
+    async fn a_ui_event_raised_before_connecting_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::DBService::new_with_path(dir.path().join("events.db"))
+            .await
+            .unwrap();
+        let events = events::EventService::new(db);
+        events.emit_ui_event(UiEventKind::OpenSettings, None);
 
-        let first = app_events(&store).next().await;
+        let first = events.ui_events().next().await;
 
-        assert_eq!(first, Some(open_settings));
+        assert_eq!(
+            first,
+            Some(LogEntry::UiEvent(UiEventPayload::new(
+                UiEventKind::OpenSettings,
+                None
+            )))
+        );
     }
 }

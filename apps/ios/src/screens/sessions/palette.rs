@@ -1,9 +1,8 @@
 //! "Where would you like to go?": the quick switcher (command-palette.tsx,
-//! palette-navigation.ts; SwiftUI app: Sessions/SearchPaletteSheet.swift and
-//! ChroDomain/PaletteSections.swift). Browsing lists commands, sessions that
-//! need the user, then a short recency list. Searching ranks commands,
-//! projects and sessions: a title prefix beats a title substring beats a
-//! project-name-only match.
+//! palette-navigation.ts). Browsing lists commands, sessions that need the
+//! user, then a short recency list. Searching ranks commands, projects and
+//! sessions: a title prefix beats a title substring beats a project-name-only
+//! match.
 use super::layout::{relative_time, LeadingMarker, RunState, StatusMarker};
 use super::store::{self, Workspace};
 use crate::services::projects::ProjectSummary;
@@ -14,79 +13,43 @@ use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
 use crate::ui::{glyphs, icon, sheet_header};
 use chrono::{DateTime, Utc};
+use domain_rules::palette::{
+    rank_palette, Attention, PaletteEntry, PaletteSectionId, PaletteSessionKey,
+};
 use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, ElementId, Entity, IntoElement, Task,
     WeakEntity, Window,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaletteFlag {
-    NeedsInput,
-    Failed,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaletteItem {
     NewChat,
-    Session(Box<SessionSummary>, Option<PaletteFlag>),
+    Session(Box<SessionSummary>, Option<Attention>),
     Project(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SectionId {
-    Commands,
-    Attention,
-    Recent,
-    Projects,
-    Sessions,
-}
-
-impl SectionId {
-    /// en.ts paletteSection* headings.
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Commands => "Commands",
-            Self::Attention => "Needs attention",
-            Self::Recent => "Recent",
-            Self::Projects => "Projects",
-            Self::Sessions => "Sessions",
-        }
+/// en.ts paletteSection* headings.
+pub fn section_title(id: PaletteSectionId) -> &'static str {
+    match id {
+        PaletteSectionId::Commands => "Commands",
+        PaletteSectionId::Attention => "Needs attention",
+        PaletteSectionId::Recent => "Recent",
+        PaletteSectionId::Projects => "Projects",
+        PaletteSectionId::Sessions => "Sessions",
     }
 }
 
 pub const NEW_CHAT: &str = "New chat";
-const ATTENTION_MAX: usize = 5;
-const RECENT_MAX: usize = 15;
-const PROJECT_RESULTS_MAX: usize = 8;
-const SESSION_RESULTS_MAX: usize = 50;
 
-fn flag(session: &SessionSummary, last_viewed_at: Option<DateTime<Utc>>) -> Option<PaletteFlag> {
+fn flag(session: &SessionSummary, last_viewed_at: Option<DateTime<Utc>>) -> Option<Attention> {
     if RunState::of(session) == RunState::NeedsInput {
-        return Some(PaletteFlag::NeedsInput);
+        return Some(Attention::NeedsInput);
     }
     (StatusMarker::derive(session, last_viewed_at, false) == Some(StatusMarker::FailedUnread))
-        .then_some(PaletteFlag::Failed)
-}
-
-/// Score, drop non-matches, keep the top `limit`; ties keep input order.
-fn rank_top<T: Clone>(items: &[T], limit: usize, score: impl Fn(&T) -> u8) -> Vec<T> {
-    let mut scored: Vec<(u8, usize, &T)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let value = score(item);
-            (value > 0).then_some((value, index, item))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, item)| item.clone())
-        .collect()
+        .then_some(Attention::Failed)
 }
 
 /// `sessions`: non-archived, most recent first. `projects`: selectable (no scratch).
@@ -96,85 +59,45 @@ pub fn sections(
     projects: &[ProjectSummary],
     project_name: impl Fn(&str) -> Option<String>,
     viewed_at: &HashMap<String, DateTime<Utc>>,
-) -> Vec<(SectionId, Vec<PaletteItem>)> {
-    let needle = query.trim().to_lowercase();
-    let item = |s: &SessionSummary| {
-        PaletteItem::Session(Box::new(s.clone()), flag(s, viewed_at.get(&s.id).copied()))
-    };
-    let all = if needle.is_empty() {
-        let mut blocked = Vec::new();
-        let mut failures = Vec::new();
-        for session in sessions {
-            match flag(session, viewed_at.get(&session.id).copied()) {
-                Some(PaletteFlag::NeedsInput) => blocked.push(session),
-                Some(PaletteFlag::Failed) => failures.push(session),
-                None => {}
-            }
-        }
-        let attention: Vec<&SessionSummary> = blocked
-            .into_iter()
-            .chain(failures)
-            .take(ATTENTION_MAX)
-            .collect();
-        let ids: HashSet<&str> = attention.iter().map(|s| s.id.as_str()).collect();
-        let recent = sessions
-            .iter()
-            .filter(|s| !ids.contains(s.id.as_str()))
-            .take(RECENT_MAX)
-            .map(item)
-            .collect();
-        vec![
-            (SectionId::Commands, vec![PaletteItem::NewChat]),
-            (
-                SectionId::Attention,
-                attention.into_iter().map(item).collect(),
-            ),
-            (SectionId::Recent, recent),
-        ]
-    } else {
-        let commands = if NEW_CHAT.to_lowercase().contains(&needle) {
-            vec![PaletteItem::NewChat]
-        } else {
-            Vec::new()
-        };
-        let projects = rank_top(projects, PROJECT_RESULTS_MAX, |p| {
-            let name = p.name.to_lowercase();
-            if name.starts_with(&needle) {
-                2
-            } else if name.contains(&needle) {
-                1
-            } else {
-                0
-            }
-        })
-        .into_iter()
-        .map(|p| PaletteItem::Project(p.id))
-        .collect();
-        let sessions = rank_top(sessions, SESSION_RESULTS_MAX, |s| {
-            let title = s.title.clone().unwrap_or_default().to_lowercase();
-            if title.starts_with(&needle) {
-                3
-            } else if title.contains(&needle) {
-                2
-            } else if project_name(&s.project_id)
-                .is_some_and(|n| n.to_lowercase().contains(&needle))
-            {
-                1
-            } else {
-                0
-            }
-        })
+) -> Vec<(PaletteSectionId, Vec<PaletteItem>)> {
+    let flags: Vec<Option<Attention>> = sessions
         .iter()
-        .map(item)
+        .map(|s| flag(s, viewed_at.get(&s.id).copied()))
         .collect();
-        vec![
-            (SectionId::Commands, commands),
-            (SectionId::Projects, projects),
-            (SectionId::Sessions, sessions),
-        ]
-    };
-    all.into_iter()
-        .filter(|(_, items)| !items.is_empty())
+    let titles: Vec<String> = sessions
+        .iter()
+        .map(|s| s.title.clone().unwrap_or_default())
+        .collect();
+    let project_names: Vec<Option<String>> = sessions
+        .iter()
+        .map(|s| project_name(&s.project_id))
+        .collect();
+    let keys: Vec<PaletteSessionKey<'_>> = (0..sessions.len())
+        .map(|index| PaletteSessionKey {
+            title: &titles[index],
+            project_name: project_names[index].as_deref(),
+            attention: flags[index],
+        })
+        .collect();
+    let project_labels: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+    rank_palette(query, &[NEW_CHAT], &project_labels, &keys)
+        .into_iter()
+        .map(|section| {
+            let items = section
+                .entries
+                .into_iter()
+                .map(|entry| match entry {
+                    PaletteEntry::Command(_) => PaletteItem::NewChat,
+                    PaletteEntry::Project(index) => {
+                        PaletteItem::Project(projects[index].id.clone())
+                    }
+                    PaletteEntry::Session(index) => {
+                        PaletteItem::Session(Box::new(sessions[index].clone()), flags[index])
+                    }
+                })
+                .collect();
+            (section.id, items)
+        })
         .collect()
 }
 
@@ -441,7 +364,7 @@ impl Render for SearchPalette {
         }
         let mut index = 0;
         for (section_index, (id, items)) in sections.iter().enumerate() {
-            rows.push(menu::label(id.title(), cx).into_any_element());
+            rows.push(menu::label(section_title(*id), cx).into_any_element());
             for (item_index, item) in items.iter().enumerate() {
                 let highlighted = section_index == 0 && item_index == 0;
                 rows.push(self.row(
@@ -506,7 +429,11 @@ mod tests {
         let result = sections("", &sessions, &[], |_| None, &HashMap::new());
         assert_eq!(
             result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [SectionId::Commands, SectionId::Attention, SectionId::Recent]
+            [
+                PaletteSectionId::Commands,
+                PaletteSectionId::Attention,
+                PaletteSectionId::Recent
+            ]
         );
         assert_eq!(ids(&result[1].1), ["w", "f"]);
         assert_eq!(ids(&result[2].1), ["a"]);
@@ -530,7 +457,7 @@ mod tests {
         let result = sections("cart", &sessions, &projects, name, &HashMap::new());
         assert_eq!(
             result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [SectionId::Projects, SectionId::Sessions]
+            [PaletteSectionId::Projects, PaletteSectionId::Sessions]
         );
         assert_eq!(ids(&result[0].1), ["project:shop"]);
         assert_eq!(ids(&result[1].1), ["s2", "s1", "s3"]);

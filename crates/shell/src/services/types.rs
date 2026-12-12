@@ -4,19 +4,20 @@ use std::sync::Arc;
 use backend_protocol::{
     AppearanceConfig, BranchListResponse, CbaseDocument, CbasePersistResponse, CbaseQueryRequest,
     CliStatusResponse, ContextRefRequest, DisplayEntry, EditorConfig, ExecutorInstallStatusResult,
-    ExecutorProfileEnvelope, ExecutorProfileId, ImageResponse, ImageUploadMultipart, NavProject,
+    ExecutorProfileEnvelope, ExecutorProfileId, ImageResponse, ImageUploadMultipart,
     NotificationConfig, PathProbeScope, PersistInput, PiModelOption, PreferencesPayload, ProjectId,
     RunId, Task, TaskId, TaskLastMessageResponse, WorkspaceScope,
 };
-use serde_json::{Map, Value};
-use ui_core::host_events::HookEvent;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::files_state::{
     FileDocumentState, FileResourceKey, ProjectSearchState, SearchSort, WorkspaceTreeState,
 };
-use crate::review_state::{ReviewOperation, ReviewStore};
+use crate::review_state::{RepositoryReviewState, ReviewOperation};
 use crate::search_suggestions::FolderSuggestions;
+
+use super::MapDelta;
 
 /// What a window shows, published for the desktop's local operator API.
 #[derive(Clone, Debug, Default)]
@@ -25,7 +26,7 @@ pub struct ApiSnapshot {
     pub panes: Vec<ApiSnapshotPane>,
     pub git: ::workspace::GitRuntime,
     /// Each provider and whether its tool is available.
-    pub providers: Vec<(::settings::ProviderKind, bool)>,
+    pub providers: Vec<(String, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,31 +94,23 @@ pub struct UiFeedSnapshot {
     /// Startup observations captured with this feed's data, rather than read
     /// from a background publisher while an older feed is being rendered.
     pub startup_metadata_received: bool,
-    pub backend_phase: BackendState,
+    /// The backend's phase, when it changed.
+    pub backend_phase: Option<BackendState>,
     pub ui_events: Vec<backend_protocol::UiEventPayload>,
-    pub hook_events: Vec<HookEvent>,
-    pub nav: Vec<NavProject>,
-    pub projects: Vec<backend_protocol::Project>,
-    pub path_probes: HashMap<(PathProbeScope, String), Option<backend_protocol::PathProbe>>,
-    pub tasks: Vec<Task>,
+    /// The session data that changed since the previous feed.
+    pub session: SessionFeedDelta,
     pub task_stream_epoch: u64,
     pub session_checks: Vec<SessionCheck>,
     pub conversation_entries: HashMap<TaskId, Arc<Vec<DisplayEntry>>>,
-    pub conversation_streams: HashMap<TaskId, ConversationStreamState>,
-    pub task_context_refs: HashMap<TaskId, Vec<backend_protocol::TaskContextRef>>,
-    pub task_references: HashMap<TaskId, TaskReferencesState>,
-    pub task_last_messages: HashMap<TaskId, backend_protocol::TaskLastMessageResponse>,
-    pub approvals: HashMap<TaskId, Vec<backend_protocol::ApprovalRecord>>,
-    pub task_previews: HashMap<TaskId, TaskPreview>,
-    pub task_session_previews: HashMap<(TaskId, Uuid), TaskSessionPreviewState>,
+    pub conversation_streams: MapDelta<TaskId, ConversationStreamState>,
+    /// Tasks released since the previous feed; their transcripts go too.
+    pub forgotten_tasks: Vec<TaskId>,
     pub project_open_results: Vec<ProjectOpenResult>,
     pub general_chat_results: Vec<Result<backend_protocol::Project, String>>,
     pub task_promotions: Vec<TaskPromotion>,
     pub prompt_dispatch_results: Vec<PromptDispatchResult>,
     pub approval_response_results: Vec<ApprovalResponseResult>,
     pub session_queue_results: Vec<SessionQueueCommandResult>,
-    pub task_runs: HashMap<TaskId, TaskRunsState>,
-    pub streaming_run_ids: HashMap<TaskId, RunId>,
     pub task_title_results: Vec<TaskTitleResult>,
     pub task_fork_results: Vec<TaskForkResult>,
     pub composer_suggestion_results: Vec<ComposerSuggestionResult>,
@@ -137,34 +130,95 @@ pub struct UiFeedSnapshot {
     pub feature_flags_results: Vec<FeatureFlagsResult>,
     pub project_branches_results: Vec<ProjectBranchesResult>,
     pub image_upload_results: Vec<ImageUploadResult>,
-    pub image_metadata: HashMap<String, ImageMetadataState>,
-    pub review_store: ReviewStore,
+    pub image_metadata: MapDelta<String, ImageMetadataState>,
+    /// The workspace data that changed since the previous feed.
+    pub workspace: WorkspaceFeedDelta,
     pub review_action_results: Vec<ReviewActionResult>,
-    pub executor_catalog: ExecutorCatalogState,
-    pub executor_profile_update: ExecutorProfileUpdateState,
-    pub task_executor_profiles: HashMap<TaskId, ExecutorProfileId>,
-    pub cli_status: CliStatusState,
+    /// The agent states that changed since the previous feed.
+    pub agents: AgentFeedDelta,
     pub launch_results: Vec<crate::agent_launch_settings::LaunchResult>,
-    pub executor_install_status: ExecutorInstallStatusState,
-    pub appearance_config: AppearanceConfigState,
-    pub editor_config: EditorConfigState,
-    pub preferences: PreferencesState,
-    pub notification_config: NotificationConfigState,
-    pub cdp_browser_statuses: HashMap<Uuid, CdpBrowserStatus>,
-    pub cdp_browser_frames: Vec<CdpBrowserFrame>,
-    pub workspace_trees: HashMap<WorkspaceScope, WorkspaceTreeState>,
+    /// The settings states that changed since the previous feed.
+    pub settings: SettingsFeedDelta,
     pub file_documents: HashMap<FileResourceKey, FileDocumentState>,
     pub cbase_query_results: Vec<CbaseQueryResult>,
     pub cbase_persist_results: Vec<CbasePersistResult>,
     pub cbase_property_mutation_results: Vec<CbasePropertyMutationResult>,
     pub cbase_invalidations: Vec<CbaseInvalidation>,
     pub open_document_invalidations: Vec<OpenDocumentInvalidation>,
-    pub project_searches: HashMap<ProjectId, ProjectSearchState>,
-    pub project_folder_suggestions: HashMap<ProjectId, FolderSuggestions>,
     pub editor_link_search_results: Vec<EditorLinkSearchResult>,
     pub workspace_file_operation_results: Vec<WorkspaceFileOperationResult>,
-    pub workspace_file_operation_progress: HashMap<Uuid, WorkspaceFileOperationProgress>,
-    pub ui_state: Option<Map<String, Value>>,
+    pub document_write_results: Vec<super::DocumentWriteResult>,
+    /// The UI-state keys that changed: every key the first time the
+    /// document is loaded, `None` while it is not or nothing changed.
+    pub ui_state: Option<MapDelta<String, Value>>,
+}
+
+/// The session data that changed since the window's previous feed. Lists
+/// come whole when they changed; keyed maps carry only their changed entries.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionFeedDelta {
+    /// A relative-time label the session lists show ("5m") crossed a
+    /// boundary, so the lists read differently without any data changing.
+    pub relative_times: bool,
+    pub projects: Option<Vec<backend_protocol::Project>>,
+    pub tasks: Option<Vec<Task>>,
+    pub path_probes: MapDelta<(PathProbeScope, String), Option<backend_protocol::PathProbe>>,
+    pub task_runs: MapDelta<TaskId, TaskRunsState>,
+    pub streaming_run_ids: MapDelta<TaskId, RunId>,
+    pub approvals: MapDelta<TaskId, Vec<backend_protocol::ApprovalRecord>>,
+    pub task_previews: MapDelta<TaskId, TaskPreview>,
+    pub task_session_previews: MapDelta<(TaskId, Uuid), TaskSessionPreviewState>,
+    pub task_context_refs: MapDelta<TaskId, Vec<backend_protocol::TaskContextRef>>,
+    pub task_references: MapDelta<TaskId, TaskReferencesState>,
+    pub task_last_messages: MapDelta<TaskId, TaskLastMessageResponse>,
+    /// What each task last ran with, from its newest run.
+    pub task_executor_profiles: MapDelta<TaskId, ExecutorProfileId>,
+}
+
+impl SessionFeedDelta {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// The settings whose load or save state changed since the window's
+/// previous feed, each as it is now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsFeedDelta {
+    pub appearance_config: Option<AppearanceConfigState>,
+    pub editor_config: Option<EditorConfigState>,
+    pub preferences: Option<PreferencesState>,
+    pub notification_config: Option<NotificationConfigState>,
+}
+
+/// The agent states that changed since the window's previous feed, each as
+/// it is now: the executor catalog, the default-profile save, the agent CLI
+/// status and the agent install status.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentFeedDelta {
+    pub executor_catalog: Option<ExecutorCatalogState>,
+    pub executor_profile_update: Option<ExecutorProfileUpdateState>,
+    pub cli_status: Option<CliStatusState>,
+    pub executor_install_status: Option<ExecutorInstallStatusState>,
+}
+
+/// The workspace data that changed since the window's previous feed: the
+/// file trees and repositories whose state changed, and the changed entries
+/// of the project searches, folder suggestions and file operation progress.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceFeedDelta {
+    /// The file trees that changed, whole; the services never drop a tree.
+    pub trees: HashMap<WorkspaceScope, WorkspaceTreeState>,
+    pub reviews: HashMap<backend_protocol::GitScope, Arc<RepositoryReviewState>>,
+    pub project_searches: MapDelta<ProjectId, ProjectSearchState>,
+    pub project_folder_suggestions: MapDelta<ProjectId, FolderSuggestions>,
+    pub file_operation_progress: MapDelta<Uuid, WorkspaceFileOperationProgress>,
+}
+
+impl WorkspaceFeedDelta {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +226,7 @@ pub enum ConversationStreamState {
     Loading,
     Ready,
     HistoryLoadFailed,
+    Reconnecting(String),
     Error(String),
 }
 
@@ -370,55 +425,6 @@ impl NotificationConfigState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CdpBrowserSpec {
-    pub initial_url: Option<String>,
-    pub headless: bool,
-    pub restart_nonce: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CdpBrowserConnectionState {
-    Connecting,
-    Open,
-    Closed,
-    Error,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CdpBrowserStatus {
-    pub state: CdpBrowserConnectionState,
-    pub error: Option<String>,
-    pub page: Option<backend_protocol::PageState>,
-    pub tabs: Vec<backend_protocol::TabInfo>,
-    pub headless: bool,
-}
-
-impl CdpBrowserStatus {
-    pub(super) fn new(spec: &CdpBrowserSpec) -> Self {
-        Self {
-            state: CdpBrowserConnectionState::Connecting,
-            error: None,
-            page: None,
-            tabs: Vec::new(),
-            headless: spec.headless,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CdpBrowserFrame {
-    pub tab_id: Uuid,
-    pub data: String,
-    pub metadata: backend_protocol::ScreencastMetadata,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CdpBrowserCommand {
-    pub tab_id: Uuid,
-    pub command: backend_protocol::BrowserInboundFrame,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceTreeRequest {
     pub scope: WorkspaceScope,
     pub relative_path: Option<String>,
@@ -531,14 +537,6 @@ pub enum WorkspaceFileOperation {
         relative_path: String,
         content: String,
     },
-    SaveFile {
-        scope: WorkspaceScope,
-        workspace_root: Option<String>,
-        relative_path: String,
-        content: String,
-        revision: u64,
-        expected_revision: Option<String>,
-    },
     WriteBinaryFile {
         project_id: ProjectId,
         relative_path: String,
@@ -593,7 +591,7 @@ impl WorkspaceFileOperation {
             | Self::Copy { project_id, .. }
             | Self::Delete { project_id, .. }
             | Self::ImportExternalFiles { project_id, .. } => WorkspaceScope::Project(*project_id),
-            Self::SaveFile { scope, .. } | Self::Reveal { scope, .. } => *scope,
+            Self::Reveal { scope, .. } => *scope,
             Self::ResolveRunAbsolutePath { run_id, .. } => WorkspaceScope::Run(*run_id),
         }
     }
@@ -601,7 +599,6 @@ impl WorkspaceFileOperation {
     pub fn success_label(&self) -> &'static str {
         match self {
             Self::CreateFile { .. } => "File created",
-            Self::SaveFile { .. } => "Saved",
             Self::WriteBinaryFile { .. } => "Binary file saved",
             Self::CreateDirectory { .. } => "Folder created",
             Self::Rename { .. } => "Renamed",
@@ -634,6 +631,22 @@ pub struct WorkspaceFileOperationProgress {
 }
 
 impl CliStatusState {
+    /// The local desktop API uses the server's detection, including unknown
+    /// agent names reported by a newer server and the last successful result.
+    pub fn providers(&self) -> Vec<(String, bool)> {
+        self.status().map_or_else(Vec::new, |status| {
+            status
+                .agents
+                .iter()
+                .map(|agent| {
+                    let label = backend_protocol::BaseCodingAgent::from_cli_name(&agent.name)
+                        .map_or_else(|| agent.name.clone(), |kind| kind.label().to_owned());
+                    (label, agent.found)
+                })
+                .collect()
+        })
+    }
+
     pub fn status(&self) -> Option<&CliStatusResponse> {
         match self {
             Self::Loading(Some(status)) | Self::Ready(status) => Some(status),
@@ -738,19 +751,38 @@ pub struct TaskPromotion {
     pub task: backend_protocol::Task,
 }
 
-/// A session's run list as the task-runs stream last sent it. The list is
-/// shared: every UI feed carries it, and a long session has thousands of runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A session's runs as its windowed run stream and turn pages delivered
+/// them: the newest runs down to a floor, plus runs read on their own (see
+/// [`backend_protocol::RunWindow`]). A long session has thousands of runs;
+/// the window holds the ones the reader reached. Cloning shares the rows,
+/// since the feed carries the whole state of each session it changed.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TaskRunsState {
     pub loading: bool,
-    pub runs: Arc<[backend_protocol::Run]>,
+    pub window: backend_protocol::RunWindow<backend_protocol::Run>,
+}
+
+/// A page of turns asked for past a session's run window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPageState {
+    /// Waiting for the services loop.
+    Requested,
+    /// Being read.
+    Loading,
+}
+
+impl TaskRunsState {
+    /// Every held run, newest first.
+    pub fn runs(&self) -> &[backend_protocol::Run] {
+        self.window.rows()
+    }
 }
 
 impl Default for TaskRunsState {
     fn default() -> Self {
         Self {
             loading: true,
-            runs: Arc::default(),
+            window: Default::default(),
         }
     }
 }
@@ -1267,5 +1299,80 @@ mod backend_state_tests {
             BackendState::from_status("rebooting", None),
             BackendState::Idle
         );
+    }
+}
+
+/// The local revision whose writes the backend acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteReceipt {
+    pub ui_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteFailure {
+    pub ui_revision: u64,
+    pub errors: Vec<String>,
+}
+
+impl std::fmt::Display for WriteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "UI revision {}: {}",
+            self.ui_revision,
+            self.errors.join("; ")
+        )
+    }
+}
+impl std::error::Error for WriteFailure {}
+pub type WriteFlushResult = Result<WriteReceipt, WriteFailure>;
+
+#[cfg(test)]
+mod provider_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn providers_follow_server_detection_and_keep_unknown_agents_on_refresh_failure() {
+        let agents = backend_protocol::BaseCodingAgent::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| backend_protocol::CliStatus {
+                name: kind.cli_name().into(),
+                found: index % 2 == 0,
+                path: None,
+                source: None,
+                version: None,
+                install_hint: String::new(),
+            })
+            .chain(std::iter::once(backend_protocol::CliStatus {
+                name: "future-agent".into(),
+                found: true,
+                path: None,
+                source: None,
+                version: None,
+                install_hint: String::new(),
+            }))
+            .collect();
+        let response = CliStatusResponse {
+            agents,
+            server_version: "test".into(),
+            latest_release: None,
+            update_available: false,
+        };
+        let ready = CliStatusState::Ready(response.clone()).providers();
+        assert_eq!(ready.len(), 8);
+        for (index, kind) in backend_protocol::BaseCodingAgent::ALL
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ready[index], (kind.label().into(), index % 2 == 0));
+        }
+        assert_eq!(ready[7], ("future-agent".into(), true));
+        let failed = CliStatusState::Failed {
+            error: "offline".into(),
+            last_good: Some(response),
+        };
+        assert_eq!(failed.providers(), ready);
+        assert!(CliStatusState::NotLoaded.providers().is_empty());
     }
 }

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use log_types::LogEntry;
 use regex::Regex;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
 
 /// Hard cap on the bytes of raw execution output persisted per run.
@@ -42,7 +42,7 @@ const MARKER_HEADROOM_BYTES: u64 = 1024;
 ///    output stops.
 /// 4. Known secret material is redacted before it touches disk.
 pub struct ExecutionLogWriter {
-    file: tokio::fs::File,
+    file: BufWriter<tokio::fs::File>,
     max_bytes: u64,
     bytes_written: u64,
     eliding: bool,
@@ -73,7 +73,7 @@ impl ExecutionLogWriter {
         // against the same file).
         let bytes_written = file.metadata().await.map(|m| m.len()).unwrap_or(0);
         let mut writer = Self {
-            file,
+            file: BufWriter::new(file),
             max_bytes,
             bytes_written,
             eliding: false,
@@ -96,14 +96,15 @@ impl ExecutionLogWriter {
         self.max_bytes.saturating_sub(MARKER_HEADROOM_BYTES)
     }
 
-    pub async fn append_entry(&mut self, entry: &LogEntry) -> std::io::Result<()> {
-        self.append_entry_buffered(entry).await?;
-        // Tokio's file write may still be pending after write_all returns.
-        // Complete it before a stream writer drops on Finished or a reader opens it.
+    /// Write out everything appended so far. Tokio's file write may still be
+    /// pending after `write_all` returns; this completes it, so a reader that
+    /// opens the file next sees every entry.
+    pub async fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush().await
     }
 
-    async fn append_entry_buffered(&mut self, entry: &LogEntry) -> std::io::Result<()> {
+    /// Append without flushing; [`Self::flush`] makes the entries durable.
+    pub async fn append_entry_buffered(&mut self, entry: &LogEntry) -> std::io::Result<()> {
         // Never persist normalized JSON-Patch snapshots. They are pure dead
         // weight on disk (replay reconstructs them from raw `Stdout`) and are
         // the source of the O(n^2) log explosion.
@@ -218,7 +219,7 @@ pub async fn read_log_entries_with_limit(
         let queue_wait_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
         let started = std::time::Instant::now();
         let result = read_log_entries_file(&path, max_bytes, &cancelled);
-        runtime::perf::record_event(
+        crate::perf::record_event(
             "persisted_log_read",
             serde_json::json!({
                 "task_run_id": task_run_id,
@@ -476,14 +477,14 @@ mod tests {
         {
             let mut writer = ExecutionLogWriter::new(dir.path(), run_id).await.unwrap();
             writer
-                .append_entry(&LogEntry::Stdout("first".into()))
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout("first".into())))
                 .await
                 .unwrap();
         }
         {
             let mut writer = ExecutionLogWriter::new(dir.path(), run_id).await.unwrap();
             writer
-                .append_entry(&LogEntry::Stdout("second".into()))
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout("second".into())))
                 .await
                 .unwrap();
         }
@@ -599,7 +600,7 @@ mod tests {
         {
             let mut writer = ExecutionLogWriter::new(dir.path(), run_id).await.unwrap();
             writer
-                .append_entry(&LogEntry::Stdout(secret_line.into()))
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout(secret_line.into())))
                 .await
                 .unwrap();
         }
@@ -625,12 +626,15 @@ mod tests {
             // reserve (e.g. a command streaming output deltas).
             for _ in 0..8192 {
                 writer
-                    .append_entry(&LogEntry::Stdout("X".repeat(16)))
+                    .append_entries(std::slice::from_ref(&LogEntry::Stdout("X".repeat(16))))
                     .await
                     .unwrap();
             }
             // Control entries still pass after truncation.
-            writer.append_entry(&LogEntry::Finished).await.unwrap();
+            writer
+                .append_entries(std::slice::from_ref(&LogEntry::Finished))
+                .await
+                .unwrap();
         }
 
         let size = tokio::fs::metadata(log_file_path(dir.path(), run_id))
@@ -677,7 +681,9 @@ mod tests {
         {
             let mut writer = ExecutionLogWriter::new(dir.path(), run_id).await.unwrap();
             writer
-                .append_entry(&LogEntry::Stdout(image_tool_result_line(&data)))
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout(
+                    image_tool_result_line(&data),
+                )))
                 .await
                 .unwrap();
         }
@@ -710,7 +716,7 @@ mod tests {
         {
             let mut writer = ExecutionLogWriter::new(dir.path(), run_id).await.unwrap();
             writer
-                .append_entry(&LogEntry::Stdout(line.into()))
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout(line.into())))
                 .await
                 .unwrap();
         }
@@ -735,17 +741,22 @@ mod tests {
                 .unwrap();
             for _ in 0..64 {
                 writer
-                    .append_entry(&LogEntry::Stdout("X".repeat(32 * 1024)))
+                    .append_entries(std::slice::from_ref(&LogEntry::Stdout(
+                        "X".repeat(32 * 1024),
+                    )))
                     .await
                     .unwrap();
             }
             writer
-                .append_entry(&LogEntry::Stdout(
+                .append_entries(std::slice::from_ref(&LogEntry::Stdout(
                     r#"{"type":"result","result":"done"}"#.into(),
-                ))
+                )))
                 .await
                 .unwrap();
-            writer.append_entry(&LogEntry::Finished).await.unwrap();
+            writer
+                .append_entries(std::slice::from_ref(&LogEntry::Finished))
+                .await
+                .unwrap();
         }
 
         let read_back = read_log_entries(dir.path(), run_id).await.unwrap();
@@ -782,11 +793,14 @@ mod tests {
                 .unwrap();
             for _ in 0..4096 {
                 writer
-                    .append_entry(&LogEntry::Stdout(line.clone()))
+                    .append_entries(std::slice::from_ref(&LogEntry::Stdout(line.clone())))
                     .await
                     .unwrap();
             }
-            writer.append_entry(&LogEntry::Finished).await.unwrap();
+            writer
+                .append_entries(std::slice::from_ref(&LogEntry::Finished))
+                .await
+                .unwrap();
         }
 
         let read_back = read_log_entries_with_limit(dir.path(), run_id, cap)

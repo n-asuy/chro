@@ -6,16 +6,13 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-axum = { version = "0.7", features = ["macros"] }
 futures = "0.3"
 json-patch = "1.4"
-parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "=0.8.6", features = [
     "runtime-tokio-rustls",
     "sqlite",
-    "sqlite-preupdate-hook",
     "macros",
     "chrono",
     "uuid",

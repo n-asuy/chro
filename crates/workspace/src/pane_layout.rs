@@ -51,13 +51,10 @@ pub enum TabKind {
     ProjectDiff {
         project_id: ServerProjectId,
     },
+    /// A layout saved with the retired screencast browser pane opens it as
+    /// the native browser at the same address.
+    #[serde(alias = "cdp-browser")]
     Browser {
-        #[serde(default)]
-        browser_id: Option<BrowserViewId>,
-        #[serde(default)]
-        url: Option<String>,
-    },
-    CdpBrowser {
         #[serde(default)]
         browser_id: Option<BrowserViewId>,
         #[serde(default)]
@@ -110,13 +107,6 @@ impl TabKind {
             Self::Browser {
                 browser_id: None, ..
             } => "browser:new".into(),
-            Self::CdpBrowser {
-                browser_id: Some(id),
-                ..
-            } => format!("cdp-browser:{id}"),
-            Self::CdpBrowser {
-                browser_id: None, ..
-            } => "cdp-browser:new".into(),
             Self::Terminal { terminal_id, .. } => format!("terminal:{terminal_id}"),
             Self::Settings => "settings".into(),
             Self::Skills => "skills".into(),
@@ -130,7 +120,7 @@ impl TabKind {
     }
 
     pub const fn is_duplicable(&self) -> bool {
-        matches!(self, Self::Browser { .. } | Self::CdpBrowser { .. })
+        matches!(self, Self::Browser { .. })
     }
 
     pub fn default_title(&self) -> String {
@@ -149,7 +139,6 @@ impl TabKind {
             Self::Diff { .. } => "Diff".into(),
             Self::ProjectDiff { .. } => "Working changes".into(),
             Self::Browser { .. } => "Browser".into(),
-            Self::CdpBrowser { .. } => "CDP Browser".into(),
             Self::Terminal { .. } => "Terminal".into(),
             Self::Settings => "Settings".into(),
             Self::Skills => "Skills".into(),
@@ -165,7 +154,7 @@ impl TabKind {
             Self::Session { .. } => None,
             Self::File { .. } => Some("file-text"),
             Self::Diff { .. } | Self::ProjectDiff { .. } => Some("file-diff"),
-            Self::Browser { .. } | Self::CdpBrowser { .. } => Some("laptop"),
+            Self::Browser { .. } => Some("laptop"),
             Self::Terminal { .. } => Some("terminal"),
             Self::Settings => Some("settings"),
             Self::Skills => Some("sparkles"),

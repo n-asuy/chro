@@ -1,10 +1,8 @@
-//! What the conversation puts into the app's one composer (SwiftUI app:
-//! Session/SessionPromptArea.swift `composerHeader`, `refsButton` and
-//! `sendControls`): the cleaned-workspace notice and the waiting messages
-//! above the editor, the Refs button after the model pill, and Send, Add to
-//! queue or Stop in place of Send.
+//! What the conversation puts into the app's one composer: the
+//! cleaned-workspace notice and the waiting messages above the editor, the Refs
+//! button after the model pill, and Send, Add to queue or Stop in place of
+//! Send.
 use super::colors::alpha;
-use super::prompt_content::{Attachment, PromptContent};
 use super::SessionScreen;
 use crate::screens::home::composer::ComposerParts;
 use crate::theme::ThemeExt;
@@ -38,34 +36,6 @@ impl SendControls {
         } else {
             Self::Send { enabled: ready }
         }
-    }
-}
-
-/// A queued message's text and what it carries.
-pub struct QueuePreview {
-    pub text: String,
-    pub images: usize,
-    pub references: usize,
-    pub skills: usize,
-}
-
-impl QueuePreview {
-    pub fn of(prompt: &str) -> Self {
-        let parsed = PromptContent::parse(prompt);
-        let mut preview = Self {
-            text: parsed.text.trim().to_owned(),
-            images: 0,
-            references: 0,
-            skills: 0,
-        };
-        for attachment in &parsed.attachments {
-            match attachment {
-                Attachment::Image { .. } => preview.images += 1,
-                Attachment::Skill { .. } => preview.skills += 1,
-                _ => preview.references += 1,
-            }
-        }
-        preview
     }
 }
 
@@ -204,18 +174,6 @@ mod tests {
         assert_eq!(
             SendControls::resolve(true, true, false, false),
             SendControls::Stopping
-        );
-    }
-
-    #[test]
-    fn a_queued_preview_counts_what_it_carries() {
-        let preview = QueuePreview::of(
-            "<context>\n<file path=\"a.rs\" />\n</context>\n![x](/x.png)\nThen this",
-        );
-        assert_eq!(preview.text, "Then this");
-        assert_eq!(
-            (preview.images, preview.references, preview.skills),
-            (1, 1, 0)
         );
     }
 }

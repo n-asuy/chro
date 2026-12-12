@@ -17,8 +17,10 @@ pub(super) use scrollbar::{
 pub(super) use search::*;
 pub(super) use widgets::*;
 
+use super::zoom::{zoom_gesture, MERMAID_EXPANDED_PADDING};
 use super::*;
 use crate::motion::{css_ease, tailwind_ease_out, TweenExt};
+use crate::pane_zoom::ZoomCommand;
 use gpui::uniform_list;
 
 pub(super) fn project_badge_color(value: &str) -> Option<gpui::Rgba> {
@@ -263,7 +265,7 @@ impl ChroShell {
                                     shell.render_failure = None;
                                     shell.previous_panic_report = None;
                                     shell.show_project_overview(cx);
-                                    shell.session_state.active_task = None;
+                                    shell.session_ui.active_task = None;
                                     shell.persist_workspace_ui();
                                     cx.notify();
                                 }),
@@ -314,8 +316,8 @@ impl ChroShell {
         expanded: ExpandedMermaidState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let close_shell = cx.entity();
-        let close_button_shell = cx.entity();
+        let close_shell = cx.weak_entity();
+        let close_button_shell = cx.weak_entity();
         let image = Arc::new(GpuiImage::from_bytes(
             ImageFormat::Svg,
             expanded.diagram.svg.into_bytes(),
@@ -330,7 +332,7 @@ impl ChroShell {
             .p(px(28.0))
             .bg(p::backdrop())
             .on_click(move |_event, _window, cx| {
-                close_shell.update(cx, |shell, cx| {
+                let _ = close_shell.update(cx, |shell, cx| {
                     shell.conversation_views.expanded_mermaid = None;
                     cx.notify();
                 });
@@ -368,22 +370,64 @@ impl ChroShell {
                             .document_child("Mermaid")
                             .document_child(
                                 div()
-                                    .id("close-mermaid-expanded")
-                                    .size(px(26.0))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(p::hover()))
-                                    .on_click(move |_event, _window, cx| {
-                                        cx.stop_propagation();
-                                        close_button_shell.update(cx, |shell, cx| {
-                                            shell.conversation_views.expanded_mermaid = None;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .document_child(icon("x", 15.0, p::muted())),
+                                    .gap(px(2.0))
+                                    .document_child(self.mermaid_zoom_button(
+                                        "mermaid-zoom-out",
+                                        "−",
+                                        ZoomCommand::Out,
+                                        expanded.scale,
+                                        cx,
+                                    ))
+                                    .document_child(
+                                        div()
+                                            .id("mermaid-zoom-level")
+                                            .w(px(48.0))
+                                            .text_center()
+                                            .text_size(px(10.5))
+                                            .text_color(p::muted())
+                                            .child(crate::pane_zoom::percent_label(expanded.scale)),
+                                    )
+                                    .document_child(self.mermaid_zoom_button(
+                                        "mermaid-zoom-in",
+                                        "+",
+                                        ZoomCommand::In,
+                                        expanded.scale,
+                                        cx,
+                                    ))
+                                    .document_child(
+                                        self.mermaid_zoom_button(
+                                            "mermaid-zoom-reset",
+                                            self.locale()
+                                                .text(ui_core::i18n::MessageKey::MediaViewerReset),
+                                            ZoomCommand::Reset,
+                                            expanded.scale,
+                                            cx,
+                                        ),
+                                    )
+                                    .document_child(div().w(px(6.0)))
+                                    .document_child(
+                                        div()
+                                            .id("close-mermaid-expanded")
+                                            .size(px(26.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(p::hover()))
+                                            .on_click(move |_event, _window, cx| {
+                                                cx.stop_propagation();
+                                                let _ =
+                                                    close_button_shell.update(cx, |shell, cx| {
+                                                        shell.conversation_views.expanded_mermaid =
+                                                            None;
+                                                        cx.notify();
+                                                    });
+                                            })
+                                            .document_child(icon("x", 15.0, p::muted())),
+                                    ),
                             ),
                     )
                     .document_child(
@@ -392,17 +436,65 @@ impl ChroShell {
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
+                            .track_scroll(&expanded.scroll)
                             .horizontal_scroll()
                             .overflow_y_scroll()
-                            .p(px(24.0))
+                            .p(px(MERMAID_EXPANDED_PADDING))
+                            .child({
+                                let shell = cx.weak_entity();
+                                zoom_gesture(
+                                    expanded.scroll.clone(),
+                                    move |factor, position, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
+                                            shell.pinch_expanded_mermaid(factor, position, cx);
+                                        });
+                                    },
+                                )
+                            })
                             .document_child(
                                 crate::user_images::user_img(image)
-                                    .w(px(expanded.diagram.width.max(260.0)))
-                                    .h(px(expanded.diagram.height.max(160.0)))
+                                    .flex_none()
+                                    .w(px(expanded.diagram.width.max(260.0) * expanded.scale))
+                                    .h(px(expanded.diagram.height.max(160.0) * expanded.scale))
                                     .object_fit(ObjectFit::Contain),
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// A zoom control in the expanded diagram's header. A button whose step
+    /// cannot move the scale is disabled.
+    fn mermaid_zoom_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        command: ZoomCommand,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let disabled = crate::pane_zoom::at_limit(crate::pane_zoom::MERMAID_ZOOM, scale, command);
+        div()
+            .id(id)
+            .h(px(26.0))
+            .min_w(px(26.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_size(px(10.5))
+            .text_color(if disabled { p::chevron() } else { p::muted() })
+            .when(!disabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p::hover()).text_color(p::text()))
+                    .on_click(cx.listener(move |shell, _event, _window, cx| {
+                        cx.stop_propagation();
+                        shell.zoom_expanded_mermaid(command, cx);
+                    }))
+            })
+            .child(label)
             .into_any_element()
     }
 
@@ -420,8 +512,9 @@ impl ChroShell {
         };
         if self.settings_state.app_settings.appearance.theme == theme
             && self
-                .settings_state
-                .appearance_config
+                .settings
+                .read(cx)
+                .appearance()
                 .current()
                 .is_some_and(|appearance| appearance.theme == backend_theme)
         {
@@ -429,6 +522,7 @@ impl ChroShell {
         }
         if !self.api.request_appearance_config_update(
             backend_protocol::UpdateAppearanceConfigRequest {
+                accent: None,
                 theme: Some(backend_theme),
             },
         ) {
@@ -442,8 +536,9 @@ impl ChroShell {
 
     pub(super) fn step_editor_font_size(&mut self, direction: isize, cx: &mut Context<Self>) {
         let current = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -462,8 +557,9 @@ impl ChroShell {
 
     pub(super) fn step_editor_line_height(&mut self, direction: isize, cx: &mut Context<Self>) {
         let current = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -486,8 +582,9 @@ impl ChroShell {
             return;
         }
         let current = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -515,8 +612,9 @@ impl ChroShell {
             return;
         }
         let current = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -541,7 +639,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.settings_state.settings_menu_open = None;
-        let Some(current) = self.settings_state.preferences.current().cloned() else {
+        let Some(current) = self.settings.read(cx).preferences().current().cloned() else {
             cx.notify();
             return;
         };
@@ -561,7 +659,7 @@ impl ChroShell {
     }
 
     pub(super) fn toggle_show_hidden_entries(&mut self, cx: &mut Context<Self>) {
-        let Some(current) = self.settings_state.preferences.current().cloned() else {
+        let Some(current) = self.settings.read(cx).preferences().current().cloned() else {
             return;
         };
         if self
@@ -577,8 +675,9 @@ impl ChroShell {
 
     pub(super) fn toggle_notifications_enabled(&mut self, cx: &mut Context<Self>) {
         let current = self
-            .settings_state
-            .notification_config
+            .settings
+            .read(cx)
+            .notifications()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -596,8 +695,9 @@ impl ChroShell {
 
     pub(super) fn toggle_notifications_on_task_complete(&mut self, cx: &mut Context<Self>) {
         let current = self
-            .settings_state
-            .notification_config
+            .settings
+            .read(cx)
+            .notifications()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -618,8 +718,9 @@ impl ChroShell {
 
     pub(super) fn toggle_notifications_on_input_needed(&mut self, cx: &mut Context<Self>) {
         let current = self
-            .settings_state
-            .notification_config
+            .settings
+            .read(cx)
+            .notifications()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -854,14 +955,16 @@ impl ChroShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(task) = self.task_for_ui(task_id) else {
+        let Some(task) = self.sessions.read(cx).display_task(task_id) else {
             return div().into_any_element();
         };
-        let state = self
-            .session_state
-            .task_previews
+        let preview = self
+            .sessions
+            .read(cx)
+            .task_previews()
             .get(&task_id)
-            .map(|preview| &preview.state);
+            .map(|preview| preview.state.clone());
+        let state = preview.as_ref();
         let turns = match state {
             Some(TaskPreviewState::Ready(content)) if content.turns.len() > 1 => {
                 Some(content.turns.as_slice())
@@ -894,6 +997,13 @@ impl ChroShell {
         let selected_is_latest =
             selected_session_id.is_none() || selected_session_id == latest_session_id;
 
+        let selected_turn = selected_session_id.and_then(|session_id| {
+            self.sessions
+                .read(cx)
+                .task_session_previews()
+                .get(&(task_id, session_id))
+                .cloned()
+        });
         let mut render_exchange =
             |exchange: &backend_protocol::TaskLastMessageResponse,
              pending_question: Option<&String>| {
@@ -1010,11 +1120,7 @@ impl ChroShell {
                     .replace(Some(content.exchange.clone()));
                 render_exchange(&content.exchange, content.pending_question.as_ref())
             }
-            Some(TaskPreviewState::Ready(_)) => match selected_session_id.and_then(|session_id| {
-                self.session_state
-                    .task_session_previews
-                    .get(&(task_id, session_id))
-            }) {
+            Some(TaskPreviewState::Ready(_)) => match selected_turn.as_ref() {
                 Some(TaskSessionPreviewState::Ready(exchange)) => {
                     self.sidebar_preview_last_exchange
                         .replace(Some(exchange.clone()));
@@ -1064,8 +1170,8 @@ impl ChroShell {
                     .children(turns.iter().map(|turn| {
                         let session_id = turn.session_id;
                         let selected = selected_session_id == Some(session_id);
-                        let hover_shell = cx.entity();
-                        let click_shell = cx.entity();
+                        let hover_shell = cx.weak_entity();
+                        let click_shell = cx.weak_entity();
                         div()
                             .id(SharedString::from(format!(
                                 "sidebar-preview-turn-{session_id}"
@@ -1081,7 +1187,7 @@ impl ChroShell {
                             .when(selected, |row| row.bg(p::hover()))
                             .hover(|style| style.bg(p::hover()).text_color(p::text()))
                             .on_hover(move |hovered, _window, cx| {
-                                hover_shell.update(cx, |shell, cx| {
+                                let _ = hover_shell.update(cx, |shell, cx| {
                                     shell.sidebar_preview_turn_hover(
                                         task_id, session_id, *hovered, cx,
                                     );
@@ -1090,7 +1196,7 @@ impl ChroShell {
                             .on_click(move |event: &ClickEvent, _window, cx| {
                                 if event.standard_click() {
                                     cx.stop_propagation();
-                                    click_shell.update(cx, |shell, cx| {
+                                    let _ = click_shell.update(cx, |shell, cx| {
                                         shell.select_sidebar_preview_turn(task_id, session_id, cx);
                                     });
                                 }
@@ -1285,7 +1391,7 @@ impl ChroShell {
                 )
                 .into_any_element(),
             None => {
-                let shell = cx.entity();
+                let shell = cx.weak_entity();
                 div()
                     .relative()
                     .flex_1()
@@ -1296,11 +1402,13 @@ impl ChroShell {
                             "archived-session-list",
                             list.item_count(),
                             move |range, _window, cx| {
-                                shell.update(cx, |shell, cx| {
-                                    range
-                                        .map(|index| shell.archive_popover_item(index, cx))
-                                        .collect::<Vec<_>>()
-                                })
+                                shell
+                                    .update(cx, |shell, cx| {
+                                        range
+                                            .map(|index| shell.archive_popover_item(index, cx))
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_else(|_| Vec::new())
                             },
                         )
                         .track_scroll(&self.archive_popover_scroll)
@@ -2222,8 +2330,9 @@ impl ChroShell {
             }),
         );
         let current_color = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == menu.project_id)
             .and_then(|project| project.badge_color.as_deref());
@@ -2534,7 +2643,7 @@ impl ChroShell {
                                 click,
                             ));
                             // Name the folder the applications open.
-                            let folder = self.session_folder(menu.task_id).and_then(|path| {
+                            let folder = self.session_folder(menu.task_id, cx).and_then(|path| {
                                 path.file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                             });
@@ -2810,19 +2919,21 @@ impl ChroShell {
     }
 
     /// The folder the session works in, when this machine has it.
-    pub(super) fn session_folder(&self, task_id: TaskId) -> Option<PathBuf> {
-        let task = self.task_for_ui(task_id)?;
+    pub(super) fn session_folder(&self, task_id: TaskId, cx: &App) -> Option<PathBuf> {
+        let task = self.sessions.read(cx).display_task(task_id)?;
         let project_folder = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == task.project_id)
             .map_or("", |project| project.git_repo_path.as_str());
         let runs = self
-            .session_state
-            .task_runs
+            .sessions
+            .read(cx)
+            .task_runs()
             .get(&task_id)
-            .map_or(&[][..], |state| &*state.runs);
+            .map_or(&[][..], |state| state.runs());
         crate::session_run_state::session_folder(runs, None, project_folder)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -2845,7 +2956,7 @@ impl ChroShell {
         let Some(option) = crate::open_in::selected_option(application, self.platform()) else {
             return;
         };
-        let Some(path) = self.session_folder(task_id) else {
+        let Some(path) = self.session_folder(task_id, cx) else {
             self.show_toast(self.text(T::WorkspaceNotSetError).into(), true, cx);
             return;
         };
@@ -2870,7 +2981,7 @@ impl ChroShell {
     }
 
     pub(super) fn copy_session_folder(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
-        let Some(path) = self.session_folder(task_id) else {
+        let Some(path) = self.session_folder(task_id, cx) else {
             self.show_toast(self.text(T::WorkspaceNotSetError).into(), true, cx);
             return;
         };
@@ -3170,11 +3281,12 @@ impl ChroShell {
                                     crate::workspace_shell::running_badge(
                                         self.pane_maximized
                                             || self.workspace.chrome.left_dock.collapsed,
-                                        self.session_state
-                                            .backend_tasks
+                                        self.sessions
+                                            .read(cx)
+                                            .backend_tasks()
                                             .iter()
                                             .filter(|task| {
-                                                task.active_session_id.is_some()
+                                                self.session_activity(task, cx).is_busy()
                                                     && self.workspace.active_project().and_then(
                                                         |project| project.server_project_id,
                                                     ) == Some(task.project_id)
@@ -3244,7 +3356,7 @@ impl ChroShell {
                                 history_button(
                                     "navigate-back",
                                     "arrow-left",
-                                    self.can_navigate_back(),
+                                    self.can_navigate_back(cx),
                                     cx.surface_listener(
                                         |shell, event: &ClickEvent, _window, cx| {
                                             if event.standard_click() {
@@ -3261,7 +3373,7 @@ impl ChroShell {
                                 history_button(
                                     "navigate-forward",
                                     "arrow-right",
-                                    self.can_navigate_forward(),
+                                    self.can_navigate_forward(cx),
                                     cx.surface_listener(
                                         |shell, event: &ClickEvent, _window, cx| {
                                             if event.standard_click() {
@@ -3357,7 +3469,7 @@ impl ChroShell {
                                         style.text_color(titlebar::foreground())
                                     }),
                             )
-                            .when(self.agent_status_badge(), |button| {
+                            .when(self.agent_status_badge(cx), |button| {
                                 button.document_child(
                                     div()
                                         .absolute()
@@ -3439,9 +3551,11 @@ impl ChroShell {
     }
 
     pub(super) fn cli_status_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let loading = self.cli_status.is_loading();
-        let refresh_shell = cx.entity();
-        let body = if let Some(status) = self.cli_status.status() {
+        let cli_status = self.agents.read(cx).cli_status();
+        let loading = cli_status.is_loading();
+        let status = cli_status.status().cloned();
+        let refresh_shell = cx.weak_entity();
+        let body = if let Some(status) = &status {
             let mut rows = vec![self.cli_status_chro_row(status, cx)];
             rows.push(agent_controls::agent_status_separator());
             rows.push(self.agent_skill_row(cx));
@@ -3539,9 +3653,12 @@ impl ChroShell {
                                                     )
                                                     .on_click(move |_event, _window, cx| {
                                                         cx.stop_propagation();
-                                                        refresh_shell.update(cx, |shell, cx| {
-                                                            shell.refresh_cli_status(cx)
-                                                        });
+                                                        let _ = refresh_shell.update(
+                                                            cx,
+                                                            |shell, cx| {
+                                                                shell.refresh_cli_status(cx)
+                                                            },
+                                                        );
                                                     })
                                                     .document_child(if loading {
                                                         crate::icons::spinner(12.0, p::muted())
@@ -4226,10 +4343,11 @@ impl ChroShell {
             .popup_motion(PopupSide::Bottom)
     }
 
-    pub(super) fn onboarding_agent_choices(&self) -> Vec<crate::onboarding::AgentChoice> {
-        let status = self.executor_install_status.status();
+    pub(super) fn onboarding_agent_choices(&self, cx: &App) -> Vec<crate::onboarding::AgentChoice> {
+        let install_status = self.agents.read(cx).install_status();
+        let status = install_status.status();
         let checking = matches!(
-            self.executor_install_status,
+            install_status,
             ExecutorInstallStatusState::NotLoaded | ExecutorInstallStatusState::Loading(None)
         );
         backend_protocol::BaseCodingAgent::ALL
@@ -4259,8 +4377,8 @@ impl ChroShell {
             .collect()
     }
 
-    pub(super) fn onboarding_git_detection(&self) -> crate::onboarding::AgentDetection {
-        match &self.executor_install_status {
+    pub(super) fn onboarding_git_detection(&self, cx: &App) -> crate::onboarding::AgentDetection {
+        match self.agents.read(cx).install_status() {
             ExecutorInstallStatusState::NotLoaded | ExecutorInstallStatusState::Loading(None) => {
                 crate::onboarding::AgentDetection::Checking
             }
@@ -4287,7 +4405,9 @@ impl ChroShell {
         let on_capabilities = state.step == OnboardingStep::Capabilities;
         let capability_actions = self.onboarding_capability_actions();
         let cli_error = self
-            .executor_install_status
+            .agents
+            .read(cx)
+            .install_status()
             .error()
             .map(|error| format!("CLI detection failed: {error}"));
         let project_error = self
@@ -4303,8 +4423,8 @@ impl ChroShell {
                 state,
                 can_skip_welcome: crate::project_history::can_skip_onboarding(&self.draft_ui_state),
                 theme: self.settings_state.app_settings.appearance.theme,
-                agents: self.onboarding_agent_choices(),
-                git_detection: self.onboarding_git_detection(),
+                agents: self.onboarding_agent_choices(cx),
+                git_detection: self.onboarding_git_detection(cx),
                 cli_error,
                 project_error,
                 capability_controls: on_capabilities.then(|| {
@@ -4609,12 +4729,12 @@ impl ChroShell {
     }
 
     pub(super) fn left_dock(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.sidebar_rows_cached();
+        let rows = self.sidebar_rows_cached(cx);
         let ancestry = self.sidebar_row_ancestry.borrow().clone();
         self.sync_sidebar_rows(&rows, cx);
         self.sync_sidebar_reveals(&rows, cx);
-        self.sync_relation_refs();
-        let connector = self.sidebar_relation_connector(&rows);
+        self.sync_relation_refs(cx);
+        let connector = self.sidebar_relation_connector(&rows, cx);
         let shell = cx.entity().downgrade();
         let document = DocumentScope::current().unwrap_or_else(|| self.document_selection.clone());
 
@@ -4881,8 +5001,9 @@ impl ChroShell {
         let group_name = SharedString::from(format!("sidebar-project-row-{}", group.id));
         let focus = self.header_focus_handle(format!("sidebar-project-{project_id}"), cx);
         let project_path = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == project_id)
             .map(|project| project.git_repo_path.clone())
@@ -5068,11 +5189,7 @@ impl ChroShell {
         task: &backend_protocol::Task,
         cx: &Context<Self>,
     ) -> AnyElement {
-        match crate::session_read_state::marker(
-            task,
-            crate::session_read_state::last_viewed_at(&self.draft_ui_state, &task.id.to_string()),
-            self.automations.store.is_quiet(task.id),
-        ) {
+        match self.session_marker(task, cx) {
             TaskStatusMarker::Cleaned => div()
                 .id(SharedString::from(format!("cleaned-marker-{}", task.id)))
                 .relative()
@@ -5245,7 +5362,7 @@ impl ChroShell {
             summary_line,
         } = placement;
         let show = crate::sidebar_view::read_show(&self.draft_ui_state);
-        let unread = self.sidebar_task_unread(task);
+        let unread = self.sidebar_task_unread(task, cx);
         let task_id = task.id;
         let hover_task_id = task.id;
         let pin_task_id = task.id;
@@ -5262,13 +5379,12 @@ impl ChroShell {
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone();
         let group_name = SharedString::from(format!("sidebar-session-row-{}", task.id));
-        let running = task.active_session_id.is_some()
-            || self.session_state.streaming_run_ids.contains_key(&task.id);
+        let activity = self.session_activity(task, cx);
         // A running row spins (or pauses on a question); an idle one carries
         // its last-activity stamp. Either way the hovered row trades that
         // status for its actions, so the two never share the trailing slot.
-        let right_indicator = if running {
-            self.session_activity_indicator(task.awaiting_input)
+        let right_indicator = if activity.is_busy() {
+            self.session_activity_indicator(activity.needs_input())
         } else if nesting.hidden_needs_input {
             div()
                 .id(("sidebar-session-hidden-input", row_index))
@@ -5282,15 +5398,18 @@ impl ChroShell {
         } else {
             self.session_row_detail(task, row_index, cx)
         };
-        let active = self.session_state.active_task == Some(task.id)
-            || self.pending_task_route(task.id).is_some_and(|(tab_id, _)| {
-                self.active_surface_tab().map(|tab| tab.id) == Some(tab_id)
-            });
+        let active = self.session_ui.active_task == Some(task.id)
+            || self
+                .pending_task_route(task.id, cx)
+                .is_some_and(|(tab_id, _)| {
+                    self.active_surface_tab().map(|tab| tab.id) == Some(tab_id)
+                });
         let marker = self.session_leading_marker(task, cx);
         let subline = summary_line
             .then(|| {
                 crate::session_rows::session_subline(
                     task,
+                    activity,
                     project_label.as_deref(),
                     nesting.depth > 0,
                 )
@@ -6268,7 +6387,8 @@ impl ChroShell {
                 ..
             } => (
                 true,
-                self.session_state
+                self.sessions
+                    .read(cx)
                     .backend_task(*task_id)
                     .and_then(|task| task.last_executor.clone()),
             ),
@@ -6293,10 +6413,11 @@ impl ChroShell {
         let loading = tab.loading
             || crate::workspace_shell::session_tab_running(
                 &tab.kind,
-                self.session_state
-                    .backend_tasks
+                self.sessions
+                    .read(cx)
+                    .backend_tasks()
                     .iter()
-                    .filter(|task| task.active_session_id.is_some())
+                    .filter(|task| self.session_activity(task, cx).is_busy())
                     .map(|task| task.id),
             );
         let drag = TabDrag {
@@ -6512,14 +6633,25 @@ impl ChroShell {
             .map_or(&[], |review| review.diff_entries(scope))
     }
 
-    pub(super) fn sync_diff_list_states(&self, next: &ReviewStore) {
+    /// Keeps each diff list's row heights for the rows a review change left
+    /// as they were. `replaced` holds each changed repository with the state
+    /// it replaced.
+    pub(super) fn sync_diff_list_states(
+        &self,
+        replaced: &[(
+            backend_protocol::GitScope,
+            Arc<crate::review_state::RepositoryReviewState>,
+        )],
+        cx: &App,
+    ) {
         let states = self.diff_list_states.borrow();
-        for (scope, state) in states.iter() {
-            if self.review_store.shares_state(next, *scope) {
+        for (scope, previous) in replaced {
+            let Some(state) = states.get(scope) else {
                 continue;
-            }
-            let previous = Self::review_diff_entries(&self.review_store, *scope);
-            let incoming = Self::review_diff_entries(next, *scope);
+            };
+            let previous = previous.diff_entries(*scope);
+            let incoming =
+                Self::review_diff_entries(self.workspace_store.read(cx).reviews(), *scope);
             let same_keys = previous.len() == incoming.len()
                 && previous
                     .iter()
@@ -6747,7 +6879,7 @@ impl ChroShell {
         scope: backend_protocol::GitScope,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let review = self.review_store.shared_state(scope);
+        let review = self.workspace_store.read(cx).reviews().shared_state(scope);
         let diffs = review.diff_entries(scope);
         let additions = diffs
             .iter()
@@ -6761,9 +6893,9 @@ impl ChroShell {
         let diff_count = diffs.len();
         let list_state = self.diff_list_state(scope, diff_count);
         let list_items = review.clone();
-        let list_shell = cx.entity();
-        let scroll_shell = cx.entity();
-        let pointer_shell = cx.entity();
+        let list_shell = cx.weak_entity();
+        let scroll_shell = cx.weak_entity();
+        let pointer_shell = cx.weak_entity();
         let all_collapsed = diffs.iter().all(|entry| {
             !self
                 .expanded_diff_files
@@ -6947,12 +7079,12 @@ impl ChroShell {
                         shell.cancel_diff_reveal(scope);
                     }))
                     .on_scroll(move |_event, _window, cx| {
-                        scroll_shell.update(cx, |shell, _cx| {
+                        let _ = scroll_shell.update(cx, |shell, _cx| {
                             shell.cancel_diff_reveal(scope);
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                        pointer_shell.update(cx, |shell, _cx| {
+                        let _ = pointer_shell.update(cx, |shell, _cx| {
                             shell.cancel_diff_reveal(scope);
                         });
                     })
@@ -6986,15 +7118,19 @@ impl ChroShell {
                         content.document_child(
                             list(list_state, move |index, _window, cx| {
                                 let entry = list_items.diff_entries(scope)[index].clone();
-                                list_shell.update(cx, |shell, cx| {
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(4.0))
-                                        .document_child(
-                                            shell.review_diff_card(scope, index, entry, split, cx),
-                                        )
-                                        .into_any_element()
-                                })
+                                list_shell
+                                    .update(cx, |shell, cx| {
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .document_child(
+                                                shell.review_diff_card(
+                                                    scope, index, entry, split, cx,
+                                                ),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .unwrap_or_else(|_| div().into_any_element())
                             })
                             .size_full(),
                         )
@@ -7007,7 +7143,7 @@ impl ChroShell {
         match tab.map(|tab| &tab.kind) {
             Some(TabKind::Overview | TabKind::Session { .. }) => {
                 let tab = tab.expect("conversation tab must be present");
-                if self.tab_shows_conversation(tab) {
+                if self.tab_shows_conversation(tab, cx) {
                     self.region(regions::Region::Session(tab.id), gpui::StyleRefinement::default().size_full(), cx)
                 } else {
                     self.overview_content(tab, cx)
@@ -7026,19 +7162,25 @@ impl ChroShell {
                         }); });
                     }
                 }, |_, _, _, _| {}).absolute().inset_0().into_any_element();
-                let font_size_shell = cx.entity();
-                let line_height_shell = cx.entity();
+                let font_size_shell = cx.weak_entity();
+                let line_height_shell = cx.weak_entity();
+                let settings = self.settings.read(cx);
+                let (editor, preferences, notifications) = (
+                    settings.editor().clone(),
+                    settings.preferences().clone(),
+                    settings.notifications().clone(),
+                );
                 let _layout = super::LaidOutScope::enter(&self.painted_accessibility);
                 crate::settings_view::settings_pane(
                     &self.surfaces,
                     narrow,
                     self.settings_state.settings_section,
                     self.settings_state.app_settings.appearance.theme,
-                    &self.settings_state.editor_config,
-                    &self.settings_state.preferences,
+                    &editor,
+                    &preferences,
                     crate::session_preferences::nest_delegations(&self.draft_ui_state),
                     crate::session_icons::enabled(&self.draft_ui_state),
-                    &self.settings_state.notification_config,
+                    &notifications,
                     self.settings_state.settings_menu_open,
                     crate::settings_view::SettingsCallbacks {
                     on_general: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
@@ -7165,12 +7307,12 @@ impl ChroShell {
                         shell.set_theme(ui_core::ThemeMode::Dark, window, cx)
                     })),
                     on_font_size: Rc::new(move |font_size, _event, _window, cx| {
-                        font_size_shell.update(cx, |shell, cx| {
+                        let _ = font_size_shell.update(cx, |shell, cx| {
                             shell.set_editor_font_size(font_size, cx)
                         });
                     }),
                     on_line_height: Rc::new(move |line_height, _event, _window, cx| {
-                        line_height_shell.update(cx, |shell, cx| {
+                        let _ = line_height_shell.update(cx, |shell, cx| {
                             shell.set_editor_line_height(line_height, cx)
                         });
                     }),
@@ -7192,7 +7334,7 @@ impl ChroShell {
                         connections: self
                             .remote_hosts_enabled()
                             .then(|| self.connections_settings_content(cx)),
-                        appearance_error: self.appearance_error_content(),
+                        appearance_error: self.appearance_error_content(cx),
                         diagnostics: self.runtime_diagnostics_content(cx),
                         feature_flags: self.feature_flags_content(cx),
                         developer_flags: self.developer_flags_content(cx),
@@ -7220,9 +7362,6 @@ impl ChroShell {
             }
             Some(TabKind::Browser { .. }) => {
                 self.browser_content(tab.expect("browser tab must be present").id, cx)
-            }
-            Some(TabKind::CdpBrowser { .. }) => {
-                self.cdp_browser_content(tab.expect("CDP browser tab must be present").id, cx)
             }
             Some(TabKind::Terminal { terminal_id, .. }) => self
                 .terminal_sessions
@@ -7261,8 +7400,9 @@ impl ChroShell {
             .active_project()
             .and_then(|project| project.server_project_id);
         let active_project = active_project_id.and_then(|project_id| {
-            self.session_state
-                .backend_projects
+            self.sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| project.id == project_id)
         });
@@ -7284,7 +7424,8 @@ impl ChroShell {
                 .unwrap_or_else(|| self.text(T::SettingsTabsWorkspace).into())
         };
         let mut recent_sessions = self
-            .session_state
+            .sessions
+            .read(cx)
             .display_tasks()
             .tasks
             .iter()
@@ -7625,7 +7766,7 @@ impl ChroShell {
     }
 
     pub(super) fn overview_project_switcher_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let targets = self.overview_project_targets();
+        let targets = self.overview_project_targets(cx);
         let active_project_id = self
             .workspace
             .active_project()
@@ -7635,8 +7776,9 @@ impl ChroShell {
             .enumerate()
             .filter_map(|(index, project_id)| {
                 let project = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == *project_id)?;
                 let selected = self.overview_project_switcher_active_index == index;
@@ -7767,13 +7909,11 @@ impl ChroShell {
                                 .py(px(10.0))
                                 .text_size(px(12.0))
                                 .text_color(p::muted())
-                                .document_child(
-                                    if self.session_state.open_project_tabs.is_empty() {
-                                        self.text(T::HomeNoOpenProjects)
-                                    } else {
-                                        self.text(T::HomeNoMatches)
-                                    },
-                                ),
+                                .document_child(if self.session_ui.open_project_tabs.is_empty() {
+                                    self.text(T::HomeNoOpenProjects)
+                                } else {
+                                    self.text(T::HomeNoMatches)
+                                }),
                         )
                     })
                     .children(rows),

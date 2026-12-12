@@ -18,6 +18,7 @@ reqwest = { workspace = true, features = ["rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 libc = "0.2"
 native-packs = { path = "../native-packs" }
+domain-rules.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch = "0.2"

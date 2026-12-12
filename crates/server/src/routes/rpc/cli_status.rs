@@ -1,10 +1,11 @@
 //! Agent discovery and cached release status.
 
+pub(crate) use server_contract::CliStatusResponse;
 use std::time::{Duration, Instant};
 
 use axum::{extract::State, routing::get, Json, Router};
-use executors::cli_status::{probe_all_agent_clis, CliStatus};
-use serde::Serialize;
+use executors::cli_status::probe_all_agent_clis;
+
 use tokio::sync::Mutex;
 
 use crate::{ApiError, AppState};
@@ -17,23 +18,11 @@ pub(super) fn router() -> Router<AppState> {
     Router::new().route("/cli-status", get(get_cli_status))
 }
 
-#[derive(Debug, Serialize)]
-struct CliStatusResponse {
-    /// Agent CLIs (claude, codex, pi, hermes).
-    agents: Vec<CliStatus>,
-    /// Version this server was built at (`CARGO_PKG_VERSION`).
-    server_version: String,
-    /// Latest published chro release tag (e.g. `v0.1.40`), when reachable.
-    latest_release: Option<String>,
-    /// True when a chro version (server) is behind `latest_release`.
-    update_available: bool,
-}
-
 async fn get_cli_status(
     State(state): State<AppState>,
 ) -> Result<Json<CliStatusResponse>, ApiError> {
     let agents = probe_all_agent_clis().await;
-    let server_version = server_contract::SERVER_VERSION.to_string();
+    let server_version = env!("CARGO_PKG_VERSION").to_string();
     let latest_release = state.latest_release_cache().get_or_fetch().await;
 
     let update_available = latest_release
@@ -41,7 +30,7 @@ async fn get_cli_status(
         .is_some_and(|latest| is_newer_release(latest, &server_version));
 
     Ok(Json(CliStatusResponse {
-        agents,
+        agents: super::wire::response(agents)?,
         server_version,
         latest_release,
         update_available,

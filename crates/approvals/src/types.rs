@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use log_types::LogEntry;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,7 +12,7 @@ pub struct CreateApprovalRequest {
     pub tool_input: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: String,
     pub task_run_id: Uuid,
@@ -35,7 +36,7 @@ impl ApprovalRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Pending,
@@ -57,15 +58,18 @@ impl ApprovalStatus {
 
 /// Who answered an approval. Always concrete: an omitted `responded_by`
 /// reads as [`ApprovalActor::User`]. Only the server sets
-/// [`ApprovalActor::Agent`], from the session token an agent's call carried;
-/// a client cannot claim it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// [`ApprovalActor::Agent`], from the session token an agent's call carried,
+/// and [`ApprovalActor::System`], when no one answered (the request timed
+/// out, or its run ended first); a client cannot claim either.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalActor {
     #[default]
     User,
     /// An agent answering from a chro session.
     Agent { session: Uuid },
+    /// chro itself, resolving an approval nobody answered.
+    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,10 +92,64 @@ pub struct ApprovalPendingInfo {
     pub tool_name: String,
     pub requested_at: DateTime<Utc>,
     pub timeout_at: DateTime<Utc>,
-    /// Owning task of `task_run_id`. Enriched at the route layer (the approval
-    /// service has no database), so it is `None` in service-built values.
+    /// Owning task of `task_run_id`. Enriched at the route layer, so it is
+    /// `None` in service-built values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_slug: Option<String>,
+}
+
+/// An approval as it stands: the request, its status, and who resolved it.
+/// This is what the approvals topic carries on every change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRecord {
+    pub request: ApprovalRequest,
+    pub status: ApprovalStatus,
+    pub answers: Option<std::collections::HashMap<String, String>>,
+    pub responded_by: Option<ApprovalActor>,
+}
+
+impl ApprovalRecord {
+    pub fn pending_info(&self) -> ApprovalPendingInfo {
+        ApprovalPendingInfo {
+            approval_id: self.request.id.clone(),
+            task_run_id: self.request.task_run_id,
+            tool_name: self.request.tool_name.clone(),
+            requested_at: self.request.created_at,
+            timeout_at: self.request.timeout_at,
+            task_id: None,
+            task_slug: None,
+        }
+    }
+
+    /// The approval as the run's conversation and diff documents carry it:
+    /// `/approvals/<id>`, added while pending and replaced once resolved.
+    pub fn patch(&self) -> LogEntry {
+        let request = &self.request;
+        let value = serde_json::json!({
+            "id": request.id,
+            "task_run_id": request.task_run_id,
+            "tool_name": request.tool_name,
+            "tool_input": request.tool_input,
+            "created_at": request.created_at,
+            "timeout_at": request.timeout_at,
+            "status": self.status,
+            "responded_by": self.responded_by,
+        });
+        let op = if self.status == ApprovalStatus::Pending {
+            "add"
+        } else {
+            "replace"
+        };
+        LogEntry::JsonPatch(serde_json::json!([{
+            "op": op,
+            "path": format!("/approvals/{}", escape_json_pointer_segment(&request.id)),
+            "value": value,
+        }]))
+    }
+}
+
+fn escape_json_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
 }

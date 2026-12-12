@@ -1,5 +1,5 @@
-//! A project is a repository root the workspace operates on. Its worktree
-//! selection drives watcher and file-index attachment.
+//! A project is a repository root the workspace operates on, with the
+//! worktree of it that is selected.
 
 use std::path::PathBuf;
 
@@ -14,13 +14,6 @@ pub enum Worktree {
     MainRepo,
     /// An agent's isolated worktree, by branch name.
     Branch(String),
-}
-
-/// The subtree the file index should cover for a project.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct FileIndexSelection {
-    pub root: PathBuf,
-    pub worktree: Worktree,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,12 +44,5 @@ impl ProjectState {
         let mut project = Self::new(root);
         project.server_project_id = Some(server_project_id);
         project
-    }
-
-    pub fn selection(&self) -> FileIndexSelection {
-        FileIndexSelection {
-            root: self.root.clone(),
-            worktree: self.worktree.clone(),
-        }
     }
 }

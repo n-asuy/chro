@@ -1,10 +1,7 @@
-use std::{future::Future, io, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use sqlx::{
-    sqlite::{
-        SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions,
-        SqliteSynchronous,
-    },
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Error, Pool, Sqlite,
 };
 use tokio::io::AsyncWriteExt;
@@ -13,13 +10,6 @@ use uuid::Uuid;
 const RECLAIM_MIN_FREE_PAGES: i64 = 512;
 const RECLAIM_MIN_FREE_BYTES: i64 = 8 * 1024 * 1024;
 const RECLAIM_MIN_FREE_RATIO: f64 = 0.20;
-
-type AfterConnectHook = dyn for<'a> Fn(
-        &'a mut SqliteConnection,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
-    + Send
-    + Sync
-    + 'static;
 
 pub mod models;
 pub mod slug;
@@ -45,32 +35,7 @@ impl DBService {
     /// # Arguments
     /// * `db_path` - Path to the SQLite database file
     pub async fn new_with_path<P: AsRef<Path>>(db_path: P) -> Result<Self, Error> {
-        let pool = Self::create_pool(db_path, None).await?;
-        Ok(Self { pool })
-    }
-
-    /// Create a DBService with a SQLite `after_connect` hook.
-    pub async fn new_with_hook<F>(hook: F) -> Result<Self, Error>
-    where
-        F: for<'a> Fn(
-            &'a mut SqliteConnection,
-        ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>,
-        F: Send + Sync + 'static,
-    {
-        Self::new_with_path_and_hook(Self::default_path(), hook).await
-    }
-
-    /// Create a DBService that attaches an `after_connect` hook for each pool connection.
-    pub async fn new_with_path_and_hook<P, F>(db_path: P, hook: F) -> Result<Self, Error>
-    where
-        P: AsRef<Path>,
-        F: for<'a> Fn(
-            &'a mut SqliteConnection,
-        ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>,
-        F: Send + Sync + 'static,
-    {
-        let hook_arc: Arc<AfterConnectHook> = Arc::new(hook);
-        let pool = Self::create_pool(db_path, Some(hook_arc)).await?;
+        let pool = Self::create_pool(db_path).await?;
         Ok(Self { pool })
     }
 
@@ -115,14 +80,7 @@ impl DBService {
     /// On Linux: ~/.local/share/chro/db.sqlite
     /// On Windows: %APPDATA%/chro/db.sqlite
     pub fn default_path() -> std::path::PathBuf {
-        let data_dir = if cfg!(target_os = "macos") {
-            dirs::data_local_dir()
-        } else {
-            dirs::data_dir()
-        }
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-        data_dir.join("chro").join("db.sqlite")
+        settings::server_database_path()
     }
 
     /// Run lightweight SQLite maintenance and compact the DB file only when a
@@ -155,10 +113,7 @@ impl DBService {
         Ok(true)
     }
 
-    async fn create_pool<P>(
-        db_path: P,
-        hook: Option<Arc<AfterConnectHook>>,
-    ) -> Result<Pool<Sqlite>, Error>
+    async fn create_pool<P>(db_path: P) -> Result<Pool<Sqlite>, Error>
     where
         P: AsRef<Path>,
     {
@@ -183,24 +138,10 @@ impl DBService {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal);
 
-        let pool = if let Some(hook) = hook {
-            SqlitePoolOptions::new()
-                .max_connections(10)
-                .after_connect(move |conn, _| {
-                    let hook = hook.clone();
-                    Box::pin(async move {
-                        hook(conn).await?;
-                        Ok(())
-                    })
-                })
-                .connect_with(options)
-                .await?
-        } else {
-            SqlitePoolOptions::new()
-                .max_connections(10)
-                .connect_with(options)
-                .await?
-        };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(10)
+            .connect_with(options)
+            .await?;
 
         migrate_legacy_task_run_logs(&pool, db_path).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
@@ -405,6 +346,137 @@ mod tests {
         ] {
             assert!(versions.contains(&version), "missing migration {version}");
         }
+    }
+
+    /// A pool whose schema stops just before `version`, built from the
+    /// migration files older than it.
+    async fn pool_migrated_before(version: i64, dir: &Path) -> Pool<Sqlite> {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let older = dir.join("migrations");
+        std::fs::create_dir(&older).unwrap();
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let file_version: i64 = name.split('_').next().unwrap().parse().unwrap();
+            if file_version < version {
+                std::fs::copy(entry.path(), older.join(&name)).unwrap();
+            }
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate::Migrator::new(older.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn worktree_branch(pool: &Pool<Sqlite>, path: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT branch FROM worktrees WHERE path = ?")
+            .bind(path)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Legacy checkout paths get a branch identity only when their records
+    /// name exactly one branch. A repository checkout that sessions ran in
+    /// directly records many branches and owns none; one of them is also the
+    /// only branch of a real worktree. A branch checked out at several paths
+    /// over time belongs to the most recently used one.
+    #[tokio::test]
+    async fn worktrees_migration_assigns_unambiguous_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = legacy_worktree_pool(dir.path()).await;
+
+        for (path, expected) in [
+            ("/repo", None),
+            ("/wt/a", Some("ch/a")),
+            ("/wt/c", Some("ch/c")),
+            ("/wt/d-old", None),
+            ("/wt/d-new", Some("ch/d")),
+        ] {
+            assert_eq!(
+                worktree_branch(&pool, path).await.as_deref(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    /// Startup marks leftover runs failed. A run in a repository checkout
+    /// whose branch has only a pathless identity must not move that identity
+    /// onto the checkout path, which another worktree row already owns.
+    #[tokio::test]
+    async fn updating_a_legacy_run_keeps_existing_worktree_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = legacy_worktree_pool(dir.path()).await;
+
+        sqlx::query("UPDATE task_runs SET status = 'failed'")
+            .execute(&pool)
+            .await
+            .expect("legacy runs can change status");
+        sqlx::query("UPDATE task_records SET status = 'failed'")
+            .execute(&pool)
+            .await
+            .expect("legacy sessions can change status");
+
+        assert_eq!(worktree_branch(&pool, "/repo").await, None);
+    }
+
+    /// One repository with runs at the shapes found in long-lived databases,
+    /// migrated to the current schema.
+    async fn legacy_worktree_pool(dir: &Path) -> Pool<Sqlite> {
+        let pool = pool_migrated_before(20261211230002, dir).await;
+        sqlx::query(
+            "INSERT INTO project_records (id, name, git_repo_path) VALUES ('p', 'repo', '/repo')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let runs = [
+            ("checkout-a", "/repo", "ch/a", "2026-01-01"),
+            ("checkout-b", "/repo", "ch/b", "2026-01-01"),
+            ("worktree-a", "/wt/a", "ch/a", "2026-01-01"),
+            ("worktree-c", "/wt/c", "ch/c", "2026-01-01"),
+            ("worktree-d-old", "/wt/d-old", "ch/d", "2026-01-01"),
+            ("worktree-d-new", "/wt/d-new", "ch/d", "2026-02-01"),
+        ];
+        for (task, path, branch, created_at) in runs {
+            sqlx::query(
+                "INSERT INTO task_records (id, project_id, title, worktree_path, branch, status, created_at)
+                 VALUES (?1, 'p', ?1, ?2, ?3, 'in_progress', ?4)",
+            )
+            .bind(task)
+            .bind(path)
+            .bind(branch)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO task_runs (id, task_id, workspace_path, branch_name, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+            )
+            .bind(format!("run-{task}"))
+            .bind(task)
+            .bind(path)
+            .bind(branch)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("the worktrees migration applies to legacy data");
+        pool
     }
 
     async fn create_legacy_log_db(db_path: &Path, run_id: Uuid, chunks: &[&str]) {

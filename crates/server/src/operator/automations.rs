@@ -6,8 +6,7 @@ use axum::{
     Extension, Json,
 };
 use db::models::{AutomationNotify, AutomationRun, TaskRecord};
-use executors::{BaseCodingAgent, ExecutorProfileId};
-use runtime::automations::{
+use local_runtime::automations::{
     self, AutomationService, AutomationView as RuntimeView, CreateAutomation,
     UpdateAutomation as RuntimeUpdate,
 };
@@ -18,6 +17,7 @@ use server_contract::operator::{
     },
     ErrorBody, ErrorCode,
 };
+use server_contract::{BaseCodingAgent, ExecutorProfileId};
 use sqlx::{Pool, Sqlite};
 use uuid::Uuid;
 

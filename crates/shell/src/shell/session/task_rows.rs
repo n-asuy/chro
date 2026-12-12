@@ -63,20 +63,14 @@ pub(in crate::shell) fn tasks_with_ui_overlays(
         )
         .collect::<Vec<_>>();
     occupied_task_ids.extend(promoted_tasks.keys().copied());
-    for (tab_id, target_id) in pending_task_targets(raw_tasks, pending_task_rows) {
-        let overlay = &pending_task_rows[&tab_id];
-        if let Some(task) = tasks.iter_mut().find(|task| task.id == target_id) {
-            // A submission the backend has already settled contributes
-            // nothing. Its tab clears the overlay only while that tab's run
-            // stream is loaded, so a leftover one must not keep forcing the
-            // optimistic active session onto the real row.
-            if pending_submission_settled_by_task(overlay, task) {
-                continue;
-            }
+    for (_, overlay) in pending_overlays_in_send_order(pending_task_rows) {
+        // The send's activity is the session projection's; the overlay only
+        // names the row and lifts it to the send's time.
+        let row_id = overlay.row_id();
+        if let Some(task) = tasks.iter_mut().find(|task| task.id == row_id) {
             if task.title.trim().is_empty() {
                 task.title.clone_from(&overlay.task.title);
             }
-            task.active_session_id = task.active_session_id.or(overlay.task.active_session_id);
             task.updated_at = task.updated_at.max(overlay.task.updated_at);
             continue;
         }
@@ -92,50 +86,17 @@ pub(in crate::shell) fn tasks_with_ui_overlays(
     tasks
 }
 
-/// The backend settled the submission once it accepted the run and the task
-/// row, updated after the send, no longer names an active session.
-fn pending_submission_settled_by_task(
-    overlay: &PendingTaskOverlay,
-    task: &backend_protocol::Task,
-) -> bool {
-    overlay.run_id.is_some()
-        && task.active_session_id.is_none()
-        && task.updated_at > overlay.submitted_at
-}
-
-pub(in crate::shell) fn pending_task_targets(
-    raw_tasks: &[backend_protocol::Task],
+/// The pending overlays in send order, so provisional rows, and the tab a
+/// row leads to, stay stable from one projection to the next.
+pub(in crate::shell) fn pending_overlays_in_send_order(
     pending_task_rows: &HashMap<TabId, PendingTaskOverlay>,
-) -> Vec<(TabId, TaskId)> {
-    let mut pending = pending_task_rows.iter().collect::<Vec<_>>();
-    pending.sort_by(|(tab_a, a), (tab_b, b)| {
-        a.task
-            .created_at
-            .cmp(&b.task.created_at)
-            .then_with(|| tab_a.as_uuid().cmp(&tab_b.as_uuid()))
-    });
-    let mut claimed_stream_tasks = HashSet::new();
-    pending
-        .into_iter()
-        .map(|(tab_id, overlay)| {
-            let target_id = if overlay.started_without_task {
-                raw_tasks
-                    .iter()
-                    .filter(|task| {
-                        task.project_id == overlay.task.project_id
-                            && !overlay.known_task_ids.contains(&task.id)
-                            && !claimed_stream_tasks.contains(&task.id)
-                    })
-                    .max_by_key(|task| task.created_at)
-                    .map(|task| task.id)
-                    .unwrap_or(overlay.task.id)
-            } else {
-                overlay.task.id
-            };
-            claimed_stream_tasks.insert(target_id);
-            (*tab_id, target_id)
-        })
-        .collect()
+) -> Vec<(TabId, &PendingTaskOverlay)> {
+    let mut overlays = pending_task_rows
+        .iter()
+        .map(|(tab_id, overlay)| (*tab_id, overlay))
+        .collect::<Vec<_>>();
+    overlays.sort_by_key(|(tab_id, overlay)| (overlay.task.created_at, tab_id.as_uuid()));
+    overlays
 }
 
 pub(in crate::shell) fn optimistic_new_task_row(
@@ -145,6 +106,7 @@ pub(in crate::shell) fn optimistic_new_task_row(
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> backend_protocol::Task {
     backend_protocol::Task {
+        title_pinned: false,
         id: TaskId::from_uuid(tab_id.as_uuid()),
         slug: None,
         project_id,
@@ -159,7 +121,7 @@ pub(in crate::shell) fn optimistic_new_task_row(
         icon: None,
         archived_at: None,
         worktree_deleted: false,
-        active_session_id: Some(tab_id.as_uuid()),
+        active_session_id: None,
         awaiting_input: false,
         created_at: timestamp,
         updated_at: timestamp,

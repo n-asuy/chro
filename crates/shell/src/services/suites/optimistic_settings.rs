@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn editor_config_refresh_and_updates_are_serialized_through_the_feed() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_editor_config());
     assert!(!api.request_editor_config());
     assert!(api.drain_editor_config_refresh());
@@ -12,10 +12,10 @@ fn editor_config_refresh_and_updates_are_serialized_through_the_feed() {
 
     let initial = EditorConfig::default();
     api.publish_editor_config(Ok(initial.clone()));
-    let ready = api.ui_feed_if_newer(0).unwrap();
+    let ready = feeds.take().unwrap();
     assert_eq!(
-        ready.editor_config,
-        EditorConfigState::Ready(initial.clone())
+        ready.settings.editor_config,
+        Some(EditorConfigState::Ready(initial.clone()))
     );
 
     assert!(api.request_editor_config_update(UpdateEditorConfigRequest {
@@ -24,14 +24,14 @@ fn editor_config_refresh_and_updates_are_serialized_through_the_feed() {
         ..UpdateEditorConfigRequest::default()
     }));
     assert!(!api.request_editor_config_update(UpdateEditorConfigRequest::default()));
-    let loading = api.ui_feed_if_newer(ready.revision).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
-        loading.editor_config,
-        EditorConfigState::Loading(Some(EditorConfig {
+        loading.settings.editor_config,
+        Some(EditorConfigState::Loading(Some(EditorConfig {
             font_size: 18,
             line_height: 1.8,
             ..initial
-        }))
+        })))
     );
     let request = api.drain_editor_config_update().unwrap();
     assert_eq!(request.font_size, Some(18));
@@ -43,71 +43,78 @@ fn editor_config_refresh_and_updates_are_serialized_through_the_feed() {
         ..EditorConfig::default()
     };
     api.publish_editor_config(Ok(updated.clone()));
-    let complete = api.ui_feed_if_newer(loading.revision).unwrap();
-    assert_eq!(complete.editor_config, EditorConfigState::Ready(updated));
+    let complete = feeds.take().unwrap();
+    assert_eq!(
+        complete.settings.editor_config,
+        Some(EditorConfigState::Ready(updated))
+    );
 }
 
 #[test]
 fn appearance_updates_preview_optimistically_and_roll_back_on_failure() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_appearance_config());
     assert!(!api.request_appearance_config());
     assert!(api.drain_appearance_config_refresh());
 
     let initial = AppearanceConfig {
+        retained: Default::default(),
         theme: backend_protocol::AppTheme::System,
     };
     api.publish_appearance_config(Ok(initial.clone()));
-    let ready = api.ui_feed_if_newer(0).unwrap();
+    let ready = feeds.take().unwrap();
     assert_eq!(
-        ready.appearance_config,
-        AppearanceConfigState::Ready(initial.clone())
+        ready.settings.appearance_config,
+        Some(AppearanceConfigState::Ready(initial.clone()))
     );
 
     assert!(
         api.request_appearance_config_update(UpdateAppearanceConfigRequest {
+            accent: None,
             theme: Some(backend_protocol::AppTheme::Dark),
         })
     );
     assert!(
         api.request_appearance_config_update(UpdateAppearanceConfigRequest {
+            accent: None,
             theme: Some(backend_protocol::AppTheme::Light),
         })
     );
-    let loading = api.ui_feed_if_newer(ready.revision).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
-        loading.appearance_config,
-        AppearanceConfigState::Loading(Some(AppearanceConfig {
+        loading.settings.appearance_config,
+        Some(AppearanceConfigState::Loading(Some(AppearanceConfig {
+            retained: Default::default(),
             theme: backend_protocol::AppTheme::Light,
-        }))
+        })))
     );
     let request = api.drain_appearance_config_update().unwrap();
     assert_eq!(request.theme, Some(backend_protocol::AppTheme::Light));
 
     api.publish_appearance_config(Err("save failed".into()));
-    let failed = api.ui_feed_if_newer(loading.revision).unwrap();
+    let failed = feeds.take().unwrap();
     assert_eq!(
-        failed.appearance_config,
-        AppearanceConfigState::Failed {
+        failed.settings.appearance_config,
+        Some(AppearanceConfigState::Failed {
             last_good: Some(initial),
             error: "save failed".into(),
-        }
+        })
     );
 }
 
 #[test]
 fn notification_config_updates_optimistically_and_roll_back_on_failure() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_notification_config());
     assert!(!api.request_notification_config());
     assert!(api.drain_notification_config_refresh());
 
     let initial = NotificationConfig::default();
     api.publish_notification_config(Ok(initial.clone()));
-    let ready = api.ui_feed_if_newer(0).unwrap();
+    let ready = feeds.take().unwrap();
     assert_eq!(
-        ready.notification_config,
-        NotificationConfigState::Ready(initial.clone())
+        ready.settings.notification_config,
+        Some(NotificationConfigState::Ready(initial.clone()))
     );
 
     assert!(
@@ -117,31 +124,31 @@ fn notification_config_updates_optimistically_and_roll_back_on_failure() {
             on_input_needed: None,
         })
     );
-    let loading = api.ui_feed_if_newer(ready.revision).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
-        loading.notification_config,
-        NotificationConfigState::Loading(Some(NotificationConfig {
+        loading.settings.notification_config,
+        Some(NotificationConfigState::Loading(Some(NotificationConfig {
             on_task_complete: false,
             ..initial.clone()
-        }))
+        })))
     );
     let request = api.drain_notification_config_update().unwrap();
     assert_eq!(request.on_task_complete, Some(false));
 
     api.publish_notification_config(Err("save failed".into()));
-    let failed = api.ui_feed_if_newer(loading.revision).unwrap();
+    let failed = feeds.take().unwrap();
     assert_eq!(
-        failed.notification_config,
-        NotificationConfigState::Failed {
+        failed.settings.notification_config,
+        Some(NotificationConfigState::Failed {
             last_good: Some(initial),
             error: "save failed".into(),
-        }
+        })
     );
 }
 
 #[test]
 fn general_preferences_update_optimistically_and_roll_back_losslessly() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_preferences());
     assert!(!api.request_preferences());
     assert!(api.drain_preferences_refresh());
@@ -151,17 +158,20 @@ fn general_preferences_update_optimistically_and_roll_back_losslessly() {
         show_hidden_entries: false,
     };
     api.publish_preferences(Ok(initial.clone()));
-    let ready = api.ui_feed_if_newer(0).unwrap();
-    assert_eq!(ready.preferences, PreferencesState::Ready(initial.clone()));
+    let ready = feeds.take().unwrap();
+    assert_eq!(
+        ready.settings.preferences,
+        Some(PreferencesState::Ready(initial.clone()))
+    );
 
     assert!(api.request_preferences_update(UpdatePreferencesRequest {
         language: backend_protocol::LanguagePreference::Ja,
         show_hidden_entries: Some(true),
     }));
-    let loading = api.ui_feed_if_newer(ready.revision).unwrap();
+    let loading = feeds.take().unwrap();
     assert!(matches!(
-        loading.preferences,
-        PreferencesState::Loading(Some(ref value))
+        loading.settings.preferences,
+        Some(PreferencesState::Loading(Some(ref value)))
             if value.language == backend_protocol::LanguagePreference::Ja
                 && value.show_hidden_entries
 
@@ -170,25 +180,28 @@ fn general_preferences_update_optimistically_and_roll_back_losslessly() {
     assert_eq!(request.show_hidden_entries, Some(true));
 
     api.publish_preferences(Err("save failed".into()));
-    let failed = api.ui_feed_if_newer(loading.revision).unwrap();
+    let failed = feeds.take().unwrap();
     assert_eq!(
-        failed.preferences,
-        PreferencesState::Failed {
+        failed.settings.preferences,
+        Some(PreferencesState::Failed {
             last_good: Some(initial),
             error: "save failed".into(),
             saving: true,
-        }
+        })
     );
 }
 
 #[test]
 fn appearance_keeps_the_latest_edit_during_initial_load_and_save() {
-    let api = SharedApiState::new();
-    let current_theme = |api: &SharedApiState| {
-        api.ui_feed_if_newer(0)
+    let (api, mut feeds) = SharedApiState::new();
+    let mut current_theme = || {
+        feeds
+            .take()
             .unwrap()
+            .settings
             .appearance_config
-            .current()
+            .as_ref()
+            .and_then(|state| state.current())
             .unwrap()
             .theme
     };
@@ -196,37 +209,42 @@ fn appearance_keeps_the_latest_edit_during_initial_load_and_save() {
     assert!(api.drain_appearance_config_refresh());
     assert!(
         api.request_appearance_config_update(UpdateAppearanceConfigRequest {
+            accent: None,
             theme: Some(backend_protocol::AppTheme::Dark),
         })
     );
     api.publish_appearance_config(Ok(AppearanceConfig {
+        retained: Default::default(),
         theme: backend_protocol::AppTheme::System,
     }));
-    assert_eq!(current_theme(&api), backend_protocol::AppTheme::Dark);
+    assert_eq!(current_theme(), backend_protocol::AppTheme::Dark);
     let first = api.drain_appearance_config_update().unwrap();
     assert!(
         api.request_appearance_config_update(UpdateAppearanceConfigRequest {
+            accent: None,
             theme: Some(backend_protocol::AppTheme::Light),
         })
     );
     api.publish_appearance_config(Ok(AppearanceConfig {
+        retained: Default::default(),
         theme: first.theme.unwrap(),
     }));
-    assert_eq!(current_theme(&api), backend_protocol::AppTheme::Light);
+    assert_eq!(current_theme(), backend_protocol::AppTheme::Light);
     let last = api.drain_appearance_config_update().unwrap();
     assert_eq!(last.theme, Some(backend_protocol::AppTheme::Light));
     api.publish_appearance_config(Ok(AppearanceConfig {
+        retained: Default::default(),
         theme: backend_protocol::AppTheme::Light,
     }));
     assert!(matches!(
-        api.ui_feed_if_newer(0).unwrap().appearance_config,
-        AppearanceConfigState::Ready(_)
+        feeds.take().unwrap().settings.appearance_config,
+        Some(AppearanceConfigState::Ready(_))
     ));
 }
 
 #[test]
 fn editor_retains_a_later_optimistic_edit_and_rolls_back_to_the_acknowledged_value() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.publish_editor_config(Ok(EditorConfig::default()));
     assert!(api.request_editor_config_update(UpdateEditorConfigRequest {
         font_size: Some(18),
@@ -238,11 +256,13 @@ fn editor_retains_a_later_optimistic_edit_and_rolls_back_to_the_acknowledged_val
         line_height: Some(1.9),
         ..Default::default()
     }));
-    let current = api
-        .ui_feed_if_newer(0)
+    let current = feeds
+        .take()
         .unwrap()
+        .settings
         .editor_config
-        .current()
+        .as_ref()
+        .and_then(|state| state.current())
         .unwrap()
         .clone();
     assert_eq!((current.font_size, current.line_height), (18, 1.9));
@@ -252,8 +272,15 @@ fn editor_retains_a_later_optimistic_edit_and_rolls_back_to_the_acknowledged_val
     };
     api.publish_editor_config(Ok(acknowledged.clone()));
     assert_eq!(
-        api.ui_feed_if_newer(0)
+        feeds.take().unwrap().settings.editor_config,
+        None,
+        "the later edit stays shown, so the window has nothing to apply"
+    );
+    assert_eq!(
+        api.inner
+            .lock()
             .unwrap()
+            .settings
             .editor_config
             .current()
             .unwrap()
@@ -266,11 +293,11 @@ fn editor_retains_a_later_optimistic_edit_and_rolls_back_to_the_acknowledged_val
     );
     api.publish_editor_config(Err("rejected".into()));
     assert_eq!(
-        api.ui_feed_if_newer(0).unwrap().editor_config,
-        EditorConfigState::Failed {
+        feeds.take().unwrap().settings.editor_config,
+        Some(EditorConfigState::Failed {
             last_good: Some(acknowledged),
             error: "rejected".into(),
             saving: true
-        }
+        })
     );
 }

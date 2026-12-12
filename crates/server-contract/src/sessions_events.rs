@@ -170,7 +170,20 @@ pub struct WorkspaceFileEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamProjectQuery {
-    pub project_id: ProjectId,
+    /// Project UUID or name, resolved by the server.
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamTasksQuery {
+    /// Omit to stream the cross-project inbox.
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunWindowQuery {
+    /// Newest runs to include initially; validated by the stream source.
+    pub window: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

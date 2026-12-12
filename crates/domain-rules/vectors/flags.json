@@ -1,0 +1,156 @@
+{
+  "optInsKey": "chro:beta-features-on",
+  "optOutsKey": "chro:beta-features-off",
+  "registry": [
+    {
+      "defaultEnabled": false,
+      "key": "cloud_sessions",
+      "userSwitch": "opt-in"
+    },
+    {
+      "defaultEnabled": true,
+      "key": "edge_toolbar",
+      "userSwitch": "opt-in"
+    },
+    {
+      "defaultEnabled": false,
+      "key": "remote_hosts",
+      "userSwitch": "opt-in"
+    },
+    {
+      "defaultEnabled": true,
+      "key": "session_references_popover",
+      "userSwitch": "opt-out"
+    }
+  ],
+  "switches": [
+    {
+      "key": "cloud_sessions",
+      "offered": false,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "cloud_sessions",
+      "offered": false,
+      "on": false,
+      "optedIn": [
+        "cloud_sessions"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "cloud_sessions",
+      "offered": true,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "cloud_sessions",
+      "offered": true,
+      "on": true,
+      "optedIn": [
+        "cloud_sessions"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "edge_toolbar",
+      "offered": false,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "edge_toolbar",
+      "offered": false,
+      "on": false,
+      "optedIn": [
+        "edge_toolbar"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "edge_toolbar",
+      "offered": true,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "edge_toolbar",
+      "offered": true,
+      "on": true,
+      "optedIn": [
+        "edge_toolbar"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "remote_hosts",
+      "offered": false,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "remote_hosts",
+      "offered": false,
+      "on": false,
+      "optedIn": [
+        "remote_hosts"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "remote_hosts",
+      "offered": true,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "remote_hosts",
+      "offered": true,
+      "on": true,
+      "optedIn": [
+        "remote_hosts"
+      ],
+      "optedOut": []
+    },
+    {
+      "key": "session_references_popover",
+      "offered": false,
+      "on": false,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "session_references_popover",
+      "offered": false,
+      "on": false,
+      "optedIn": [],
+      "optedOut": [
+        "session_references_popover"
+      ]
+    },
+    {
+      "key": "session_references_popover",
+      "offered": true,
+      "on": true,
+      "optedIn": [],
+      "optedOut": []
+    },
+    {
+      "key": "session_references_popover",
+      "offered": true,
+      "on": false,
+      "optedIn": [],
+      "optedOut": [
+        "session_references_popover"
+      ]
+    }
+  ]
+}

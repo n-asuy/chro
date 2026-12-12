@@ -1,11 +1,11 @@
 //! Native settings file: the first-window-safe load, atomic save, recovery of
-//! unreadable documents and background tool detection. Compiled only with the
+//! unreadable documents. Compiled only with the
 //! `native` feature; portable hosts load and store the serialized
 //! [`AppSettings`] through their own storage.
 
 use std::path::PathBuf;
 
-use crate::{migrations, profile::settings_path, AppSettings, ToolStatusCache};
+use crate::{migrations, profile::settings_path, AppSettings};
 
 impl AppSettings {
     /// Cheap load for the critical path: parse the on-disk document only. No
@@ -18,7 +18,6 @@ impl AppSettings {
         match std::fs::read_to_string(path) {
             Ok(raw) => match migrations::upgrade(&raw) {
                 Ok(mut settings) => {
-                    settings.version = migrations::CURRENT_VERSION;
                     for (key, enabled) in std::mem::take(&mut settings.feature_flag_overrides) {
                         if !enabled {
                             settings.disabled_beta_features.insert(key);
@@ -56,24 +55,24 @@ impl AppSettings {
         }
     }
 
-    /// Background step: detect installed agent tools and cache the result.
-    pub fn refresh_tool_status(&mut self) {
-        self.tools = ToolStatusCache::detect();
-    }
-
     pub fn save(&self) -> anyhow::Result<()> {
         self.save_to(&settings_path())
     }
 
     fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        // A stale/default in-memory value must not replace a newer disk schema.
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(version) = existing.get("version").and_then(serde_json::Value::as_u64) {
+                    anyhow::ensure!(version <= u64::from(migrations::CURRENT_VERSION), "settings version {version} is newer than this build; refusing to overwrite it");
+                }
+            }
+        }
+        let bytes = self.encode_for_storage()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension("json.tmp");
-        let mut persisted = self.clone();
-        persisted.version = migrations::CURRENT_VERSION;
-        persisted.recovery_notice = None;
-        let bytes = serde_json::to_vec_pretty(&persisted)?;
         {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
@@ -105,6 +104,41 @@ fn backup_invalid_settings(path: &std::path::Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn future_unknown_enum_values_remain_read_only_even_when_they_cannot_be_decoded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let raw = r#"{"version":99,"appearance":{"theme":"future_theme"}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let settings = AppSettings::load_minimal_from(&path);
+        assert_eq!(settings.version, 99);
+        assert!(settings.encode_for_storage().is_err());
+        assert!(settings.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn future_settings_cannot_be_downgraded_or_lose_nested_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let raw =
+            r#"{"version":99,"appearance":{"theme":"dark","future":42},"future":{"enabled":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let settings = AppSettings::load_minimal_from(&path);
+        assert_eq!(settings.version, 99);
+        assert!(AppSettings::default().save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        if settings.save_to(&path).is_ok() {
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(stored["version"], 99);
+            assert_eq!(stored["appearance"]["future"], 42);
+            assert_eq!(stored["future"]["enabled"], true);
+        } else {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn unreadable_settings_recover_with_a_notice_but_missing_files_are_normal() {

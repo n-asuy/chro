@@ -1,6 +1,6 @@
-//! Platform-independent surface state: navigation, the content a surface is
-//! asked to show, and the validated message channel a mounted surface uses to
-//! reach its host. Nothing here creates or owns a platform view.
+//! Platform-independent surface state: the content a surface is asked to
+//! show, and the validated message channel a mounted surface uses to reach its
+//! host. Nothing here creates or owns a platform view.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,25 +9,6 @@ use std::rc::Rc;
 const MAX_QUEUED_MESSAGES: usize = 32;
 /// Focus and Escape notifications are tiny; anything longer is content.
 const MAX_CONTROL_MESSAGE_BYTES: usize = 128;
-
-/// Address/navigation state, owned by the workspace and rendered by the
-/// toolbar. Independent of whether a native view is actually mounted.
-#[derive(Debug, Clone)]
-pub struct BrowserState {
-    pub url: String,
-    pub can_go_back: bool,
-    pub can_go_forward: bool,
-}
-
-impl Default for BrowserState {
-    fn default() -> Self {
-        Self {
-            url: "about:blank".into(),
-            can_go_back: false,
-            can_go_forward: false,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeContentKind {

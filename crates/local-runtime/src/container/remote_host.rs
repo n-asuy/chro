@@ -8,17 +8,26 @@
 //! run's status instead. A host that stays unreachable past the lease fails
 //! the turn.
 
-use super::*;
+use anyhow::anyhow;
+use tracing::warn;
+
+use super::{
+    run_log::RunLog,
+    supervisor::{RunContext, RunDriver, RunEnd},
+    *,
+};
 use crate::remote_host::{
     hermes_api::{ApiError, ApprovalAnswer, ApprovalChoice, HermesApi, StartRun, StreamEvent},
     RemoteHostRecord, RemoteTurnTiming,
 };
 use chrono::{DateTime, Utc};
 use executors::executors::hermes_api::{self as log_dialect, RunEvent};
+use executors::RunOutcome;
 use futures::stream::BoxStream;
 use server_contract::RemoteHostId;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// What the desktop can see of a running remote turn, and how it asks for an
 /// immediate poll.
@@ -44,91 +53,85 @@ impl RemoteTurnLink {
     }
 }
 
-/// How the turn ended: an exit code as `mark_run_completion` reads it.
-type TurnEnd = anyhow::Result<Option<i32>>;
+/// How the turn ended.
+type TurnEnd = anyhow::Result<RunOutcome>;
 
-fn exit_code(event: &RunEvent) -> Option<i32> {
+fn outcome(event: &RunEvent) -> RunOutcome {
     match event {
-        RunEvent::RunCompleted { .. } => Some(0),
-        RunEvent::RunCancelled => None,
-        _ => Some(1),
+        RunEvent::RunCompleted { .. } => RunOutcome::Succeeded,
+        RunEvent::RunCancelled => RunOutcome::Cancelled,
+        RunEvent::RunFailed { error } => RunOutcome::Failed {
+            reason: error
+                .clone()
+                .unwrap_or_else(|| "The run failed on the remote host.".to_string()),
+        },
+        _ => RunOutcome::Failed {
+            reason: "The remote host ended the run without saying how.".to_string(),
+        },
+    }
+}
+
+/// A turn run by the agent of a remote host.
+pub(crate) struct RemoteHostDriver {
+    container: LocalContainerService,
+    host: RemoteHostId,
+}
+
+impl RemoteHostDriver {
+    pub(crate) fn new(container: LocalContainerService, host: RemoteHostId) -> Self {
+        Self { container, host }
+    }
+}
+
+impl RunDriver for RemoteHostDriver {
+    fn drive<'a>(&'a self, run: &'a RunContext) -> futures::future::BoxFuture<'a, RunEnd> {
+        Box::pin(self.drive_turn(run))
+    }
+}
+
+impl RemoteHostDriver {
+    async fn drive_turn(&self, run: &RunContext) -> RunEnd {
+        let container = &self.container;
+        let run_id = run.run_id();
+        run.log
+            .record(LogEntry::UserPrompt(run.params.prompt.clone()))
+            .await;
+        let link = Arc::new(RemoteTurnLink::default());
+        container
+            .remote_turns
+            .write()
+            .await
+            .insert(run_id, link.clone());
+        let result = container
+            .remote_host_turn(&run.params, self.host, &run.log, &link, &run.stop)
+            .await;
+        container.remote_turns.write().await.remove(&run_id);
+        match result {
+            Ok(outcome) => RunEnd::reported(outcome),
+            Err(error) => {
+                // Written in the host's dialect, so the conversation shows it
+                // live and on replay.
+                run.log
+                    .record(LogEntry::Stdout(log_dialect::failure_line(
+                        &error.to_string(),
+                    )))
+                    .await;
+                RunEnd::reported(RunOutcome::Failed {
+                    reason: error.to_string(),
+                })
+            }
+        }
     }
 }
 
 impl LocalContainerService {
-    pub(super) async fn run_remote_host_execution(
-        &self,
-        params: ExecutionStartParams,
-        host: RemoteHostId,
-        events_tx: broadcast::Sender<ExecutionEvent>,
-        mut cancel: oneshot::Receiver<()>,
-        store: Arc<MsgStore>,
-    ) -> Result<(), ContainerError> {
-        let run_id = params.task_run_id;
-        log_dialect::normalize_logs(store.clone());
-        let persist = spawn_log_persistence_task(
-            self.logs_dir.clone(),
-            run_id,
-            store.clone(),
-            self.db.pool().clone(),
-            params.executor_session_id,
-        );
-        store.push(LogEntry::UserPrompt(params.prompt.clone()));
-        let link = Arc::new(RemoteTurnLink::default());
-        self.remote_turns.write().await.insert(run_id, link.clone());
-        let result = self
-            .remote_host_turn(&params, host, &store, &link, &mut cancel)
-            .await;
-        self.remote_turns.write().await.remove(&run_id);
-        let code = match &result {
-            Ok(code) => *code,
-            Err(error) => {
-                store.push(LogEntry::Stdout(log_dialect::failure_line(
-                    &error.to_string(),
-                )));
-                Some(1)
-            }
-        };
-        // The host's run is over; nothing can answer what it asked.
-        for pending in self
-            .approvals
-            .pending()
-            .await
-            .into_iter()
-            .filter(|approval| approval.task_run_id == run_id)
-        {
-            let _ = self
-                .approvals
-                .respond(
-                    &pending.approval_id,
-                    approvals::ApprovalResponse {
-                        status: approvals::ApprovalStatus::TimedOut,
-                        answers: None,
-                        responded_by: approvals::ApprovalActor::User,
-                    },
-                )
-                .await;
-        }
-        store.push(LogEntry::Finished);
-        let _ = persist.await;
-        let _ = events_tx.send(ExecutionEvent::Exit {
-            id: run_id,
-            code,
-            signal: None,
-        });
-        self.mark_run_completion(run_id, code).await?;
-        self.drop_execution_registry(run_id).await;
-        self.notify_run_finished(run_id).await;
-        result.map(|_| ()).map_err(ContainerError::from)
-    }
-
     async fn remote_host_turn(
         &self,
         params: &ExecutionStartParams,
         host_id: RemoteHostId,
-        store: &Arc<MsgStore>,
+        log: &RunLog,
         link: &RemoteTurnLink,
-        cancel: &mut oneshot::Receiver<()>,
+        stop: &CancellationToken,
     ) -> TurnEnd {
         let hosts = self.remote_hosts();
         let host: RemoteHostRecord = hosts
@@ -148,15 +151,17 @@ impl LocalContainerService {
         let idempotency_key = run.id.to_string();
         let remote_id = tokio::select! {
             started = api.start_run(&start, &idempotency_key) => started?,
-            _ = &mut *cancel => return Ok(None),
+            () = stop.cancelled() => return Ok(RunOutcome::Cancelled),
         };
         sqlx::query("UPDATE task_runs SET executor_job_id = ? WHERE id = ?")
             .bind(&remote_id)
             .bind(run.id)
             .execute(self.db.pool())
             .await?;
+        self.events.run_changed(run.id).await;
         // The host's conversation key: a follow-up resumes this session.
-        store.push(LogEntry::SessionId(start.session_id.clone()));
+        log.record(LogEntry::SessionId(start.session_id.clone()))
+            .await;
 
         let turn = RemoteTurn {
             api: &api,
@@ -164,20 +169,16 @@ impl LocalContainerService {
             remote_id: &remote_id,
             run: &run,
             timing: &timing,
-            store,
+            log,
             link,
         };
-        self.follow_run(&turn, cancel).await
+        self.follow_run(&turn, stop).await
     }
 
     /// Follows the run's events until it ends. A stream that ends first is
     /// resumed after the last event it delivered; once the host has dropped
     /// the run's events, the run's status is followed instead.
-    async fn follow_run(
-        &self,
-        turn: &RemoteTurn<'_>,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> TurnEnd {
+    async fn follow_run(&self, turn: &RemoteTurn<'_>, stop: &CancellationToken) -> TurnEnd {
         let timing = turn.timing;
         let mut last_event: Option<String> = None;
         let mut wait = timing.first_retry;
@@ -185,9 +186,9 @@ impl LocalContainerService {
         loop {
             let opened = tokio::select! {
                 opened = turn.api.events(turn.remote_id, last_event.as_deref()) => opened,
-                _ = &mut *cancel => {
-                    stop(turn.api, turn.remote_id, turn.store).await;
-                    return Ok(None);
+                () = stop.cancelled() => {
+                    stop_remote(turn.api, turn.remote_id, turn.log).await;
+                    return Ok(RunOutcome::Cancelled);
                 }
             };
             match opened {
@@ -196,13 +197,13 @@ impl LocalContainerService {
                     last_answer = Instant::now();
                     wait = timing.first_retry;
                     if let Some(end) = self
-                        .read_events(turn, events, &mut last_event, cancel)
+                        .read_events(turn, events, &mut last_event, stop)
                         .await?
                     {
                         return Ok(end);
                     }
                 }
-                Err(ApiError::NotFound) => return self.poll_until_end(turn, cancel).await,
+                Err(ApiError::NotFound) => return self.poll_until_end(turn, stop).await,
                 Err(error) if error.is_transient() => {
                     if last_answer.elapsed() >= timing.lease {
                         return Err(unreachable_past_lease(turn));
@@ -217,9 +218,9 @@ impl LocalContainerService {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = turn.link.poll_now.notified() => wait = timing.first_retry,
-                _ = &mut *cancel => {
-                    stop(turn.api, turn.remote_id, turn.store).await;
-                    return Ok(None);
+                () = stop.cancelled() => {
+                    stop_remote(turn.api, turn.remote_id, turn.log).await;
+                    return Ok(RunOutcome::Cancelled);
                 }
             }
         }
@@ -233,14 +234,14 @@ impl LocalContainerService {
         turn: &RemoteTurn<'_>,
         mut events: BoxStream<'static, Result<StreamEvent, ApiError>>,
         last_event: &mut Option<String>,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> anyhow::Result<Option<Option<i32>>> {
+        stop: &CancellationToken,
+    ) -> anyhow::Result<Option<RunOutcome>> {
         loop {
             let item = tokio::select! {
                 item = events.next() => item,
-                _ = &mut *cancel => {
-                    stop(turn.api, turn.remote_id, turn.store).await;
-                    return Ok(Some(None));
+                () = stop.cancelled() => {
+                    stop_remote(turn.api, turn.remote_id, turn.log).await;
+                    return Ok(Some(RunOutcome::Cancelled));
                 }
             };
             let Some(Ok(event)) = item else {
@@ -249,7 +250,7 @@ impl LocalContainerService {
             if event.id.is_some() {
                 last_event.clone_from(&event.id);
             }
-            turn.store.push(LogEntry::Stdout(event.data.clone()));
+            turn.log.record(LogEntry::Stdout(event.data.clone())).await;
             match RunEvent::parse(&event.data) {
                 Some(RunEvent::ApprovalRequest {
                     command,
@@ -265,7 +266,7 @@ impl LocalContainerService {
                     self.mirror_approval(turn, approval_input(command, description), answer_to)
                         .await?;
                 }
-                Some(event) if event.is_terminal() => return Ok(Some(exit_code(&event))),
+                Some(event) if event.is_terminal() => return Ok(Some(outcome(&event))),
                 _ => {}
             }
         }
@@ -274,11 +275,7 @@ impl LocalContainerService {
     /// Polls the run's status until it ends, the person stops it, or the
     /// host stays unreachable past the lease. Polls at once: the caller has
     /// just waited.
-    async fn poll_until_end(
-        &self,
-        turn: &RemoteTurn<'_>,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> TurnEnd {
+    async fn poll_until_end(&self, turn: &RemoteTurn<'_>, stop: &CancellationToken) -> TurnEnd {
         let timing = turn.timing;
         let mut wait = timing.first_retry;
         let mut last_answer = Instant::now();
@@ -288,10 +285,12 @@ impl LocalContainerService {
                     last_answer = Instant::now();
                     wait = timing.first_retry;
                     if let Some(line) = log_dialect::terminal_line(&status) {
-                        let end = RunEvent::parse(&line).map(|event| exit_code(&event));
-                        turn.store.push(LogEntry::Stdout(line));
+                        let end = RunEvent::parse(&line).map(|event| outcome(&event));
+                        turn.log.record(LogEntry::Stdout(line)).await;
                         turn.link.set_disconnected(None);
-                        return Ok(end.unwrap_or(Some(1)));
+                        return Ok(end.unwrap_or(RunOutcome::Failed {
+                            reason: "The remote host reported an unknown end.".to_string(),
+                        }));
                     }
                 }
                 Err(error) if error.is_transient() => {
@@ -305,9 +304,9 @@ impl LocalContainerService {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = turn.link.poll_now.notified() => wait = timing.first_retry,
-                _ = &mut *cancel => {
-                    stop(turn.api, turn.remote_id, turn.store).await;
-                    return Ok(None);
+                () = stop.cancelled() => {
+                    stop_remote(turn.api, turn.remote_id, turn.log).await;
+                    return Ok(RunOutcome::Cancelled);
                 }
             }
         }
@@ -329,13 +328,10 @@ impl LocalContainerService {
             tool_name: TOOL.to_string(),
             tool_input,
         });
-        let (request, waiter) = self.approvals.forward_with_waiter(request).await?;
-        if let Some(hook) = self.approval_pending_hook.read().await.clone() {
-            hook(run_id, request.id.clone(), TOOL.to_string());
-        }
+        let (_, waiter) = self.approvals.forward_with_waiter(request).await?;
         let api = turn.api.clone();
         let remote_id = turn.remote_id.to_string();
-        let logs = turn.store.clone();
+        let logs = turn.log.clone();
         tokio::spawn(async move {
             let Ok(answer) = waiter.await else {
                 return;
@@ -351,9 +347,10 @@ impl LocalContainerService {
             if let Err(error) = api.answer_approval(&remote_id, &answer).await {
                 // The run already ended there when it no longer waits.
                 if !matches!(error, ApiError::NotFound) {
-                    logs.push(LogEntry::Stderr(format!(
+                    logs.record(LogEntry::Stderr(format!(
                         "Could not send the approval to the remote host: {error}"
-                    )));
+                    )))
+                    .await;
                     warn!(%error, "could not deliver a remote host approval");
                 }
             }
@@ -388,7 +385,7 @@ struct RemoteTurn<'a> {
     remote_id: &'a str,
     run: &'a TaskRun,
     timing: &'a RemoteTurnTiming,
-    store: &'a Arc<MsgStore>,
+    log: &'a RunLog,
     link: &'a RemoteTurnLink,
 }
 
@@ -409,12 +406,13 @@ fn unreachable_past_lease(turn: &RemoteTurn<'_>) -> anyhow::Error {
 
 /// Stops the host's run. A host that already finished it, or cannot be
 /// reached, leaves nothing to stop here: the turn ends as cancelled.
-async fn stop(api: &HermesApi, remote_id: &str, store: &Arc<MsgStore>) {
+async fn stop_remote(api: &HermesApi, remote_id: &str, log: &RunLog) {
     if let Err(error) = api.stop(remote_id).await {
         if !matches!(error, ApiError::NotFound) {
-            store.push(LogEntry::Stderr(format!(
+            log.record(LogEntry::Stderr(format!(
                 "Could not stop the run on the remote host: {error}"
-            )));
+            )))
+            .await;
         }
     }
 }

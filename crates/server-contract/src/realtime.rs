@@ -1,119 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BrowserQuery {
-    pub url: Option<String>,
-    pub headless: Option<bool>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BrowserInboundFrame {
-    Navigate {
-        url: String,
-    },
-    Back,
-    Forward,
-    Click {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: Option<String>,
-        #[serde(default)]
-        clicks: Option<u32>,
-    },
-    Type {
-        text: String,
-    },
-    Key {
-        key: String,
-        #[serde(default)]
-        modifiers: Option<i64>,
-    },
-    Scroll {
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-    },
-    SwitchTab {
-        target_id: String,
-    },
-    NewTab {
-        #[serde(default)]
-        url: Option<String>,
-    },
-    CloseTab {
-        target_id: String,
-    },
-    Resize {
-        width: u32,
-        height: u32,
-    },
-    ListTabs,
-    Ping,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ScreencastMetadata {
-    #[serde(rename = "offsetTop", default)]
-    pub offset_top: f64,
-    #[serde(rename = "pageScaleFactor", default = "one")]
-    pub page_scale_factor: f64,
-    #[serde(rename = "deviceWidth", default)]
-    pub device_width: f64,
-    #[serde(rename = "deviceHeight", default)]
-    pub device_height: f64,
-    #[serde(rename = "scrollOffsetX", default)]
-    pub scroll_offset_x: f64,
-    #[serde(rename = "scrollOffsetY", default)]
-    pub scroll_offset_y: f64,
-}
-
-const fn one() -> f64 {
-    1.0
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PageState {
-    pub target_id: String,
-    pub url: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TabInfo {
-    #[serde(rename = "targetId")]
-    pub target_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BrowserOutboundFrame {
-    Ready {
-        session_id: String,
-    },
-    Frame {
-        data: String,
-        metadata: ScreencastMetadata,
-    },
-    State {
-        state: PageState,
-    },
-    Tabs {
-        tabs: Vec<TabInfo>,
-    },
-    Error {
-        message: String,
-    },
-}
-
 /// - `HeadMoved`: this worktree's HEAD commit may have changed.
 /// - `RefsChanged`: some ref changed (another branch moved, a remote-tracking
 ///   ref was fetched, a branch was created or deleted).
@@ -161,12 +47,6 @@ pub enum RepoEventFrameType {
     RepoEvent,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct BrowserStream {
-    pub inbound: BrowserInboundFrame,
-    pub outbound: BrowserOutboundFrame,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoEventStream(pub RepoEventFrame);
 
@@ -175,15 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_and_repo_frames_match_the_original_tags() {
-        assert_eq!(
-            serde_json::to_value(BrowserInboundFrame::Resize {
-                width: 1280,
-                height: 800,
-            })
-            .unwrap(),
-            serde_json::json!({"type": "resize", "width": 1280, "height": 800})
-        );
+    fn repo_frames_match_the_original_tags() {
         let repo = RepoEventFrame {
             frame_type: RepoEventFrameType::RepoEvent,
             payload: RepoEventPayload::Git {

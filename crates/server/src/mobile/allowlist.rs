@@ -10,7 +10,7 @@
 //! listed: developer and maintenance tools (`/rpc/developer/*`,
 //! `/rpc/dev-events`), raw execution control (`/rpc/executions/*`, run status
 //! and git bookkeeping patches), the app event bus (`/rpc/events*`), the
-//! interactive browser (`/streams/browser`), host filesystem browsing
+//! instance lifecycle control (`/rpc/quiesce`, `/rpc/resume`), host filesystem browsing
 //! (`/rpc/filesystem/*`, absolute paths, reveal-in-Finder), secrets
 //! (`/rpc/executor/pi/api-key`), agent launch arguments (arbitrary CLI flags
 //! for processes on the host: `/rpc/executor/launch-settings`; their question
@@ -20,11 +20,16 @@
 //! and deleting automations (the phone runs, pauses and resumes them), and the
 //! pairing API itself (`/rpc/mobile/*`).
 //!
+//! Pushing, merging or rebasing, and answering an approval also need the
+//! [`Scope`] the device was granted at pairing; devices paired before scopes
+//! existed hold every scope.
+//!
 //! Adding an entry is compatible and does not change the API generation;
 //! removing one or changing a listed endpoint's types is a breaking change
 //! (see `schema_lock`).
 
 use axum::http::Method;
+use mobile_link::Scope;
 
 /// The phone screen family an endpoint serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +65,8 @@ pub(crate) struct Allowed {
     /// read it; it keeps the table reviewable by screen.
     #[cfg_attr(not(test), allow(dead_code))]
     pub surface: Surface,
+    /// The scope a device must hold to call it, beyond being paired.
+    pub scope: Option<Scope>,
 }
 
 const fn allow(method: Method, template: &'static str, surface: Surface) -> Allowed {
@@ -67,6 +74,17 @@ const fn allow(method: Method, template: &'static str, surface: Surface) -> Allo
         method,
         template,
         surface,
+        scope: None,
+    }
+}
+
+/// An endpoint only devices granted `scope` may call.
+const fn scoped(method: Method, template: &'static str, surface: Surface, scope: Scope) -> Allowed {
+    Allowed {
+        method,
+        template,
+        surface,
+        scope: Some(scope),
     }
 }
 
@@ -98,11 +116,26 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(DELETE, "/v1/sessions/:session/queue/:message", Composer),
     allow(GET, "/v1/sessions/:session/refs", Conversation),
     allow(GET, "/v1/sessions/:session/diff", SourceControl),
-    allow(POST, "/v1/sessions/:session/merge", SourceControl),
-    allow(POST, "/v1/sessions/:session/rebase", SourceControl),
+    scoped(
+        POST,
+        "/v1/sessions/:session/merge",
+        SourceControl,
+        Scope::Integrate,
+    ),
+    scoped(
+        POST,
+        "/v1/sessions/:session/rebase",
+        SourceControl,
+        Scope::Integrate,
+    ),
     allow(GET, "/v1/approvals", Approvals),
     allow(GET, "/v1/approvals/:approval", Approvals),
-    allow(POST, "/v1/approvals/:approval/respond", Approvals),
+    scoped(
+        POST,
+        "/v1/approvals/:approval/respond",
+        Approvals,
+        Scope::Approve,
+    ),
     // Session list.
     allow(GET, "/rpc/projects", Sessions),
     // The phone's own session list lookups (paging, search, archive); its
@@ -135,6 +168,7 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/tasks/:id/context-refs", Conversation),
     allow(GET, "/rpc/tasks/:id/referenced-by", Conversation),
     allow(GET, "/rpc/tasks/:id/runs", Conversation),
+    allow(GET, "/rpc/tasks/:id/turns", Conversation),
     allow(GET, "/rpc/tasks/:id/transcript", Conversation),
     allow(POST, "/rpc/tasks/:id/probe-paths", Conversation),
     allow(GET, "/rpc/task-runs/:id/with-task", Conversation),
@@ -163,6 +197,7 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/tasks/:id/reply-image", Conversation),
     allow(GET, "/rpc/skills", Composer),
     allow(GET, "/rpc/executor/profile", Composer),
+    allow(GET, "/rpc/executor/models", Composer),
     allow(GET, "/rpc/executor/pi/models", Composer),
     allow(GET, "/rpc/executor/antigravity/models", Composer),
     // A cloud result kept aside because the session's files changed while
@@ -181,7 +216,12 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     // Approvals and questions.
     allow(GET, "/rpc/approvals", Approvals),
     allow(GET, "/rpc/approvals/:id", Approvals),
-    allow(POST, "/rpc/approvals/:id/respond", Approvals),
+    scoped(
+        POST,
+        "/rpc/approvals/:id/respond",
+        Approvals,
+        Scope::Approve,
+    ),
     // Files and Search, for the project and for a run's worktree.
     allow(GET, "/rpc/projects/:project_id/entries", Files),
     allow(GET, "/rpc/projects/:project_id/file", Files),
@@ -225,7 +265,17 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(POST, "/rpc/projects/:project_id/git/stage", SourceControl),
     allow(POST, "/rpc/projects/:project_id/git/unstage", SourceControl),
     allow(POST, "/rpc/projects/:project_id/git/commit", SourceControl),
-    allow(POST, "/rpc/projects/:project_id/git/push", SourceControl),
+    allow(
+        POST,
+        "/rpc/projects/:project_id/git/commit-message",
+        SourceControl,
+    ),
+    scoped(
+        POST,
+        "/rpc/projects/:project_id/git/push",
+        SourceControl,
+        Scope::Push,
+    ),
     allow(POST, "/rpc/projects/:project_id/git/pull", SourceControl),
     allow(POST, "/rpc/projects/:project_id/git/discard", SourceControl),
     allow(
@@ -241,18 +291,44 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(POST, "/rpc/task-runs/:id/git/stage", SourceControl),
     allow(POST, "/rpc/task-runs/:id/git/unstage", SourceControl),
     allow(POST, "/rpc/task-runs/:id/git/commit", SourceControl),
-    allow(POST, "/rpc/task-runs/:id/git/push", SourceControl),
+    allow(POST, "/rpc/task-runs/:id/git/commit-message", SourceControl),
+    scoped(
+        POST,
+        "/rpc/task-runs/:id/git/push",
+        SourceControl,
+        Scope::Push,
+    ),
     allow(POST, "/rpc/task-runs/:id/git/pull", SourceControl),
     allow(POST, "/rpc/task-runs/:id/git/discard", SourceControl),
     allow(POST, "/rpc/task-runs/:id/git/discard-files", SourceControl),
     allow(GET, "/rpc/task-runs/:id/branch-status", SourceControl),
     allow(GET, "/rpc/task-runs/:id/branches", SourceControl),
     allow(GET, "/rpc/tasks/:id/diff", SourceControl),
-    allow(POST, "/rpc/task-runs/:id/merge", SourceControl),
-    allow(POST, "/rpc/task-runs/:id/rebase", SourceControl),
+    scoped(
+        POST,
+        "/rpc/task-runs/:id/merge",
+        SourceControl,
+        Scope::Integrate,
+    ),
+    scoped(
+        POST,
+        "/rpc/task-runs/:id/rebase",
+        SourceControl,
+        Scope::Integrate,
+    ),
     allow(POST, "/rpc/task-runs/:id/conflicts/abort", SourceControl),
-    allow(POST, "/rpc/tasks/:id/merge", SourceControl),
-    allow(POST, "/rpc/tasks/:id/rebase", SourceControl),
+    scoped(
+        POST,
+        "/rpc/tasks/:id/merge",
+        SourceControl,
+        Scope::Integrate,
+    ),
+    scoped(
+        POST,
+        "/rpc/tasks/:id/rebase",
+        SourceControl,
+        Scope::Integrate,
+    ),
     allow(GET, "/rpc/tasks/:task_id/merges", SourceControl),
     // Shared settings. Theme, editor font size and notifications are kept
     // per device, on the phone.
@@ -289,11 +365,17 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/flags/registry", System),
 ];
 
-/// Whether a device may call the route matched as `template` with `method`.
-pub(crate) fn permits(method: &Method, template: &str) -> bool {
+/// The entry of the route matched as `template` with `method`, if listed.
+pub(crate) fn entry(method: &Method, template: &str) -> Option<&'static Allowed> {
     ALLOWLIST
         .iter()
-        .any(|entry| entry.method == *method && entry.template == template)
+        .find(|entry| entry.method == *method && entry.template == template)
+}
+
+/// Whether the route matched as `template` with `method` is listed.
+#[cfg(test)]
+pub(crate) fn permits(method: &Method, template: &str) -> bool {
+    entry(method, template).is_some()
 }
 
 #[cfg(test)]
@@ -316,7 +398,8 @@ mod tests {
         "/rpc/cloud/repositories",
         "/rpc/cloud/runs",
         "/git/",
-        "/streams/browser",
+        "/rpc/quiesce",
+        "/rpc/resume",
     ];
 
     /// The one host filesystem route a phone may call: listing a folder to
@@ -396,6 +479,77 @@ mod tests {
     /// Path suffixes no listed template may end with: host-only actions.
     const NEVER_ALLOWED_SUFFIXES: &[&str] = &["/reveal-in-finder", "/absolute-path", "/git/init"];
 
+    /// The phone builds its router calls only from `mobile_link::routes`;
+    /// every one must be callable, or the phone would call an endpoint the
+    /// desktop refuses.
+    #[test]
+    fn every_route_the_phone_calls_is_listed() {
+        use mobile_link::routes::{ALL, ALL_SCOPED};
+        let scoped = ALL_SCOPED
+            .iter()
+            .flat_map(|route| [route.project, route.run]);
+        for route in ALL.iter().copied().chain(scoped) {
+            let method = Method::from_bytes(route.method.as_str().as_bytes()).unwrap();
+            assert!(
+                permits(&method, route.template),
+                "{method} {} is called by the phone but not listed",
+                route.template
+            );
+        }
+    }
+
+    /// What a leaked pairing could do is bounded by the scopes granted with
+    /// it: publishing a branch, landing work on the target branch, and
+    /// answering an agent's approval each need their own.
+    #[test]
+    fn publishing_landing_and_approving_need_their_scope() {
+        let needs = |method: Method, template: &str| entry(&method, template).unwrap().scope;
+        for template in [
+            "/rpc/projects/:project_id/git/push",
+            "/rpc/task-runs/:id/git/push",
+        ] {
+            assert_eq!(
+                needs(Method::POST, template),
+                Some(Scope::Push),
+                "{template}"
+            );
+        }
+        for template in [
+            "/v1/sessions/:session/merge",
+            "/v1/sessions/:session/rebase",
+            "/rpc/task-runs/:id/merge",
+            "/rpc/task-runs/:id/rebase",
+            "/rpc/tasks/:id/merge",
+            "/rpc/tasks/:id/rebase",
+        ] {
+            assert_eq!(
+                needs(Method::POST, template),
+                Some(Scope::Integrate),
+                "{template}"
+            );
+        }
+        for template in [
+            "/v1/approvals/:approval/respond",
+            "/rpc/approvals/:id/respond",
+        ] {
+            assert_eq!(
+                needs(Method::POST, template),
+                Some(Scope::Approve),
+                "{template}"
+            );
+        }
+        let scoped: Vec<_> = ALLOWLIST
+            .iter()
+            .filter(|entry| entry.scope.is_some())
+            .collect();
+        assert_eq!(scoped.len(), 10, "only those");
+        assert_eq!(needs(Method::POST, "/rpc/task-runs/:id/git/pull"), None);
+        assert_eq!(
+            needs(Method::POST, "/rpc/task-runs/:id/conflicts/abort"),
+            None
+        );
+    }
+
     #[test]
     fn entries_are_unique() {
         let mut seen = HashSet::new();
@@ -410,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_dev_browser_and_host_only_endpoints_are_never_listed() {
+    fn admin_dev_and_host_only_endpoints_are_never_listed() {
         for entry in ALLOWLIST {
             for prefix in NEVER_ALLOWED_PREFIXES {
                 assert!(
@@ -554,6 +708,7 @@ mod tests {
             "/rpc/tasks/:id/runs",
             "session/components/conversation-fork-origin.tsx",
         ),
+        ("GET", "/rpc/tasks/:id/turns", "older turns of a session"),
         ("GET", "/rpc/tasks/:id/context-refs", "session refs"),
         ("GET", "/rpc/tasks/:id/referenced-by", "session refs"),
         (

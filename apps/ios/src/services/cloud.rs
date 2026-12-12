@@ -7,12 +7,14 @@
 //! belongs to an earlier one is dropped, so a status or a login that was
 //! still on its way cannot undo a cancellation, a sign-out or a change of
 //! desktop.
-use super::flags::{FeatureFlag, FeatureFlags};
+use super::flags::FeatureFlags;
 use super::model::Observed;
 use super::sessions::ExecutionLocation;
 use super::Client;
+use domain_rules::flags::Flag;
 use futures::future::BoxFuture;
-use mobile_link::client::{HttpMethod, RawRequest};
+use mobile_link::client::RawRequest;
+use mobile_link::routes::{self, DeviceRoute};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,8 +202,7 @@ impl CloudAccess {
 
     /// Cloud can be chosen for a new session: the feature is on and the desktop is signed in.
     pub fn is_available(&self) -> bool {
-        self.inner.flags.is_enabled(FeatureFlag::CloudSessions)
-            && self.inner.state.read(|s| s.signed_in)
+        self.inner.flags.is_enabled(Flag::CloudSessions) && self.inner.state.read(|s| s.signed_in)
     }
 
     fn revision(&self) -> u64 {
@@ -225,7 +226,7 @@ impl CloudAccess {
     }
 
     fn set_cloud_flag(&self, on: bool) {
-        self.inner.flags.set_enabled(FeatureFlag::CloudSessions, on);
+        self.inner.flags.set_enabled(Flag::CloudSessions, on);
     }
 
     /// Reads the status; a sign-in under way is read again shortly.
@@ -236,7 +237,7 @@ impl CloudAccess {
             let answer = this
                 .inner
                 .client
-                .json::<server_contract::CloudStatus>(RawRequest::get("/rpc/cloud/status"))
+                .json::<server_contract::CloudStatus>(RawRequest::route(&routes::CLOUD_STATUS, &[]))
                 .await;
             match answer {
                 Ok(status) => {
@@ -315,11 +316,8 @@ impl CloudAccess {
         }))
     }
 
-    async fn post(&self, action: &str) -> bool {
-        let request = RawRequest::new(
-            HttpMethod::Post,
-            RawRequest::path(&["rpc", "cloud", action]),
-        );
+    async fn post(&self, route: &DeviceRoute) -> bool {
+        let request = RawRequest::route(route, &[]);
         self.inner.client.json::<Value>(request).await.is_ok()
     }
 
@@ -338,7 +336,7 @@ impl CloudAccess {
             s.error = None;
         });
         self.set_cloud_flag(false);
-        let started = self.post("login").await;
+        let started = self.post(&routes::CLOUD_LOGIN).await;
         if self.revision() != current {
             return;
         }
@@ -357,7 +355,7 @@ impl CloudAccess {
     /// a retry cannot race a transfer still running and save the old account.
     pub async fn cancel(&self) {
         let current = self.begin(|_| {});
-        let cancelled = self.post("cancel").await;
+        let cancelled = self.post(&routes::CLOUD_CANCEL).await;
         self.inner.state.update(|s| {
             if s.revision != current {
                 return;
@@ -376,7 +374,7 @@ impl CloudAccess {
             s.signing_out = true;
             s.error = None;
         });
-        let signed_out = self.post("logout").await;
+        let signed_out = self.post(&routes::CLOUD_LOGOUT).await;
         let applied = self.inner.state.update(|s| {
             if s.revision != current {
                 return false;
@@ -416,10 +414,9 @@ impl CloudAccess {
         });
     }
 
-    /// Where a new session runs, as the composer sends it (the SwiftUI app's
-    /// `ExecutionLocation.effective(cloudEnabled: cloud.isAvailable && !isScratch)`):
-    /// Cloud counts only while it can be chosen, and a scratch chat runs here.
-    /// The composer also offers the location chip only while [`Self::is_available`].
+    /// Where a new session runs, as the composer sends it: Cloud counts only
+    /// while it can be chosen, and a scratch chat runs here. The composer also
+    /// offers the location chip only while [`Self::is_available`].
     pub fn effective_location(
         &self,
         chosen: ExecutionLocation,
@@ -505,7 +502,7 @@ mod tests {
             ExecutionLocation::Computer
         );
 
-        cloud.flags().set_enabled(FeatureFlag::CloudSessions, false);
+        cloud.flags().set_enabled(Flag::CloudSessions, false);
         assert_eq!(
             cloud.effective_location(ExecutionLocation::Cloud, false),
             ExecutionLocation::Computer,

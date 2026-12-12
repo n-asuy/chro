@@ -20,11 +20,6 @@ use uuid::Uuid;
 /// compile against the same DTO instead of silently accepting arbitrary JSON.
 pub trait LocalApiSurface: Send + Sync + 'static {
     fn layout_views(&self) -> LayoutViewsResponse;
-    fn worktree_status(&self) -> WorktreeStatusResponse;
-    fn diff_summary(&self) -> DiffSummaryResponse;
-    fn providers(&self) -> ProvidersResponse;
-    fn backend(&self) -> BackendResponse;
-    fn sessions(&self) -> SessionsResponse;
     fn set_tab_title(&self, tab: Uuid, title: String) -> bool;
     /// Open a `chro://` link target in this window, then show a right-dock
     /// panel (`files`, `search` or `git`) when one is named. Returns the
@@ -110,13 +105,10 @@ pub enum LayoutTabKindResponse {
     ProjectDiff {
         project_id: server_contract::ProjectId,
     },
+    /// Older apps also report their retired screencast browser pane, which
+    /// reads as the native browser.
+    #[serde(alias = "cdp-browser")]
     Browser {
-        #[serde(default)]
-        browser_id: Option<Uuid>,
-        #[serde(default)]
-        url: Option<String>,
-    },
-    CdpBrowser {
         #[serde(default)]
         browser_id: Option<Uuid>,
         #[serde(default)]
@@ -139,40 +131,6 @@ pub enum LayoutTabKindResponse {
         payload: serde_json::Value,
     },
 }
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorktreeStatusResponse {
-    pub branch: Option<String>,
-    pub target_branch: Option<String>,
-    #[serde(default)]
-    pub state: WorktreeRefreshStateResponse,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub enum WorktreeRefreshStateResponse {
-    #[default]
-    Pending,
-    Refreshing,
-    Ready,
-    Failed,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiffSummaryResponse {
-    pub files_changed: u32,
-    pub additions: u32,
-    pub deletions: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProviderStatusResponse {
-    pub provider: String,
-    pub available: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct ProvidersResponse(pub Vec<ProviderStatusResponse>);
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -206,7 +164,7 @@ impl Default for BackendContractResponse {
     fn default() -> Self {
         Self {
             source_commit: server_contract::SOURCE_COMMIT.to_owned(),
-            server_version: server_contract::SERVER_VERSION.to_owned(),
+            server_version: String::new(),
             revision: server_contract::CONTRACT_REV.to_owned(),
             routes: server_contract::catalog().routes.len(),
         }
@@ -225,30 +183,6 @@ pub struct BackendResponse {
     #[serde(default)]
     pub contract: BackendContractResponse,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SessionProjectResponse {
-    pub id: server_contract::ProjectId,
-    pub name: String,
-    pub git_repo_path: String,
-    pub is_general: bool,
-    #[serde(default)]
-    pub tasks: Vec<SessionTaskResponse>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SessionTaskResponse {
-    pub id: server_contract::TaskId,
-    pub title: String,
-    pub status: server_contract::TaskStatus,
-    pub awaiting_input: bool,
-    pub updated_at: String,
-    pub relative: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(transparent)]
-pub struct SessionsResponse(pub Vec<SessionProjectResponse>);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthResponse {
@@ -390,11 +324,6 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/healthz", get(healthz))
         .route("/api/v1/layout/views", get(layout_views))
-        .route("/api/v1/worktree/status", get(worktree_status))
-        .route("/api/v1/worktree/diff-summary", get(diff_summary))
-        .route("/api/v1/chat/providers", get(providers))
-        .route("/api/v1/backend", get(backend))
-        .route("/api/v1/backend/sessions", get(sessions))
         .route("/api/v1/tab/:id/title", post(set_tab_title))
         .route("/api/v1/navigate", post(navigate))
         .route("/api/v1/actions/:name", post(run_action))
@@ -679,26 +608,6 @@ async fn layout_views(State(state): State<ApiState>) -> Json<LayoutViewsResponse
     Json(state.surface.layout_views())
 }
 
-async fn worktree_status(State(state): State<ApiState>) -> Json<WorktreeStatusResponse> {
-    Json(state.surface.worktree_status())
-}
-
-async fn diff_summary(State(state): State<ApiState>) -> Json<DiffSummaryResponse> {
-    Json(state.surface.diff_summary())
-}
-
-async fn providers(State(state): State<ApiState>) -> Json<ProvidersResponse> {
-    Json(state.surface.providers())
-}
-
-async fn backend(State(state): State<ApiState>) -> Json<BackendResponse> {
-    Json(state.surface.backend())
-}
-
-async fn sessions(State(state): State<ApiState>) -> Json<SessionsResponse> {
-    Json(state.surface.sessions())
-}
-
 /// Wait for the window to apply a queued view command, then answer with the
 /// layout it left, or with why it did not apply.
 async fn settled(state: &ApiState, ticket: Result<u64, CommandRefusal>) -> Response {
@@ -775,24 +684,6 @@ mod tests {
         fn layout_views(&self) -> LayoutViewsResponse {
             LayoutViewsResponse::default()
         }
-        fn worktree_status(&self) -> WorktreeStatusResponse {
-            WorktreeStatusResponse::default()
-        }
-        fn diff_summary(&self) -> DiffSummaryResponse {
-            DiffSummaryResponse::default()
-        }
-        fn providers(&self) -> ProvidersResponse {
-            ProvidersResponse::default()
-        }
-        fn backend(&self) -> BackendResponse {
-            BackendResponse {
-                phase: BackendPhaseResponse::Ready,
-                ..BackendResponse::default()
-            }
-        }
-        fn sessions(&self) -> SessionsResponse {
-            SessionsResponse::default()
-        }
         fn set_tab_title(&self, _tab: Uuid, title: String) -> bool {
             !title.trim().is_empty()
         }
@@ -828,21 +719,6 @@ mod tests {
     impl LocalApiSurface for ProjectSurface {
         fn layout_views(&self) -> LayoutViewsResponse {
             LayoutViewsResponse::default()
-        }
-        fn worktree_status(&self) -> WorktreeStatusResponse {
-            WorktreeStatusResponse::default()
-        }
-        fn diff_summary(&self) -> DiffSummaryResponse {
-            DiffSummaryResponse::default()
-        }
-        fn providers(&self) -> ProvidersResponse {
-            ProvidersResponse::default()
-        }
-        fn backend(&self) -> BackendResponse {
-            BackendResponse::default()
-        }
-        fn sessions(&self) -> SessionsResponse {
-            SessionsResponse::default()
         }
         fn set_tab_title(&self, _tab: Uuid, _title: String) -> bool {
             false
@@ -950,17 +826,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_retired_screencast_browser_tab_reads_as_the_native_browser() {
+        let kind: LayoutTabKindResponse = serde_json::from_value(serde_json::json!({
+            "type": "cdp-browser",
+            "browser_id": null,
+            "url": "https://example.com/"
+        }))
+        .unwrap();
+        assert_eq!(
+            kind,
+            LayoutTabKindResponse::Browser {
+                browser_id: None,
+                url: Some("https://example.com/".into()),
+            }
+        );
+    }
+
     #[tokio::test]
     async fn every_route_requires_the_discovery_bearer_token() {
         let app = router(ApiState::with_token(Arc::new(FakeSurface), "secret"));
         let routes = [
             ("GET", "/api/v1/healthz"),
             ("GET", "/api/v1/layout/views"),
-            ("GET", "/api/v1/worktree/status"),
-            ("GET", "/api/v1/worktree/diff-summary"),
-            ("GET", "/api/v1/chat/providers"),
-            ("GET", "/api/v1/backend"),
-            ("GET", "/api/v1/backend/sessions"),
             (
                 "POST",
                 "/api/v1/tab/00000000-0000-0000-0000-000000000000/title",
@@ -1050,6 +938,31 @@ mod tests {
             .unwrap(),
             CommandAppliedResponse { applied: true }
         );
+    }
+
+    #[tokio::test]
+    async fn window_api_does_not_serve_cached_backend_data() {
+        let app = router(ApiState::with_token(Arc::new(FakeSurface), "secret"));
+        for path in [
+            "/api/v1/worktree/status",
+            "/api/v1/worktree/diff-summary",
+            "/api/v1/chat/providers",
+            "/api/v1/backend",
+            "/api/v1/backend/sessions",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("Authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     async fn call(

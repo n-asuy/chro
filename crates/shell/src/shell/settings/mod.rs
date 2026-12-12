@@ -1,19 +1,30 @@
 //! Settings surfaces and diagnostics rendering.
 
+mod agent_store;
 mod agents;
 mod default_profile;
 mod domain_state;
+pub(in crate::shell) use agent_store::{AgentChanges, AgentStore};
 pub(in crate::shell) use agents::AgentLaunchPanel;
 mod mobile;
 mod skills;
+mod store;
+pub(in crate::shell) use store::{SettingsChanges, SettingsStore};
 
 pub(in crate::shell) use domain_state::*;
 pub(super) use skills::*;
 
 use super::*;
+use crate::settings_view::{
+    settings_page_header, SETTINGS_BUTTON_HEIGHT, SETTINGS_CARD_RADIUS, SETTINGS_CONTROL_HEIGHT,
+    SETTINGS_CONTROL_TEXT_SIZE, SETTINGS_DESCRIPTION_LINE_HEIGHT, SETTINGS_DESCRIPTION_SIZE,
+    SETTINGS_MENU_TOP, SETTINGS_META_LINE_HEIGHT, SETTINGS_META_SIZE, SETTINGS_ROW_PADDING_X,
+    SETTINGS_ROW_PADDING_Y, SETTINGS_ROW_TITLE_LINE_HEIGHT, SETTINGS_ROW_TITLE_SIZE,
+    SETTINGS_SECTION_GAP, SETTINGS_SECTION_TITLE_LINE_HEIGHT, SETTINGS_SECTION_TITLE_SIZE,
+};
 
 fn settings_section(heading: &'static str, description: Option<&'static str>) -> gpui::Div {
-    div().w_full().flex().flex_col().gap(px(10.0)).child(
+    div().w_full().flex().flex_col().gap(px(8.0)).child(
         div()
             .px(px(2.0))
             .flex()
@@ -21,7 +32,8 @@ fn settings_section(heading: &'static str, description: Option<&'static str>) ->
             .gap(px(2.0))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(SETTINGS_SECTION_TITLE_SIZE))
+                    .line_height(px(SETTINGS_SECTION_TITLE_LINE_HEIGHT))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(p::text())
                     .child(heading),
@@ -29,7 +41,8 @@ fn settings_section(heading: &'static str, description: Option<&'static str>) ->
             .when_some(description, |header, description| {
                 header.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                         .text_color(p::muted())
                         .child(description),
                 )
@@ -39,27 +52,31 @@ fn settings_section(heading: &'static str, description: Option<&'static str>) ->
 
 pub(super) fn settings_card() -> gpui::Div {
     div()
-        .rounded(px(16.0))
+        .rounded(px(SETTINGS_CARD_RADIUS))
         .border_1()
-        .border_color(p::card_border_alpha(0.3))
+        .border_color(p::card_border_alpha(0.35))
         .bg(p::card_bg())
 }
 
 pub(super) fn settings_row(title: &'static str, description: Option<&'static str>) -> gpui::Div {
     div()
-        .px(px(20.0))
-        .py(px(16.0))
+        .px(px(SETTINGS_ROW_PADDING_X))
+        .py(px(SETTINGS_ROW_PADDING_Y))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(24.0))
+        .gap(px(20.0))
         .child(
             div()
                 .min_w_0()
                 .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p::text())
                         .child(title),
@@ -67,8 +84,8 @@ pub(super) fn settings_row(title: &'static str, description: Option<&'static str
                 .when_some(description, |label, description| {
                     label.child(
                         div()
-                            .mt(px(2.0))
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                             .text_color(p::muted())
                             .child(description),
                     )
@@ -84,9 +101,9 @@ fn settings_agent_select_menu(
     div()
         .id(id)
         .absolute()
-        .right(px(20.0))
-        .top(px(58.0))
-        .w(px(220.0))
+        .right(px(SETTINGS_ROW_PADDING_X))
+        .top(px(SETTINGS_MENU_TOP))
+        .w(px(212.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -101,8 +118,8 @@ fn settings_agent_select_menu(
             div()
                 .px(px(8.0))
                 .py(px(4.0))
-                .text_size(px(10.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(SETTINGS_META_SIZE))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(p::muted())
                 .child(heading),
         )
@@ -132,22 +149,22 @@ fn settings_agent_select_row(
         .focusable()
         .tab_stop(true)
         .focus_visible(p::focus_ring_style)
-        .h(px(30.0))
+        .h(px(28.0))
         .w_full()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .px(px(8.0))
-        .rounded(px(4.0))
-        .text_size(px(13.0))
+        .rounded(px(5.0))
+        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
         .text_color(p::text())
         .cursor_pointer()
         .hover(|style| style.bg(p::hover()))
         .active(|style| style.bg(p::pressed()))
         .on_click(on_click)
         .child(div().min_w_0().flex_1().truncate().child(label))
-        .when(selected, |row| row.child(icon("check", 14.0, p::text())))
+        .when(selected, |row| row.child(icon("check", 13.0, p::text())))
         .into_any_element()
 }
 
@@ -228,7 +245,7 @@ impl ChroShell {
             .when_some(count, |button, count| {
                 button.child(
                     div()
-                        .text_size(px(9.5))
+                        .text_size(px(SETTINGS_META_SIZE))
                         .text_color(p::chevron())
                         .child(count.to_string()),
                 )
@@ -528,7 +545,7 @@ impl ChroShell {
                         .cursor_pointer()
                         .hover(|style| style.bg(p::hover()).text_color(p::text()))
                         .on_click(cx.surface_listener(|shell, _event, _window, cx| {
-                            shell.ensure_skills_panel_loaded(true);
+                            shell.ensure_skills_panel_loaded(true, cx);
                             cx.notify();
                         }))
                         .child(self.text(T::GalleryRetry)),
@@ -860,25 +877,27 @@ impl ChroShell {
                 let items = Arc::new(envelope.items.clone());
                 let row_count = items.len().div_ceil(layout.columns);
                 let list_state = self.gallery_list_state(scope, row_count, layout.row_height);
-                let shell = cx.entity();
+                let shell = cx.weak_entity();
                 list(list_state, move |row_index, _window, cx| {
                     let start = row_index * layout.columns;
                     let row = items[start..(start + layout.columns).min(items.len())].to_vec();
-                    shell.update(cx, |shell, cx| {
-                        shell.gallery_row(scope, row, row_index, layout, cx)
-                    })
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.gallery_row(scope, row, row_index, layout, cx)
+                        })
+                        .unwrap_or_else(|_| div().into_any_element())
                 })
                 .size_full()
                 .into_any_element()
             }
         };
-        let measure_shell = cx.entity();
+        let measure_shell = cx.weak_entity();
         let measurement = canvas(
             move |bounds, _window, cx| {
                 let width = f32::from(bounds.size.width);
                 let shell = measure_shell.clone();
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         shell.record_gallery_grid_width(scope, width, cx);
                     });
                 });
@@ -1027,20 +1046,28 @@ impl ChroShell {
                         .flex_col()
                         .children(result.servers.iter().map(|server| {
                             div()
-                                .h(px(42.0))
-                                .px(px(16.0))
+                                .min_h(px(46.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
+                                .py(px(10.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(12.0))
                                 .border_b_1()
                                 .border_color(p::card_border_alpha(0.3))
                                 .child(
                                     div()
                                         .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(12.0))
+                                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(p::text())
                                                 .child(server.name.clone()),
                                         )
@@ -1048,8 +1075,9 @@ impl ChroShell {
                                             div()
                                                 .truncate()
                                                 .font_family(p::MONO_FONT)
-                                                .text_size(px(9.5))
-                                                .text_color(p::chevron())
+                                                .text_size(px(SETTINGS_META_SIZE))
+                                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                                .text_color(p::muted())
                                                 .child(server.command.clone()),
                                         ),
                                 )
@@ -1071,19 +1099,20 @@ impl ChroShell {
                         .when(result.servers.is_empty(), |body| {
                             body.child(
                                 div()
-                                    .px(px(16.0))
-                                    .py(px(14.0))
-                                    .text_size(px(11.0))
+                                    .px(px(SETTINGS_ROW_PADDING_X))
+                                    .py(px(SETTINGS_ROW_PADDING_Y))
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                     .text_color(p::muted())
                                     .child(self.text(T::McpStatusNoServers)),
                             )
                         })
                         .child(
                             div()
-                                .px(px(16.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
                                 .py(px(8.0))
-                                .text_size(px(9.5))
-                                .text_color(p::chevron())
+                                .text_size(px(SETTINGS_META_SIZE))
+                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                .text_color(p::muted())
                                 .child(self.text_with(
                                     T::McpStatusLastChecked,
                                     &[("timestamp", checked_at)],
@@ -1093,19 +1122,21 @@ impl ChroShell {
                 ),
                 McpConnectionState::Failed { error, checked_at } => Some(
                     div()
-                        .px(px(16.0))
+                        .px(px(SETTINGS_ROW_PADDING_X))
                         .py(px(12.0))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                 .text_color(p::error_text())
                                 .child(format!("{}: {error}", self.text(T::McpStatusError))),
                         )
                         .child(
                             div()
                                 .mt(px(4.0))
-                                .text_size(px(9.5))
-                                .text_color(p::chevron())
+                                .text_size(px(SETTINGS_META_SIZE))
+                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                .text_color(p::muted())
                                 .child(self.text_with(
                                     T::McpStatusLastChecked,
                                     &[("timestamp", checked_at)],
@@ -1125,165 +1156,140 @@ impl ChroShell {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(24.0))
+            .gap(px(SETTINGS_SECTION_GAP))
+            .child(settings_page_header(
+                self.text(T::SettingsTabsMcp),
+                Some(self.text(T::McpJsonCardDescription).into()),
+            ))
             .child(
-                div()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p::text())
-                            .child(self.text(T::SettingsTabsMcp)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .text_size(px(13.0))
-                            .text_color(p::muted())
-                            .child(self.text(T::McpJsonCardDescription)),
-                    ),
+                settings_section(self.text(T::McpTargetAgentLabel), None).child(
+                    settings_card()
+                        .relative()
+                        .px(px(SETTINGS_ROW_PADDING_X))
+                        .py(px(SETTINGS_ROW_PADDING_Y))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(20.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(self.text(T::McpTargetAgentLabel)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                        .text_color(p::muted())
+                                        .child(self.text(T::McpTargetAgentDescription)),
+                                ),
+                        )
+                        .child(
+                            self.laid_out_for(vec!["settings.mcp.target-menu".into()], div()
+                                .id("mcp-target-select")
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(p::focus_ring_style)
+                                .w(px(172.0))
+                                .h(px(SETTINGS_CONTROL_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p::card_border())
+                                .bg(p::canvas())
+                                .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p::hover()))
+                                .on_click(cx.surface_listener(
+                                    |shell, event: &ClickEvent, _window, cx| {
+                                        if event.standard_click() {
+                                            cx.stop_propagation();
+                                            shell.toggle_settings_menu(
+                                                crate::settings_view::SettingsMenu::McpTarget,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .child(mcp_agent_label)
+                                .child(icon(
+                                    if target_menu_open {
+                                        "chevron-up"
+                                    } else {
+                                        "chevron-down"
+                                    },
+                                    13.0,
+                                    p::muted(),
+                                ))),
+                        )
+                        .children(self.surfaces.render(
+                            "settings-mcp-target",
+                            (target_menu_open).then_some(()),
+                            POPUP_DURATION,
+                            |()| {
+                                gpui::deferred(
+                                    settings_agent_select_menu(
+                                        "mcp-target-menu",
+                                        self.text(T::McpTargetAgentLabel),
+                                        MCP_TARGET_EXECUTORS
+                                            .into_iter()
+                                            .map(|executor| {
+                                                self.laid_out_for(vec![format!("settings.mcp.target:{}", executor.cli_name())], settings_agent_select_row(
+                                                    format!(
+                                                        "mcp-target-{}",
+                                                        executor.cli_name()
+                                                    ),
+                                                    self.executor_option_label(executor),
+                                                    self.settings_state.mcp_panel.target
+                                                        == executor,
+                                                    cx.surface_listener(
+                                                        move |shell, _event, _window, cx| {
+                                                            shell
+                                                                .select_mcp_target(executor, cx)
+                                                        },
+                                                    ),
+                                                ))
+                                            })
+                                            .collect(),
+                                    )
+                                    .popup_motion(PopupSide::Bottom),
+                                )
+                                .with_priority(50)
+                                .into_any_element()
+                            },
+                        )),
+                ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .px(px(2.0))
-                            .text_size(px(14.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(self.text(T::McpTargetAgentLabel)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .rounded(px(16.0))
-                            .border_1()
-                            .border_color(p::card_border_alpha(0.3))
-                            .bg(p::card_bg())
-                            .px(px(20.0))
-                            .py(px(16.0))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(24.0))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child(self.text(T::McpTargetAgentLabel)),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(2.0))
-                                            .text_size(px(12.0))
-                                            .text_color(p::muted())
-                                            .child(self.text(T::McpTargetAgentDescription)),
-                                    ),
-                            )
-                            .child(
-                                self.laid_out_for(vec!["settings.mcp.target-menu".into()], div()
-                                    .id("mcp-target-select")
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .focus_visible(p::focus_ring_style)
-                                    .w(px(180.0))
-                                    .h(px(36.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(12.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(p::card_border())
-                                    .bg(p::canvas())
-                                    .text_size(px(13.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(p::hover()))
-                                    .on_click(cx.surface_listener(
-                                        |shell, event: &ClickEvent, _window, cx| {
-                                            if event.standard_click() {
-                                                cx.stop_propagation();
-                                                shell.toggle_settings_menu(
-                                                    crate::settings_view::SettingsMenu::McpTarget,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .child(mcp_agent_label)
-                                    .child(icon(
-                                        if target_menu_open {
-                                            "chevron-up"
-                                        } else {
-                                            "chevron-down"
-                                        },
-                                        14.0,
-                                        p::text(),
-                                    ))),
-                            )
-                            .children(self.surfaces.render(
-                                "settings-mcp-target",
-                                (target_menu_open).then_some(()),
-                                POPUP_DURATION,
-                                |()| {
-                                    gpui::deferred(
-                                        settings_agent_select_menu(
-                                            "mcp-target-menu",
-                                            self.text(T::McpTargetAgentLabel),
-                                            MCP_TARGET_EXECUTORS
-                                                .into_iter()
-                                                .map(|executor| {
-                                                    self.laid_out_for(vec![format!("settings.mcp.target:{}", executor.cli_name())], settings_agent_select_row(
-                                                        format!(
-                                                            "mcp-target-{}",
-                                                            executor.cli_name()
-                                                        ),
-                                                        self.executor_option_label(executor),
-                                                        self.settings_state.mcp_panel.target
-                                                            == executor,
-                                                        cx.surface_listener(
-                                                            move |shell, _event, _window, cx| {
-                                                                shell
-                                                                    .select_mcp_target(executor, cx)
-                                                            },
-                                                        ),
-                                                    ))
-                                                })
-                                                .collect(),
-                                        )
-                                        .popup_motion(PopupSide::Bottom),
-                                    )
-                                    .with_priority(50)
-                                    .into_any_element()
-                                },
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(2.0))
-                            .pb(px(10.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div().child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p::text())
-                                        .child(self.text(T::McpStatusCardTitle)),
-                                ),
+                                    .text_size(px(SETTINGS_SECTION_TITLE_SIZE))
+                                    .line_height(px(SETTINGS_SECTION_TITLE_LINE_HEIGHT))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p::text())
+                                    .child(self.text(T::McpStatusCardTitle)),
                             )
                             .child(
                                 self.laid_out_for(vec!["settings.mcp.check".into()], div()
@@ -1291,14 +1297,15 @@ impl ChroShell {
                                     .focusable()
                                     .tab_stop(true)
                                     .focus_visible(p::focus_ring_style)
-                                    .h(px(29.0))
+                                    .h(px(SETTINGS_BUTTON_HEIGHT))
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
                                     .rounded(px(6.0))
                                     .border_1()
                                     .border_color(p::card_border())
-                                    .text_size(px(10.5))
+                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .when(status_loading || !status_supported, |button| {
                                         button.opacity(0.5)
                                     })
@@ -1322,217 +1329,227 @@ impl ChroShell {
                             ),
                     )
                     .when(!status_supported, |card| {
-                        card.child(div().text_size(px(12.0)).text_color(p::muted()).child(
-                            self.text_with(T::McpStatusClaudeOnly, &[("agent", mcp_agent_label)]),
-                        ))
-                    })
-                    .when_some(status_body, |card, body| {
                         card.child(
                             div()
-                                .rounded(px(16.0))
-                                .border_1()
-                                .border_color(p::card_border_alpha(0.3))
-                                .bg(p::card_bg())
-                                .overflow_hidden()
-                                .child(body),
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                .text_color(p::muted())
+                                .child(self.text_with(
+                                    T::McpStatusClaudeOnly,
+                                    &[("agent", mcp_agent_label)],
+                                )),
                         )
+                    })
+                    .when_some(status_body, |card, body| {
+                        card.child(settings_card().overflow_hidden().child(body))
                     }),
             )
             .when(!status_supported, |root| {
                 root.child(
-                    div().text_size(px(12.0)).text_color(p::muted()).child(
-                        self.text_with(T::McpUnsupportedConfig, &[("agent", mcp_agent_label)]),
-                    ),
+                    div()
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                        .text_color(p::muted())
+                        .child(self.text_with(
+                            T::McpUnsupportedConfig,
+                            &[("agent", mcp_agent_label)],
+                        )),
                 )
             })
             .when(status_supported, |root| {
                 root.child(
-                    div()
-                        .px(px(2.0))
-                        .text_size(px(14.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(self.text(T::McpJsonCardTitle)),
-                )
-                .child(
-                    div()
-                        .rounded(px(16.0))
-                        .border_1()
-                        .border_color(p::card_border_alpha(0.3))
-                        .bg(p::card_bg())
-                        .p(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(16.0))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(p::text())
-                                                .child(self.text(if is_toml {
-                                                    T::McpJsonLabelToml
-                                                } else {
-                                                    T::McpJsonLabel
-                                                })),
-                                        )
-                                        .when_some(config_path, |header, path| {
-                                            header.child(
+                    settings_section(self.text(T::McpJsonCardTitle), None).child(
+                        settings_card()
+                            .p(px(SETTINGS_ROW_PADDING_X))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
                                                 div()
-                                                    .mt(px(4.0))
-                                                    .truncate()
-                                                    .font_family(p::MONO_FONT)
-                                                    .text_size(px(10.0))
-                                                    .text_color(p::muted())
-                                                    .child(format!(
-                                                        "{} {path}",
-                                                        self.text(T::McpJsonPathLabel)
-                                                    )),
+                                                    .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                                    .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(p::text())
+                                                    .child(self.text(if is_toml {
+                                                        T::McpJsonLabelToml
+                                                    } else {
+                                                        T::McpJsonLabel
+                                                    })),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            self.laid_out_for(vec!["settings.mcp.reload".into()], div()
-                                                .id("mcp-reload")
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .focus_visible(p::focus_ring_style)
-                                                .h(px(29.0))
-                                                .px(px(10.0))
-                                                .flex()
-                                                .items_center()
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(p::card_border())
-                                                .text_size(px(10.5))
-                                                .when(loading, |button| button.opacity(0.5))
-                                                .when(!loading, |button| {
-                                                    button
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(p::hover()))
-                                                    .on_click(cx.surface_listener(
-                                                        |shell, event: &ClickEvent, _window, cx| {
-                                                            if event.standard_click() {
-                                                                shell.ensure_mcp_loaded(true, cx);
-                                                            }
-                                                        },
-                                                    ))
-                                                })
-                                                .child(self.text(T::ReloadButton))),
-                                        )
-                                        .child(
-                                            self.laid_out_for(vec!["settings.mcp.save".into()], div()
-                                                .id("mcp-save")
-                                                .focusable()
-                                                .tab_stop(true)
-                                                .focus_visible(p::focus_ring_style)
-                                                .h(px(29.0))
-                                                .px(px(10.0))
-                                                .flex()
-                                                .items_center()
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(if save_disabled {
-                                                    p::card_border()
-                                                } else {
-                                                    p::blue()
-                                                })
-                                                .text_size(px(10.5))
-                                                .when(save_disabled, |button| button.opacity(0.5))
-                                                .when(!save_disabled, |button| {
-                                                    button
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(p::hover()))
-                                                    .on_click(cx.surface_listener(
-                                                        |shell, event: &ClickEvent, _window, cx| {
-                                                            if event.standard_click() {
-                                                                shell.save_mcp_config(cx);
-                                                            }
-                                                        },
-                                                    ))
-                                                })
-                                                .child(save_label)),
-                                        ),
-                                ),
-                        )
-                        .when(is_toml, |card| {
-                            card.child(
-                                div()
-                                    .rounded(px(6.0))
-                                    .bg(p::pressed())
-                                    .px(px(9.0))
-                                    .py(px(7.0))
-                                    .text_size(px(10.5))
-                                    .text_color(p::muted())
-                                    .child(self.text(T::McpTomlInfo)),
-                            )
-                        })
-                        .when_some(load_error, |card, error| {
-                            card.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p::error_text())
-                                    .child(format!("{}: {error}", self.text(T::McpLoadFailure))),
-                            )
-                        })
-                        .when_some(
-                            self.settings_state.mcp_panel.parse_warning.clone(),
-                            |card, warning| {
-                                card.child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(p::warning())
-                                        .child(warning),
-                                )
-                            },
-                        )
-                        .when_some(
-                            self.settings_state.mcp_panel.validation_error.clone(),
-                            |card, error| {
-                                card.child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(p::error_text())
-                                        .child(error),
-                                )
-                            },
-                        )
-                        .when_some(
-                            match &self.settings_state.mcp_panel.save {
-                                McpSaveState::Failed(error) => Some(error.clone()),
-                                McpSaveState::Idle | McpSaveState::Saving | McpSaveState::Saved => {
-                                    None
-                                }
-                            },
-                            |card, error| {
-                                card.child(
-                                    div().text_size(px(11.0)).text_color(p::error_text()).child(
-                                        format!("{}: {error}", self.text(T::McpSaveFailure)),
+                                            .when_some(config_path, |header, path| {
+                                                header.child(
+                                                    div()
+                                                        .truncate()
+                                                        .font_family(p::MONO_FONT)
+                                                        .text_size(px(SETTINGS_META_SIZE))
+                                                        .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                                        .text_color(p::muted())
+                                                        .child(format!(
+                                                            "{} {path}",
+                                                            self.text(T::McpJsonPathLabel)
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                self.laid_out_for(vec!["settings.mcp.reload".into()], div()
+                                                    .id("mcp-reload")
+                                                    .focusable()
+                                                    .tab_stop(true)
+                                                    .focus_visible(p::focus_ring_style)
+                                                    .h(px(SETTINGS_BUTTON_HEIGHT))
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(p::card_border())
+                                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .when(loading, |button| button.opacity(0.5))
+                                                    .when(!loading, |button| {
+                                                        button
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(p::hover()))
+                                                        .on_click(cx.surface_listener(
+                                                            |shell, event: &ClickEvent, _window, cx| {
+                                                                if event.standard_click() {
+                                                                    shell.ensure_mcp_loaded(true, cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(self.text(T::ReloadButton))),
+                                            )
+                                            .child(
+                                                self.laid_out_for(vec!["settings.mcp.save".into()], div()
+                                                    .id("mcp-save")
+                                                    .focusable()
+                                                    .tab_stop(true)
+                                                    .focus_visible(p::focus_ring_style)
+                                                    .h(px(SETTINGS_BUTTON_HEIGHT))
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(if save_disabled {
+                                                        p::card_border()
+                                                    } else {
+                                                        p::blue()
+                                                    })
+                                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .when(save_disabled, |button| button.opacity(0.5))
+                                                    .when(!save_disabled, |button| {
+                                                        button
+                                                        .cursor_pointer()
+                                                        .hover(|style| style.bg(p::hover()))
+                                                        .on_click(cx.surface_listener(
+                                                            |shell, event: &ClickEvent, _window, cx| {
+                                                                if event.standard_click() {
+                                                                    shell.save_mcp_config(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(save_label)),
+                                            ),
                                     ),
+                            )
+                            .when(is_toml, |card| {
+                                card.child(
+                                    div()
+                                        .rounded(px(6.0))
+                                        .bg(p::hover())
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                        .text_color(p::muted())
+                                        .child(self.text(T::McpTomlInfo)),
                                 )
-                            },
-                        )
-                        .child(
-                            self.laid_out_for(vec!["settings.mcp.editor".into()], input_chrome(&self.settings_state.mcp_editor, cx)
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(p::card_border())
-                                .bg(p::canvas())
-                                .p(px(10.0))
-                                .child(self.settings_state.mcp_editor.clone())),
-                        ),
+                            })
+                            .when_some(load_error, |card, error| {
+                                card.child(
+                                    div()
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                        .text_color(p::error_text())
+                                        .child(format!("{}: {error}", self.text(T::McpLoadFailure))),
+                                )
+                            })
+                            .when_some(
+                                self.settings_state.mcp_panel.parse_warning.clone(),
+                                |card, warning| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                            .text_color(p::warning())
+                                            .child(warning),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                self.settings_state.mcp_panel.validation_error.clone(),
+                                |card, error| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                            .text_color(p::error_text())
+                                            .child(error),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                match &self.settings_state.mcp_panel.save {
+                                    McpSaveState::Failed(error) => Some(error.clone()),
+                                    McpSaveState::Idle | McpSaveState::Saving | McpSaveState::Saved => {
+                                        None
+                                    }
+                                },
+                                |card, error| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                            .text_color(p::error_text())
+                                            .child(format!(
+                                                "{}: {error}",
+                                                self.text(T::McpSaveFailure)
+                                            )),
+                                    )
+                                },
+                            )
+                            .child(
+                                self.laid_out_for(vec!["settings.mcp.editor".into()], input_chrome(&self.settings_state.mcp_editor, cx)
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p::card_border())
+                                    .bg(p::canvas())
+                                    .p(px(10.0))
+                                    .child(self.settings_state.mcp_editor.clone())),
+                            ),
+                    ),
                 )
             })
             .into_any_element()
@@ -1566,8 +1583,8 @@ impl ChroShell {
                 *id == self.settings_state.pi_credentials_panel.selected_provider
             })
         };
-        let toggle_shell = cx.entity();
-        let select_shell = cx.entity();
+        let toggle_shell = cx.weak_entity();
+        let select_shell = cx.weak_entity();
         let provider_select = Select::new(&self.surfaces, "pi-provider-select", options, selected)
             .groups([
                 (0, self.text(T::PiApiKeyProviderGroupModels).into()),
@@ -1576,13 +1593,13 @@ impl ChroShell {
             .placeholder(self.text(T::PiApiKeyProviderSelect))
             .open(self.settings_state.pi_credentials_panel.provider_menu_open)
             .on_toggle(move |open, _window, cx| {
-                toggle_shell.update(cx, |shell, cx| {
+                let _ = toggle_shell.update(cx, |shell, cx| {
                     shell.settings_state.pi_credentials_panel.provider_menu_open = open;
                     cx.notify();
                 });
             })
             .on_select(move |index, _window, cx| {
-                select_shell.update(cx, |shell, cx| {
+                let _ = select_shell.update(cx, |shell, cx| {
                     let provider = PI_CREDENTIAL_PROVIDERS
                         .get(index)
                         .map(|(id, _)| (*id).to_string())
@@ -1605,27 +1622,27 @@ impl ChroShell {
         let credentials_body =
             match &self.settings_state.pi_credentials_panel.load {
                 PiCredentialsLoadState::NotLoaded | PiCredentialsLoadState::Loading => div()
-                    .px(px(16.0))
-                    .py(px(14.0))
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(px(11.5))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::muted())
                     .child(crate::icons::spinner(13.0, p::muted()))
                     .child(self.text(T::LoadingMessage))
                     .into_any_element(),
                 PiCredentialsLoadState::Failed(error) => div()
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .text_size(px(11.0))
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::error_text())
                     .child(format!("{}: {error}", self.text(T::PiCredentialsLoadError)))
                     .into_any_element(),
                 PiCredentialsLoadState::Ready(credentials) if credentials.is_empty() => div()
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .text_size(px(11.5))
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::muted())
                     .child(self.text(T::PiApiKeyNone))
                     .into_any_element(),
@@ -1640,7 +1657,7 @@ impl ChroShell {
                         );
                         div()
                             .h(px(44.0))
-                            .px(px(16.0))
+                            .px(px(SETTINGS_ROW_PADDING_X))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1653,7 +1670,9 @@ impl ChroShell {
                                     .gap(px(9.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(p::text())
                                             .child(pi_provider_label(&provider).to_string()),
                                     )
@@ -1789,14 +1808,16 @@ impl ChroShell {
                                             .px(px(12.0))
                                             .flex()
                                             .items_center()
-                                            .rounded(px(7.0))
+                                            .gap(px(6.0))
+                                            .rounded(px(6.0))
                                             .border_1()
                                             .border_color(if busy || !provider_present || !key_present {
                                                 p::card_border()
                                             } else {
                                                 p::blue()
                                             })
-                                            .text_size(px(11.0))
+                                            .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .when(busy || !provider_present || !key_present, |button| {
                                                 button.opacity(0.45)
                                             })
@@ -1817,14 +1838,16 @@ impl ChroShell {
                             .when_some(mutation_message, |form, (failed, message)| {
                                 form.child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                         .text_color(if failed { p::error_text() } else { p::muted() })
                                         .child(message),
                                 )
                             })
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                     .text_color(p::muted())
                                     .child(self.text(T::PiApiKeyProviderHint)),
                             ),
@@ -1852,52 +1875,39 @@ impl ChroShell {
             MergeSettingsSaveState::Idle | MergeSettingsSaveState::Saving => None,
         };
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
+        settings_section(self.text(T::MergeCommitTemplateTitle), None)
             .child(
-                div()
-                    .px(px(2.0))
-                    .text_size(px(14.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p::text())
-                    .child(self.text(T::MergeCommitTemplateTitle)),
-            )
-            .child(
-                div()
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(p::card_border_alpha(0.3))
-                    .bg(p::card_bg())
-                    .px(px(20.0))
-                    .py(px(16.0))
+                settings_card()
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(
                         div()
                             .flex()
-                            .items_start()
                             .items_center()
                             .justify_between()
-                            .gap(px(24.0))
+                            .gap(px(20.0))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(p::text())
                                             .child(self.text(T::MergeCommitTemplateTitle)),
                                     )
                                     .child(
                                         div()
-                                            .mt(px(2.0))
-                                            .text_size(px(12.0))
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                             .text_color(p::muted())
                                             .child(self.text(T::MergeCommitTemplateDescription)),
                                     ),
@@ -1907,12 +1917,15 @@ impl ChroShell {
                                     vec!["settings.merge.reset".into()],
                                     div()
                                         .id("merge-template-reset")
-                                        .h(px(28.0))
+                                        .h(px(SETTINGS_BUTTON_HEIGHT))
                                         .px(px(10.0))
                                         .flex()
                                         .items_center()
                                         .rounded(px(6.0))
-                                        .text_size(px(11.0))
+                                        .border_1()
+                                        .border_color(p::card_border())
+                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .when(loading || saving, |button| button.opacity(0.45))
                                         .when(!loading && !saving, |button| {
                                             button
@@ -1934,11 +1947,11 @@ impl ChroShell {
                         self.laid_out_for(
                             vec!["settings.merge.template".into()],
                             input_chrome(&self.settings_state.merge_commit_template_input, cx)
-                                .rounded(px(8.0))
+                                .rounded(px(6.0))
                                 .border_1()
                                 .border_color(p::card_border())
                                 .bg(p::canvas())
-                                .px(px(12.0))
+                                .px(px(10.0))
                                 .py(px(8.0))
                                 .child(self.settings_state.merge_commit_template_input.clone()),
                         ),
@@ -1946,7 +1959,8 @@ impl ChroShell {
                     .when_some(load_error, |card, error| {
                         card.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                 .text_color(p::error_text())
                                 .child(format!(
                                     "{}: {error}",
@@ -1957,7 +1971,8 @@ impl ChroShell {
                     .when_some(save_feedback, |card, (failed, message)| {
                         card.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                 .text_color(if failed { p::error_text() } else { p::added() })
                                 .child(message),
                         )
@@ -2003,7 +2018,7 @@ impl ChroShell {
                         .min_w(px(148.0))
                         .flex_none()
                         .whitespace_nowrap()
-                        .text_size(px(11.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                         .text_color(p::muted())
                         .child(label),
                 )
@@ -2012,7 +2027,8 @@ impl ChroShell {
                         .min_w_0()
                         .whitespace_nowrap()
                         .font_family(p::MONO_FONT)
-                        .text_size(px(10.5))
+                        .text_size(px(SETTINGS_META_SIZE))
+                        .line_height(px(SETTINGS_META_LINE_HEIGHT))
                         .text_color(p::text())
                         .child(format!(
                             "n={} · P50 {:.2}ms · P95 {:.2}ms · P99 {:.2}ms",
@@ -2021,230 +2037,205 @@ impl ChroShell {
                 )
         };
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p::text())
-                            .child(self.text(T::RuntimeDiagnosticsTitle)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(p::muted())
-                            .child(self.text(T::RuntimeDiagnosticsDescription)),
-                    ),
-            )
-            .child(
-                div()
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(p::card_border())
-                    .bg(p::card_bg())
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p::text())
-                                            .child(if runtime.enabled {
-                                                self.text(T::RuntimeRecordingEnabled)
-                                            } else {
-                                                self.text(T::RuntimeRecordingDisabled)
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(3.0))
-                                            .text_size(px(10.5))
-                                            .text_color(p::muted())
-                                            .child(if runtime.enabled {
-                                                self.text_with(
-                                                    T::RuntimeRecordingSummary,
-                                                    &[
-                                                        (
-                                                            "samples",
-                                                            &runtime.retained_samples.to_string(),
-                                                        ),
-                                                        (
-                                                            "milestones",
-                                                            &launch.milestones.len().to_string(),
-                                                        ),
-                                                        ("elapsed", &launch.elapsed_ms.to_string()),
-                                                    ],
-                                                )
-                                            } else {
-                                                self.text(T::RuntimeRecordingHelp).to_owned()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("runtime-diagnostics-copy")
-                                            .h(px(29.0))
-                                            .px(px(10.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(p::card_border())
-                                            .cursor_pointer()
-                                            .text_size(px(10.5))
-                                            .hover(|style| style.bg(p::hover()))
-                                            .on_click(cx.surface_listener(
-                                                |shell, event: &ClickEvent, _window, cx| {
-                                                    if event.standard_click() {
-                                                        let report = shell
-                                                            .privacy_safe_diagnostic_export(cx);
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(report),
-                                                        );
-                                                        shell.show_toast(
-                                                            "Privacy-safe diagnostics copied"
-                                                                .into(),
-                                                            false,
-                                                            cx,
-                                                        );
-                                                    }
-                                                },
-                                            ))
-                                            .child(self.text(T::RuntimeDiagnosticsCopy)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("runtime-diagnostics-export")
-                                            .h(px(29.0))
-                                            .px(px(10.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(p::card_border())
-                                            .cursor_pointer()
-                                            .text_size(px(10.5))
-                                            .hover(|style| style.bg(p::hover()))
-                                            .on_click(cx.surface_listener(
-                                                |shell, event: &ClickEvent, _window, cx| {
-                                                    if event.standard_click() {
-                                                        shell.export_runtime_diagnostic_bundle(cx);
-                                                    }
-                                                },
-                                            ))
-                                            .child(self.text(T::RuntimeDiagnosticsExport)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .border_t_1()
-                            .border_color(p::card_border())
-                            .pt(px(8.0))
-                            .child(distribution(
-                                self.text(T::RuntimeFrameConstruction),
-                                runtime.frame,
-                            ))
-                            .child(distribution(
-                                self.text(T::RuntimeNativePresent),
-                                runtime.present,
-                            ))
-                            .child(distribution(
-                                self.text(T::RuntimeInputLatency),
-                                runtime.input,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .py(px(5.0))
-                                    .text_size(px(10.5))
-                                    .child(
-                                        div()
-                                            .min_w(px(190.0))
-                                            .flex_none()
-                                            .whitespace_nowrap()
-                                            .text_color(p::muted())
-                                            .child(self.text(T::RuntimeDiagnosticsBudgets)),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .whitespace_nowrap()
-                                            .font_family(p::MONO_FONT)
-                                            .text_color(p::text())
-                                            .child(
-                                                self.text_with(
-                                                    T::RuntimeBudgetCounts,
-                                                    &[
-                                                        (
-                                                            "frame",
-                                                            &runtime
-                                                                .frame_budget_exceeded
-                                                                .to_string(),
-                                                        ),
-                                                        (
-                                                            "present",
-                                                            &runtime
-                                                                .present_budget_exceeded
-                                                                .to_string(),
-                                                        ),
-                                                        (
-                                                            "input",
-                                                            &runtime
-                                                                .input_budget_exceeded
-                                                                .to_string(),
-                                                        ),
-                                                        (
-                                                            "dirty",
-                                                            &runtime.max_dirty_surfaces.to_string(),
-                                                        ),
-                                                    ],
+        settings_section(
+            self.text(T::RuntimeDiagnosticsTitle),
+            Some(self.text(T::RuntimeDiagnosticsDescription)),
+        )
+        .child(
+            settings_card()
+                .p(px(SETTINGS_ROW_PADDING_X))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p::text())
+                                        .child(if runtime.enabled {
+                                            self.text(T::RuntimeRecordingEnabled)
+                                        } else {
+                                            self.text(T::RuntimeRecordingDisabled)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                        .text_color(p::muted())
+                                        .child(if runtime.enabled {
+                                            self.text_with(
+                                                T::RuntimeRecordingSummary,
+                                                &[
+                                                    (
+                                                        "samples",
+                                                        &runtime.retained_samples.to_string(),
+                                                    ),
+                                                    (
+                                                        "milestones",
+                                                        &launch.milestones.len().to_string(),
+                                                    ),
+                                                    ("elapsed", &launch.elapsed_ms.to_string()),
+                                                ],
+                                            )
+                                        } else {
+                                            self.text(T::RuntimeRecordingHelp).to_owned()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("runtime-diagnostics-copy")
+                                        .h(px(SETTINGS_BUTTON_HEIGHT))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p::card_border())
+                                        .cursor_pointer()
+                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .hover(|style| style.bg(p::hover()))
+                                        .on_click(cx.surface_listener(
+                                            |shell, event: &ClickEvent, _window, cx| {
+                                                if event.standard_click() {
+                                                    let report =
+                                                        shell.privacy_safe_diagnostic_export(cx);
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(report),
+                                                    );
+                                                    shell.show_toast(
+                                                        "Privacy-safe diagnostics copied".into(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .child(self.text(T::RuntimeDiagnosticsCopy)),
+                                )
+                                .child(
+                                    div()
+                                        .id("runtime-diagnostics-export")
+                                        .h(px(SETTINGS_BUTTON_HEIGHT))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p::card_border())
+                                        .cursor_pointer()
+                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .hover(|style| style.bg(p::hover()))
+                                        .on_click(cx.surface_listener(
+                                            |shell, event: &ClickEvent, _window, cx| {
+                                                if event.standard_click() {
+                                                    shell.export_runtime_diagnostic_bundle(cx);
+                                                }
+                                            },
+                                        ))
+                                        .child(self.text(T::RuntimeDiagnosticsExport)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(p::card_border_alpha(0.3))
+                        .pt(px(8.0))
+                        .child(distribution(
+                            self.text(T::RuntimeFrameConstruction),
+                            runtime.frame,
+                        ))
+                        .child(distribution(
+                            self.text(T::RuntimeNativePresent),
+                            runtime.present,
+                        ))
+                        .child(distribution(
+                            self.text(T::RuntimeInputLatency),
+                            runtime.input,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .py(px(5.0))
+                                .child(
+                                    div()
+                                        .min_w(px(190.0))
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .text_color(p::muted())
+                                        .child(self.text(T::RuntimeDiagnosticsBudgets)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .font_family(p::MONO_FONT)
+                                        .text_size(px(SETTINGS_META_SIZE))
+                                        .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                        .text_color(p::text())
+                                        .child(self.text_with(
+                                            T::RuntimeBudgetCounts,
+                                            &[
+                                                (
+                                                    "frame",
+                                                    &runtime.frame_budget_exceeded.to_string(),
                                                 ),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .rounded(px(6.0))
-                            .bg(p::hover())
-                            .px(px(9.0))
-                            .py(px(7.0))
-                            .text_size(px(10.0))
-                            .text_color(p::muted())
-                            .child(self.text(T::RuntimeDiagnosticsPrivacy)),
-                    ),
-            )
-            .into_any_element()
+                                                (
+                                                    "present",
+                                                    &runtime.present_budget_exceeded.to_string(),
+                                                ),
+                                                (
+                                                    "input",
+                                                    &runtime.input_budget_exceeded.to_string(),
+                                                ),
+                                                ("dirty", &runtime.max_dirty_surfaces.to_string()),
+                                            ],
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .rounded(px(6.0))
+                        .bg(p::hover())
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(px(SETTINGS_META_SIZE))
+                        .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                        .text_color(p::muted())
+                        .child(self.text(T::RuntimeDiagnosticsPrivacy)),
+                ),
+        )
+        .into_any_element()
     }
 
     pub(super) fn worktree_diagnostics_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2274,17 +2265,17 @@ impl ChroShell {
         let body = match &self.settings_state.worktree_diagnostics_panel.load {
             WorktreeDiagnosticsLoadState::NotLoaded | WorktreeDiagnosticsLoadState::Loading => {
                 div()
-                    .px(px(16.0))
-                    .py(px(15.0))
-                    .text_size(px(11.5))
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::muted())
                     .child(self.text(T::LoadingMessage))
                     .into_any_element()
             }
             WorktreeDiagnosticsLoadState::Failed(error) => div()
-                .px(px(16.0))
-                .py(px(15.0))
-                .text_size(px(11.0))
+                .px(px(SETTINGS_ROW_PADDING_X))
+                .py(px(SETTINGS_ROW_PADDING_Y))
+                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                 .text_color(p::error_text())
                 .child(format!(
                     "{}: {error}",
@@ -2315,25 +2306,31 @@ impl ChroShell {
                     .flex_col()
                     .child(
                         div()
-                            .px(px(16.0))
+                            .px(px(SETTINGS_ROW_PADDING_X))
                             .py(px(12.0))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .text_color(p::chevron())
+                                            .text_size(px(SETTINGS_META_SIZE))
+                                            .text_color(p::muted())
                                             .child(self.text(T::DeveloperWorktreeBaseDir)),
                                     )
                                     .child(
                                         div()
                                             .truncate()
                                             .font_family(p::MONO_FONT)
-                                            .text_size(px(10.5))
+                                            .text_size(px(SETTINGS_META_SIZE))
+                                            .line_height(px(SETTINGS_META_LINE_HEIGHT))
                                             .text_color(p::text())
                                             .child(payload.info.base_dir.clone()),
                                     ),
@@ -2341,7 +2338,8 @@ impl ChroShell {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(11.5))
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p::text())
                                     .child(total_size),
                             ),
@@ -2393,10 +2391,10 @@ impl ChroShell {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .rounded(px(3.0))
+                                        .rounded(px(4.0))
                                         .border_1()
                                         .border_color(p::card_border())
-                                        .text_size(px(11.0))
+                                        .text_size(px(SETTINGS_META_SIZE))
                                         .text_color(if finished_only {
                                             p::text()
                                         } else {
@@ -2420,11 +2418,11 @@ impl ChroShell {
                     .when(panel.entries().is_empty(), |list| {
                         list.child(
                             div()
-                                .px(px(16.0))
-                                .py(px(15.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
+                                .py(px(SETTINGS_ROW_PADDING_Y))
                                 .border_t_1()
                                 .border_color(p::card_border_alpha(0.3))
-                                .text_size(px(11.5))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                 .text_color(p::muted())
                                 .child(self.text(T::DeveloperWorktreeEmpty)),
                         )
@@ -2432,11 +2430,11 @@ impl ChroShell {
                     .when(!panel.entries().is_empty() && visible.is_empty(), |list| {
                         list.child(
                             div()
-                                .px(px(16.0))
-                                .py(px(15.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
+                                .py(px(SETTINGS_ROW_PADDING_Y))
                                 .border_t_1()
                                 .border_color(p::card_border_alpha(0.3))
-                                .text_size(px(11.5))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                 .text_color(p::muted())
                                 .child(locale.text(M::WorktreeFilterEmpty)),
                         )
@@ -2447,14 +2445,14 @@ impl ChroShell {
                             self.laid_out_for(vec!["settings.worktrees.select-all".into()], div()
                                 .id("worktree-select-all")
         .focusable().tab_stop(true).focus_visible(p::focus_ring_style)
-                                .h(px(34.0))
-                                .px(px(16.0))
+                                .h(px(36.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
                                 .border_t_1()
                                 .border_color(p::card_border_alpha(0.3))
-                                .text_size(px(10.5))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                 .text_color(p::muted())
                                 .when(!cleaning, |row| {
                                     row.cursor_pointer()
@@ -2489,7 +2487,8 @@ impl ChroShell {
                                             .rounded(px(5.0))
                                             .border_1()
                                             .border_color(p::card_border())
-                                            .text_size(px(10.0))
+                                            .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(p::error_text())
                                             .when(cleaning, |button| button.opacity(0.45))
                                             .when(!cleaning, |button| {
@@ -2531,10 +2530,11 @@ impl ChroShell {
                             self.laid_out_for(vec![format!("settings.worktree.toggle:{}", entry.path)], div()
                                 .id(("worktree-entry", index))
                                 .min_h(px(48.0))
-                                .px(px(16.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
+                                .py(px(8.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(9.0))
+                                .gap(px(10.0))
                                 .border_t_1()
                                 .border_color(p::card_border_alpha(0.3))
                                 .when(selected, |row| row.bg(p::primary_alpha(0.08)))
@@ -2555,7 +2555,7 @@ impl ChroShell {
                                 .child(
                                     div()
                                         .w(px(16.0))
-                                        .text_size(px(12.0))
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                         .text_color(if selected { p::blue() } else { p::muted() })
                                         .child(if selected { "☑" } else { "☐" }),
                                 )
@@ -2563,10 +2563,15 @@ impl ChroShell {
                                     div()
                                         .min_w_0()
                                         .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(12.0))
+                                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(p::text())
                                                 .child(entry.name.clone()),
                                         )
@@ -2574,12 +2579,13 @@ impl ChroShell {
                                             div()
                                                 .truncate()
                                                 .font_family(p::MONO_FONT)
-                                                .text_size(px(9.5))
-                                                .text_color(p::chevron())
+                                                .text_size(px(SETTINGS_META_SIZE))
+                                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                                .text_color(p::muted())
                                                 .child(entry.path.clone()),
                                         ),
                                 )
-                                .when_some(entry.modified_at.as_deref(), |row, modified| row.child(div().text_size(px(10.0)).text_color(p::muted()).child(crate::settings_policy::worktree_modified_time(modified))))
+                                .when_some(entry.modified_at.as_deref(), |row, modified| row.child(div().text_size(px(SETTINGS_META_SIZE)).text_color(p::muted()).child(crate::settings_policy::worktree_modified_time(modified))))
                                 .child(
                                     div()
                                         .flex_none()
@@ -2589,14 +2595,14 @@ impl ChroShell {
                                         .when_some(entry.project.clone(), |meta, project| {
                                             meta.child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(SETTINGS_META_SIZE))
                                                     .text_color(p::muted())
                                                     .child(project),
                                             )
                                         })
                                         .child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(px(SETTINGS_META_SIZE))
                                                 .text_color(activity_color)
                                                 .child(activity_label),
                                         ),
@@ -2604,7 +2610,7 @@ impl ChroShell {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_size(px(10.5))
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                         .text_color(p::muted())
                                         .child(size),
                                 )
@@ -2618,7 +2624,8 @@ impl ChroShell {
                                         .rounded(px(5.0))
                                         .border_1()
                                         .border_color(p::card_border())
-                                        .text_size(px(10.0))
+                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(p::error_text())
                                         .when(cleaning, |button| button.opacity(0.45))
                                         .when(!cleaning, |button| {
@@ -2646,84 +2653,93 @@ impl ChroShell {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(SETTINGS_SECTION_GAP))
             .child(self.archived_limit_section(cx))
             .child(
                 div()
-                    .px(px(2.0))
+                    .w_full()
                     .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(16.0))
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .px(px(2.0))
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(16.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p::text())
-                                    .child(self.text(T::DeveloperWorktreeTitle)),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_SECTION_TITLE_SIZE))
+                                            .line_height(px(SETTINGS_SECTION_TITLE_LINE_HEIGHT))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p::text())
+                                            .child(self.text(T::DeveloperWorktreeTitle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                            .text_color(p::muted())
+                                            .child(self.text(T::DeveloperWorktreeDescription)),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .mt(px(2.0))
-                                    .text_size(px(12.0))
-                                    .text_color(p::muted())
-                                    .child(self.text(T::DeveloperWorktreeDescription)),
+                                self.laid_out_for(
+                                    vec!["settings.worktrees.reload".into()],
+                                    div()
+                                        .id("worktrees-reload")
+                                        .h(px(SETTINGS_BUTTON_HEIGHT))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p::card_border())
+                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .when(loading || cleaning, |button| button.opacity(0.45))
+                                        .when(!loading && !cleaning, |button| {
+                                            button
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(p::hover()))
+                                                .on_click(cx.surface_listener(
+                                                    |shell, event: &ClickEvent, _window, cx| {
+                                                        if event.standard_click() {
+                                                            shell
+                                                                .ensure_worktree_diagnostics_loaded(
+                                                                    true, cx,
+                                                                );
+                                                        }
+                                                    },
+                                                ))
+                                        })
+                                        .child(icon("refresh-cw", 12.0, p::muted()))
+                                        .child(self.text(T::ReloadButton)),
+                                ),
                             ),
                     )
-                    .child(
-                        self.laid_out_for(
-                            vec!["settings.worktrees.reload".into()],
-                            div()
-                                .id("worktrees-reload")
-                                .h(px(29.0))
-                                .px(px(10.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .rounded(px(6.0))
-                                .text_size(px(10.5))
-                                .when(loading || cleaning, |button| button.opacity(0.45))
-                                .when(!loading && !cleaning, |button| {
-                                    button
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(p::hover()))
-                                        .on_click(cx.surface_listener(
-                                            |shell, event: &ClickEvent, _window, cx| {
-                                                if event.standard_click() {
-                                                    shell.ensure_worktree_diagnostics_loaded(
-                                                        true, cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                })
-                                .child(icon("refresh-cw", 12.0, p::muted()))
-                                .child(self.text(T::ReloadButton)),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(p::card_border_alpha(0.3))
-                    .bg(p::card_bg())
-                    .overflow_hidden()
-                    .child(body)
-                    .when_some(cleanup_feedback, |card, (failed, message)| {
-                        card.child(
-                            div()
-                                .px(px(16.0))
-                                .py(px(10.0))
-                                .border_t_1()
-                                .border_color(p::card_border_alpha(0.3))
-                                .text_size(px(10.5))
-                                .text_color(if failed { p::error_text() } else { p::added() })
-                                .child(message),
-                        )
-                    }),
+                    .child(settings_card().overflow_hidden().child(body).when_some(
+                        cleanup_feedback,
+                        |card, (failed, message)| {
+                            card.child(
+                                div()
+                                    .px(px(SETTINGS_ROW_PADDING_X))
+                                    .py(px(10.0))
+                                    .border_t_1()
+                                    .border_color(p::card_border_alpha(0.3))
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                    .text_color(if failed { p::error_text() } else { p::added() })
+                                    .child(message),
+                            )
+                        },
+                    )),
             )
             .into_any_element()
     }
@@ -2797,7 +2813,7 @@ impl ChroShell {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .text_size(px(11.0))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::muted())
                     .on_click(cx.surface_listener(|shell, _event, _window, cx| {
                         shell.clear_dev_flag_overrides(cx)
@@ -2821,7 +2837,7 @@ impl ChroShell {
                                 .get(&key)
                                 .copied();
                             div()
-                                .px(px(16.0))
+                                .px(px(SETTINGS_ROW_PADDING_X))
                                 .py(px(12.0))
                                 .flex()
                                 .flex_col()
@@ -2829,7 +2845,12 @@ impl ChroShell {
                                 .when(index > 0, |row| {
                                     row.border_t_1().border_color(p::card_border_alpha(0.3))
                                 })
-                                .child(div().text_size(px(12.0)).child(key.clone()))
+                                .child(
+                                    div()
+                                        .font_family(p::MONO_FONT)
+                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                        .child(key.clone()),
+                                )
                                 .child(
                                     div().flex().gap(px(8.0)).children(
                                         [
@@ -2853,10 +2874,12 @@ impl ChroShell {
                                                     .tab_stop(true)
                                                     .px(px(8.0))
                                                     .py(px(5.0))
-                                                    .rounded(px(4.0))
-                                                    .text_size(px(11.0))
+                                                    .rounded(px(5.0))
+                                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
                                                     .when(current == value, |button| {
-                                                        button.bg(p::hover())
+                                                        button
+                                                            .bg(p::hover())
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
                                                     })
                                                     .cursor_pointer()
                                                     .on_click(cx.surface_listener(
@@ -2890,17 +2913,19 @@ impl ChroShell {
     }
 
     pub(super) fn agents_settings_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let profile_error = match &self.executor_profile_update {
+        let agents = self.agents.read(cx);
+        let profile_error = match agents.profile_update() {
             ExecutorProfileUpdateState::Failed(error) => Some(error.clone()),
             ExecutorProfileUpdateState::Idle | ExecutorProfileUpdateState::Saving => {
-                match &self.executor_catalog {
+                match agents.catalog() {
                     ExecutorCatalogState::Failed(error) => Some(error.clone()),
                     _ => None,
                 }
             }
         };
-        let cli_loading = self.cli_status.is_loading();
-        let statuses = self.cli_status.status();
+        let cli_status = agents.cli_status().clone();
+        let cli_loading = cli_status.is_loading();
+        let statuses = cli_status.status();
         let mut installed = Vec::new();
         let mut missing = Vec::new();
         for agent in BaseCodingAgent::ALL {
@@ -2921,7 +2946,7 @@ impl ChroShell {
         let installed_section = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -2931,14 +2956,16 @@ impl ChroShell {
                         div()
                             .flex()
                             .items_center()
-                            .text_size(px(14.0))
+                            .text_size(px(SETTINGS_SECTION_TITLE_SIZE))
+                            .line_height(px(SETTINGS_SECTION_TITLE_LINE_HEIGHT))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(self.text(T::AgentsInstalledTitle))
                             .when(statuses.is_some(), |heading| {
                                 heading.child(
                                     div()
                                         .ml(px(8.0))
-                                        .text_size(px(10.0))
+                                        .text_size(px(SETTINGS_META_SIZE))
+                                        .font_weight(gpui::FontWeight::NORMAL)
                                         .text_color(p::muted())
                                         .child(
                                             self.text(T::AgentsInstalledCount)
@@ -2952,17 +2979,17 @@ impl ChroShell {
             .when(cli_loading && statuses.is_none(), |section| {
                 section.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                         .text_color(p::muted())
                         .child(self.text(T::AgentsCliStatusLoading)),
                 )
             })
             .when(
-                matches!(self.cli_status, CliStatusState::Failed { .. }),
+                matches!(cli_status, CliStatusState::Failed { .. }),
                 |section| {
                     section.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                             .text_color(p::error_text())
                             .child(self.text(T::AgentsCliStatusLoadError)),
                     )
@@ -2971,7 +2998,7 @@ impl ChroShell {
             .when(self.settings_state.agent_launch.load_failed(), |section| {
                 section.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                         .text_color(p::error_text())
                         .child(self.text(T::AgentsLaunchArgsLoadError)),
                 )
@@ -2979,7 +3006,7 @@ impl ChroShell {
             .when_some(profile_error, |section, error| {
                 section.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                         .text_color(p::error_text())
                         .child(error),
                 )
@@ -3002,24 +3029,11 @@ impl ChroShell {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(24.0))
-            .child(
-                div()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p::text())
-                            .child(self.text(T::SettingsTabsAgents)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .text_size(px(13.0))
-                            .text_color(p::muted())
-                            .child(self.text(T::AgentsSettingsDescription)),
-                    ),
-            )
+            .gap(px(SETTINGS_SECTION_GAP))
+            .child(settings_page_header(
+                self.text(T::SettingsTabsAgents),
+                Some(self.text(T::AgentsSettingsDescription).into()),
+            ))
             .child(self.default_profile_section(cx))
             .child(installed_section)
             .children(missing_section)
@@ -3029,8 +3043,8 @@ impl ChroShell {
 
     /// Failure strip under the appearance rows: a theme that could not be
     /// loaded or saved must not fail silently.
-    pub(super) fn appearance_error_content(&self) -> Option<AnyElement> {
-        let AppearanceConfigState::Failed { error, .. } = &self.settings_state.appearance_config
+    pub(super) fn appearance_error_content(&self, cx: &App) -> Option<AnyElement> {
+        let AppearanceConfigState::Failed { error, .. } = self.settings.read(cx).appearance()
         else {
             return None;
         };
@@ -3039,9 +3053,9 @@ impl ChroShell {
                 .w_full()
                 .border_t_1()
                 .border_color(p::card_border_alpha(0.3))
-                .px(px(20.0))
+                .px(px(SETTINGS_ROW_PADDING_X))
                 .py(px(9.0))
-                .text_size(px(11.0))
+                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                 .text_color(p::error_text())
                 .child(format!("{}: {error}", self.text(T::AppearanceSaveError)))
                 .into_any_element(),

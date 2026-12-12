@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use db::types::RunStatus;
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, TaskService};
+use local_runtime::TaskService;
 
 const BRANCH: &str = "ch/doomed";
 

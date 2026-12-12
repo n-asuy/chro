@@ -1,5 +1,4 @@
-//! The session screen (SwiftUI app: Session/SessionScreen.swift,
-//! SessionModel.swift; desktop: single-agent-session.tsx): the header with the
+//! The session screen (desktop: single-agent-session.tsx): the header with the
 //! title, find and the right panel, the branch chip, the conversation with its
 //! prompts pinned while their replies scroll, and under it the notices, the
 //! pending approval and the composer row.
@@ -30,11 +29,11 @@ use crate::services::conversation::{
     ApprovalResponse, ConflictBanner, ConversationFeed, ConversationService, Entry, EntryKind,
     History, OriginHistory, PendingApproval, PendingFollowUp, SessionConversation,
 };
-use crate::services::flags::FeatureFlag;
 use crate::shell::{Shell, Toast, DEFAULT_DURATION};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::{icon, Action};
 use chrono::{DateTime, Utc};
+use domain_rules::flags::Flag;
 use fluid_ui::text_input::TextInput;
 use gpui::{
     div, list, prelude::*, px, AnyView, App, Context, Entity, FollowMode, Global, IntoElement,
@@ -631,7 +630,7 @@ impl SessionScreen {
     fn offers_references(&self) -> bool {
         self.system
             .as_ref()
-            .is_some_and(|s| s.flags.is_enabled(FeatureFlag::SessionReferencesPopover))
+            .is_some_and(|s| s.flags.is_enabled(Flag::SessionReferencesPopover))
     }
 
     /// single-agent-session.tsx: the cloud result shows while Cloud is on, outside chats.

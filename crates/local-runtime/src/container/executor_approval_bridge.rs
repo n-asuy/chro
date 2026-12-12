@@ -2,44 +2,37 @@ use std::{collections::HashMap, sync::Arc};
 
 use approvals::{ApprovalResolvedData, ApprovalWaiter, Approvals, CreateApprovalRequest};
 use db::{models::TaskRecord, DBService};
-use events::MsgStore;
+use events::EventService;
 use executors::{ExecutorApprovalError, ExecutorApprovalService, QuestionStatus};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::RunApprovalPendingHook;
-
 /// Bridges runtime approval storage with the executor approval interface.
 pub struct ExecutorApprovalBridge {
-    approvals: Approvals<MsgStore>,
+    approvals: Approvals,
     task_run_id: Uuid,
-    /// Owning task, resolved once at construction. `None` only if the run row
-    /// could not be read; the awaiting-input flag is then skipped (the approval
-    /// flow itself is unaffected).
-    task_id: Option<Uuid>,
+    task_id: Uuid,
     db: DBService,
+    events: EventService,
     waiters: Mutex<HashMap<String, ApprovalWaiter>>,
-    /// Fired whenever this run raises an approval, so the delegation broker can
-    /// early-wake a sleeping parent. `None` outside a wired runtime (tests).
-    on_pending: Option<RunApprovalPendingHook>,
 }
 
 impl ExecutorApprovalBridge {
     pub fn new(
-        approvals: Approvals<MsgStore>,
+        approvals: Approvals,
         task_run_id: Uuid,
-        task_id: Option<Uuid>,
+        task_id: Uuid,
         db: DBService,
-        on_pending: Option<RunApprovalPendingHook>,
+        events: EventService,
     ) -> Arc<Self> {
         Arc::new(Self {
             approvals,
             task_run_id,
             task_id,
             db,
+            events,
             waiters: Mutex::new(HashMap::new()),
-            on_pending,
         })
     }
 
@@ -48,17 +41,15 @@ impl ExecutorApprovalBridge {
     /// logged and swallowed. The session-end cleanup in the container clears the
     /// flag unconditionally, so a missed clear here cannot strand the spinner.
     async fn set_awaiting_input(&self, awaiting: bool) {
-        let Some(task_id) = self.task_id else {
-            return;
-        };
-        if let Err(error) = TaskRecord::set_awaiting_input(self.db.pool(), task_id, awaiting).await
-        {
-            tracing::warn!(
+        let task_id = self.task_id;
+        match TaskRecord::set_awaiting_input(self.db.pool(), task_id, awaiting).await {
+            Ok(()) => self.events.task_changed(task_id).await,
+            Err(error) => tracing::warn!(
                 %task_id,
                 awaiting,
                 %error,
                 "failed to update awaiting_input flag"
-            );
+            ),
         }
     }
 
@@ -78,15 +69,6 @@ impl ExecutorApprovalBridge {
             .map_err(ExecutorApprovalError::request_failed)?;
 
         self.waiters.lock().await.insert(request.id.clone(), waiter);
-
-        // Rouse a delegating parent that may be asleep: a gated delegated child
-        // never completes, so the completion barrier alone would deadlock it.
-        // Best-effort and fire-and-forget; the approval round-trip does not
-        // depend on it.
-        if let Some(on_pending) = &self.on_pending {
-            on_pending(self.task_run_id, request.id.clone(), tool_name.to_string());
-        }
-
         Ok(request.id)
     }
 
@@ -171,7 +153,6 @@ impl ExecutorApprovalService for ExecutorApprovalBridge {
 mod tests {
     use super::*;
     use approvals::{ApprovalActor, ApprovalResponse, ApprovalStatus};
-    use tokio::sync::RwLock;
 
     /// Insert a project + task + run so the bridge has a real task row to flag.
     /// Returns `(task_id, task_run_id)`.
@@ -215,16 +196,14 @@ mod tests {
         db: &DBService,
         task_run_id: Uuid,
         task_id: Uuid,
-    ) -> (Arc<ExecutorApprovalBridge>, Approvals<MsgStore>) {
-        let msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let approvals = Approvals::new(msg_stores);
+    ) -> (Arc<ExecutorApprovalBridge>, Approvals) {
+        let approvals = Approvals::new(db.clone());
         let bridge = ExecutorApprovalBridge::new(
             approvals.clone(),
             task_run_id,
-            Some(task_id),
+            task_id,
             db.clone(),
-            None,
+            EventService::new(db.clone()),
         );
         (bridge, approvals)
     }

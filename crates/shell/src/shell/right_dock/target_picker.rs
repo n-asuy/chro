@@ -71,8 +71,12 @@ pub(in crate::shell) struct BranchRowModel {
 const TARGET_CHIP_MAX_WIDTH: f32 = 160.0;
 
 impl ChroShell {
-    fn review_target_candidates(&self, scope: backend_protocol::GitScope) -> Vec<TargetCandidate> {
-        let Some(review) = self.review_store.state(scope) else {
+    fn review_target_candidates(
+        &self,
+        scope: backend_protocol::GitScope,
+        cx: &App,
+    ) -> Vec<TargetCandidate> {
+        let Some(review) = self.workspace_store.read(cx).reviews().state(scope) else {
             return Vec::new();
         };
         let snapshot = &review.snapshot;
@@ -103,12 +107,12 @@ impl ChroShell {
         }
         let input =
             crate::input_chrome::build_text_input(cx, self.text(T::ReviewTargetSearchPlaceholder));
-        let change_shell = cx.entity();
-        let submit_shell = cx.entity();
+        let change_shell = cx.weak_entity();
+        let submit_shell = cx.weak_entity();
         input.update(cx, |input, _cx| {
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_shell.update(cx, |shell, cx| {
+                let _ = change_shell.update(cx, |shell, cx| {
                     shell.review_target_query = query;
                     if let Some(menu) = shell.review_target_menu.as_mut() {
                         menu.active_index = 0;
@@ -117,7 +121,7 @@ impl ChroShell {
                 });
             });
             input.set_on_submit(move |_query, _window, cx| {
-                submit_shell.update(cx, |shell, cx| shell.select_active_review_target(cx));
+                let _ = submit_shell.update(cx, |shell, cx| shell.select_active_review_target(cx));
             });
         });
         input.read(cx).focus_handle().focus(window, cx);
@@ -148,7 +152,9 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let current = self
-            .review_store
+            .workspace_store
+            .read(cx)
+            .reviews()
             .state(scope)
             .and_then(|review| review.snapshot.base_branch.clone());
         self.close_review_target_menu(cx);
@@ -162,7 +168,7 @@ impl ChroShell {
             return;
         };
         if let Some(candidate) = self
-            .review_target_candidates(menu.scope)
+            .review_target_candidates(menu.scope, cx)
             .into_iter()
             .nth(menu.active_index)
         {
@@ -180,7 +186,7 @@ impl ChroShell {
         let Some(menu) = self.review_target_menu else {
             return false;
         };
-        let count = self.review_target_candidates(menu.scope).len();
+        let count = self.review_target_candidates(menu.scope, cx).len();
         match key {
             "escape" => self.close_review_target_menu(cx),
             "up" | "arrowup" if count > 0 => {
@@ -399,10 +405,12 @@ impl ChroShell {
         let scope = menu.scope;
         let scope_key = review_scope_key(scope);
         let target = self
-            .review_store
+            .workspace_store
+            .read(cx)
+            .reviews()
             .state(scope)
             .and_then(|review| review.snapshot.base_branch.clone());
-        let candidates = self.review_target_candidates(scope);
+        let candidates = self.review_target_candidates(scope, cx);
         let local_count = candidates.iter().filter(|branch| !branch.is_remote).count();
         let section = |label: &'static str| {
             div()
@@ -508,9 +516,10 @@ impl ChroShell {
                 }
                 shell.close_review_target_menu(cx);
                 shell.review_target_press_dismissed = true;
-                let entity = cx.entity();
+                let entity = cx.weak_entity();
                 cx.defer(move |cx| {
-                    entity.update(cx, |shell, _cx| shell.review_target_press_dismissed = false)
+                    let _ =
+                        entity.update(cx, |shell, _cx| shell.review_target_press_dismissed = false);
                 });
             }))
             .document_child(

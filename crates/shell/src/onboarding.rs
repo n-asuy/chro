@@ -1432,31 +1432,39 @@ pub fn developer_panel(
     on_reset: OnboardingClick,
 ) -> AnyElement {
     div()
-        .rounded(px(8.0))
+        .rounded(px(crate::settings_view::SETTINGS_CARD_RADIUS))
         .border_1()
-        .border_color(p::card_border())
+        .border_color(p::card_border_alpha(0.35))
         .bg(p::card_bg())
         .child(
             div()
-                .px(px(16.0))
-                .py(px(13.0))
+                .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
+                .py(px(crate::settings_view::SETTINGS_ROW_PADDING_Y))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                                .line_height(px(
+                                    crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT,
+                                ))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(locale.text(M::OnboardingDeveloperTitle)),
                         )
                         .child(
                             div()
-                                .mt(px(2.0))
-                                .text_size(px(10.5))
+                                .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(
+                                    crate::settings_view::SETTINGS_DESCRIPTION_LINE_HEIGHT,
+                                ))
                                 .text_color(p::muted())
                                 .child(if complete {
                                     locale.text(M::OnboardingDeveloperCompleted)

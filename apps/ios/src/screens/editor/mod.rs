@@ -1,6 +1,6 @@
-//! A file opened from Files, Search, the diff or the gallery (SwiftUI app:
-//! Editor/FileScreen.swift; files-editor.tsx as a pushed screen): the viewer
-//! its extension picks, reading the checkout of its location.
+//! A file opened from Files, Search, the diff or the gallery (files-editor.tsx
+//! as a pushed screen): the viewer its extension picks, reading the checkout of
+//! its location.
 mod csv;
 mod document;
 mod html;
@@ -91,7 +91,7 @@ pub(crate) fn editor_status(
         .child(text.into())
 }
 
-/// A 44pt button around a `size` glyph (the SwiftUI app's `IconButton(size:)`).
+/// A 44pt button around a `size` glyph.
 pub(crate) fn tool_button(
     id: impl Into<ElementId>,
     glyph: &'static str,

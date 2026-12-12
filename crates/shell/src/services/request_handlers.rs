@@ -29,6 +29,7 @@ pub(super) async fn drain_workspace_requests(
     host: &super::backend_drivers::DriverHost,
     api: &SharedApiState,
 ) {
+    super::documents::start_writers(client, api);
     if api.drain_agent_models_refresh() {
         let client = client.clone();
         let api = api.clone();
@@ -39,13 +40,6 @@ pub(super) async fn drain_workspace_requests(
         });
     }
     for request in api.drain_workspace_tree_loads() {
-        // Keep UI-state GETs serialized with the session driver's write flushes.
-        // Refresh includes the persisted root list, not just directory pages.
-        if request.relative_path.is_none() {
-            if let Ok(ui_state) = client.get_ui_state_envelope().await {
-                api.publish_ui_state_envelope(ui_state);
-            }
-        }
         let client = client.clone();
         let api = api.clone();
         rt::spawn(async move {
@@ -138,17 +132,30 @@ pub(super) async fn drain_workspace_requests(
         let client = client.clone();
         let api = api.clone();
         rt::spawn(async move {
-            let result = client
-                .set_cbase_property(
-                    request.project_id,
-                    &SetPropertyRequest {
-                        file_path: request.file_path.clone(),
-                        key: request.key.clone(),
-                        value: request.value.clone(),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string());
+            let result = async {
+                let source = client
+                    .read_workspace_file(
+                        backend_protocol::WorkspaceScope::Project(request.project_id),
+                        &request.file_path,
+                    )
+                    .await?;
+                let expected_revision = source.file.revision.ok_or_else(|| {
+                    anyhow::anyhow!("row file has no revision; reload before editing")
+                })?;
+                client
+                    .set_cbase_property(
+                        request.project_id,
+                        &SetPropertyRequest {
+                            expected_revision: Some(expected_revision),
+                            file_path: request.file_path.clone(),
+                            key: request.key.clone(),
+                            value: request.value.clone(),
+                        },
+                    )
+                    .await
+            }
+            .await
+            .map_err(|error| error.to_string());
             api.publish_cbase_property_mutation(request, result);
         });
     }
@@ -854,8 +861,9 @@ pub(super) async fn drain_review_requests(client: &Backend, api: &SharedApiState
     for (scope, generation) in api.drain_review_refreshes() {
         let client = client.clone();
         let api = api.clone();
+        let include_diffs = api.claim_review_diffs(scope, rt::time::now());
         rt::spawn(async move {
-            let result = load_review_snapshot(&client, scope)
+            let result = load_review_snapshot(&client, scope, include_diffs)
                 .await
                 .map_err(|error| error.to_string());
             api.publish_review_refresh(scope, generation, result);

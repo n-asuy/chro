@@ -11,16 +11,16 @@
 
 use std::collections::BTreeMap;
 
-use db::models::{SessionCounts, SessionListItem, SessionWindow, TaskRecord};
+use db::models::{SessionCounts, SessionListItem, SessionWindow};
 use futures::stream::BoxStream;
-use json_patch::{AddOperation, Patch, PatchOperation, RemoveOperation, ReplaceOperation};
+use json_patch::{AddOperation, Patch, PatchOperation, RemoveOperation};
 use log_types::LogEntry;
 use serde_json::{Map, Value};
 use sqlx::{Pool, Sqlite};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 use uuid::Uuid;
 
-use crate::{escape_segment, parse_collection_patch, EventError, EventService};
+use crate::{escape_segment, EventError, EventService, TaskEvent};
 
 type Counts = BTreeMap<Uuid, SessionCounts>;
 
@@ -35,7 +35,7 @@ impl EventService {
 
         let pool = self.db.pool().clone();
         // Subscribe before the snapshot read so nothing falls in between.
-        let rx = self.resources.msg_store.subscribe();
+        let rx = self.subscribe_tasks();
         let (initial, counts) = snapshot(&pool, &window).await?;
         let live = futures::stream::unfold(
             Live {
@@ -86,7 +86,7 @@ async fn snapshot(
 }
 
 struct Live {
-    rx: Receiver<LogEntry>,
+    rx: Receiver<TaskEvent>,
     pool: Pool<Sqlite>,
     window: SessionWindow,
     counts: Counts,
@@ -96,13 +96,9 @@ impl Live {
     async fn next(mut self) -> Option<(Result<LogEntry, std::io::Error>, Self)> {
         loop {
             match self.rx.recv().await {
-                Ok(entry) => {
-                    let Some(change) = task_change(&entry) else {
-                        if matches!(entry, LogEntry::JsonPatch(_)) {
-                            continue;
-                        }
-                        // Lifecycle entries pass through, as on the task streams.
-                        return Some((Ok(entry), self));
+                Ok(event) => {
+                    let Some(change) = task_change(&event) else {
+                        continue;
                     };
                     let mut operations = vec![change];
                     match SessionListItem::counts(&self.pool).await {
@@ -122,7 +118,6 @@ impl Live {
                         missed,
                         "session list stream lagged; resyncing from snapshot"
                     );
-                    self.rx = self.rx.resubscribe();
                     let result = match snapshot(&self.pool, &self.window).await {
                         Ok((entry, counts)) => {
                             self.counts = counts;
@@ -138,23 +133,16 @@ impl Live {
     }
 }
 
-/// The session list operation for a hub entry that changes one task.
-fn task_change(entry: &LogEntry) -> Option<PatchOperation> {
-    let (operation, id) = parse_collection_patch(entry, "tasks")?;
-    let path = format!("/tasks/{}", escape_segment(&id.to_string()));
-    let value = match operation {
-        PatchOperation::Add(AddOperation { value, .. })
-        | PatchOperation::Replace(ReplaceOperation { value, .. }) => value,
-        PatchOperation::Remove(_) => return Some(PatchOperation::Remove(RemoveOperation { path })),
-        _ => return None,
-    };
-    let item = match serde_json::from_value::<TaskRecord>(value) {
-        Ok(task) => SessionListItem::from(task),
-        Err(err) => {
-            tracing::warn!(%id, error = %err, "task change is not a task record; not sent to the session list");
-            return None;
+/// The session list operation for a change to one task.
+fn task_change(event: &TaskEvent) -> Option<PatchOperation> {
+    let path = format!("/tasks/{}", escape_segment(&event.task_id().to_string()));
+    let task = match event {
+        TaskEvent::Upserted { task, .. } => task,
+        TaskEvent::Removed { .. } => {
+            return Some(PatchOperation::Remove(RemoveOperation { path }));
         }
     };
+    let item = SessionListItem::from((**task).clone());
     Some(if item.is_archived() {
         PatchOperation::Remove(RemoveOperation { path })
     } else {
@@ -193,14 +181,10 @@ fn counts_changes(before: &Counts, after: &Counts) -> Vec<PatchOperation> {
 
 #[cfg(test)]
 mod tests {
-    use db::types::TaskStatus;
+    use db::{models::TaskRecord, types::TaskStatus};
     use serde_json::json;
 
     use super::*;
-
-    fn task_patch(operation: PatchOperation) -> LogEntry {
-        LogEntry::from(Patch(vec![operation]))
-    }
 
     fn record(status: TaskStatus) -> TaskRecord {
         let mut task = TaskRecord::new(Uuid::new_v4(), "A session", Some("long".repeat(1000)));
@@ -208,59 +192,42 @@ mod tests {
         task
     }
 
+    fn upserted(task: &TaskRecord) -> TaskEvent {
+        TaskEvent::Upserted {
+            task: std::sync::Arc::new(task.clone()),
+            created: false,
+        }
+    }
+
     #[test]
     fn a_changed_task_becomes_its_item() {
         let task = record(TaskStatus::Completed);
         let path = format!("/tasks/{}", task.id);
-        for entry in [
-            task_patch(PatchOperation::Add(AddOperation {
-                path: path.clone(),
-                value: serde_json::to_value(&task).unwrap(),
-            })),
-            task_patch(PatchOperation::Replace(ReplaceOperation {
-                path: path.clone(),
-                value: serde_json::to_value(&task).unwrap(),
-            })),
-        ] {
-            let Some(PatchOperation::Add(add)) = task_change(&entry) else {
-                panic!("expected an add")
-            };
-            assert_eq!(add.path, path);
-            assert_eq!(
-                add.value,
-                serde_json::to_value(SessionListItem::from(task.clone())).unwrap(),
-                "the item, without the description"
-            );
-        }
+        let Some(PatchOperation::Add(add)) = task_change(&upserted(&task)) else {
+            panic!("expected an add")
+        };
+        assert_eq!(add.path, path);
+        assert_eq!(
+            add.value,
+            serde_json::to_value(SessionListItem::from(task.clone())).unwrap(),
+            "the item, without the description"
+        );
     }
 
     #[test]
     fn an_archived_or_deleted_task_leaves_the_list() {
         let task = record(TaskStatus::Cancelled);
         let path = format!("/tasks/{}", task.id);
-        let archived = task_patch(PatchOperation::Replace(ReplaceOperation {
-            path: path.clone(),
-            value: serde_json::to_value(&task).unwrap(),
-        }));
-        let deleted = task_patch(PatchOperation::Remove(RemoveOperation {
-            path: path.clone(),
-        }));
-        for entry in [archived, deleted] {
+        let deleted = TaskEvent::Removed {
+            task_id: task.id,
+            project_id: task.project_id,
+        };
+        for event in [upserted(&task), deleted] {
             assert!(
-                matches!(task_change(&entry), Some(PatchOperation::Remove(ref remove)) if remove.path == path),
-                "{entry:?}"
+                matches!(task_change(&event), Some(PatchOperation::Remove(ref remove)) if remove.path == path),
+                "{event:?}"
             );
         }
-    }
-
-    #[test]
-    fn other_collections_and_other_entries_are_not_task_changes() {
-        let run = task_patch(PatchOperation::Add(AddOperation {
-            path: format!("/task_runs/{}", Uuid::new_v4()),
-            value: json!({}),
-        }));
-        assert!(task_change(&run).is_none());
-        assert!(task_change(&LogEntry::Finished).is_none());
     }
 
     #[test]

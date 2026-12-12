@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use db::types::{RunStatus, TaskStatus};
+use local_runtime::TaskService;
 use local_runtime::{KeepReason, LocalRuntime};
-use runtime::{Runtime, TaskService};
 use uuid::Uuid;
 
 fn git(dir: &Path, args: &[&str]) -> bool {

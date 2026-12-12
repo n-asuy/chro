@@ -5,12 +5,8 @@ use super::backend::Backend;
 use backend_protocol::{ProjectId, RunId, StreamEvent, WorkspaceScope};
 use futures::FutureExt as _;
 use ui_core::host::Tick;
-use uuid::Uuid;
 
-use super::session_driver::CdpBrowserFollower;
-use super::{
-    rt, CbaseInvalidation, CdpBrowserSpec, GalleryResult, OpenDocumentInvalidation, SharedApiState,
-};
+use super::{rt, CbaseInvalidation, GalleryResult, OpenDocumentInvalidation, SharedApiState};
 
 pub(super) struct ReviewEventFollower {
     pub(super) handle: rt::JoinHandle<()>,
@@ -281,31 +277,6 @@ pub(super) fn follow_gallery_repo_events(
             }
         }
     })
-}
-
-pub(super) fn follow_cdp_browser(
-    client: Backend,
-    api: SharedApiState,
-    tab_id: Uuid,
-    spec: CdpBrowserSpec,
-) -> CdpBrowserFollower {
-    let mut subscription = client.subscribe_browser(backend_protocol::BrowserQuery {
-        url: spec.initial_url.clone(),
-        headless: Some(spec.headless),
-        width: None,
-        height: None,
-    });
-    let commands = subscription.commands.clone();
-    let handle = rt::spawn(async move {
-        while let Some(event) = subscription.events.recv().await {
-            api.publish_cdp_browser_event(tab_id, event);
-        }
-    });
-    CdpBrowserFollower {
-        spec,
-        commands,
-        handle,
-    }
 }
 
 /// The least time between the starts of two review refreshes: one costs the

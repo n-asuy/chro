@@ -34,7 +34,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             String::from_utf8(request).unwrap()
         });
-        (BackendClient::new(&url), task)
+        (backend_client::native_client(&url), task)
     }
 
     #[tokio::test]

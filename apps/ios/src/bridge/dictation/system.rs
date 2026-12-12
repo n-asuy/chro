@@ -1,7 +1,5 @@
-//! `SpeechEngine` on the phone's own recognizer, fed by the microphone or,
-//! with `-ChroAudioInput <path>`, by a file (the SwiftUI app's
-//! SystemSpeechEngine.swift, AudioInput.swift, SpeechRecognizers.swift and
-//! DictationPermissions.swift).
+//! `SpeechEngine` on the phone's own recognizer, fed by the microphone or, with
+//! `-ChroAudioInput <path>`, by a file.
 //!
 //! The recognizer is `SFSpeechRecognizer`: on the device where it has the
 //! language's model, otherwise through Apple's speech service (reported as
@@ -14,8 +12,8 @@ use super::engine::{
     DictationPermission, SpeechEnding, SpeechEngine, SpeechEvent, SpeechLanguageStatus,
     SpeechModel, SpeechRecognitionPlace, SpeechStart,
 };
-use super::meter::SpeechMeter;
 use block2::RcBlock;
+use domain_rules::voice_level::LevelMeter;
 use futures::channel::{mpsc::UnboundedSender, oneshot};
 use futures::future::LocalBoxFuture;
 use objc2::rc::Retained;
@@ -558,17 +556,17 @@ fn observe_interruptions(
 
 // Levels
 
-/// Measures the audio on the audio thread (`SpeechMeter`) and reports it,
+/// Measures the audio on the audio thread (`LevelMeter`) and reports it,
 /// with the words, in the order it happened.
 struct LevelReporter {
-    meter: Mutex<SpeechMeter>,
+    meter: Mutex<LevelMeter>,
     events: Mutex<Option<UnboundedSender<SpeechEvent>>>,
 }
 
 impl LevelReporter {
     fn new(events: UnboundedSender<SpeechEvent>) -> Self {
         Self {
-            meter: Mutex::new(SpeechMeter::new()),
+            meter: Mutex::new(LevelMeter::default()),
             events: Mutex::new(Some(events)),
         }
     }
@@ -616,7 +614,7 @@ impl LevelReporter {
 
 // Recognition
 
-/// The words of one recording (the SwiftUI app's `LegacyRecognition`).
+/// The words of one recording.
 struct Recognition {
     request: Shared<SFSpeechAudioBufferRecognitionRequest>,
     task: Mutex<Option<Shared<SFSpeechRecognitionTask>>>,

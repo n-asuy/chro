@@ -5,6 +5,10 @@ use server_contract::{Diff, WorkingDiffEntry};
 
 use crate::PatchDocument;
 
+/// Largest pair of file contents (old plus new, in bytes) a client diffs
+/// line by line; past it the diff shows as too large to render.
+pub const MAX_INLINE_DIFF_BYTES: usize = 512 * 1024;
+
 /// The pinned server has emitted both `{type:"DIFF", content:{...}}` and a
 /// legacy raw diff value. Retain both forms exactly like the original hook,
 /// skip unrelated sentinels, and use the map key as the canonical path.

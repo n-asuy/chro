@@ -16,7 +16,7 @@ use codex_app_server_protocol::{
     GetAuthStatusParams, GetAuthStatusResponse, InitializeCapabilities, InitializeParams,
     InitializeResponse, JSONRPCError, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse,
     McpServerElicitationRequestParams, McpServerElicitationRequestResponse, RequestId, SandboxMode,
-    ServerRequest, TurnStartResponse, UserInput,
+    ServerRequest, UserInput,
 };
 use codex_protocol::protocol::ReviewDecision;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::jsonrpc::{JsonRpcCallbacks, JsonRpcPeer};
 use crate::{
     approvals::{ExecutorApprovalError, ExecutorApprovalService, QuestionStatus},
-    executors::ExecutorError,
+    executors::{ExecutorError, RunOutcome},
 };
 
 use super::mcp_approval::{
@@ -138,6 +138,24 @@ pub struct ThreadMetadata {
     pub id: String,
 }
 
+/// Narrow `turn/start` response shape so new `Turn` fields, `TurnStatus`
+/// variants, or `ThreadItem` variants never break starting a turn.
+#[derive(Debug, Deserialize)]
+pub struct CompatibleTurnResponse {
+    pub turn: TurnMetadata,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TurnMetadata {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemApprovalParams {
+    item_id: String,
+}
+
 impl AppServerClient {
     pub fn new(
         log_writer: LogWriter,
@@ -215,7 +233,7 @@ impl AppServerClient {
         &self,
         conversation_id: String,
         message: String,
-    ) -> Result<TurnStartResponse, ExecutorError> {
+    ) -> Result<CompatibleTurnResponse, ExecutorError> {
         let request = self.request(
             "turn/start",
             TurnStartRequest {
@@ -240,6 +258,89 @@ impl AppServerClient {
         self.send_request(request).await
     }
 
+    async fn handle_command_execution_approval(
+        &self,
+        peer: &JsonRpcPeer,
+        request_id: RequestId,
+        tool_call_id: &str,
+    ) -> Result<(), ExecutorError> {
+        // Keep the conversation lifecycle keyed by the item id used by
+        // item/started and item/completed; approval_id is request-scoped.
+        let status = match self
+            .request_tool_approval("bash", "codex.exec_command", tool_call_id)
+            .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::error!("failed to request command approval: {err}");
+                ApprovalStatus::Denied {
+                    reason: Some("approval service error".to_string()),
+                }
+            }
+        };
+        self.log_writer
+            .log_raw(
+                &Approval::approval_response(
+                    tool_call_id.to_string(),
+                    "codex.exec_command".to_string(),
+                    status.clone(),
+                )
+                .raw(),
+            )
+            .await?;
+
+        let (decision, feedback) = self.review_decision(&status).await?;
+        let response = CommandExecutionRequestApprovalResponse {
+            decision: CommandExecutionApprovalDecision::from(decision),
+        };
+        send_server_response(peer, request_id, response).await?;
+        if let Some(message) = feedback {
+            tracing::debug!("queueing exec denial feedback: {message}");
+            self.enqueue_feedback(message).await;
+        }
+        Ok(())
+    }
+
+    async fn handle_file_change_approval(
+        &self,
+        peer: &JsonRpcPeer,
+        request_id: RequestId,
+        item_id: &str,
+    ) -> Result<(), ExecutorError> {
+        let status = match self
+            .request_tool_approval("edit", "codex.apply_patch", item_id)
+            .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::error!("failed to request patch approval: {err}");
+                ApprovalStatus::Denied {
+                    reason: Some("approval service error".to_string()),
+                }
+            }
+        };
+        self.log_writer
+            .log_raw(
+                &Approval::approval_response(
+                    item_id.to_string(),
+                    "codex.apply_patch".to_string(),
+                    status.clone(),
+                )
+                .raw(),
+            )
+            .await?;
+        let (decision, feedback) = self.review_decision(&status).await?;
+        let response = FileChangeRequestApprovalResponse {
+            decision: file_change_decision(decision),
+        };
+        send_server_response(peer, request_id, response).await?;
+        if let Some(message) = feedback {
+            tracing::debug!("queueing patch denial feedback: {message}");
+            self.enqueue_feedback(message).await;
+        }
+        Ok(())
+    }
+
     async fn handle_server_request(
         &self,
         peer: &JsonRpcPeer,
@@ -247,76 +348,12 @@ impl AppServerClient {
     ) -> Result<(), ExecutorError> {
         match request {
             ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
-                // Keep the conversation lifecycle keyed by the item id used by
-                // item/started and item/completed; approval_id is request-scoped.
-                let tool_call_id = &params.item_id;
-                let status = match self
-                    .request_tool_approval("bash", "codex.exec_command", tool_call_id)
+                self.handle_command_execution_approval(peer, request_id, &params.item_id)
                     .await
-                {
-                    Ok(status) => status,
-                    Err(err) => {
-                        tracing::error!("failed to request command approval: {err}");
-                        ApprovalStatus::Denied {
-                            reason: Some("approval service error".to_string()),
-                        }
-                    }
-                };
-                self.log_writer
-                    .log_raw(
-                        &Approval::approval_response(
-                            tool_call_id.to_string(),
-                            "codex.exec_command".to_string(),
-                            status.clone(),
-                        )
-                        .raw(),
-                    )
-                    .await?;
-
-                let (decision, feedback) = self.review_decision(&status).await?;
-                let response = CommandExecutionRequestApprovalResponse {
-                    decision: CommandExecutionApprovalDecision::from(decision),
-                };
-                send_server_response(peer, request_id, response).await?;
-                if let Some(message) = feedback {
-                    tracing::debug!("queueing exec denial feedback: {message}");
-                    self.enqueue_feedback(message).await;
-                }
-                Ok(())
             }
             ServerRequest::FileChangeRequestApproval { request_id, params } => {
-                let status = match self
-                    .request_tool_approval("edit", "codex.apply_patch", &params.item_id)
+                self.handle_file_change_approval(peer, request_id, &params.item_id)
                     .await
-                {
-                    Ok(status) => status,
-                    Err(err) => {
-                        tracing::error!("failed to request patch approval: {err}");
-                        ApprovalStatus::Denied {
-                            reason: Some("approval service error".to_string()),
-                        }
-                    }
-                };
-                self.log_writer
-                    .log_raw(
-                        &Approval::approval_response(
-                            params.item_id.clone(),
-                            "codex.apply_patch".to_string(),
-                            status.clone(),
-                        )
-                        .raw(),
-                    )
-                    .await?;
-                let (decision, feedback) = self.review_decision(&status).await?;
-                let response = FileChangeRequestApprovalResponse {
-                    decision: file_change_decision(decision),
-                };
-                send_server_response(peer, request_id, response).await?;
-                if let Some(message) = feedback {
-                    tracing::debug!("queueing patch denial feedback: {message}");
-                    self.enqueue_feedback(message).await;
-                }
-                Ok(())
             }
             ServerRequest::ApplyPatchApproval { request_id, params } => {
                 let status = match self
@@ -634,7 +671,7 @@ impl AppServerClient {
         };
         tokio::spawn(async move {
             if let Err(err) = peer
-                .request::<TurnStartResponse, _>(
+                .request::<CompatibleTurnResponse, _>(
                     request.request_id.clone(),
                     &request,
                     request.method,
@@ -650,6 +687,98 @@ impl AppServerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn_completed(turn: Value) -> JSONRPCNotification {
+        serde_json::from_value(serde_json::json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thread-1", "turn": turn },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_completed_turn_succeeds() {
+        let notification = turn_completed(serde_json::json!({
+            "id": "turn-1", "items": [], "status": "completed",
+        }));
+        assert_eq!(
+            turn_outcome(&notification, Some("thread-1")),
+            Some(RunOutcome::Succeeded)
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_fails_with_its_error() {
+        let notification = turn_completed(serde_json::json!({
+            "id": "turn-1", "items": [], "status": "failed",
+            "error": { "message": "usage limit reached", "codexErrorInfo": null },
+        }));
+        assert_eq!(
+            turn_outcome(&notification, Some("thread-1")),
+            Some(RunOutcome::Failed {
+                reason: "usage limit reached".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_cancelled() {
+        let notification = turn_completed(serde_json::json!({
+            "id": "turn-1", "items": [], "status": "interrupted",
+        }));
+        assert_eq!(
+            turn_outcome(&notification, Some("thread-1")),
+            Some(RunOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_turn_completed_without_a_known_status_is_not_a_success() {
+        let notification = turn_completed(serde_json::json!({
+            "id": "turn-1", "items": [], "status": "someFutureStatus",
+        }));
+        assert!(matches!(
+            turn_outcome(&notification, Some("thread-1")),
+            Some(RunOutcome::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_subagent_turn_completing_does_not_end_the_root_turn() {
+        let subagent_turn: JSONRPCNotification = serde_json::from_value(serde_json::json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": "subagent-thread-1",
+                "turn": { "id": "sub-turn-1", "items": [], "status": "completed" }
+            },
+        }))
+        .unwrap();
+        assert_eq!(turn_outcome(&subagent_turn, Some("root-thread")), None);
+
+        let subagent_legacy: JSONRPCNotification = serde_json::from_value(serde_json::json!({
+            "method": "codex/event/task_complete",
+            "params": { "conversationId": "subagent-thread-1" },
+        }))
+        .unwrap();
+        assert_eq!(turn_outcome(&subagent_legacy, Some("root-thread")), None);
+    }
+
+    #[test]
+    fn the_legacy_task_complete_event_succeeds_and_other_events_do_not_end_the_turn() {
+        let legacy: JSONRPCNotification = serde_json::from_value(serde_json::json!({
+            "method": "codex/event/task_complete", "params": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            turn_outcome(&legacy, Some("thread-1")),
+            Some(RunOutcome::Succeeded)
+        );
+        let progress: JSONRPCNotification = serde_json::from_value(serde_json::json!({
+            "method": "item/started", "params": {},
+        }))
+        .unwrap();
+        assert_eq!(turn_outcome(&progress, Some("thread-1")), None);
+    }
 
     /// The app server rejects a request that carries a field it has retired,
     /// even when the value is `null`, so an unset field must not reach the wire
@@ -780,7 +909,8 @@ mod tests {
     struct FakeServer {
         to_client: tokio::io::DuplexStream,
         from_client: tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
-        _client: Arc<AppServerClient>,
+        client: Arc<AppServerClient>,
+        outcome_rx: crate::executors::OutcomeReceiver,
     }
 
     impl FakeServer {
@@ -796,19 +926,20 @@ mod tests {
                 auto_approve,
                 CancellationToken::new(),
             );
-            let (exit_tx, _exit_rx) = tokio::sync::oneshot::channel();
+            let (outcome, outcome_rx) = crate::executors::OutcomeSender::channel();
             let peer = super::super::jsonrpc::JsonRpcPeer::spawn(
                 client_stdin,
                 client_stdout,
                 client.clone(),
-                super::super::jsonrpc::ExitSignalSender::new(exit_tx),
+                outcome,
             );
             client.connect(peer);
 
             Self {
                 to_client,
                 from_client: tokio::io::BufReader::new(from_client).lines(),
-                _client: client,
+                client,
+                outcome_rx,
             }
         }
 
@@ -922,6 +1053,103 @@ mod tests {
             "a form this client cannot render is declined, never left hanging"
         );
     }
+
+    #[tokio::test]
+    async fn subagent_turn_completion_keeps_the_session_running_until_root_turn_completes() {
+        let mut server = FakeServer::start(true);
+        server
+            .client
+            .register_session("root-thread")
+            .await
+            .expect("root session should register");
+
+        // Sub-agent 1 finishes its turn while sub-agent 2 and the root thread are still working.
+        server
+            .send(serde_json::json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "subagent-1",
+                    "turn": { "id": "sub-turn-1", "items": [], "status": "completed" }
+                }
+            }))
+            .await;
+
+        // The peer must still be alive and answering server requests afterwards.
+        server.send(mcp_approval_request(99)).await;
+        let reply = server
+            .next_reply()
+            .await
+            .expect("client must stay alive after a sub-agent turn completes");
+        assert_eq!(reply["id"], serde_json::json!(99));
+
+        // Now the root thread finishes its turn.
+        server
+            .send(serde_json::json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "root-thread",
+                    "turn": { "id": "root-turn-1", "items": [], "status": "completed" }
+                }
+            }))
+            .await;
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), server.outcome_rx)
+            .await
+            .expect("root turn completion should report outcome")
+            .expect("outcome channel should succeed");
+        assert_eq!(outcome, RunOutcome::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn command_approval_accepts_relative_command_action_paths() {
+        let mut server = FakeServer::start(true);
+        server
+            .send(serde_json::json!({
+                "method": "item/commandExecution/requestApproval",
+                "id": 11,
+                "params": {
+                    "kind": "command",
+                    "threadId": "root-thread",
+                    "turnId": "turn-1",
+                    "itemId": "cmd-1",
+                    "startedAtMs": 1000,
+                    "environmentId": null,
+                    "cwd": "relative/subdir",
+                    "commandActions": [{
+                        "type": "read",
+                        "command": "cat world.rs",
+                        "name": "world.rs",
+                        "path": "world.rs"
+                    }]
+                }
+            }))
+            .await;
+
+        let reply = server
+            .next_reply()
+            .await
+            .expect("client should approve command even with relative paths");
+        assert_eq!(reply["id"], serde_json::json!(11));
+        assert_eq!(
+            reply["result"]["decision"],
+            serde_json::json!("acceptForSession")
+        );
+    }
+
+    #[test]
+    fn turn_start_response_ignores_unknown_turn_fields_and_items() {
+        let response = serde_json::from_value::<CompatibleTurnResponse>(serde_json::json!({
+            "turn": {
+                "id": "turn-42",
+                "items": [{ "type": "subAgentActivity", "id": "sa-1" }],
+                "itemsView": "full",
+                "status": "someFutureInProgressStatus",
+                "error": null
+            }
+        }))
+        .expect("unknown turn fields should not prevent decoding turn/start response");
+        assert_eq!(response.turn.id, "turn-42");
+    }
 }
 
 #[async_trait]
@@ -933,6 +1161,27 @@ impl JsonRpcCallbacks for AppServerClient {
         request: JSONRPCRequest,
     ) -> Result<(), ExecutorError> {
         self.log_writer.log_raw(raw).await?;
+        match request.method.as_str() {
+            "item/commandExecution/requestApproval" => {
+                if let Some(params) = request.params.as_ref().and_then(|params| {
+                    serde_json::from_value::<ItemApprovalParams>(params.clone()).ok()
+                }) {
+                    return self
+                        .handle_command_execution_approval(peer, request.id, &params.item_id)
+                        .await;
+                }
+            }
+            "item/fileChange/requestApproval" => {
+                if let Some(params) = request.params.as_ref().and_then(|params| {
+                    serde_json::from_value::<ItemApprovalParams>(params.clone()).ok()
+                }) {
+                    return self
+                        .handle_file_change_approval(peer, request.id, &params.item_id)
+                        .await;
+                }
+            }
+            _ => {}
+        }
         match ServerRequest::try_from(request.clone()) {
             Ok(server_request) => self.handle_server_request(peer, server_request).await,
             Err(err) => {
@@ -969,34 +1218,91 @@ impl JsonRpcCallbacks for AppServerClient {
         _peer: &JsonRpcPeer,
         raw: &str,
         notification: JSONRPCNotification,
-    ) -> Result<bool, ExecutorError> {
+    ) -> Result<Option<RunOutcome>, ExecutorError> {
         self.log_writer.log_raw(raw).await?;
+        let expected_thread_id = self.conversation_id.lock().await.clone();
 
-        let method = notification.method.as_str();
-        if method == "turn/completed" {
-            return Ok(true);
+        if notification.method == "codex/event/turn_aborted" {
+            if notification_matches_thread(&notification, expected_thread_id.as_deref()) {
+                tracing::debug!("codex turn aborted; flushing feedback queue");
+                self.flush_pending_feedback().await;
+            }
+            return Ok(None);
         }
-
-        if !method.starts_with("codex/event") {
-            return Ok(false);
-        }
-
-        if method.ends_with("turn_aborted") {
-            tracing::debug!("codex turn aborted; flushing feedback queue");
-            self.flush_pending_feedback().await;
-            return Ok(false);
-        }
-
-        let has_finished = method
-            .strip_prefix("codex/event/")
-            .is_some_and(|suffix| suffix == "task_complete");
-
-        Ok(has_finished)
+        Ok(turn_outcome(&notification, expected_thread_id.as_deref()))
     }
 
     async fn on_non_json(&self, raw: &str) -> Result<(), ExecutorError> {
         self.log_writer.log_raw(raw).await?;
         Ok(())
+    }
+}
+
+fn notification_thread_id(notification: &JSONRPCNotification) -> Option<&str> {
+    let params = notification.params.as_ref()?;
+    params
+        .get("threadId")
+        .or_else(|| params.get("conversationId"))
+        .and_then(Value::as_str)
+}
+
+fn notification_matches_thread(
+    notification: &JSONRPCNotification,
+    expected_thread_id: Option<&str>,
+) -> bool {
+    match (expected_thread_id, notification_thread_id(notification)) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    }
+}
+
+/// How a notification ends the turn, if it does.
+///
+/// `turn/completed` carries the turn's status: a completed turn succeeded,
+/// an interrupted one was stopped, and a failed one (or one with a status
+/// this client does not know) failed. The legacy `task_complete` event ends a
+/// turn that succeeded.
+///
+/// Codex multiplexes child sub-agent threads over the same app-server stream.
+/// When `expected_thread_id` is set, only a terminal notification for the root
+/// thread ends the session turn; a child sub-agent completing its own turn must
+/// leave the server running until the parent finishes waiting and concludes.
+fn turn_outcome(
+    notification: &JSONRPCNotification,
+    expected_thread_id: Option<&str>,
+) -> Option<RunOutcome> {
+    if !notification_matches_thread(notification, expected_thread_id) {
+        return None;
+    }
+    match notification.method.as_str() {
+        "turn/completed" => {
+            let turn = notification
+                .params
+                .as_ref()
+                .and_then(|params| params.get("turn"));
+            let status = turn
+                .and_then(|turn| turn.get("status"))
+                .and_then(Value::as_str);
+            Some(match status {
+                Some("completed") => RunOutcome::Succeeded,
+                Some("interrupted") => RunOutcome::Cancelled,
+                Some("failed") => RunOutcome::Failed {
+                    reason: turn
+                        .and_then(|turn| turn.pointer("/error/message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex reported the turn as failed.")
+                        .to_string(),
+                },
+                other => RunOutcome::Failed {
+                    reason: format!(
+                        "Codex ended the turn with status {}.",
+                        other.unwrap_or("(none)")
+                    ),
+                },
+            })
+        }
+        "codex/event/task_complete" => Some(RunOutcome::Succeeded),
+        _ => None,
     }
 }
 

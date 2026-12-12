@@ -41,10 +41,12 @@ pub(crate) struct RuntimeIdentity {
 
 impl RuntimeIdentity {
     pub fn new(db_path: &Path, url: String) -> anyhow::Result<Self> {
-        let owner_token = owner_token(
-            std::env::var(OWNER_TOKEN_ENV).ok(),
-            std::env::var(LAUNCHER_TOKEN_ENV).ok(),
-        )?;
+        let pinned = std::env::var(OWNER_TOKEN_ENV).ok();
+        let launcher = std::env::var(LAUNCHER_TOKEN_ENV).ok();
+        // Consume the launch credential before validation can return early or
+        // any executor can inherit this server's environment.
+        std::env::remove_var(LAUNCHER_TOKEN_ENV);
+        let owner_token = owner_token(pinned, launcher)?;
         Ok(Self {
             runtime_id: Uuid::new_v4().to_string(),
             owner_token,
@@ -134,6 +136,40 @@ mod tests {
         assert_eq!(first.file, second.file);
         assert_ne!(first.runtime_id, second.runtime_id);
         assert!(Uuid::parse_str(&first.runtime_id).is_ok());
+    }
+
+    #[test]
+    fn launcher_credential_is_consumed_even_when_validation_fails() {
+        const CHILD: &str = "CHRO_IDENTITY_CONSUMPTION_TEST";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let result = RuntimeIdentity::new(
+                Path::new("/tmp/identity-test/db.sqlite"),
+                "http://127.0.0.1:0".into(),
+            );
+            assert!(std::env::var_os(LAUNCHER_TOKEN_ENV).is_none());
+            assert_eq!(result.is_ok(), mode == "valid");
+            if let Ok(identity) = result {
+                assert_eq!(identity.owner_token, TOKEN);
+            }
+            return;
+        }
+        for (mode, launcher, pinned) in [
+            ("short", "short", None),
+            ("valid", TOKEN, None),
+            (
+                "conflict",
+                TOKEN,
+                Some("abcdefghijabcdefghijabcdefghij0123"),
+            ),
+        ] {
+            let mut command = process::std_command(std::env::current_exe().unwrap());
+            command.args(["--exact", "runtime_identity::tests::launcher_credential_is_consumed_even_when_validation_fails", "--nocapture"])
+                .env(CHILD, mode).env(LAUNCHER_TOKEN_ENV, launcher).env_remove(OWNER_TOKEN_ENV);
+            if let Some(pinned) = pinned {
+                command.env(OWNER_TOKEN_ENV, pinned);
+            }
+            assert!(command.status().unwrap().success(), "{mode}");
+        }
     }
 
     const TOKEN: &str = "01234567890123456789012345678901";

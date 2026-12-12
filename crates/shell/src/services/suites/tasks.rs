@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn project_open_paths_coalesce_and_results_are_delivered_once() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.request_project_open("/repo".into());
     api.request_project_open("/repo".into());
     assert_eq!(api.drain_project_paths(), vec!["/repo"]);
@@ -13,19 +13,17 @@ fn project_open_paths_coalesce_and_results_are_delivered_once() {
         path: "/repo".into(),
         result: Err("not a repository".into()),
     });
-    let first = api.ui_feed_if_newer(0).expect("result revises feed");
+    let first = feeds.take().expect("result revises feed");
     assert_eq!(first.project_open_results.len(), 1);
 
     api.publish_backend(backend_tick(2));
-    let second = api
-        .ui_feed_if_newer(first.revision)
-        .expect("backend change revises feed");
+    let second = feeds.take().expect("backend change revises feed");
     assert!(second.project_open_results.is_empty());
 }
 
 #[test]
 fn archive_request_keeps_cancel_before_status_intent_and_is_one_shot() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     api.request_task_status_change(task_id, backend_protocol::TaskStatus::Cancelled, true);
     assert_eq!(
@@ -41,7 +39,7 @@ fn archive_request_keeps_cancel_before_status_intent_and_is_one_shot() {
 
 #[test]
 fn task_title_changes_coalesce_and_results_are_delivered_once() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     api.request_task_title_change(task_id, "old".into());
     api.request_task_title_change(task_id, "new".into());
@@ -56,16 +54,16 @@ fn task_title_changes_coalesce_and_results_are_delivered_once() {
         requested_title: "new".into(),
         result: Err("offline".into()),
     });
-    let first = api.ui_feed_if_newer(0).expect("title result revises feed");
+    let first = feeds.take().expect("title result revises feed");
     assert_eq!(first.task_title_results.len(), 1);
     api.publish_backend(backend_tick(3));
-    let second = api.ui_feed_if_newer(first.revision).unwrap();
+    let second = feeds.take().unwrap();
     assert!(second.task_title_results.is_empty());
 }
 
 #[test]
 fn task_fork_keeps_workspace_choice_and_delivers_the_new_task_once() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let source_task_id = TaskId::from_uuid(Uuid::new_v4());
     api.request_task_fork(
         source_task_id,
@@ -128,11 +126,39 @@ fn task_fork_keeps_workspace_choice_and_delivers_the_new_task_once() {
         source_task_id,
         result: Ok(response),
     });
-    let first = api.ui_feed_if_newer(0).expect("fork result revises feed");
+    let first = feeds.take().expect("fork result revises feed");
     assert_eq!(first.task_fork_results.len(), 1);
-    assert!(first.tasks.iter().any(|task| task.id == forked_task_id));
+    assert!(first
+        .session
+        .tasks
+        .iter()
+        .flatten()
+        .any(|task| task.id == forked_task_id));
 
     api.publish_backend(backend_tick(4));
-    let second = api.ui_feed_if_newer(first.revision).unwrap();
+    let second = feeds.take().unwrap();
     assert!(second.task_fork_results.is_empty());
+}
+
+/// A relative-time boundary reaches the window once, as a signal of its own
+/// rather than a copy of the session list.
+#[test]
+fn a_relative_time_boundary_is_sent_once() {
+    let (api, mut feeds) = SharedApiState::new();
+    api.publish_relative_times_elapsed();
+    let feed = feeds.take().expect("the boundary revises the feed");
+    assert!(feed.session.relative_times);
+    assert_eq!(
+        feed.session,
+        SessionFeedDelta {
+            relative_times: true,
+            ..SessionFeedDelta::default()
+        },
+        "no session data rides along"
+    );
+    api.push_api_command(ApiCommand::SetTabTitle {
+        tab: uuid::Uuid::from_u128(1),
+        title: "Unrelated".into(),
+    });
+    assert!(!feeds.take().unwrap().session.relative_times);
 }

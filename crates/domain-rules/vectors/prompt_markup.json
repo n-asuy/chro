@@ -1,0 +1,432 @@
+{
+  "cases": [
+    {
+      "context": [],
+      "copyText": "hello world",
+      "images": [],
+      "prompt": "hello world",
+      "skills": [],
+      "text": "hello world"
+    },
+    {
+      "context": [],
+      "copyText": "",
+      "images": [],
+      "prompt": "",
+      "skills": [],
+      "text": ""
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": false,
+          "kind": "file",
+          "path": "docs"
+        },
+        {
+          "branch": "feature/x",
+          "kind": "session",
+          "taskId": "6b7248a4-d95a-43e6-8206-e3a14daac4d8"
+        },
+        {
+          "branch": "main",
+          "isFile": true,
+          "kind": "file",
+          "path": "a&b<c>d\"e.ts"
+        }
+      ],
+      "copyText": "ship it",
+      "images": [],
+      "prompt": "<context>\n<directory path=\"docs\" />\n<past_session task_id=\"6b7248a4-d95a-43e6-8206-e3a14daac4d8\" branch=\"feature/x\">\nReferenced session.\n</past_session>\n<file path=\"a&amp;b&lt;c&gt;d&quot;e.ts\" branch=\"main\" />\n</context>\nship it",
+      "skills": [],
+      "text": "ship it"
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "src/main.ts"
+        }
+      ],
+      "copyText": "fix this",
+      "images": [
+        {
+          "name": "img.png",
+          "path": ".chro-context/img.png"
+        }
+      ],
+      "prompt": "<context>\n<file path=\"src/main.ts\" />\n</context>\n<skills_context>\n<skill id=\"workspace:a&amp;b&quot;c\" name=\"docs &amp; &quot;notes&quot;\" />\n</skills_context>\n![img.png](.chro-context/img.png)\nfix this",
+      "skills": [
+        {
+          "id": "workspace:a&b\"c",
+          "name": "docs & \"notes\""
+        }
+      ],
+      "text": "fix this"
+    },
+    {
+      "context": [],
+      "copyText": "x",
+      "images": [],
+      "prompt": "<skills_context>\n<skill xid=\"wrong\" id=\"right\" name=\"n\" />\n</skills_context>\nx",
+      "skills": [
+        {
+          "id": "right",
+          "name": "n"
+        }
+      ],
+      "text": "x"
+    },
+    {
+      "context": [],
+      "copyText": "/review the open PR",
+      "images": [],
+      "prompt": "/review the open PR\n\n<context>\nScheduled run. Do the work again now.\n</context>",
+      "skills": [],
+      "text": "/review the open PR"
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "src/a.ts"
+        }
+      ],
+      "copyText": "/review",
+      "images": [],
+      "prompt": "/review\n\n<context>\n<file path=\"src/a.ts\" />\n</context>\n",
+      "skills": [],
+      "text": "/review"
+    },
+    {
+      "context": [],
+      "copyText": "explain\n<context>\nliteral\n</context>\nthis markup",
+      "images": [],
+      "prompt": "explain\n<context>\nliteral\n</context>\nthis markup",
+      "skills": [],
+      "text": "explain\n<context>\nliteral\n</context>\nthis markup"
+    },
+    {
+      "context": [],
+      "copyText": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail",
+      "images": [],
+      "prompt": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail",
+      "skills": [],
+      "text": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail"
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "t.rs"
+        }
+      ],
+      "copyText": "a\n\n<context>\nx\n</context>",
+      "images": [],
+      "prompt": "a\n\n<context>\nx\n</context>\n\n<context>\n<file path=\"t.rs\" />\n</context>",
+      "skills": [],
+      "text": "a\n\n<context>\nx\n</context>"
+    },
+    {
+      "context": [],
+      "copyText": "some text\n<context>\n<file path=\"a.ts\" />\n</context>",
+      "images": [],
+      "prompt": "some text\n<context>\n<file path=\"a.ts\" />\n</context>",
+      "skills": [],
+      "text": "some text\n<context>\n<file path=\"a.ts\" />\n</context>"
+    },
+    {
+      "context": [],
+      "copyText": "before  middle \nafter",
+      "images": [
+        {
+          "name": "broken",
+          "path": "path\n![one](a.png"
+        },
+        {
+          "name": "two",
+          "path": "b.png"
+        }
+      ],
+      "prompt": "before ![broken](path\n![one](a.png) middle ![two](b.png)\nafter",
+      "skills": [],
+      "text": "before  middle \nafter"
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "a.rs"
+        }
+      ],
+      "copyText": "<context>\n<file path=\"a.rs\" />\n</context>",
+      "images": [],
+      "prompt": "<context>\n<file path=\"a.rs\" />\n</context>",
+      "skills": [],
+      "text": ""
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "a.rs"
+        }
+      ],
+      "copyText": "Fix it",
+      "images": [],
+      "prompt": "<context>\n<file path=\"a.rs\" branch=\"\" />\n</context>\n\n\nFix it\n\n",
+      "skills": [],
+      "text": "Fix it"
+    },
+    {
+      "context": [
+        {
+          "kind": "annotations",
+          "notes": [
+            {
+              "comment": "Bigger <please>",
+              "element": "h1 \"Title\"",
+              "rect": [
+                -2,
+                4,
+                100,
+                20
+              ],
+              "selector": "#hero > h1",
+              "text": "Title"
+            },
+            {
+              "comment": "Drop it",
+              "element": "",
+              "rect": [
+                0,
+                800,
+                390,
+                44
+              ],
+              "selector": "footer",
+              "text": null
+            }
+          ],
+          "path": "docs/a&b/page.html",
+          "viewport": [
+            390,
+            844
+          ]
+        }
+      ],
+      "copyText": "Look",
+      "images": [],
+      "prompt": "<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\nLook",
+      "skills": [],
+      "text": "Look"
+    },
+    {
+      "context": [
+        {
+          "kind": "annotations",
+          "notes": [
+            {
+              "comment": "Bigger <please>",
+              "element": "h1 \"Title\"",
+              "rect": [
+                -2,
+                4,
+                100,
+                20
+              ],
+              "selector": "#hero > h1",
+              "text": "Title"
+            },
+            {
+              "comment": "Drop it",
+              "element": "",
+              "rect": [
+                0,
+                800,
+                390,
+                44
+              ],
+              "selector": "footer",
+              "text": null
+            }
+          ],
+          "path": "docs/a&b/page.html",
+          "viewport": [
+            390,
+            844
+          ]
+        }
+      ],
+      "copyText": "Look",
+      "images": [],
+      "prompt": "Look\n\n<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\n",
+      "skills": [],
+      "text": "Look"
+    },
+    {
+      "context": [
+        {
+          "branch": null,
+          "isFile": true,
+          "kind": "file",
+          "path": "a.rs"
+        },
+        {
+          "branch": null,
+          "isFile": false,
+          "kind": "file",
+          "path": "b"
+        }
+      ],
+      "copyText": "Describe the images",
+      "images": [
+        {
+          "name": "red.png",
+          "path": ".chro-context/a.png"
+        },
+        {
+          "name": "blue.png",
+          "path": ".chro-context/b.png"
+        }
+      ],
+      "prompt": "<context>\n<file path=\"a.rs\" />\n</context>\n<context>\n<directory path=\"b\" />\n</context>\n<skills_context>\n<skill id=\"s1\" name=\"review\" />\n<skill id=\"s2\" name=\"ship\" />\n</skills_context>\n![red.png](.chro-context/a.png)![blue.png](.chro-context/b.png)\nDescribe the images",
+      "skills": [
+        {
+          "id": "s1",
+          "name": "review"
+        },
+        {
+          "id": "s2",
+          "name": "ship"
+        }
+      ],
+      "text": "Describe the images"
+    },
+    {
+      "context": [],
+      "copyText": "<context>\nunclosed\nFix it",
+      "images": [],
+      "prompt": "<context>\nunclosed\nFix it",
+      "skills": [],
+      "text": "<context>\nunclosed\nFix it"
+    },
+    {
+      "context": [],
+      "copyText": "Compare  with the spec",
+      "images": [
+        {
+          "name": "a.png",
+          "path": "x/a.png"
+        }
+      ],
+      "prompt": "Compare ![a.png](x/a.png) with the spec",
+      "skills": [],
+      "text": "Compare  with the spec"
+    }
+  ],
+  "compose": [
+    {
+      "files": [],
+      "images": [],
+      "prompt": "Just text",
+      "sessions": [],
+      "skills": [],
+      "text": "  Just text \n"
+    },
+    {
+      "files": [
+        {
+          "branch": "main",
+          "isFile": true,
+          "path": "src/a&b<c>.rs"
+        },
+        {
+          "branch": "",
+          "isFile": false,
+          "path": "docs"
+        },
+        {
+          "branch": null,
+          "isFile": true,
+          "path": "quote\"d.md"
+        }
+      ],
+      "images": [
+        {
+          "name": "shot one.png",
+          "path": ".chro-context/a.png"
+        },
+        {
+          "name": "raw[2].jpg",
+          "path": "/uploads/b.jpg"
+        }
+      ],
+      "prompt": "<context>\n<file path=\"src/a&amp;b&lt;c&gt;.rs\" branch=\"main\" />\n<directory path=\"docs\" />\n<file path=\"quote&quot;d.md\" />\n<past_session task_id=\"6b7248a4-d95a-43e6-8206-e3a14daac4d8\" branch=\"feature/x\">\nReferenced session. A summary is injected at execution time; run `chro session read 6b7248a4-d95a-43e6-8206-e3a14daac4d8 --format markdown` for the full transcript.\n</past_session>\n<past_session task_id=\"abc\">\nReferenced session. A summary is injected at execution time; run `chro session read abc --format markdown` for the full transcript.\n</past_session>\n</context>\n<skills_context>\n<skill id=\"workspace:review\" name=\"review &quot;fast&quot;\" />\n<skill id=\"s2\" name=\"s2\" />\n</skills_context>\n![shot one.png](.chro-context/a.png)\n![raw[2].jpg](/uploads/b.jpg)\nFix it",
+      "sessions": [
+        {
+          "branch": "feature/x",
+          "taskId": "6b7248a4-d95a-43e6-8206-e3a14daac4d8"
+        },
+        {
+          "branch": null,
+          "taskId": "abc"
+        }
+      ],
+      "skills": [
+        {
+          "id": "workspace:review",
+          "name": "review \"fast\""
+        },
+        {
+          "id": "s2",
+          "name": "s2"
+        }
+      ],
+      "text": "Fix it"
+    },
+    {
+      "files": [
+        {
+          "branch": null,
+          "isFile": true,
+          "path": "a.rs"
+        }
+      ],
+      "images": [],
+      "prompt": "<context>\n<file path=\"a.rs\" />\n</context>",
+      "sessions": [],
+      "skills": [],
+      "text": "   "
+    },
+    {
+      "files": [],
+      "images": [
+        {
+          "name": "x.png",
+          "path": "x.png"
+        }
+      ],
+      "prompt": "<skills_context>\n<skill id=\"s1\" name=\"review\" />\n</skills_context>\n![x.png](x.png)",
+      "sessions": [],
+      "skills": [
+        {
+          "id": "s1",
+          "name": "review"
+        }
+      ],
+      "text": ""
+    }
+  ]
+}

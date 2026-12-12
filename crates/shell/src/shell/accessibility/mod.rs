@@ -115,15 +115,17 @@ impl ChroShell {
         parent: accesskit::NodeId,
         key: &str,
         tab_id: TabId,
-        pane_x: f64,
-        composer_y: f64,
+        composer_origin: (f64, f64),
+        cx: &App,
     ) {
         use crate::accessibility::{LogicalRect, NodeState};
         use accesskit::{Action, Role};
 
-        if self.append_voice_controls_accessibility(tree, parent, key, tab_id, pane_x, composer_y) {
+        if self.append_voice_controls_accessibility(tree, parent, key, tab_id, composer_origin, cx)
+        {
             return;
         }
+        let (pane_x, composer_y) = composer_origin;
         tree.add(
             parent,
             format!("{key}.composer.tools"),
@@ -132,7 +134,7 @@ impl ChroShell {
             None,
             LogicalRect::new(pane_x + 12.0, composer_y + 38.0, 32.0, 32.0),
             NodeState {
-                disabled: self.tab_is_stopping(tab_id),
+                disabled: self.tab_is_stopping(tab_id, cx),
                 expanded: Some(self.composer_tools_menu == Some(tab_id)),
                 ..NodeState::default()
             },
@@ -140,7 +142,7 @@ impl ChroShell {
             Some(format!("composer.tools:{tab_id}")),
         );
 
-        let (model, secondary) = self.runtime_pill_labels(tab_id);
+        let (model, secondary) = self.runtime_pill_labels(tab_id, cx);
         let runtime_value = secondary
             .map(|secondary| format!("{model} · {secondary}"))
             .unwrap_or(model);
@@ -152,16 +154,16 @@ impl ChroShell {
             Some(runtime_value),
             LogicalRect::new(pane_x + 52.0, composer_y + 38.0, 180.0, 32.0),
             NodeState {
-                disabled: !self.runtime_picker_enabled(tab_id),
+                disabled: !self.runtime_picker_enabled(tab_id, cx),
                 expanded: Some(self.runtime_menu.is_some_and(|menu| menu.tab_id == tab_id)),
                 ..NodeState::default()
             },
             &[Action::Click, Action::Focus],
             Some(format!("composer.runtime:{tab_id}")),
         );
-        self.append_conflict_tray_accessibility(tree, parent, key, tab_id, pane_x, composer_y);
+        self.append_conflict_tray_accessibility(tree, parent, key, tab_id, composer_origin, cx);
 
-        let Some(tray_kind) = self.execution_tray(tab_id) else {
+        let Some(tray_kind) = self.execution_tray(tab_id, cx) else {
             return;
         };
         let Some(execution) = self.execution_options.get(&tab_id) else {
@@ -185,8 +187,10 @@ impl ChroShell {
 
         let menu = self.execution_menu.filter(|menu| menu.tab_id == tab_id);
         let branches = tray_kind == ExecutionTrayKind::Branches;
-        if branches && !self.new_session_location_options(tab_id).is_empty() {
-            let location = self.cloud_submission_location(tab_id).unwrap_or_default();
+        if branches && !self.new_session_location_options(tab_id, cx).is_empty() {
+            let location = self
+                .cloud_submission_location(tab_id, cx)
+                .unwrap_or_default();
             tree.add(
                 parent,
                 format!("{key}.composer.location"),
@@ -209,7 +213,8 @@ impl ChroShell {
         }
         let git_chips = branches
             && crate::remote_hosts::shows_git_chips(
-                self.cloud_submission_location(tab_id).unwrap_or_default(),
+                self.cloud_submission_location(tab_id, cx)
+                    .unwrap_or_default(),
             );
         if git_chips {
             tree.add(
@@ -291,12 +296,13 @@ impl ChroShell {
             );
             let choices = match menu.view {
                 ExecutionMenuView::Project => self
-                    .filtered_project_choices(tab_id)
+                    .filtered_project_choices(tab_id, cx)
                     .into_iter()
                     .filter_map(|project_id| {
                         let project = self
-                            .session_state
-                            .backend_projects
+                            .sessions
+                            .read(cx)
+                            .backend_projects()
                             .iter()
                             .find(|project| project.id == project_id)?;
                         let (_, label) =
@@ -319,8 +325,10 @@ impl ChroShell {
                     .map(|(mode, label)| (label.to_string(), mode == execution.use_worktree))
                     .collect(),
                 ExecutionMenuView::Location => {
-                    let current = self.cloud_submission_location(tab_id).unwrap_or_default();
-                    self.filtered_location_options(tab_id)
+                    let current = self
+                        .cloud_submission_location(tab_id, cx)
+                        .unwrap_or_default();
+                    self.filtered_location_options(tab_id, cx)
                         .into_iter()
                         .map(|option| {
                             (option.label.text(self.locale()), option.location == current)
@@ -390,9 +398,9 @@ impl ChroShell {
 
         match self.settings_state.settings_section {
             crate::settings_view::SettingsSection::General => {
-                let preferences = self.settings_state.preferences.current();
+                let preferences = self.settings.read(cx).preferences().current();
                 let disabled = matches!(
-                    self.settings_state.preferences,
+                    self.settings.read(cx).preferences(),
                     PreferencesState::Loading(_)
                 ) || preferences.is_none();
                 let selected_language = if preferences
@@ -501,7 +509,7 @@ impl ChroShell {
             }
             crate::settings_view::SettingsSection::Appearance => {
                 let theme_loading = matches!(
-                    self.settings_state.appearance_config,
+                    self.settings.read(cx).appearance(),
                     AppearanceConfigState::Loading(_)
                 );
                 let theme_menu_open = self.settings_state.settings_menu_open
@@ -582,9 +590,9 @@ impl ChroShell {
                 }
             }
             crate::settings_view::SettingsSection::Workspace => {
-                let preferences = self.settings_state.preferences.current();
+                let preferences = self.settings.read(cx).preferences().current();
                 let disabled = matches!(
-                    self.settings_state.preferences,
+                    self.settings.read(cx).preferences(),
                     PreferencesState::Loading(_)
                 ) || preferences.is_none();
                 tree.add_toggle(
@@ -615,13 +623,14 @@ impl ChroShell {
             }
             crate::settings_view::SettingsSection::Editor => {
                 let config = self
-                    .settings_state
-                    .editor_config
+                    .settings
+                    .read(cx)
+                    .editor()
                     .current()
                     .cloned()
                     .unwrap_or_default();
                 let disabled = matches!(
-                    self.settings_state.editor_config,
+                    self.settings.read(cx).editor(),
                     EditorConfigState::Loading(None)
                 );
                 let font_menu_open = self.settings_state.settings_menu_open
@@ -721,13 +730,14 @@ impl ChroShell {
             }
             crate::settings_view::SettingsSection::Notifications => {
                 let config = self
-                    .settings_state
-                    .notification_config
+                    .settings
+                    .read(cx)
+                    .notifications()
                     .current()
                     .cloned()
                     .unwrap_or_default();
                 let loading = matches!(
-                    self.settings_state.notification_config,
+                    self.settings.read(cx).notifications(),
                     NotificationConfigState::Loading(_)
                 );
                 tree.add_toggle(
@@ -1800,6 +1810,7 @@ impl ChroShell {
         tree: &mut crate::accessibility::SnapshotBuilder,
         parent: accesskit::NodeId,
         viewport: crate::accessibility::LogicalRect,
+        cx: &App,
     ) {
         use crate::accessibility::{LogicalRect, NodeState};
         use crate::onboarding::{AgentDetection, OnboardingStep};
@@ -1940,13 +1951,13 @@ impl ChroShell {
                     "overlay.onboarding.git",
                     Role::Status,
                     self.text(T::WorkspaceGitBadge),
-                    Some(detection_value(&self.onboarding_git_detection())),
+                    Some(detection_value(&self.onboarding_git_detection(cx))),
                     LogicalRect::new(x + 24.0, content_y, content_width, 54.0),
                     NodeState::default(),
                     &[],
                     None,
                 );
-                let choices = self.onboarding_agent_choices();
+                let choices = self.onboarding_agent_choices(cx);
                 let group = tree.add_container(
                     dialog,
                     "overlay.onboarding.agents",
@@ -1999,7 +2010,7 @@ impl ChroShell {
                         );
                     }
                 }
-                if let Some(error) = self.executor_install_status.error() {
+                if let Some(error) = self.agents.read(cx).install_status().error() {
                     tree.add(
                         dialog,
                         "overlay.onboarding.agent-detection-error",
@@ -2422,6 +2433,7 @@ impl ChroShell {
         tree: &mut crate::accessibility::SnapshotBuilder,
         parent: accesskit::NodeId,
         viewport: crate::accessibility::LogicalRect,
+        cx: &App,
     ) {
         use crate::accessibility::{LogicalRect, NodeState};
         use accesskit::{Live, Role};
@@ -2445,7 +2457,7 @@ impl ChroShell {
             LogicalRect::new(x + width - 28.0, y + 6.0, 20.0, 20.0),
             "cli-status.refresh",
             NodeState {
-                busy: self.cli_status.is_loading(),
+                busy: self.agents.read(cx).cli_status().is_loading(),
                 ..NodeState::default()
             },
         );
@@ -2457,12 +2469,12 @@ impl ChroShell {
             "Agent status",
             LogicalRect::new(x + 4.0, y + 40.0, width - 8.0, height - 44.0),
         );
-        let Some(status) = self.cli_status.status() else {
+        let Some(status) = self.agents.read(cx).cli_status().status() else {
             tree.add(
                 list,
                 "overlay.cli-status.state",
                 Role::Status,
-                if self.cli_status.is_loading() {
+                if self.agents.read(cx).cli_status().is_loading() {
                     "Probing CLIs…"
                 } else {
                     "No data."
@@ -3105,14 +3117,14 @@ impl ChroShell {
                 self.text(T::NavigateBack),
                 "toolbar.navigate-back",
                 history_x,
-                self.can_navigate_back(),
+                self.can_navigate_back(cx),
             ),
             (
                 "navigate-forward",
                 self.text(T::NavigateForward),
                 "toolbar.navigate-forward",
                 history_x + 24.0,
-                self.can_navigate_forward(),
+                self.can_navigate_forward(cx),
             ),
         ] {
             tree.add_button(
@@ -3346,7 +3358,9 @@ impl ChroShell {
             let content_height = (body_height - strip_in_card).max(1.0);
             let content_key = format!("{pane_key}.content.{}", tab.id);
             match &tab.kind {
-                TabKind::Overview | TabKind::Session { .. } if self.tab_shows_conversation(tab) => {
+                TabKind::Overview | TabKind::Session { .. }
+                    if self.tab_shows_conversation(tab, cx) =>
+                {
                     let conversation = tree.add_container(
                         pane,
                         &content_key,
@@ -3441,7 +3455,7 @@ impl ChroShell {
                             72.0,
                         ),
                         format!("composer.input:{}", tab.id),
-                        !self.composer_destination_available(tab.id),
+                        !self.composer_destination_available(tab.id, cx),
                     );
                     self.append_approvals_accessibility(
                         &mut tree,
@@ -3461,10 +3475,10 @@ impl ChroShell {
                         conversation,
                         &content_key,
                         tab.id,
-                        pane_x,
-                        composer_y,
+                        (pane_x, composer_y),
+                        cx,
                     );
-                    let sending = self.tab_is_sending(tab.id);
+                    let sending = self.tab_is_sending(tab.id, cx);
                     tree.add_button(
                         conversation,
                         format!("{content_key}.composer.action"),
@@ -3552,7 +3566,7 @@ impl ChroShell {
                         LogicalRect::new(pane_x, content_y, pane_width, content_height),
                     );
                 }
-                TabKind::Browser { url, .. } | TabKind::CdpBrowser { url, .. } => {
+                TabKind::Browser { url, .. } => {
                     tree.add(
                         pane,
                         &content_key,
@@ -3599,8 +3613,9 @@ impl ChroShell {
                         .and_then(|project| project.server_project_id);
                     let project_label = active_project_id
                         .and_then(|project_id| {
-                            self.session_state
-                                .backend_projects
+                            self.sessions
+                                .read(cx)
+                                .backend_projects()
                                 .iter()
                                 .find(|project| project.id == project_id)
                         })
@@ -3658,7 +3673,8 @@ impl ChroShell {
                     }
 
                     let mut recent = self
-                        .session_state
+                        .sessions
+                        .read(cx)
                         .display_tasks()
                         .tasks
                         .iter()
@@ -3709,17 +3725,17 @@ impl ChroShell {
                             72.0,
                         ),
                         format!("composer.input:{}", tab.id),
-                        !self.composer_destination_available(tab.id),
+                        !self.composer_destination_available(tab.id, cx),
                     );
                     self.append_composer_controls_accessibility(
                         &mut tree,
                         overview,
                         &content_key,
                         tab.id,
-                        pane_x,
-                        composer_y,
+                        (pane_x, composer_y),
+                        cx,
                     );
-                    let sending = self.tab_is_sending(tab.id);
+                    let sending = self.tab_is_sending(tab.id, cx);
                     tree.add_button(
                         overview,
                         format!("{content_key}.composer.action"),
@@ -3764,11 +3780,12 @@ impl ChroShell {
                             false,
                         );
                         for (index, project_id) in
-                            self.overview_project_targets().into_iter().enumerate()
+                            self.overview_project_targets(cx).into_iter().enumerate()
                         {
                             let Some(project) = self
-                                .session_state
-                                .backend_projects
+                                .sessions
+                                .read(cx)
+                                .backend_projects()
                                 .iter()
                                 .find(|project| project.id == project_id)
                             else {
@@ -3917,7 +3934,7 @@ impl ChroShell {
             self.append_title_bar_more_accessibility(&mut tree, root, full_viewport);
         }
         if self.cli_status_menu_open {
-            self.append_cli_status_accessibility(&mut tree, root, full_viewport);
+            self.append_cli_status_accessibility(&mut tree, root, full_viewport, cx);
         }
 
         if self.workspace.command_palette.open {
@@ -4043,7 +4060,7 @@ impl ChroShell {
         }
 
         if self.settings_state.onboarding.open {
-            self.append_onboarding_accessibility(&mut tree, root, full_viewport);
+            self.append_onboarding_accessibility(&mut tree, root, full_viewport, cx);
         }
         if self.release_notes_open {
             self.append_release_notes_accessibility(&mut tree, root, full_viewport);
@@ -4190,7 +4207,7 @@ impl ChroShell {
                 self.render_failure = None;
                 self.previous_panic_report = None;
                 self.show_project_overview(cx);
-                self.session_state.active_task = None;
+                self.session_ui.active_task = None;
                 self.persist_workspace_ui();
                 cx.notify();
             }
@@ -4502,8 +4519,9 @@ impl ChroShell {
             control if control.starts_with("overview.project:") && click => {
                 let target = control.trim_start_matches("overview.project:");
                 if let Some(project_id) = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id.to_string() == target)
                     .map(|project| project.id)
@@ -4619,7 +4637,9 @@ impl ChroShell {
             control if click && control.starts_with("settings.default.") => {
                 self.handle_default_profile_accessibility(control, cx);
             }
-            "settings.agent.refresh" if click && !self.cli_status.is_loading() => {
+            "settings.agent.refresh"
+                if click && !self.agents.read(cx).cli_status().is_loading() =>
+            {
                 self.api.request_cli_status();
                 self.api.request_agent_models_refresh();
                 self.ensure_launch_settings_loaded(true);
@@ -4826,8 +4846,9 @@ impl ChroShell {
             control if control.starts_with("project.open:") && click => {
                 let target = control.trim_start_matches("project.open:");
                 if let Some(project_id) = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id.to_string() == target)
                     .map(|project| project.id)
@@ -4838,8 +4859,9 @@ impl ChroShell {
             control if control.starts_with("session.open:") && click => {
                 let target = control.trim_start_matches("session.open:");
                 if let Some((task_id, title)) = self
-                    .session_state
-                    .backend_tasks
+                    .sessions
+                    .read(cx)
+                    .backend_tasks()
                     .iter()
                     .find(|task| task.id.to_string() == target)
                     .map(|task| (task.id, task.title.clone()))
@@ -4893,7 +4915,7 @@ impl ChroShell {
                     "abort" => self.abort_session_conflicts(tab_id, cx),
                     "file" => {
                         let path = file_index.and_then(|index| {
-                            self.conflict_tray_view(tab_id)
+                            self.conflict_tray_view(tab_id, cx)
                                 .and_then(|view| view.files.get(index).cloned())
                         });
                         if path.is_some() {

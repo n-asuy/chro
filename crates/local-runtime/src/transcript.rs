@@ -7,9 +7,9 @@
 
 use std::fmt::Write;
 
+use crate::RuntimeError;
 use executors::{ClaudeContentItem, ClaudeJson};
 use log_types::LogEntry;
-use runtime::RuntimeError;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ impl LocalRuntime {
     pub async fn task_last_exchange(
         &self,
         task_id: Uuid,
-    ) -> Result<runtime::LastExchange, RuntimeError> {
+    ) -> Result<crate::LastExchange, RuntimeError> {
         // list_by_task_id returns DESC (newest first) — exactly the order we
         // want when looking for the most recent reply.
         let runs = db::models::TaskRun::list_by_task_id(self.db.pool(), task_id).await?;
@@ -67,7 +67,7 @@ impl LocalRuntime {
                 .map(str::to_owned)
         });
 
-        Ok(runtime::LastExchange { user, assistant })
+        Ok(crate::LastExchange { user, assistant })
     }
 
     /// Return the user prompt and final assistant reply for one conversation
@@ -77,7 +77,7 @@ impl LocalRuntime {
         &self,
         task_id: Uuid,
         session_id: Uuid,
-    ) -> Result<Option<runtime::LastExchange>, RuntimeError> {
+    ) -> Result<Option<crate::LastExchange>, RuntimeError> {
         let sessions = db::models::TaskSession::list_by_task_id(self.db.pool(), task_id).await?;
         let Some(session) = sessions
             .into_iter()
@@ -100,7 +100,7 @@ impl LocalRuntime {
             None => None,
         };
 
-        Ok(Some(runtime::LastExchange { user, assistant }))
+        Ok(Some(crate::LastExchange { user, assistant }))
     }
 
     /// The agent's last reply in a run, read off the blocking pool.

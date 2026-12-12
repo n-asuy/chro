@@ -12,12 +12,14 @@ use axum::{
     Json, Router,
 };
 use db::models::{ProjectRecord, TaskRun};
-use git::{
-    build_changed_files_tree, build_git_decorations, BranchInfo, ChangedFileNode, DiffTarget,
-    GitDecorations, GitService, GitStatus,
+use git::{build_changed_files_tree, build_git_decorations, DiffTarget, GitService};
+pub(crate) use server_contract::{
+    BranchListResponse, CommitRequest, CommitResponse, CurrentBranchResponse,
+    DecoratedTreeResponse, DiffQuery, DiscardFilesRequest, GenerateCommitMessageRequest,
+    GenerateCommitMessageResponse, GitStatusResponse, StageRequest, UnstageRequest,
+    WorkingDiffEntry, WorkingDiffResponse,
 };
-use log_types::Diff;
-use serde::{Deserialize, Serialize};
+
 use std::path::{Path as StdPath, PathBuf};
 
 use crate::{
@@ -37,6 +39,10 @@ pub(super) fn router() -> Router<AppState> {
         .route("/projects/:project_id/git/branch", get(get_current_branch))
         .route("/projects/:project_id/git/stage", post(stage_files))
         .route("/projects/:project_id/git/unstage", post(unstage_files))
+        .route(
+            "/projects/:project_id/git/commit-message",
+            post(generate_commit_message),
+        )
         .route("/projects/:project_id/git/commit", post(commit_changes))
         .route("/projects/:project_id/git/diff", get(get_diff))
         .route("/projects/:project_id/git/push", post(push_changes))
@@ -54,100 +60,16 @@ pub(super) fn router() -> Router<AppState> {
         .route("/task-runs/:id/git/branch", get(run_current_branch))
         .route("/task-runs/:id/git/stage", post(run_stage_files))
         .route("/task-runs/:id/git/unstage", post(run_unstage_files))
+        .route(
+            "/task-runs/:id/git/commit-message",
+            post(run_generate_commit_message),
+        )
         .route("/task-runs/:id/git/commit", post(run_commit_changes))
         .route("/task-runs/:id/git/diff", get(run_get_diff))
         .route("/task-runs/:id/git/push", post(run_push_changes))
         .route("/task-runs/:id/git/pull", post(run_pull_changes))
         .route("/task-runs/:id/git/discard", post(run_discard_changes))
         .route("/task-runs/:id/git/discard-files", post(run_discard_files))
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GitStatusResponse {
-    status: GitStatus,
-    current_branch: Option<String>,
-    commits_ahead: usize,
-    commits_behind: usize,
-}
-
-/// Working-tree status assembled into a renderer-ready shape: the raw status,
-/// the file/folder decoration maps, and the nested changed-files tree — all
-/// computed in Rust so the frontend renders directly without re-deriving any of
-/// it. Carries branch/ahead/behind so a single call hydrates the whole view.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DecoratedTreeResponse {
-    status: GitStatus,
-    decorations: GitDecorations,
-    changed_files_tree: Vec<ChangedFileNode>,
-    current_branch: Option<String>,
-    commits_ahead: usize,
-    commits_behind: usize,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BranchListResponse {
-    branches: Vec<BranchInfo>,
-    is_repository: bool,
-    default_branch: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CurrentBranchResponse {
-    branch: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CommitResponse {
-    commit_sha: Option<String>,
-}
-
-/// One changed file in the working tree, paired with its full before/after
-/// content so the renderer can show only the changed regions (not the whole
-/// file). Mirrors the task-run diff stream payload so the same DiffViewerPanel
-/// renders both.
-#[derive(Debug, Serialize)]
-struct WorkingDiffEntry {
-    path: String,
-    diff: Diff,
-}
-
-#[derive(Debug, Serialize)]
-struct WorkingDiffResponse {
-    diffs: Vec<WorkingDiffEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StageRequest {
-    paths: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UnstageRequest {
-    paths: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CommitRequest {
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct DiscardFilesRequest {
-    paths: Vec<String>,
-}
-
-/// Diff scope. With no `base`, diffs the working tree against HEAD (uncommitted
-/// changes only). With a `base` ref, diffs against the merge-base of the current
-/// branch and that ref — i.e. ALL changes this branch introduced (committed +
-/// uncommitted) — the "all changes" scope.
-#[derive(Debug, Default, Deserialize)]
-struct DiffQuery {
-    base: Option<String>,
 }
 
 // --- Path resolution (the only per-scope difference) ---
@@ -169,7 +91,7 @@ async fn get_run_path(state: &AppState, identifier: &str) -> Result<PathBuf, Api
 /// a cloud turn holds it.
 async fn get_run_path_for_write(state: &AppState, identifier: &str) -> Result<PathBuf, ApiError> {
     let path = get_run_path(state, identifier).await?;
-    if runtime::Runtime::held_by_cloud_turn(state.runtime(), &path) {
+    if state.runtime().held_by_cloud_turn(&path) {
         return Err(ApiError::BadRequest(
             "This session's files are with its cloud turn. Change them when the turn ends.".into(),
         ));
@@ -206,7 +128,7 @@ where
     F: FnOnce(GitService) -> Result<T, ApiError> + Send + 'static,
     T: Send + 'static,
 {
-    runtime::perf::spawn_blocking_instrumented("git.rpc", move || f(GitService::new()))
+    local_runtime::perf::spawn_blocking_instrumented("git.rpc", move || f(GitService::new()))
         .await
         .map_err(|e| ApiError::Internal(format!("git task failed to join: {e}")))?
 }
@@ -225,7 +147,7 @@ fn status_response(
     let (commits_ahead, commits_behind) = git_service.get_remote_status(path).unwrap_or((0, 0));
 
     Ok(GitStatusResponse {
-        status,
+        status: super::wire::response(status)?,
         current_branch,
         commits_ahead,
         commits_behind,
@@ -259,9 +181,9 @@ fn decorated_tree_response(
     let (commits_ahead, commits_behind) = git_service.get_remote_status(path).unwrap_or((0, 0));
 
     Ok(DecoratedTreeResponse {
-        status,
-        decorations,
-        changed_files_tree,
+        status: super::wire::response(status)?,
+        decorations: super::wire::response(decorations)?,
+        changed_files_tree: super::wire::response(changed_files_tree)?,
         current_branch,
         commits_ahead,
         commits_behind,
@@ -287,7 +209,7 @@ fn branches_response(
         .list_branches(path)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     Ok(BranchListResponse {
-        branches,
+        branches: super::wire::response(branches)?,
         is_repository: true,
         default_branch: git_service.get_default_branch(path).ok().flatten(),
     })
@@ -701,6 +623,44 @@ async fn run_discard_files(
     ))
 }
 
+fn commit_message_context(
+    git: &GitService,
+    path: &StdPath,
+) -> Result<git::CommitMessageContext, ApiError> {
+    git.commit_message_context(path)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))
+}
+
+async fn generate_commit_message(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(_payload): Json<GenerateCommitMessageRequest>,
+) -> Result<Json<GenerateCommitMessageResponse>, ApiError> {
+    let path = get_project_path(&state, &project_id).await?;
+    let context = blocking_git(move |git| commit_message_context(&git, &path)).await?;
+    let message = state
+        .runtime()
+        .generate_commit_message(None, context)
+        .await?;
+    Ok(Json(GenerateCommitMessageResponse { message }))
+}
+
+async fn run_generate_commit_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(_payload): Json<GenerateCommitMessageRequest>,
+) -> Result<Json<GenerateCommitMessageResponse>, ApiError> {
+    let path = get_run_path(&state, &id).await?;
+    let run_id = resolve_task_run_id(state.pool(), &id).await?;
+    let run = TaskRun::get(state.pool(), run_id).await?;
+    let context = blocking_git(move |git| commit_message_context(&git, &path)).await?;
+    let message = state
+        .runtime()
+        .generate_commit_message(run.executor, context)
+        .await?;
+    Ok(Json(GenerateCommitMessageResponse { message }))
+}
+
 #[cfg(test)]
 mod unborn_tests {
     use super::*;
@@ -731,8 +691,8 @@ mod unborn_tests {
         let path = app.dir.path().join("unborn-session");
         std::fs::create_dir(&path).unwrap();
         test_support::git(&path, &["init", "-q", "-b", "main"]);
-        let error = runtime::TaskService::new(app.state.runtime())
-            .start_execution_session(runtime::StartExecutionSessionParams {
+        let error = local_runtime::TaskService::new(app.state.runtime())
+            .start_execution_session(local_runtime::StartExecutionSessionParams {
                 prompt: Some("hi".into()),
                 workspace_path: path,
                 use_worktree: Some(true),
@@ -750,7 +710,7 @@ mod unborn_tests {
             .expect_err("an unborn base cannot start a worktree session");
         assert!(matches!(
             &error,
-            runtime::RuntimeError::Git(git::GitServiceError::UnbornHead)
+            local_runtime::RuntimeError::Git(git::GitServiceError::UnbornHead)
         ));
         let message = error.to_string();
         assert!(message.contains("first commit"), "{message}");
@@ -762,5 +722,58 @@ mod unborn_tests {
         );
         let tasks = db::models::TaskRecord::list_all(app.pool()).await.unwrap();
         assert!(tasks.is_empty(), "reject before persisting a task");
+    }
+}
+
+#[cfg(test)]
+mod commit_message_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    #[tokio::test]
+    async fn both_routes_reject_an_empty_index_over_http() {
+        use tower::ServiceExt;
+        let app = crate::test_support::app().await;
+        let project = app.project("commit-message-http").await;
+        let task = app.task(&project, "Empty index").await;
+        let mut run = TaskRun::new_local(task.id, None);
+        run.workspace_path = Some(project.git_repo_path.clone());
+        run.insert(app.pool()).await.unwrap();
+        for path in [
+            format!("/projects/{}/git/commit-message", project.id),
+            format!("/task-runs/{}/git/commit-message", run.id),
+        ] {
+            let response = router()
+                .with_state(app.state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("no staged changes"));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_index_is_bad_request_before_agent_generation() {
+        let app = crate::test_support::app().await;
+        let path = app.dir.path().join("commit-message-empty");
+        std::fs::create_dir(&path).unwrap();
+        crate::test_support::git(&path, &["init", "-q"]);
+        let error = blocking_git(move |git| commit_message_context(&git, &path))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! The AskUserQuestions card's steps: one question at a time, single-select
 //! answers on tap, multi-select on Continue/Finish, an "Other" field, Back and
-//! Skip (SwiftUI app: ChroDomain/QuestionFlow.swift; desktop: ask-user-questions.tsx).
+//! Skip (desktop: ask-user-questions.tsx).
 use crate::services::conversation::{AnswerPair, ApprovalResponse, Question};
 use std::collections::HashMap;
 

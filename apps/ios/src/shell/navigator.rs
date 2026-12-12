@@ -223,7 +223,6 @@ impl Render for Navigator {
             .relative()
             .size_full()
             .overflow_hidden()
-            .on_back_gesture(cx.listener(|this, event, _, cx| this.on_back_gesture(event, cx)))
             .child(
                 layer()
                     .left(width * (-PARALLAX * if top.is_some() { visible } else { 0. }))
@@ -231,16 +230,28 @@ impl Render for Navigator {
             )
             .when_some(top, |stack, top| {
                 stack.child(
-                    layer()
-                        .left(width * (1. - visible))
-                        .shadow(vec![BoxShadow {
-                            color: gpui::hsla(0., 0., 0., 0.12 * visible),
-                            offset: gpui::point(px(-2.), px(0.)),
-                            blur_radius: px(8.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .child(top),
+                    div()
+                        .id("navigator-top")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .when(!self.pages.is_empty(), |layer| {
+                            layer.on_back_gesture(
+                                cx.listener(|this, event, _, cx| this.on_back_gesture(event, cx)),
+                            )
+                        })
+                        .child(
+                            layer()
+                                .left(width * (1. - visible))
+                                .shadow(vec![BoxShadow {
+                                    color: gpui::hsla(0., 0., 0., 0.12 * visible),
+                                    offset: gpui::point(px(-2.), px(0.)),
+                                    blur_radius: px(8.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .child(top),
+                        ),
                 )
             })
     }
@@ -356,6 +367,96 @@ mod tests {
             assert_eq!(nav.routes(), [home("x")]);
             assert!(nav.replace_top(home("y"), window, cx));
             assert_eq!(nav.top(), Some(&home("y")));
+        });
+    }
+
+    #[gpui::test]
+    fn taps_on_the_top_screen_do_not_reach_the_screen_under_it(cx: &mut TestAppContext) {
+        use crate::ui::text_area::TextArea;
+        use gpui::{Modifiers, TouchEvent, TouchId, TouchPhase};
+        use std::cell::Cell;
+
+        struct UnderList(Rc<Cell<usize>>);
+        impl Render for UnderList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("under-session-row")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        struct TopPrompt(gpui::Entity<TextArea>);
+        impl Render for TopPrompt {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let focus = self.0.read(cx).focus_handle();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .p(px(16.))
+                    .child(
+                        div()
+                            .id("top-editor")
+                            .min_h(px(32.))
+                            .child(self.0.clone())
+                            .on_click(move |_, window, cx| {
+                                window.focus(&focus, cx);
+                                window.request_virtual_keyboard();
+                            }),
+                    )
+            }
+        }
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let under_clicks = Rc::new(Cell::new(0));
+        let prompt = cx.update(TextArea::build);
+        let (nav, cx) = {
+            let under_clicks = under_clicks.clone();
+            let prompt = prompt.clone();
+            cx.add_window_view(move |_, cx| {
+                let root = cx.new(|_| UnderList(under_clicks.clone())).into();
+                let factory = ScreenFactory {
+                    has: Rc::new(|_, _| true),
+                    build: Rc::new(move |_, _, cx| {
+                        let prompt = prompt.clone();
+                        Some(cx.new(|_| TopPrompt(prompt)).into())
+                    }),
+                };
+                Navigator::new(root, factory)
+            })
+        };
+        nav.update_in(cx, |nav, window, cx| {
+            nav.reset(vec![home("p")], window, cx);
+        });
+        cx.run_until_parked();
+
+        // Tap within the left 70% of the screen, where the parallaxed root screen sits behind top.
+        let viewport = nav.update_in(cx, |_, window, _| window.viewport_size());
+        let target = point(px(80.), viewport.height - px(28.));
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position: target,
+                predicted_position: None,
+                force: None,
+            });
+        }
+        cx.simulate_click(target, Modifiers::default());
+
+        assert_eq!(
+            under_clicks.get(),
+            0,
+            "the underlying session list never receives taps through the top screen"
+        );
+        nav.update_in(cx, |_, window, cx| {
+            assert!(
+                prompt.read(cx).focus_handle().is_focused(window),
+                "tapping the prompt focuses the text area"
+            );
         });
     }
 }

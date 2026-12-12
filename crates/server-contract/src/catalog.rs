@@ -2,9 +2,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-pub const SOURCE_COMMIT: &str = "0583d857c6b83a24d577270741de523ae943e15c";
-pub const SERVER_VERSION: &str = env!("CHRO_RELEASE_VERSION");
-pub const CONTRACT_REV: &str = "chro-orig-0583d85";
+pub const SOURCE_COMMIT: &str = "97563120b8e38ab9914ae351f64e6366bae85320";
+pub const CONTRACT_REV: &str = "rpc-v1";
 
 const INVENTORY_JSON: &str = include_str!("../data/contract-inventory.json");
 
@@ -83,6 +82,30 @@ pub struct TypedRouteBinding {
 
 pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/projects/:project_id/git/commit-message",
+        request_type: "GenerateCommitMessageRequest",
+        response_type: "GenerateCommitMessageResponse",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/task-runs/:id/git/commit-message",
+        request_type: "GenerateCommitMessageRequest",
+        response_type: "GenerateCommitMessageResponse",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/quiesce",
+        request_type: "()",
+        response_type: "QuiesceAcknowledgement",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/resume",
+        request_type: "()",
+        response_type: "ResumeAcknowledgement",
+    },
+    TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/rpc/projects/:project_id/tree",
         request_type: "ProjectId",
@@ -93,12 +116,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         path: "/rpc/projects/:project_id/tree-events",
         request_type: "ProjectId",
         response_type: "String",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Get,
-        path: "/rpc/projects/:project_id/directory-agent",
-        request_type: "DirectoryAgentQuery",
-        response_type: "DirectoryAgentResponse",
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
@@ -291,24 +308,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         path: "/rpc/approvals/:id/respond",
         request_type: "ApprovalResponse",
         response_type: "ApprovalStatusResponse",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/merges",
-        request_type: "CreateMergeRequest",
-        response_type: "MergeEnvelope",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Patch,
-        path: "/rpc/merges/:id/status",
-        request_type: "UpdateMergeStatusRequest",
-        response_type: "MergeEnvelope",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/merges/:id/revert",
-        request_type: "MergeId",
-        response_type: "MergeEnvelope",
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
@@ -725,12 +724,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         response_type: "TaskRunWithTaskResponse",
     },
     TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/task-runs",
-        request_type: "CreateTaskRunRequest",
-        response_type: "TaskRunEnvelope",
-    },
-    TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/rpc/task-runs/:id/absolute-path",
         request_type: "TaskRunFileQuery",
@@ -787,22 +780,10 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         response_type: "ProjectEntriesEnvelope",
     },
     TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/task-runs/:id/executions",
-        request_type: "StartExecutionProcessRequest",
-        response_type: "ExecutionEnvelope",
-    },
-    TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/rpc/task-runs/:id/file",
         request_type: "TaskRunFileQuery",
         response_type: "TaskRunFileEnvelope",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/task-runs/:id/follow-up",
-        request_type: "FollowUpRequest",
-        response_type: "StartExecutionSessionResponse",
     },
     TypedRouteBinding {
         method: HttpMethod::Post,
@@ -821,18 +802,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         path: "/rpc/task-runs/:id/images/upload",
         request_type: "TaskRunImageUploadMultipart",
         response_type: "ImageEnvelope",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Get,
-        path: "/rpc/task-runs/:id/logs",
-        request_type: "RunId",
-        response_type: "TaskRunLogsResponse",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/task-runs/:id/logs",
-        request_type: "AppendLogsRequest",
-        response_type: "AppendLogsResponse",
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
@@ -857,12 +826,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         path: "/rpc/task-runs/:id/reveal-in-finder",
         request_type: "TaskRunRevealRequest",
         response_type: "RevealTaskRunResponse",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Patch,
-        path: "/rpc/task-runs/:id/status",
-        request_type: "UpdateStatusRequest",
-        response_type: "ExecutionEnvelope",
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
@@ -902,12 +865,6 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     },
     TypedRouteBinding {
         method: HttpMethod::Post,
-        path: "/rpc/tasks/:id/follow-up",
-        request_type: "FollowUpRequest",
-        response_type: "StartExecutionSessionResponse",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Post,
         path: "/rpc/tasks/:id/fork",
         request_type: "ForkRequest",
         response_type: "ForkResponse",
@@ -944,6 +901,12 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
+        path: "/rpc/tasks/:id/turns",
+        request_type: "TaskId",
+        response_type: "TaskTurnsPage",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Get,
         path: "/rpc/tasks/:id/transcript",
         request_type: "TaskId",
         response_type: "TaskTranscriptResponse",
@@ -973,28 +936,10 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         response_type: "SessionsResponse",
     },
     TypedRouteBinding {
-        method: HttpMethod::Post,
-        path: "/rpc/task-sessions",
-        request_type: "CreateSessionRequest",
-        response_type: "SessionEnvelope",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Patch,
-        path: "/rpc/task-sessions/:id/external",
-        request_type: "UpdateExternalSessionRequest",
-        response_type: "UpdateExternalSessionResponse",
-    },
-    TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/sessions",
         request_type: "WorkspaceSessionsQuery",
         response_type: "SessionsResponse",
-    },
-    TypedRouteBinding {
-        method: HttpMethod::Get,
-        path: "/streams/browser",
-        request_type: "BrowserQuery",
-        response_type: "BrowserStream",
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
@@ -1029,7 +974,7 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/streams/tasks",
-        request_type: "Option<ProjectId>",
+        request_type: "StreamTasksQuery",
         response_type: "PatchDocument<Task>",
     },
     TypedRouteBinding {
@@ -1115,29 +1060,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_catalog_is_complete_and_pinned() {
+    fn catalog_contains_only_current_routes_and_unique_bindings() {
         let catalog = catalog();
-        assert_eq!(catalog.routes.len(), 160);
-        assert_eq!(catalog.source_files.len(), 22);
+        let unique: std::collections::HashSet<_> = catalog
+            .routes
+            .iter()
+            .map(|route| (route.method, &route.path))
+            .collect();
+        assert_eq!(unique.len(), catalog.routes.len());
+        assert_eq!(catalog.routes.len(), 232);
         assert!(catalog
             .route(HttpMethod::Get, "/health")
-            .is_some_and(|route| route.handler == "health"));
-        assert_eq!(catalog.family("CT-08").count(), 12);
-        assert_eq!(
-            catalog
-                .routes
-                .iter()
-                .filter(|route| route.support_level() == SupportLevel::Typed)
-                .count(),
-            160
-        );
+            .is_some_and(|route| route.response_body_type.as_deref() == Some("HealthResponse")));
         for binding in TYPED_ROUTE_BINDINGS {
             assert!(
                 catalog.route(binding.method, binding.path).is_some(),
-                "typed binding missing from generated catalog: {} {}",
+                "missing {} {}",
                 binding.method.as_str(),
                 binding.path
             );
+        }
+        for path in [
+            "/rpc/remote-hosts",
+            "/rpc/session-list",
+            "/rpc/tasks/:id/delete-plan",
+        ] {
+            assert!(catalog.route(HttpMethod::Get, path).is_some(), "{path}");
         }
     }
 

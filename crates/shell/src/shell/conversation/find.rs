@@ -116,9 +116,10 @@ impl ChroShell {
                 &self.projected_conversation_entries(tab_id, cx),
                 true,
                 self.conversation_timeline(tab_id).as_ref(),
+                cx,
             )
             .into_iter()
-            .map(|row| join_row_segments(&self.row_selectable_segments(&row)))
+            .map(|row| join_row_segments(&self.row_selectable_segments(&row, cx)))
             .collect();
         self.with_conversation_search_prefix(tab_id, rows, cx)
     }
@@ -131,7 +132,9 @@ impl ChroShell {
         let mut parts = Vec::new();
         if let Some(task_id) = self.task_id_for_tab(tab_id) {
             if let Some(edge) = self
-                .task_context_refs
+                .sessions
+                .read(cx)
+                .task_context_refs()
                 .get(&task_id)
                 .and_then(|refs| conversation_fork_origin_state(refs))
                 .filter(|edge| edge.source_task_id != task_id)
@@ -140,7 +143,12 @@ impl ChroShell {
                     parts.extend(super::find::message_copy(
                         &self.conversation_fork_origin_native_entries(&edge, cx),
                     ));
-                } else if let Some(exchange) = self.task_last_messages.get(&edge.source_task_id) {
+                } else if let Some(exchange) = self
+                    .sessions
+                    .read(cx)
+                    .task_last_messages()
+                    .get(&edge.source_task_id)
+                {
                     if let Some(user) = &exchange.user {
                         parts.push(parse_context_from_content(user).text);
                     }
@@ -160,6 +168,7 @@ impl ChroShell {
     pub(in crate::shell) fn row_selectable_segments(
         &self,
         row: &RichConversationRow,
+        cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
         match &row.kind {
             RichConversationRowKind::User(entry) => {
@@ -184,8 +193,13 @@ impl ChroShell {
                 awaiting_approval,
                 ..
             } => {
-                let mut parts =
-                    self.work_section_selectable_segments(key, entries, *live, *awaiting_approval);
+                let mut parts = self.work_section_selectable_segments(
+                    key,
+                    entries,
+                    *live,
+                    *awaiting_approval,
+                    cx,
+                );
                 if *live {
                     let latest_step = match &row.kind {
                         RichConversationRowKind::ThinkingSteps { label, .. } => label.as_deref(),
@@ -195,7 +209,7 @@ impl ChroShell {
                         true,
                         self.work_section_expanded(key, *awaiting_approval),
                         latest_step,
-                        self.work_section_elapsed(entries),
+                        self.work_section_elapsed(entries, cx),
                         self.locale(),
                     );
                     parts.splice(0..0, new_line(&label));
@@ -307,12 +321,14 @@ impl ChroShell {
         entries: &[backend_protocol::DisplayEntry],
         live: bool,
         awaiting_approval: bool,
+        cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
         let locale = self.locale();
         let mut segments = Vec::new();
         // A running heading shimmers letter by letter and claims nothing.
         if !live {
-            let label_text = work_section_summary(live, self.work_section_elapsed(entries), locale);
+            let label_text =
+                work_section_summary(live, self.work_section_elapsed(entries, cx), locale);
             segments.extend(new_line(&label_text));
         }
         let expanded = self.work_section_expanded(key, awaiting_approval);
@@ -532,7 +548,7 @@ impl ChroShell {
         cx: &App,
     ) -> std::sync::Arc<Vec<super::ConversationNavTurn>> {
         let entries = self.projected_conversation_entries(tab_id, cx);
-        self.cached_rich_conversation_rows(tab_id, &entries, true);
+        self.cached_rich_conversation_rows(tab_id, &entries, true, cx);
         self.conversation_views
             .row_projections
             .borrow()
@@ -563,7 +579,7 @@ impl ChroShell {
         let state = self.active_conversation_list_state(
             tab_id,
             total,
-            self.conversation_anchor_active(tab_id),
+            self.conversation_anchor_active(tab_id, cx),
         );
         if total == 0 {
             return;

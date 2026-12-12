@@ -7,9 +7,9 @@
 //! for more than the last of them. Pure bookkeeping over samples.
 
 use super::languages::RECOGNIZER_RATE;
-
-/// Samples are judged in frames of this length.
-const FRAME_SECONDS: f64 = 0.02;
+use domain_rules::voice_level::{
+    frame_samples, FRAME_SECONDS, MINIMUM_SPEECH_SECONDS, SILENCE_RMS,
+};
 
 /// From this long on, a piece ends at the next pause.
 const CUT_AFTER_SECONDS: f64 = 14.0;
@@ -20,14 +20,8 @@ const CUT_AT_SECONDS: f64 = 28.0;
 /// Quiet this long is a pause rather than a gap between words.
 const PAUSE_SECONDS: f64 = 0.4;
 
-/// RMS below this is never speech (the level meter's floor, -55 dBFS).
-const SILENCE_RMS: f32 = 0.0018;
-
 /// A frame this much quieter than the piece's loud frames is quiet.
 const QUIET_SHARE: f32 = 0.12;
-
-/// Less speech than this is a keystroke or a cough.
-const MIN_SPEECH_SECONDS: f64 = 0.1;
 
 /// Silence added on each side: a word flush against the start reads wrong.
 const PAD_SECONDS: f64 = 1.0;
@@ -49,7 +43,7 @@ impl Segmenter {
     pub fn new(rate: f64) -> Self {
         Self {
             rate,
-            frame: ((rate * FRAME_SECONDS).round() as usize).max(1),
+            frame: frame_samples(rate),
             samples: Vec::new(),
             frames: Vec::new(),
         }
@@ -85,7 +79,7 @@ impl Segmenter {
     /// (in frames). `None` while nothing was said.
     pub fn unfinished(&self) -> Option<(Vec<f32>, usize)> {
         let spoken = spoken_frames(&self.frames);
-        (spoken >= frames_in(MIN_SPEECH_SECONDS)).then(|| (self.samples.clone(), spoken))
+        (spoken >= frames_in(MINIMUM_SPEECH_SECONDS)).then(|| (self.samples.clone(), spoken))
     }
 
     /// The frame to cut before, when it is time to.
@@ -136,7 +130,7 @@ fn quiet_below(frames: &[f32]) -> f32 {
 }
 
 fn has_speech(frames: &[f32]) -> bool {
-    spoken_frames(frames) >= frames_in(MIN_SPEECH_SECONDS)
+    spoken_frames(frames) >= frames_in(MINIMUM_SPEECH_SECONDS)
 }
 
 fn spoken_frames(frames: &[f32]) -> usize {

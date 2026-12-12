@@ -5,14 +5,14 @@
 use std::path::{Path, PathBuf};
 
 use db::models::{CloudTurn, CloudTurnOutcome, ProjectRecord, TaskRecord, TaskRun};
-use executors::{executors::BaseCodingAgent, profile::ExecutorProfileId};
 use local_runtime::{
     cloud::{checkout, git, transport::refs, workstate},
     CloudResultChoice, LocalRuntime,
 };
-use runtime::{
-    Runtime, RuntimeError, SendTaskMessageParams, StartExecutionSessionParams, TaskService,
+use local_runtime::{
+    RuntimeError, SendTaskMessageParams, StartExecutionSessionParams, TaskService,
 };
+use server_contract::{BaseCodingAgent, ExecutorProfileId};
 use server_contract::{ExecutionLocation, RemoteHostId};
 use uuid::Uuid;
 
@@ -282,8 +282,7 @@ async fn a_session_moves_between_turns_when_nothing_holds_it() {
     let mut turn = TaskRun::new_local(session.id, None);
     turn.workspace_path = Some(checkout.to_string_lossy().into_owned());
     turn.container_ref = turn.workspace_path.clone();
-    turn.executor_label =
-        Some(serde_json::to_string(&ExecutorProfileId::new(BaseCodingAgent::Hermes)).unwrap());
+    turn.executor = Some(ExecutorProfileId::new(BaseCodingAgent::Hermes));
     turn.insert(pool).await.unwrap();
     let tasks = TaskService::new(&runtime);
 
@@ -313,8 +312,7 @@ async fn a_session_moves_between_turns_when_nothing_holds_it() {
         "{refused}"
     );
 
-    sqlx::query("UPDATE task_runs SET executor_label = ? WHERE id = ?")
-        .bind(serde_json::to_string(&ExecutorProfileId::new(BaseCodingAgent::Codex)).unwrap())
+    sqlx::query("UPDATE task_runs SET executor = 'CODEX' WHERE id = ?")
         .bind(turn.id)
         .execute(pool)
         .await

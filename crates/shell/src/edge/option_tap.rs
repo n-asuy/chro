@@ -4,9 +4,8 @@
 //! - Option held: press to talk; releasing it sends.
 //! - Option tapped while listening: send.
 //!
-//! Fed by the edge window's cursor poll with samples of the global modifier
-//! state and the session's key-down counter (neither needs a privacy
-//! permission). A press is "clean" while no other key or modifier goes down
+//! Fed by the edge's global input samples of the modifier state and the
+//! session's key-down counter (neither needs a privacy permission). A press is "clean" while no other key or modifier goes down
 //! with it. A clean press released within [`HOLD_MS`] is a tap; two taps whose
 //! releases are within [`DOUBLE_TAP_MS`] summon. A clean press still down
 //! after [`HOLD_MS`] starts talking (unless already listening), and its
@@ -59,6 +58,11 @@ pub struct OptionGestures {
 }
 
 impl OptionGestures {
+    /// Option is down: holding it long enough starts talking.
+    pub fn option_down(&self) -> bool {
+        self.down_at.is_some()
+    }
+
     /// Feed a sample taken at `now_ms`, with whether the toolbar is listening.
     pub fn sample(
         &mut self,

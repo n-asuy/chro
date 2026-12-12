@@ -1,10 +1,10 @@
 //! The wire shapes the desktop's conversation reads, and how a session's
-//! conversation is assembled from them (SwiftUI app:
-//! ChroServices/ConversationLiveWire.swift; desktop: use-conversation-history.ts).
+//! conversation is assembled from them (desktop: use-conversation-history.ts).
 use super::model::*;
+use backend_protocol::PatchDocument;
 use chrono::{DateTime, Utc};
 use log_types::{ActionType, NormalizedEntry, NormalizedEntryError, NormalizedEntryType};
-use serde_json::{Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
 /// The desktop loads the newest three finished runs (plus the running one) and three more per page.
@@ -39,12 +39,27 @@ impl Run {
     }
 }
 
+/// Runs order as the desktop's pages do: by start, then id (a run id's text
+/// orders as its bytes).
+impl server_contract::WindowRow for Run {
+    type Id = String;
+
+    fn window_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn window_time(&self) -> DateTime<Utc> {
+        self.created_at.unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+}
+
 /// One task session (`/streams/tasks/:task_id/sessions`): its prompt is the turn's user message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskSession {
     pub id: String,
     pub run_id: Option<String>,
     pub prompt: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 impl TaskSession {
@@ -53,6 +68,10 @@ impl TaskSession {
             id: value.get("id")?.as_str()?.to_owned(),
             run_id: opt_str(value, "task_run_id"),
             prompt: opt_str(value, "prompt"),
+            created_at: value
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_time),
         })
     }
 }
@@ -67,33 +86,17 @@ pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// The collection under `key` of a snapshot stream's document, e.g. `{"task_runs": {id: row}}`.
-fn collection<'a>(document: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-    document
-        .get(key)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|rows| rows.values())
-}
-
-/// The runs, oldest first.
-pub fn runs(document: &Value) -> Vec<Run> {
-    let mut runs: Vec<Run> = collection(document, "task_runs")
-        .filter_map(Run::parse)
-        .collect();
-    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    runs
-}
-
-pub fn sessions(document: &Value) -> Vec<TaskSession> {
-    collection(document, "task_sessions")
-        .filter_map(TaskSession::parse)
-        .collect()
+/// The queue stream's document before its snapshot: the collection its
+/// first `replace /session_queue` lands in.
+pub fn queue_document() -> PatchDocument {
+    PatchDocument::with_root(json!({"session_queue": {}}))
 }
 
 /// Queue order: `seq`, then arrival (orderSessionQueue).
-pub fn queue(document: &Value) -> Vec<QueuedPrompt> {
-    let mut rows: Vec<(f64, String, QueuedPrompt)> = collection(document, "session_queue")
+pub fn queue(document: &PatchDocument) -> Vec<QueuedPrompt> {
+    let mut rows: Vec<(f64, String, QueuedPrompt)> = document
+        .collection("session_queue")
+        .iter()
         .filter_map(|row| {
             Some((
                 row.get("seq").and_then(Value::as_f64).unwrap_or(0.),
@@ -107,60 +110,6 @@ pub fn queue(document: &Value) -> Vec<QueuedPrompt> {
         .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter().map(|(_, _, item)| item).collect()
-}
-
-/// A message of a `/streams/*` document stream (`{type, payload}`), or the
-/// `{"error": ...}` a stream sends when it fails.
-#[derive(Clone, Debug, PartialEq)]
-pub enum StreamMessage {
-    Patch(Vec<Value>),
-    Failure(String),
-    Other,
-}
-
-impl StreamMessage {
-    pub fn parse(value: &Value) -> Self {
-        if let Some(error) = value.get("error").and_then(Value::as_str) {
-            return Self::Failure(error.to_owned());
-        }
-        match (
-            value.get("type").and_then(Value::as_str),
-            value.get("payload"),
-        ) {
-            (Some("json_patch"), Some(Value::Array(operations))) => Self::Patch(operations.clone()),
-            _ => Self::Other,
-        }
-    }
-}
-
-/// A message of `/streams/task-runs/:id/logs`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LogMessage {
-    /// The replay is being built: a sign of life before its first patch.
-    ReplayStarted,
-    Patch(Vec<Value>),
-    Finished,
-    Failure(String),
-    Ignored,
-}
-
-impl LogMessage {
-    pub fn parse(value: &Value) -> Self {
-        let Some(object) = value.as_object() else {
-            return Self::Ignored;
-        };
-        if let Some(Value::Array(operations)) = object.get("JsonPatch") {
-            Self::Patch(operations.clone())
-        } else if object.get("finished").and_then(Value::as_bool) == Some(true) {
-            Self::Finished
-        } else if object.get("replayStarted").and_then(Value::as_bool) == Some(true) {
-            Self::ReplayStarted
-        } else if let Some(error) = object.get("error").and_then(Value::as_str) {
-            Self::Failure(error.to_owned())
-        } else {
-            Self::Ignored
-        }
-    }
 }
 
 /// One run's log document as its patches built it: entries by index, approvals by id.
@@ -201,25 +150,33 @@ impl RunLog {
         self.finished = true;
     }
 
-    /// Applies `{"JsonPatch": [ops]}`; the last op on a path wins.
-    pub fn apply(&mut self, operations: &[Value]) {
-        for operation in operations {
-            let (Some(path), Some(op)) = (
-                operation.get("path").and_then(Value::as_str),
-                operation.get("op").and_then(Value::as_str),
-            ) else {
+    /// Applies one `JsonPatch` payload as the desktop's reducer does: each
+    /// `add`, `replace` or `remove` of the entries, the approvals or one of
+    /// their members lands on its own (a `replace` of a missing member adds
+    /// it), and an operation that cannot land is dropped without holding back
+    /// the ones after it. The log protocol sends whole members only, so a path
+    /// inside a member is not followed.
+    pub fn apply(&mut self, patch: &Value) {
+        for operation in patch.as_array().into_iter().flatten() {
+            let Some(path) = operation.get("path").and_then(Value::as_str) else {
                 continue;
             };
+            // What an `add` or `replace` sets; None for a `remove`.
+            let value = match operation.get("op").and_then(Value::as_str) {
+                Some("add" | "replace") => match operation.get("value") {
+                    Some(value) => Some(value),
+                    None => continue,
+                },
+                Some("remove") => None,
+                _ => continue,
+            };
             let tokens = pointer(path);
-            let value = operation.get("value");
             match (tokens.first().map(String::as_str), tokens.len()) {
                 (Some("entries"), 1) => {
                     self.entries.clear();
                     self.stale_entries.clear();
-                    if op != "remove" {
-                        if let Some(Value::Array(items)) = value {
-                            self.entries.extend(items.iter().cloned().enumerate());
-                        }
+                    if let Some(Value::Array(items)) = value {
+                        self.entries.extend(items.iter().cloned().enumerate());
                     }
                 }
                 (Some("entries"), 2) => {
@@ -227,17 +184,15 @@ impl RunLog {
                         continue;
                     };
                     self.stale_entries.remove(&index);
-                    if op == "remove" {
-                        self.entries.remove(&index);
-                    } else if let Some(value) = value {
-                        self.entries.insert(index, value.clone());
-                    }
+                    match value {
+                        Some(value) => self.entries.insert(index, value.clone()),
+                        None => self.entries.remove(&index),
+                    };
                 }
                 (Some("approvals"), 1) => {
                     self.stale_approvals.clear();
-                    self.approvals = match (op, value) {
-                        ("remove", _) => BTreeMap::new(),
-                        (_, Some(Value::Object(map))) => {
+                    self.approvals = match value {
+                        Some(Value::Object(map)) => {
                             map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                         }
                         _ => BTreeMap::new(),
@@ -246,11 +201,10 @@ impl RunLog {
                 (Some("approvals"), 2) => {
                     let key = &tokens[1];
                     self.stale_approvals.remove(key);
-                    if op == "remove" {
-                        self.approvals.remove(key);
-                    } else if let Some(value) = value {
-                        self.approvals.insert(key.clone(), value.clone());
-                    }
+                    match value {
+                        Some(value) => self.approvals.insert(key.clone(), value.clone()),
+                        None => self.approvals.remove(key),
+                    };
                 }
                 _ => {}
             }
@@ -278,116 +232,6 @@ fn pointer(path: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// RFC 6902 `add`, `replace` and `remove` (the operations the desktop's streams
-/// emit). A `replace` of a missing object member sets it: every stream opens
-/// with `replace /<collection>` on an empty document.
-pub fn apply_patch(document: &mut Value, operations: &[Value]) -> Result<(), String> {
-    let mut patched = document.clone();
-    for operation in operations {
-        let op = operation
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or("patch operation without op")?;
-        let path = operation
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or("patch operation without path")?;
-        let tokens = pointer(path);
-        let edit = match op {
-            "add" | "replace" => Edit::Set(
-                operation
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| format!("{op} without value"))?,
-                op == "add",
-            ),
-            "remove" => Edit::Remove,
-            other => return Err(format!("unsupported patch op {other}")),
-        };
-        update(&mut patched, &tokens, edit)?;
-    }
-    *document = patched;
-    Ok(())
-}
-
-enum Edit {
-    /// The value, and whether it is an `add` (which inserts into arrays).
-    Set(Value, bool),
-    Remove,
-}
-
-fn update(node: &mut Value, tokens: &[String], edit: Edit) -> Result<(), String> {
-    let Some((token, rest)) = tokens.split_first() else {
-        return match edit {
-            Edit::Set(value, _) => {
-                *node = value;
-                Ok(())
-            }
-            Edit::Remove => Err("cannot remove the whole document".into()),
-        };
-    };
-    match node {
-        Value::Object(object) => {
-            if rest.is_empty() {
-                match edit {
-                    Edit::Set(value, _) => {
-                        object.insert(token.clone(), value);
-                    }
-                    Edit::Remove => {
-                        object
-                            .remove(token)
-                            .ok_or_else(|| format!("remove of missing {token}"))?;
-                    }
-                }
-                Ok(())
-            } else {
-                let child = object
-                    .get_mut(token)
-                    .ok_or_else(|| format!("missing {token}"))?;
-                update(child, rest, edit)
-            }
-        }
-        Value::Array(array) => {
-            if rest.is_empty() {
-                if let Edit::Set(value, true) = edit {
-                    if token == "-" {
-                        array.push(value);
-                    } else {
-                        let index: usize = token.parse().map_err(|_| format!("index {token}"))?;
-                        if index > array.len() {
-                            return Err(format!("index {token}"));
-                        }
-                        array.insert(index, value);
-                    }
-                    return Ok(());
-                }
-            }
-            let index: usize = token.parse().map_err(|_| format!("index {token}"))?;
-            let len = array.len();
-            let slot = array
-                .get_mut(index)
-                .ok_or_else(|| format!("index {token} of {len}"))?;
-            if rest.is_empty() {
-                match edit {
-                    Edit::Set(value, _) => *slot = value,
-                    Edit::Remove => {
-                        array.remove(index);
-                    }
-                }
-                Ok(())
-            } else {
-                update(slot, rest, edit)
-            }
-        }
-        _ => Err(format!("path through a scalar at {token}")),
-    }
-}
-
-/// An empty stream document.
-pub fn empty_document() -> Value {
-    Value::Object(Map::new())
-}
-
 // Entries
 
 /// One `{"type":"NORMALIZED_ENTRY","content":{…}}` value as a conversation entry.
@@ -398,6 +242,13 @@ pub fn entry(value: &Value, run_id: &str, index: usize) -> Option<Entry> {
         value
     };
     let kind = match serde_json::from_value::<NormalizedEntry>(content.clone()) {
+        Ok(normalized)
+            if matches!(&normalized.entry_type,
+            NormalizedEntryType::ToolUse { action_type, .. }
+                if matches!(action_type.as_ref(), ActionType::Unknown)) =>
+        {
+            unknown_tool(content)?
+        }
         Ok(normalized) => kind_of(normalized)?,
         // A tool call whose action this phone does not know is still a tool call.
         Err(_) => unknown_tool(content)?,
@@ -420,16 +271,16 @@ fn kind_of(entry: NormalizedEntry) -> Option<EntryKind> {
         NormalizedEntryType::AssistantMessage => EntryKind::Assistant(text),
         NormalizedEntryType::Thinking => EntryKind::Thinking(text),
         NormalizedEntryType::Loading => EntryKind::Loading(text),
-        NormalizedEntryType::SystemMessage | NormalizedEntryType::UserFeedback { .. } => {
-            EntryKind::System(text)
-        }
+        NormalizedEntryType::SystemMessage
+        | NormalizedEntryType::UserFeedback { .. }
+        | NormalizedEntryType::Unknown => EntryKind::System(text),
         NormalizedEntryType::ErrorMessage { error_type } => EntryKind::Error {
             text,
             kind: match error_type {
                 NormalizedEntryError::SetupRequired => ErrorKind::SetupRequired,
                 NormalizedEntryError::MalformedToolCall => ErrorKind::MalformedToolCall,
                 NormalizedEntryError::ApiError => ErrorKind::ApiError,
-                NormalizedEntryError::Other => ErrorKind::Other,
+                NormalizedEntryError::Other | NormalizedEntryError::Unknown => ErrorKind::Other,
             },
         },
         NormalizedEntryType::ToolUse {
@@ -661,67 +512,58 @@ mod tests {
     }
 
     #[test]
-    fn patches_set_missing_members_and_insert_into_arrays() {
-        let mut document = empty_document();
-        apply_patch(
-            &mut document,
-            &[
-                json!({"op": "replace", "path": "/task_runs", "value": {}}),
-                json!({"op": "add", "path": "/task_runs/r~11", "value": {"id": "r/1", "status": "running"}}),
-                json!({"op": "replace", "path": "/task_runs/r~11/status", "value": "completed"}),
-                json!({"op": "add", "path": "/list", "value": [1, 3]}),
-                json!({"op": "add", "path": "/list/1", "value": 2}),
-                json!({"op": "add", "path": "/list/-", "value": 4}),
-                json!({"op": "remove", "path": "/list/0"}),
-            ],
-        )
-        .unwrap();
-        assert_eq!(document["task_runs"]["r/1"]["status"], "completed");
-        assert_eq!(document["list"], json!([2, 3, 4]));
-        // A patch that does not apply leaves the document as it was.
-        let before = document.clone();
-        assert!(apply_patch(
-            &mut document,
-            &[
-                json!({"op": "remove", "path": "/list/0"}),
-                json!({"op": "remove", "path": "/nope/x"})
-            ]
-        )
-        .is_err());
-        assert_eq!(document, before);
-    }
-
-    #[test]
     fn runs_sort_by_start_and_the_queue_by_seq() {
-        let document = json!({"task_runs": {
-            "b": {"id": "b", "status": "completed", "created_at": "2026-12-04T10:00:02Z"},
-            "a": {"id": "a", "status": "running", "created_at": "2026-12-04T10:00:01Z", "container_ref": "/w"},
-            "bad": {"status": "x"}
-        }});
-        let runs = runs(&document);
+        let rows = [
+            json!({"id": "b", "status": "completed", "created_at": "2026-12-04T10:00:02Z"}),
+            json!({"id": "a", "status": "running", "created_at": "2026-12-04T10:00:01Z", "container_ref": "/w"}),
+            json!({"status": "x"}),
+        ];
+        let window = server_contract::RunWindow::from_snapshot(
+            rows.iter().filter_map(Run::parse).collect(),
+            false,
+        );
+        let runs: Vec<Run> = window.rows().iter().rev().cloned().collect();
         assert_eq!(
             runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
         );
         assert!(runs[0].is_active());
         assert_eq!(selected(&runs).unwrap().id, "a");
-        let queue = queue(&json!({"session_queue": {
+        let queue = queue(&PatchDocument::with_root(json!({"session_queue": {
             "2": {"id": "2", "prompt": "two", "seq": 2},
             "1": {"id": "1", "prompt": "one", "seq": 1}
-        }}));
+        }})));
         assert_eq!(queue[0].prompt, "one");
+    }
+
+    #[test]
+    fn a_log_operation_that_cannot_land_is_dropped_on_its_own() {
+        let mut log = RunLog::default();
+        log.apply(&json!([{"op": "add", "path": "/entries/0", "value": "a"}]));
+        log.apply(&json!([
+            {"op": "move", "from": "/entries/0", "path": "/entries"},
+            {"op": "add", "path": "/entries/3"},
+            {"op": "replace", "path": "/entries/1", "value": "b"},
+            {"op": "remove", "path": "/approvals/missing"},
+            {"op": "add", "path": "/approvals/x", "value": {"id": "x"}}
+        ]));
+        assert_eq!(
+            log.entries.into_iter().collect::<Vec<_>>(),
+            [(0, json!("a")), (1, json!("b"))]
+        );
+        assert_eq!(log.approvals.keys().collect::<Vec<_>>(), ["x"]);
     }
 
     #[test]
     fn a_replay_keeps_what_was_shown_until_it_replaces_it() {
         let mut log = RunLog::default();
-        log.apply(&[
-            json!({"op": "add", "path": "/entries/0", "value": "a"}),
-            json!({"op": "add", "path": "/entries/1", "value": "b"}),
-            json!({"op": "add", "path": "/approvals/x", "value": {"id": "x"}}),
-        ]);
+        log.apply(&json!([
+            {"op": "add", "path": "/entries/0", "value": "a"},
+            {"op": "add", "path": "/entries/1", "value": "b"},
+            {"op": "add", "path": "/approvals/x", "value": {"id": "x"}}
+        ]));
         log.replay_starts();
-        log.apply(&[json!({"op": "replace", "path": "/entries/0", "value": "A"})]);
+        log.apply(&json!([{"op": "replace", "path": "/entries/0", "value": "A"}]));
         assert_eq!(
             log.entries.len(),
             2,
@@ -736,7 +578,7 @@ mod tests {
 
         // An empty replay erases no turn.
         let mut log = RunLog::default();
-        log.apply(&[json!({"op": "add", "path": "/entries/0", "value": "a"})]);
+        log.apply(&json!([{"op": "add", "path": "/entries/0", "value": "a"}]));
         log.replay_starts();
         log.finish();
         assert_eq!(log.entries.len(), 1);
@@ -753,7 +595,7 @@ mod tests {
             container_ref: None,
         };
         let mut log = RunLog::default();
-        log.apply(&[json!({"op": "replace", "path": "/entries", "value": [
+        log.apply(&json!([{"op": "replace", "path": "/entries", "value": [
             normalized(json!({"type": "user_message"}), "hidden by the session prompt"),
             normalized(json!({"type": "thinking"}), "**Plan** the work"),
             normalized(json!({"type": "tool_use", "tool_name": "Bash",
@@ -766,11 +608,12 @@ mod tests {
             normalized(json!({"type": "next_action", "failed": false, "execution_processes": 1, "needs_setup": false}), ""),
             normalized(json!({"type": "assistant_message"}), "Done."),
             json!({"type": "STDOUT", "content": "noise"}),
-        ]})]);
+        ]}]));
         let session = TaskSession {
             id: "ts".into(),
             run_id: Some("r".into()),
             prompt: Some("Do it".into()),
+            created_at: None,
         };
         let entries = run_entries(&run, Some(&log), Some(&session), true);
         let kinds: Vec<_> = entries.iter().map(|e| e.kind.clone()).collect();
@@ -831,13 +674,13 @@ mod tests {
     #[test]
     fn approvals_prefer_questions_then_mcp_then_tools() {
         let mut log = RunLog::default();
-        log.apply(&[json!({"op": "replace", "path": "/approvals", "value": {
+        log.apply(&json!([{"op": "replace", "path": "/approvals", "value": {
             "a": {"id": "a", "status": {"status": "pending"}, "tool_name": "Bash", "tool_input": {"command": "rm"}},
             "b": {"id": "b", "status": {"status": "pending"}, "tool_name": "AskUserQuestion",
                   "tool_input": {"questions": [{"question": "Which?", "header": "Pick", "options": [{"label": "A"}], "multiSelect": false}]}},
             "c": {"id": "c", "status": {"status": "approved"}, "tool_name": "AskUserQuestion"},
             "d": {"id": "d", "task_run_id": "other", "status": {"status": "pending"}, "tool_name": "Edit"}
-        }})]);
+        }}]));
         let Some(PendingApproval::Question {
             approval_id,
             questions,
@@ -847,7 +690,7 @@ mod tests {
         };
         assert_eq!(approval_id, "b");
         assert_eq!(questions[0].name(), "Pick");
-        log.apply(&[json!({"op": "remove", "path": "/approvals/b"})]);
+        log.apply(&json!([{"op": "remove", "path": "/approvals/b"}]));
         let Some(PendingApproval::Mcp {
             approval_id,
             prompt,

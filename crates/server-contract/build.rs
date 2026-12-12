@@ -16,14 +16,6 @@ fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=../server/Cargo.toml");
-    let server_manifest = fs::read_to_string("../server/Cargo.toml").expect("read server package");
-    let release_version = server_manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \""))
-        .and_then(|value| value.strip_suffix('"'))
-        .expect("server package version");
-    println!("cargo:rustc-env=CHRO_RELEASE_VERSION={release_version}");
     let src = Path::new("src/operator");
     println!("cargo:rerun-if-changed=src/operator");
 

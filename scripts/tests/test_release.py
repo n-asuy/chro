@@ -65,8 +65,9 @@ class ReleaseTests(unittest.TestCase):
             'id': 'speech-engine', 'kind': 'speech-engine',
             'file': 'speech-engine-aarch64-apple-darwin.dylib', 'bytes': 6,
             'sha256': hashlib.sha256(b'engine').hexdigest()}])
-        with self.assertRaises(ValueError):
-            release.native_pack_manifest('0.1.65', 'aarch64-apple-darwin', [('speech-engine', 'unknown', engine)])
+        for kind in ['unknown', 'syntax', 'speech-model']:
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                release.native_pack_manifest('0.1.65', 'aarch64-apple-darwin', [('speech-engine', kind, engine)])
 
     def test_staged_pack_cache_is_private_and_laid_out_like_the_application_cache(self):
         release = module('release')
@@ -86,9 +87,11 @@ class ReleaseTests(unittest.TestCase):
             digest = hashlib.sha256(b'engine').hexdigest()
             self.assertEqual((root / 'manifest.json').read_bytes(), manifest.read_bytes())
             self.assertEqual((root / 'manifest.minisig').read_text(), 'signature')
-            staged = root / digest / engine.name
+            engine_root = cache / 'engines' / 'abi-1' / digest
+            staged = engine_root / 'engine'
             self.assertEqual(staged.read_bytes(), b'engine')
-            for path in [cache, cache / '0.1.65', root, root / digest]:
+            for path in [cache, cache / '0.1.65', root,
+                         cache / 'engines', cache / 'engines' / 'abi-1', engine_root]:
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path)
             for path in [root / 'manifest.json', root / 'manifest.minisig', staged]:
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)

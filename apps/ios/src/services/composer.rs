@@ -1,17 +1,22 @@
 //! What a composer needs besides the sessions themselves: the agents and the
-//! model catalogue, the default runtime, the branches for "From", the
-//! context sources of the + sheet (skills, files), the photos it uploads, and
-//! the message it sends (SwiftUI app: ChroServices/SessionsLiveService.swift
-//! "Composer payload" and ConversationLiveService.swift `send`/`enqueue`).
+//! model catalogue, the default runtime, the branches for "From", the context
+//! sources of the + sheet (skills, files), the photos it uploads, and the
+//! message it sends.
 use super::projects::ProjectsService;
 use super::sessions::{ComposerReference, ExecutionLocation, ReferenceKind};
 use super::{decode_json, Client};
 use crate::api::ApiError;
-use mobile_link::client::{HttpMethod, RawRequest};
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use domain_rules::prompt_markup::{compose_prompt, file_tag, session_tag, skill_tag};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use server_contract::operator::api::SessionView;
 use server_contract::operator::routes::SESSION;
+use server_contract::operator::ErrorCode;
+use server_contract::{
+    ContextRefRequest, ReasoningEffort, SendTaskMessageRequest, SpeedMode, TaskMessageMode,
+};
 
 /// The coding agent a session runs on (`ExecutorKind` on the server). Unknown
 /// values stay readable without relabelling their sessions as the default agent.
@@ -63,6 +68,20 @@ impl AgentKind {
     }
 }
 
+/// `executor_profile_id` of a message: the contract's executor profile with
+/// the agent under the desktop's own name, so an agent a newer desktop added
+/// still goes through an older phone.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProfileSelection {
+    pub executor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
+}
+
 /// Reasoning effort; the wire name of Extra High is `xhigh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Effort {
@@ -72,6 +91,7 @@ pub enum Effort {
     XHigh,
     Max,
     Ultra,
+    Persistent,
 }
 
 impl Effort {
@@ -83,6 +103,12 @@ impl Effort {
         all
     }
 
+    pub fn low_to_persistent() -> Vec<Self> {
+        let mut all = Self::low_to_ultra();
+        all.push(Self::Persistent);
+        all
+    }
+
     pub fn raw(self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -91,11 +117,26 @@ impl Effort {
             Self::XHigh => "xhigh",
             Self::Max => "max",
             Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        Self::low_to_ultra().into_iter().find(|e| e.raw() == raw)
+        Self::low_to_persistent()
+            .into_iter()
+            .find(|e| e.raw() == raw)
+    }
+
+    fn wire(self) -> ReasoningEffort {
+        match self {
+            Self::Low => ReasoningEffort::Low,
+            Self::Medium => ReasoningEffort::Medium,
+            Self::High => ReasoningEffort::High,
+            Self::XHigh => ReasoningEffort::Xhigh,
+            Self::Max => ReasoningEffort::Max,
+            Self::Ultra => ReasoningEffort::Ultra,
+            Self::Persistent => ReasoningEffort::Persistent,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -106,6 +147,7 @@ impl Effort {
             Self::XHigh => "Extra High",
             Self::Max => "Max",
             Self::Ultra => "Ultra",
+            Self::Persistent => "Persistent",
         }
     }
 }
@@ -142,122 +184,28 @@ impl ModelOption {
     }
 }
 
-/// The Claude and Codex presets of lib/agent-runtime-options.ts (the desktop
-/// keeps them in code); pi's and Antigravity's models come from the desktop.
+fn from_catalog_model(model: server_contract::model_catalog::AgentModelOption) -> ModelOption {
+    ModelOption {
+        label: model.label,
+        value: model.value,
+        agent: AgentKind(model.executor.to_string()),
+        description: model.description.unwrap_or_default(),
+        efforts: model
+            .effort_levels
+            .iter()
+            .filter_map(|raw| Effort::parse(raw))
+            .collect(),
+        supports_fast_speed: model.speed_modes.iter().any(|mode| mode == "fast"),
+    }
+}
+
+/// Static aliases and bundled model catalogs shared with the desktop picker,
+/// before live catalogs are fetched from the desktop.
 pub fn static_models() -> Vec<ModelOption> {
-    let model = |label: &str,
-                 value: &str,
-                 agent: &str,
-                 description: &str,
-                 efforts: Vec<Effort>,
-                 fast: bool| ModelOption {
-        label: label.into(),
-        value: value.into(),
-        agent: AgentKind(agent.into()),
-        description: description.into(),
-        efforts,
-        supports_fast_speed: fast,
-    };
-    let max = || Effort::LOW_TO_MAX.to_vec();
-    let ultra = Effort::low_to_ultra;
-    vec![
-        model(
-            "Fable 5.2",
-            "fable",
-            "CLAUDE_CODE",
-            "Most capable model for demanding, long-horizon work.",
-            max(),
-            true,
-        ),
-        model(
-            "Opus 5.5",
-            "opus",
-            "CLAUDE_CODE",
-            "Highly capable model for complex agentic coding.",
-            max(),
-            true,
-        ),
-        model(
-            "Sonnet 5.5",
-            "sonnet",
-            "CLAUDE_CODE",
-            "Balanced model for everyday coding.",
-            max(),
-            false,
-        ),
-        model(
-            "Haiku 5.5",
-            "haiku",
-            "CLAUDE_CODE",
-            "Fastest, most cost-efficient model.",
-            max(),
-            false,
-        ),
-        model(
-            "GPT-6.1 Sol",
-            "gpt-6.1-sol",
-            "CODEX",
-            "Latest workhorse model for coding and everyday work.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-6 Astra",
-            "gpt-6-astra",
-            "CODEX",
-            "Frontier intelligence for the most demanding work.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-6.1 Terra",
-            "gpt-6.1-terra",
-            "CODEX",
-            "Balanced model for straightforward work.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-6 Sol",
-            "gpt-6-sol",
-            "CODEX",
-            "Previous generation workhorse model.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-6 Luna",
-            "gpt-6-luna",
-            "CODEX",
-            "Fast and affordable model for easier tasks.",
-            max(),
-            false,
-        ),
-        model(
-            "GPT-5.6 Sol",
-            "gpt-5.6-sol",
-            "CODEX",
-            "Older generation workhorse model.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-5.6 Terra",
-            "gpt-5.6-terra",
-            "CODEX",
-            "Older balanced model for straightforward work.",
-            ultra(),
-            false,
-        ),
-        model(
-            "GPT-5.6 Luna",
-            "gpt-5.6-luna",
-            "CODEX",
-            "Older fast and efficient model.",
-            max(),
-            false,
-        ),
-    ]
+    server_contract::model_catalog::picker_models(&[], &[])
+        .into_iter()
+        .map(from_catalog_model)
+        .collect()
 }
 
 /// What a new session (or a session's next turn) runs with.
@@ -465,7 +413,8 @@ impl ComposerService {
         Self { client, projects }
     }
 
-    /// The presets and the models pi and Antigravity report.
+    /// Every model the desktop's picker offers, merging static aliases with the
+    /// desktop's Codex, Grok, Antigravity and pi catalogs.
     pub async fn models(&self) -> Vec<ModelOption> {
         #[derive(Deserialize)]
         struct Listed {
@@ -474,41 +423,46 @@ impl ComposerService {
             #[serde(default)]
             provider: Option<String>,
         }
-        let pi: Vec<Listed> = self
+        let catalog = self
             .client
-            .json(RawRequest::get("/rpc/executor/pi/models"))
-            .await
-            .unwrap_or_default();
-        let antigravity: Vec<Listed> = self
+            .json::<Vec<server_contract::model_catalog::AgentModelOption>>(RawRequest::route(
+                &routes::EXECUTOR_MODELS,
+                &[],
+            ));
+        let pi = self
             .client
-            .json(RawRequest::get("/rpc/executor/antigravity/models"))
-            .await
-            .unwrap_or_default();
-        let listed = |agent: &str, model: Listed, description: String| ModelOption {
-            label: model.label,
-            value: model.value,
-            agent: AgentKind(agent.into()),
-            description,
-            efforts: Vec::new(),
-            supports_fast_speed: false,
-        };
-        let mut models = static_models();
-        models.extend(pi.into_iter().map(|m| {
-            let provider = m.provider.clone().unwrap_or_default();
-            listed("PI", m, provider)
+            .json::<Vec<Listed>>(RawRequest::route(&routes::EXECUTOR_PI_MODELS, &[]));
+        let antigravity = self
+            .client
+            .json::<Vec<Listed>>(RawRequest::route(&routes::EXECUTOR_ANTIGRAVITY_MODELS, &[]));
+        let (catalog, pi, antigravity) = futures::join!(catalog, pi, antigravity);
+        let mut fetched = catalog.unwrap_or_default();
+        fetched.extend(antigravity.unwrap_or_default().into_iter().map(|m| {
+            server_contract::model_catalog::AgentModelOption::plain(
+                server_contract::BaseCodingAgent::Antigravity,
+                m.value,
+                m.label,
+            )
         }));
-        models.extend(
-            antigravity
-                .into_iter()
-                .map(|m| listed("ANTIGRAVITY", m, String::new())),
-        );
-        models
+        let pi: Vec<server_contract::PiModelOption> = pi
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| server_contract::PiModelOption {
+                value: m.value,
+                label: m.label,
+                provider: m.provider.unwrap_or_default(),
+            })
+            .collect();
+        server_contract::model_catalog::picker_models(&pi, &fetched)
+            .into_iter()
+            .map(from_catalog_model)
+            .collect()
     }
 
     pub async fn profile(&self) -> Result<ExecutorProfileRow, ApiError> {
         let envelope: ProfileEnvelope = self
             .client
-            .json(RawRequest::get("/rpc/executor/profile"))
+            .json(RawRequest::route(&routes::EXECUTOR_PROFILE, &[]))
             .await?;
         Ok(envelope.profile)
     }
@@ -517,13 +471,19 @@ impl ComposerService {
     pub async fn default_runtime(&self) -> Result<RuntimeChoice, ApiError> {
         let profile = self.profile().await?;
         let agent = AgentKind(profile.executor);
-        let model = profile.model.map(|value| {
-            static_models()
-                .into_iter()
-                .find(|m| m.agent == agent && m.value == value)
-                .map(|m| m.label)
-                .unwrap_or(value)
-        });
+        let model = match profile.model {
+            Some(value) => {
+                let catalogue = self.models().await;
+                Some(
+                    catalogue
+                        .into_iter()
+                        .find(|m| m.agent == agent && m.value == value)
+                        .map(|m| m.label)
+                        .unwrap_or(value),
+                )
+            }
+            None => None,
+        };
         Ok(RuntimeChoice {
             agent,
             model,
@@ -551,8 +511,10 @@ impl ComposerService {
         fn yes() -> bool {
             true
         }
-        let path = RawRequest::path(&["rpc", "projects", project_id, "git", "branches"]);
-        let list: List = self.client.json(RawRequest::get(path)).await?;
+        let list: List = self
+            .client
+            .json(RawRequest::route(&routes::PROJECT_BRANCHES, &[project_id]))
+            .await?;
         let local: Vec<Branch> = list.branches.into_iter().filter(|b| !b.is_remote).collect();
         let (current, others): (Vec<_>, Vec<_>) = local.into_iter().partition(|b| b.is_current);
         Ok(ProjectBranches {
@@ -586,7 +548,10 @@ impl ComposerService {
         let project = self.projects.row(project_id).await?;
         let list: List = self
             .client
-            .json(RawRequest::get("/rpc/skills").query("workspace_path", project.git_repo_path))
+            .json(
+                RawRequest::route(&routes::SKILLS, &[])
+                    .query("workspace_path", project.git_repo_path),
+            )
             .await?;
         Ok(list
             .skills
@@ -615,8 +580,7 @@ impl ComposerService {
         }
         let needle = query.trim();
         let mut request =
-            RawRequest::get(RawRequest::path(&["rpc", "projects", project_id, "search"]))
-                .query("q", needle);
+            RawRequest::route(&routes::PROJECT_SEARCH, &[project_id]).query("q", needle);
         if needle.is_empty() {
             request = request
                 .query("files_only", "true")
@@ -633,25 +597,26 @@ impl ComposerService {
 
     /// `executor_profile_id`: the runtime's executor and, when chosen, the
     /// model's value, effort and speed.
-    pub async fn executor_profile(&self, runtime: &RuntimeChoice) -> Value {
-        let mut profile = Map::new();
-        profile.insert("executor".into(), runtime.agent.raw().into());
-        if let Some(label) = &runtime.model {
-            let catalogue = self.models().await;
-            let value = catalogue
-                .iter()
-                .find(|m| &m.label == label && m.agent == runtime.agent)
-                .map(|m| m.value.clone())
-                .unwrap_or_else(|| label.clone());
-            profile.insert("model".into(), value.into());
+    pub async fn executor_profile(&self, runtime: &RuntimeChoice) -> ProfileSelection {
+        let model = match &runtime.model {
+            Some(label) => {
+                let catalogue = self.models().await;
+                Some(
+                    catalogue
+                        .iter()
+                        .find(|m| &m.label == label && m.agent == runtime.agent)
+                        .map(|m| m.value.clone())
+                        .unwrap_or_else(|| label.clone()),
+                )
+            }
+            None => None,
+        };
+        ProfileSelection {
+            executor: runtime.agent.raw().to_owned(),
+            model,
+            reasoning_effort: runtime.effort.map(Effort::wire),
+            speed: runtime.speed.map(|Speed::Fast| SpeedMode::Fast),
         }
-        if let Some(effort) = runtime.effort {
-            profile.insert("reasoning_effort".into(), effort.raw().into());
-        }
-        if runtime.speed == Some(Speed::Fast) {
-            profile.insert("speed".into(), "fast".into());
-        }
-        Value::Object(profile)
     }
 
     /// `POST /rpc/images/upload` (multipart field `image`): the photo's id
@@ -673,7 +638,12 @@ impl ComposerService {
         }
         let response = self
             .client
-            .upload(UPLOAD_PATH, name, content_type, data)
+            .upload(
+                RawRequest::route(&routes::IMAGES_UPLOAD, &[]),
+                name,
+                content_type,
+                data,
+            )
             .await?;
         let envelope: Envelope = decode_json(response)?;
         Ok(UploadedImage {
@@ -707,45 +677,36 @@ impl ComposerService {
             &skills,
             &message.images,
         );
-        let mut body = Map::new();
-        body.insert("prompt".into(), prompt.clone().into());
-        body.insert("mode".into(), "auto".into());
-        body.insert(
-            "executor_profile_id".into(),
-            self.executor_profile(&message.runtime).await,
-        );
-        if !message.images.is_empty() {
-            body.insert(
-                "image_ids".into(),
-                message
-                    .images
-                    .iter()
-                    .map(|i| Value::from(i.id.as_str()))
-                    .collect(),
-            );
-        }
-        body.insert("use_worktree".into(), message.use_worktree.into());
-        if let Some(location) = message.execution_location {
-            body.insert("execution_location".into(), location.raw().into());
-        }
-        if let Some(branch) = &message.target_branch {
-            body.insert("target_branch".into(), branch.clone().into());
-        }
-        body.insert(
-            "selected_skill_ids".into(),
-            skills
-                .iter()
-                .map(|(id, _)| Value::from(id.as_str()))
-                .collect(),
-        );
-        body.insert(
-            "context_refs".into(),
-            message.references.iter().filter_map(context_ref).collect(),
-        );
-        Ok(Payload {
-            prompt,
-            body: Value::Object(body),
-        })
+        let profile = self.executor_profile(&message.runtime).await;
+        let image_ids = if message.images.is_empty() {
+            None
+        } else {
+            let ids = message.images.iter().map(|image| {
+                image.id.parse().map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("image id {} is not one the desktop issued", image.id),
+                    )
+                })
+            });
+            Some(ids.collect::<Result<_, _>>()?)
+        };
+        let body = SendTaskMessageRequest {
+            execution_location: message
+                .execution_location
+                .map(|location| location.wire().to_string()),
+            prompt: prompt.clone(),
+            mode: TaskMessageMode::Auto,
+            executor_profile_id: Some(
+                serde_json::to_value(profile).expect("profile selections always serialize"),
+            ),
+            image_ids,
+            use_worktree: Some(message.use_worktree),
+            target_branch: message.target_branch.clone(),
+            selected_skill_ids: skills.into_iter().map(|(id, _)| id).collect(),
+            context_refs: message.references.iter().filter_map(context_ref).collect(),
+        };
+        Ok(Payload { prompt, body })
     }
 
     /// `POST /rpc/tasks/:id/messages` starts the next turn;
@@ -756,14 +717,13 @@ impl ComposerService {
         payload: &Payload,
         delivery: Delivery,
     ) -> Result<(), ApiError> {
-        let last = match delivery {
-            Delivery::Send => "messages",
-            Delivery::Queue => "queue",
+        let route = match delivery {
+            Delivery::Send => &routes::TASK_MESSAGES,
+            Delivery::Queue => &routes::TASK_QUEUE_ADD,
         };
-        let path = RawRequest::path(&["rpc", "tasks", session_id, last]);
         let _: Value = self
             .client
-            .json(RawRequest::new(HttpMethod::Post, path).body(payload.body.clone()))
+            .json(RawRequest::route(route, &[session_id]).body(&payload.body))
             .await?;
         Ok(())
     }
@@ -783,8 +743,9 @@ impl ComposerService {
             runs: Vec<Run>,
         }
         let view = self.client.route(&SESSION, &[session_id], &[], None);
-        let runs_path = RawRequest::path(&["rpc", "tasks", session_id, "runs"]);
-        let runs = self.client.json::<Runs>(RawRequest::get(runs_path));
+        let runs = self
+            .client
+            .json::<Runs>(RawRequest::route(&routes::TASK_RUNS, &[session_id]));
         let (view, runs): (Result<SessionView, ApiError>, _) = futures::join!(view, runs);
         let view = view?;
         let mut runs = runs?.runs;
@@ -806,8 +767,6 @@ impl ComposerService {
         })
     }
 }
-
-const UPLOAD_PATH: &str = "/rpc/images/upload";
 
 /// What an existing session's composer starts from.
 #[derive(Clone, Debug, PartialEq)]
@@ -842,8 +801,7 @@ pub fn runtime_of_label(label: &str, models: &[ModelOption]) -> Option<RuntimeCh
     })
 }
 
-/// Which executor changes a session's composer may still make
-/// (SessionComposerRules.swift `ExecutorLocks`).
+/// Which executor changes a session's composer may still make.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutorLocks {
     /// A session that has run keeps its runtime: other runtimes' models are offered disabled.
@@ -920,86 +878,59 @@ pub enum Delivery {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Payload {
     pub prompt: String,
-    pub body: Value,
+    pub body: SendTaskMessageRequest,
 }
 
 /// buildPromptPayload of single-agent-session.tsx: `<context>`,
 /// `<skills_context>`, one `![name](path)` per image, then the text, joined
-/// by newlines.
+/// by newlines (the shared `domain_rules::prompt_markup` writer).
 pub fn build_prompt(
     text: &str,
     references: &[ComposerReference],
     skills: &[(String, String)],
     images: &[UploadedImage],
 ) -> String {
-    let mut parts = Vec::new();
     let context: Vec<String> = references
         .iter()
         .filter_map(|reference| match reference.kind {
-            ReferenceKind::File => Some(format!("<file path=\"{}\" />", xml_attribute(&reference.target))),
-            ReferenceKind::Directory => Some(format!("<directory path=\"{}\" />", xml_attribute(&reference.target))),
-            ReferenceKind::Session => Some(format!(
-                "<past_session task_id=\"{}\">\nReferenced session. A summary is injected at execution time; run `chro session read {} --format markdown` for the full transcript.\n</past_session>",
-                xml_attribute(&reference.target),
-                reference.target
-            )),
+            ReferenceKind::File => Some(file_tag(&reference.target, true, None)),
+            ReferenceKind::Directory => Some(file_tag(&reference.target, false, None)),
+            ReferenceKind::Session => Some(session_tag(&reference.target, None)),
             ReferenceKind::Skill => None,
         })
         .collect();
-    if !context.is_empty() {
-        parts.push(format!("<context>\n{}\n</context>", context.join("\n")));
-    }
-    if !skills.is_empty() {
-        let tags: Vec<String> = skills
-            .iter()
-            .map(|(id, name)| {
-                format!(
-                    "<skill id=\"{}\" name=\"{}\" />",
-                    xml_attribute(id),
-                    xml_attribute(name)
-                )
-            })
-            .collect();
-        parts.push(format!(
-            "<skills_context>\n{}\n</skills_context>",
-            tags.join("\n")
-        ));
-    }
-    if !images.is_empty() {
-        let images: Vec<String> = images
-            .iter()
-            .map(|i| format!("![{}]({})", i.name, i.path))
-            .collect();
-        parts.push(images.join("\n"));
-    }
-    if !text.is_empty() {
-        parts.push(text.to_owned());
-    }
-    parts.join("\n").trim().to_owned()
-}
-
-fn xml_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let skills: Vec<String> = skills
+        .iter()
+        .map(|(id, name)| skill_tag(id, name))
+        .collect();
+    let images: Vec<(&str, &str)> = images
+        .iter()
+        .map(|image| (image.name.as_str(), image.path.as_str()))
+        .collect();
+    compose_prompt(&context, &skills, &images, text)
 }
 
 /// contextEntriesToRefs of session/types/context.ts.
-fn context_ref(reference: &ComposerReference) -> Option<Value> {
-    match reference.kind {
-        ReferenceKind::File => {
-            Some(json!({"kind": "file", "path": reference.target, "mode": "link"}))
-        }
-        ReferenceKind::Directory => {
-            Some(json!({"kind": "directory", "path": reference.target, "mode": "link"}))
-        }
-        ReferenceKind::Session => {
-            Some(json!({"kind": "session", "task_id": reference.target, "mode": "transcript"}))
-        }
-        ReferenceKind::Skill => None,
-    }
+fn context_ref(reference: &ComposerReference) -> Option<ContextRefRequest> {
+    let target = Some(reference.target.clone());
+    let (kind, mode, task_id, path) = match reference.kind {
+        ReferenceKind::File => ("file", "link", None, target),
+        ReferenceKind::Directory => ("directory", "link", None, target),
+        ReferenceKind::Session => ("session", "transcript", target, None),
+        ReferenceKind::Skill => return None,
+    };
+    Some(ContextRefRequest {
+        kind: kind.into(),
+        task_id,
+        target_task_id: None,
+        session_id: None,
+        target_session_id: None,
+        path,
+        branch: None,
+        mode: Some(mode.into()),
+        label: None,
+        metadata: None,
+    })
 }
 
 #[cfg(test)]
@@ -1019,22 +950,30 @@ mod tests {
         runtime.pick(&models[1]);
         runtime.effort = Some(Effort::Max);
         runtime.speed = Some(Speed::Fast);
-        assert_eq!(runtime.pill_label(), "Opus 5.5");
+        assert_eq!(runtime.pill_label(), "Opus");
         assert_eq!(runtime.pill_secondary().as_deref(), Some("Max · Fast"));
-        let luna = models.iter().find(|m| m.value == "gpt-6-luna").unwrap();
-        runtime.pick(luna);
+        let astra = models.iter().find(|m| m.value == "gpt-6.3-astra").unwrap();
+        runtime.pick(astra);
         assert_eq!(runtime.agent.raw(), "CODEX");
         assert_eq!(runtime.effort, Some(Effort::Max));
         assert_eq!(runtime.speed, None);
-        let sol = models.iter().find(|m| m.value == "gpt-6-sol").unwrap();
+        runtime.effort = Some(Effort::Persistent);
+        assert_eq!(runtime.pill_secondary().as_deref(), Some("Persistent"));
+        let sol = models.iter().find(|m| m.value == "gpt-6.2-sol").unwrap();
+        runtime.pick(sol);
+        assert_eq!(runtime.effort, None);
         runtime.effort = Some(Effort::Ultra);
+        let luna = models.iter().find(|m| m.value == "gpt-6-luna").unwrap();
         runtime.pick(luna);
         assert_eq!(runtime.effort, None);
-        let _ = sol;
+        assert!(models.iter().any(|m| m.value == "grok-4.7"));
+        assert!(models
+            .iter()
+            .any(|m| m.agent.raw() == "GEMINI" && m.value == "pro"));
         runtime.switch_runtime(AgentKind("GROK".into()));
         assert_eq!(runtime, RuntimeChoice::new(AgentKind("GROK".into())));
         assert_eq!(runtime.efforts(&models).len(), 4);
-        assert_eq!(ModelOption::search(&models, "balanced").len(), 3);
+        assert_eq!(ModelOption::search(&models, "gpt-6.3-astra").len(), 1);
         assert_eq!(AgentKind("NEW".into()).display_name(), "NEW");
     }
 
@@ -1094,7 +1033,7 @@ mod tests {
         let projects = ProjectsService::new(client.clone(), UiStateService::new(client.clone()));
         let composer = ComposerService::new(client, projects);
         let runtime = composer.default_runtime().await.unwrap();
-        assert_eq!(runtime.model.as_deref(), Some("Opus 5.5"));
+        assert_eq!(runtime.model.as_deref(), Some("Opus"));
         assert_eq!(runtime.effort, Some(Effort::High));
         assert_eq!(runtime.speed, Some(Speed::Fast));
         let models = composer.models().await;
@@ -1122,12 +1061,64 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn uses_the_desktops_fetched_catalogs_and_resolves_dynamic_default_labels() {
+        let desk = FakeDesk::new();
+        desk.answer(|r| match router(r) {
+            Some(("GET", "/rpc/executor/profile")) => reply(
+                r,
+                200,
+                json!({"profile": {"executor": "CODEX", "model": "gpt-6.4-sol", "reasoning_effort": "persistent"}}),
+            ),
+            Some(("GET", "/rpc/executor/models")) => reply(
+                r,
+                200,
+                json!([
+                    {
+                        "value": "gpt-6.4-sol",
+                        "label": "GPT-6.4-Sol",
+                        "executor": "CODEX",
+                        "description": "Future Codex model.",
+                        "effort_levels": ["low", "medium", "high", "persistent"]
+                    }
+                ]),
+            ),
+            Some(("GET", "/rpc/executor/pi/models")) => reply(r, 200, json!([])),
+            Some(("GET", "/rpc/executor/antigravity/models")) => reply(
+                r,
+                200,
+                json!([{"value": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"}]),
+            ),
+            _ => default_answer(r),
+        });
+        let client = client(&desk).await;
+        let projects = ProjectsService::new(client.clone(), UiStateService::new(client.clone()));
+        let composer = ComposerService::new(client, projects);
+        let runtime = composer.default_runtime().await.unwrap();
+        assert_eq!(runtime.agent.raw(), "CODEX");
+        assert_eq!(runtime.model.as_deref(), Some("GPT-6.4-Sol"));
+        assert_eq!(runtime.effort, Some(Effort::Persistent));
+
+        let models = composer.models().await;
+        let codex: Vec<_> = models.iter().filter(|m| m.agent.raw() == "CODEX").collect();
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].value, "gpt-6.4-sol");
+        assert!(codex[0].efforts.contains(&Effort::Persistent));
+        assert!(models
+            .iter()
+            .any(|m| m.agent.raw() == "ANTIGRAVITY" && m.value == "gemini-4-carbon-high"));
+
+        let profile = composer.executor_profile(&runtime).await;
+        assert_eq!(profile.model.as_deref(), Some("gpt-6.4-sol"));
+        assert_eq!(profile.reasoning_effort, Some(ReasoningEffort::Persistent));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn uploads_a_photo_and_sends_a_turn_with_it_and_the_runtime() {
         let desk = FakeDesk::new();
         desk.answer(|r| match router(r) {
             Some(("POST", "/rpc/images/upload")) => {
                 assert_eq!(r.params["uploadedBytes"], 3);
-                reply(r, 200, json!({"image": {"id": "img-1", "file_path": ".chro/images/a.png", "original_name": "photo-1.png"}}))
+                reply(r, 200, json!({"image": {"id": "6f1e0c4a-0000-4000-8000-000000000001", "file_path": ".chro/images/a.png", "original_name": "photo-1.png"}}))
             }
             Some(("GET", "/rpc/projects")) => reply(r, 200, json!({"projects": [{"id": "p1", "name": "One", "git_repo_path": "/repo/one", "is_general": false}]})),
             Some(("GET", "/rpc/skills")) => reply(r, 200, json!({"skills": [{"id": "sk-1", "name": "chro"}]})),
@@ -1145,7 +1136,7 @@ mod tests {
         assert_eq!(
             image,
             UploadedImage {
-                id: "img-1".into(),
+                id: "6f1e0c4a-0000-4000-8000-000000000001".into(),
                 name: "photo-1.png".into(),
                 path: ".chro/images/a.png".into()
             }
@@ -1204,9 +1195,9 @@ mod tests {
             json!({
                 "prompt": payload.prompt, "mode": "auto",
                 "executor_profile_id": {"executor": "CLAUDE_CODE", "model": "opus"},
-                "image_ids": ["img-1"], "use_worktree": true, "target_branch": "main",
+                "image_ids": ["6f1e0c4a-0000-4000-8000-000000000001"], "use_worktree": true, "target_branch": "main",
                 "selected_skill_ids": ["sk-1"],
-                "context_refs": [{"kind": "file", "path": "src/a.rs", "mode": "link"}]
+                "context_refs": [{"kind": "file", "task_id": null, "target_task_id": null, "session_id": null, "target_session_id": null, "path": "src/a.rs", "branch": null, "mode": "link", "label": null, "metadata": null}]
             })
         );
     }

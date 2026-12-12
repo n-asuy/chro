@@ -25,15 +25,28 @@ impl<StreamState> Default for ConversationModel<StreamState> {
 }
 
 impl<StreamState> ConversationModel<StreamState> {
-    /// Dirty task payloads merge into the cache, while stream states replace
-    /// their complete snapshot. A payload is kept as sent, never copied.
+    /// Dirty task payloads merge into the cache, and so do the stream states
+    /// that changed (`None` for a stream that ended). A payload is kept as
+    /// sent, never copied.
     pub fn apply_feed(
         &mut self,
         entries: HashMap<TaskId, Arc<Vec<DisplayEntry>>>,
-        streams: HashMap<TaskId, StreamState>,
+        streams: HashMap<TaskId, Option<StreamState>>,
     ) {
         self.entries.extend(entries);
-        self.streams = streams;
+        for (task_id, stream) in streams {
+            match stream {
+                Some(stream) => self.streams.insert(task_id, stream),
+                None => self.streams.remove(&task_id),
+            };
+        }
+    }
+
+    /// Drops the transcripts of tasks the feed no longer follows.
+    pub fn forget(&mut self, tasks: &[TaskId]) {
+        for task in tasks {
+            self.entries.remove(task);
+        }
     }
 
     pub fn entries(&self, task_id: TaskId) -> &[DisplayEntry] {
@@ -101,5 +114,46 @@ impl ConversationProjection {
         self.source = Some(source);
         self.pending = pending;
         self.entries.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str) -> TaskId {
+        id.parse().unwrap()
+    }
+
+    #[test]
+    fn forgetting_a_task_drops_only_its_transcript() {
+        let kept = task("00000000-0000-0000-0000-000000000001");
+        let released = task("00000000-0000-0000-0000-000000000002");
+        let mut model = ConversationModel::<()>::default();
+        model.apply_feed(
+            HashMap::from([(kept, Arc::default()), (released, Arc::default())]),
+            HashMap::new(),
+        );
+        model.forget(&[released]);
+        assert!(model.entries.contains_key(&kept));
+        assert!(!model.entries.contains_key(&released));
+    }
+
+    #[test]
+    fn a_feed_changes_only_the_streams_it_names() {
+        let (first, second) = (
+            task("00000000-0000-0000-0000-000000000001"),
+            task("00000000-0000-0000-0000-000000000002"),
+        );
+        let mut model = ConversationModel::<u8>::default();
+        model.apply_feed(
+            HashMap::new(),
+            HashMap::from([(first, Some(1)), (second, Some(2))]),
+        );
+        model.apply_feed(HashMap::new(), HashMap::from([(first, Some(3))]));
+        assert_eq!(model.stream(first), Some(&3));
+        assert_eq!(model.stream(second), Some(&2), "an unnamed stream stays");
+        model.apply_feed(HashMap::new(), HashMap::from([(second, None)]));
+        assert_eq!(model.stream(second), None);
     }
 }

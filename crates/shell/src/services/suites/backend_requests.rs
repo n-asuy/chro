@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use ::tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use backend_protocol::{
-    BaseCodingAgent, BrowserQuery, DiffQuery, ExecutionLocation, ForkWorkspace, GitScope,
-    MediaQuery, MergeTaskRunRequest, PathProbeScope, ProjectEntriesQuery, ProjectId, RunId, TaskId,
-    TaskStatus, UpdateEditorConfigRequest, WorkspaceScope,
+    BaseCodingAgent, DiffQuery, ExecutionLocation, ForkWorkspace, GitScope, MediaQuery,
+    MergeTaskRunRequest, PathProbeScope, ProjectEntriesQuery, ProjectId, RunId, TaskId, TaskStatus,
+    UpdateEditorConfigRequest, WorkspaceScope,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -156,7 +156,7 @@ fn outcome<T>(result: anyhow::Result<T>, base: &str) -> String {
 }
 
 fn native(base: &str) -> backend_client::BackendClient {
-    backend_client::BackendClient::with_bearer_token(base.to_owned(), BEARER)
+    backend_client::native_client_with_bearer(base.to_owned(), BEARER)
 }
 
 fn portable(base: &str) -> Backend {
@@ -271,6 +271,7 @@ fn image(mime: Option<&str>) -> backend_protocol::ImageUploadMultipart {
 #[test]
 fn settings_and_catalog_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.executor_profile());
         same_wire!(|c| c.executor_install_status());
         same_wire!(
@@ -324,6 +325,7 @@ fn settings_and_catalog_requests_match_the_native_client() {
 #[test]
 fn project_and_workspace_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         let entries = ProjectEntriesQuery {
             relative_path: Some("src dir".into()),
             recursive: true,
@@ -429,14 +431,16 @@ fn project_and_workspace_requests_match_the_native_client() {
         same_wire!(|c| c.upload_task_image(task(), &image(Some("image/jpeg"))));
         same_wire!(|c| c.upload_run_image(run(), &image(Some("image/webp"))));
         same_wire!(|c| c.delete_image(item()));
-        same_wire!(|c| c.get_ui_state_envelope());
-        same_wire!(|c| c.update_ui_state_envelope(&sample(json!({"draft": "x", "removed": null}))));
+        same_wire!(|c| c.read_ui_state(None));
+        same_wire!(|c| c.read_ui_state(Some("sha256:known")));
+        same_wire!(|c| c.write_ui_state(&sample(json!({"draft": "x", "removed": null}))));
     });
 }
 
 #[test]
 fn git_and_run_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         for scope in [GitScope::Run(run()), GitScope::Project(project())] {
             same_wire!(|c| c.git_status(scope));
             same_wire!(|c| c.git_decorated_tree(scope));
@@ -444,6 +448,7 @@ fn git_and_run_requests_match_the_native_client() {
             same_wire!(|c| c.git_stage(scope, vec!["a b".into()]));
             same_wire!(|c| c.git_unstage(scope, vec!["a".into()]));
             same_wire!(|c| c.git_commit(scope, "message"));
+            same_wire!(|c| c.git_generate_commit_message(scope));
             same_wire!(|c| c.git_diff(scope, &DiffQuery::default()));
             same_wire!(|c| c.git_push(scope));
             same_wire!(|c| c.git_pull(scope));
@@ -469,6 +474,7 @@ fn git_and_run_requests_match_the_native_client() {
 #[test]
 fn session_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.start_execution_session(&sample(json!({
             "prompt": "p",
             "workspace_path": "/tmp/w",
@@ -512,6 +518,7 @@ fn session_requests_match_the_native_client() {
 #[test]
 fn archive_and_session_list_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.archived_worktrees());
         same_wire!(|c| c.update_archived_worktree_limit(
             &server_contract::UpdateArchivedWorktreeLimitRequest { limit_gb: 40 }
@@ -541,6 +548,7 @@ fn automation_requests_match_the_native_client() {
         server_contract::AutomationId::from_uuid(Uuid::from_u128(6))
     }
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.automations());
         same_wire!(|c| c.automation(automation()));
         same_wire!(|c| c.create_automation(&sample(json!({
@@ -569,6 +577,7 @@ fn automation_requests_match_the_native_client() {
 #[test]
 fn cloud_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.cloud_status());
         same_wire!(|c| c.cloud_status_for_action());
         same_wire!(|c| c.cloud_login());
@@ -594,6 +603,7 @@ fn cloud_requests_match_the_native_client() {
 fn remote_host_requests_match_the_native_client() {
     let host = || backend_protocol::RemoteHostId::from_uuid(Uuid::from_u128(9));
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_wire!(|c| c.remote_hosts());
         same_wire!(|c| c.add_remote_host(&backend_protocol::AddRemoteHost {
             name: "build-01".into(),
@@ -661,6 +671,7 @@ macro_rules! same_feed {
 #[test]
 fn feed_upgrade_requests_match_the_native_client() {
     block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
         same_feed!(|c| c.subscribe_tasks(None));
         same_feed!(|c| c.subscribe_tasks(Some(project())));
         same_feed!(|c| c.subscribe_task_drafts(project()));
@@ -679,17 +690,31 @@ fn feed_upgrade_requests_match_the_native_client() {
         same_feed!(|c| c.subscribe_app_events());
         same_feed!(|c| c.subscribe_project_tree(project()));
         same_feed!(|c| c.subscribe_attached_workspace_files("/tmp/a b&c"));
-        same_feed!(|c| c.subscribe_browser(BrowserQuery {
-            url: Some("https://example.com/a b?q=1&x=2".into()),
-            headless: Some(true),
-            width: Some(1280),
-            height: None,
-        }));
-        same_feed!(|c| c.subscribe_browser(BrowserQuery {
-            url: None,
-            headless: None,
-            width: None,
-            height: None,
-        }));
+    });
+}
+
+#[test]
+fn live_ui_state_revision_contract_is_explicit() {
+    block_on_services(async {
+        let _shared_runtime = backend_api::test_support::install_tokio();
+        let (base, captured) = capture_server(Reply {
+            status: 200,
+            body: r#"{"database":"db","revision":"r2","previous_revision":"r1"}"#,
+        })
+        .await;
+        let result = portable(&base).write_ui_state(&Default::default()).await;
+        assert!(result.is_ok(), "{result:?}");
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].target, "/rpc/ui-state?response=revision");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-bearer")
+        );
+        assert_eq!(
+            requests[0].content_type.as_deref(),
+            Some("application/json")
+        );
     });
 }

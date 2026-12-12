@@ -132,7 +132,7 @@ fn range_glyph_bounds<'a>(
         }
         let glyph_start = layout.position_for_index(index)?;
         let glyph_end = layout.position_for_index(index + ch.len_utf8())?;
-        let width = if glyph_start.y == glyph_end.y {
+        let advance = if glyph_start.y == glyph_end.y {
             glyph_end.x - glyph_start.x
         } else {
             let line_start = text[..index].rfind('\n').map_or(0, |at| at + 1);
@@ -142,8 +142,31 @@ fn range_glyph_bounds<'a>(
                 .x_for_index(index + ch.len_utf8() - line_start)
                 - shaped.unwrapped_layout.x_for_index(index - line_start)
         };
-        Some(Bounds::new(glyph_start, size(width, layout.line_height())))
+        Some(glyph_bounds(
+            glyph_start,
+            glyph_end,
+            advance,
+            layout.line_height(),
+        ))
     })
+}
+
+/// Where a glyph is painted, from the positions of its start and end index.
+/// The position of a wrap-boundary index is the end of the line before it, so
+/// a glyph whose start and end fall on different lines is the first glyph of
+/// the later line and ends where its end position is.
+fn glyph_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    advance: Pixels,
+    line_height: Pixels,
+) -> Bounds<Pixels> {
+    let origin = if start.y == end.y {
+        start
+    } else {
+        point(end.x - advance, end.y)
+    };
+    Bounds::new(origin, size(advance, line_height))
 }
 
 /// The monospace face, size and side padding of each code span, laid out by
@@ -183,12 +206,15 @@ fn inline_code_pills(
                 let height =
                     px(text_size * INLINE_CODE_SCALE * INLINE_CODE_HEIGHT_EM).min(line_height);
                 let inset = (line_height - height) / 2.0;
+                // A span that opens a wrapped line loses its left padding to
+                // the wrap, so its pill starts at the text edge.
+                let text_left = layout.bounds().left();
                 for range in &code_ranges {
                     let lines =
                         link_outline_runs(range_glyph_bounds(&layout, &text, range.clone()));
                     for (index, line) in lines.iter().enumerate() {
                         let left = if index == 0 {
-                            line.left() - px(INLINE_CODE_PADDING_X)
+                            (line.left() - px(INLINE_CODE_PADDING_X)).max(text_left)
                         } else {
                             line.left()
                         };
@@ -291,7 +317,7 @@ fn session_mention_overlay(
 impl ConversationListView {
     fn new(
         tab_id: TabId,
-        shell: Entity<ChroShell>,
+        shell: WeakEntity<ChroShell>,
         state: ListState,
         content: ConversationListContent,
         registry: SharedSelectionRegistry,
@@ -482,7 +508,11 @@ impl Render for ConversationListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_rendered_content = Some(self.content.clone());
         self.renders += 1;
-        let compact = self.shell.read(cx).is_edge();
+        // The view holds its shell weakly; a frame borrows it while it builds.
+        let Some(shell) = self.shell.upgrade() else {
+            return gpui::Empty.into_any_element();
+        };
+        let compact = shell.read(cx).is_edge();
         self.advance_keyboard_scroll(ShellHost::now(cx), window);
         self.follow_selection_drag(window, cx);
         self.registry.borrow_mut().begin_frame();
@@ -512,7 +542,7 @@ impl Render for ConversationListView {
                 let shell = self.shell.clone();
                 let tab_id = self.tab_id;
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, _cx| {
+                    let _ = shell.update(cx, |shell, _cx| {
                         shell.conversation_views.follow_bottom.insert(tab_id, true);
                     });
                 });
@@ -522,7 +552,7 @@ impl Render for ConversationListView {
         let tab_id = self.tab_id;
         let active_find_row = self.active_find_row;
         let can_load_earlier = self.can_load_earlier;
-        let list_shell = self.shell.clone();
+        let list_shell = shell.clone();
         let ConversationListContent(groups) = self.content.clone();
         let list_top_padding = if self.anchored || compact {
             Pixels::ZERO
@@ -574,14 +604,14 @@ impl Render for ConversationListView {
         .pt(list_top_padding)
         .pb(list_bottom_padding)
         .into_any_element();
-        let rows = self.shell.update(cx, |shell, cx| {
+        let rows = shell.update(cx, |shell, cx| {
             shell.accessible_scope(transcript_accessibility_scope(tab_id), rows, cx)
         });
         let rows = sticky::Transcript {
             element: rows,
             frame: header_frame,
             state: self.state.clone(),
-            shell: self.shell.clone(),
+            shell: shell.clone(),
             tab_id,
             content: self.content.clone(),
             scroll_is_scrolled: self.scroll_is_scrolled.clone(),
@@ -650,7 +680,7 @@ impl Render for ConversationListView {
                                 } else {
                                     pin_conversation_list_to_bottom(&state);
                                 }
-                                shell.update(cx, |shell, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
                                     if let Some(view) = shell
                                         .conversation_views
                                         .list_views
@@ -684,12 +714,12 @@ impl Render for ConversationListView {
             .relative()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                pointer_shell.update(cx, |shell, cx| {
+                let _ = pointer_shell.update(cx, |shell, cx| {
                     shell.begin_text_selection(tab_id, event, cx);
                 });
             })
             .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
-                menu_shell.update(cx, |shell, cx| {
+                let _ = menu_shell.update(cx, |shell, cx| {
                     shell.open_conversation_context_menu(tab_id, event.position, cx);
                 });
             })
@@ -700,7 +730,7 @@ impl Render for ConversationListView {
                 if event.button != MouseButton::Left {
                     return;
                 }
-                dismiss_shell.update(cx, |shell, cx| {
+                let _ = dismiss_shell.update(cx, |shell, cx| {
                     shell.clear_text_selection(tab_id, cx);
                 });
             })
@@ -720,6 +750,7 @@ impl Render for ConversationListView {
                 self.state.clone(),
             ))
             .children(scroll_to_bottom)
+            .into_any_element()
     }
 }
 
@@ -744,7 +775,7 @@ impl ConversationListView {
             let shell = self.shell.clone();
             let tab_id = self.tab_id;
             cx.defer(move |cx| {
-                shell.update(cx, |shell, _cx| {
+                let _ = shell.update(cx, |shell, _cx| {
                     shell.conversation_views.follow_bottom.insert(tab_id, false);
                 });
             });
@@ -787,7 +818,7 @@ impl ConversationListView {
         let tab_id = self.tab_id;
         let shell = self.shell.clone();
         cx.defer(move |cx| {
-            shell.update(cx, |shell, _cx| {
+            let _ = shell.update(cx, |shell, _cx| {
                 shell
                     .conversation_views
                     .follow_bottom
@@ -830,7 +861,9 @@ impl ConversationListView {
     /// pointer and move the head to the nearest painted text. The resolve runs
     /// against the last painted frame, so it must precede `begin_frame`.
     fn follow_selection_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dragging = self.shell.read(cx).conversation_views.selection_drag == Some(self.tab_id);
+        let dragging = self.shell.upgrade().is_some_and(|shell| {
+            shell.read(cx).conversation_views.selection_drag == Some(self.tab_id)
+        });
         if !dragging {
             return;
         }
@@ -854,7 +887,7 @@ impl ConversationListView {
         if let Some(head) = self.registry.borrow().resolve(pointer) {
             let shell = self.shell.clone();
             cx.defer(move |cx| {
-                shell.update(cx, |shell, cx| shell.extend_text_selection_to(head, cx));
+                let _ = shell.update(cx, |shell, cx| shell.extend_text_selection_to(head, cx));
             });
         }
         window.request_animation_frame();
@@ -1172,14 +1205,15 @@ impl Render for ConversationMessageNavView {
             .item_ix
             .min(self.state.item_count().saturating_sub(1));
         let viewport_height = f32::from(viewport.size.height);
-        let header_frame = self
-            .shell
-            .read(cx)
-            .conversation_views
-            .list_views
-            .borrow()
-            .get(&tab_id)
-            .map(|view| view.read(cx).header_frame.clone());
+        let header_frame = self.shell.upgrade().and_then(|shell| {
+            shell
+                .read(cx)
+                .conversation_views
+                .list_views
+                .borrow()
+                .get(&tab_id)
+                .map(|view| view.read(cx).header_frame.clone())
+        });
         let headers = self
             .items
             .iter()
@@ -1321,7 +1355,7 @@ impl Render for ConversationMessageNavView {
                     .on_click(move |event: &ClickEvent, _window, cx| {
                         if event.standard_click() {
                             cx.stop_propagation();
-                            shell.update(cx, |shell, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
                                 shell.navigate_conversation_row(tab_id, row, cx);
                             });
                         }
@@ -1421,7 +1455,7 @@ impl Render for ConversationMessageNavView {
                             ) {
                                 cx.stop_propagation();
                                 let row = view.items[index].row;
-                                view.shell.update(cx, |shell, cx| {
+                                let _ = view.shell.update(cx, |shell, cx| {
                                     shell.navigate_conversation_row(tab_id, row, cx)
                                 });
                             }
@@ -1441,6 +1475,10 @@ impl ChroShell {
             .borrow()
             .iter()
             .map(|(key, view)| (format!("TranscriptList({key:?})"), view.read(cx).renders))
+            .chain([(
+                "ConversationProjections".to_owned(),
+                self.conversation_views.row_projection_builds.get(),
+            )])
             .collect()
     }
     pub(super) fn transcript_fixture_state(&self, cx: &App) -> Option<ListState> {
@@ -1490,7 +1528,7 @@ impl ChroShell {
         };
         let entries = self.projected_conversation_entries(tab.id, cx);
         let expected =
-            ConversationListContent(self.cached_rich_conversation_rows(tab.id, &entries, true));
+            ConversationListContent(self.cached_rich_conversation_rows(tab.id, &entries, true, cx));
         self.conversation_views
             .list_views
             .borrow()
@@ -1642,9 +1680,9 @@ impl ChroShell {
                 state.matches.len()
             )
         });
-        let previous_shell = cx.entity();
-        let next_shell = cx.entity();
-        let close_shell = cx.entity();
+        let previous_shell = cx.weak_entity();
+        let next_shell = cx.weak_entity();
+        let close_shell = cx.weak_entity();
         Some(
             input_chrome(&input, cx)
                 .id(SharedString::from(format!("conversation-find-{tab_id}")))
@@ -1695,7 +1733,7 @@ impl ChroShell {
                         .on_click(move |event: &ClickEvent, _window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                previous_shell.update(cx, |shell, cx| {
+                                let _ = previous_shell.update(cx, |shell, cx| {
                                     shell.step_conversation_find(tab_id, -1, cx);
                                 });
                             }
@@ -1717,7 +1755,7 @@ impl ChroShell {
                         .on_click(move |event: &ClickEvent, _window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                next_shell.update(cx, |shell, cx| {
+                                let _ = next_shell.update(cx, |shell, cx| {
                                     shell.step_conversation_find(tab_id, 1, cx);
                                 });
                             }
@@ -1739,7 +1777,7 @@ impl ChroShell {
                         .on_click(move |event: &ClickEvent, window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                close_shell.update(cx, |shell, cx| {
+                                let _ = close_shell.update(cx, |shell, cx| {
                                     shell.close_conversation_find(tab_id, window, cx);
                                 });
                             }
@@ -1763,7 +1801,7 @@ impl ChroShell {
         let state = self.active_conversation_list_state(
             tab_id,
             total,
-            self.conversation_anchor_active(tab_id),
+            self.conversation_anchor_active(tab_id, cx),
         );
         let existing = self
             .conversation_views
@@ -1775,7 +1813,7 @@ impl ChroShell {
             view.update(cx, |view, cx| view.sync(state, items, cx));
             view
         } else {
-            let shell = cx.entity();
+            let shell = cx.weak_entity();
             let view = cx.new(|cx| ConversationMessageNavView {
                 tick_motion: Vec::new(),
                 tick_geometry: None,
@@ -1876,12 +1914,12 @@ impl ChroShell {
     /// The header's title: the editor while renaming, otherwise the title,
     /// which starts a rename on click.
     fn session_title(&self, tab: &Tab, task_id: TaskId, cx: &mut Context<Self>) -> AnyElement {
-        let input = (self.session_state.title_editing == Some(task_id))
-            .then(|| self.session_state.title_edit_inputs.get(&task_id).cloned())
+        let input = (self.session_ui.title_editing == Some(task_id))
+            .then(|| self.session_ui.title_edit_inputs.get(&task_id).cloned())
             .flatten();
         if let Some(input) = input {
-            let pending = self.session_state.title_saves.contains_key(&task_id);
-            let error = self.session_state.title_save_errors.get(&task_id).cloned();
+            let pending = self.session_ui.title_saves.contains_key(&task_id);
+            let error = self.session_ui.title_save_errors.get(&task_id).cloned();
             return div()
                 .flex_1()
                 .min_w_0()
@@ -1996,7 +2034,7 @@ impl ChroShell {
         // shows the sent message instead of the empty launcher copy.
         let task_id = self.task_id_for_tab(tab_id);
         let source = self.conversation_model.read(cx).snapshot(task_id);
-        let pending = self.pending_optimistic_entry(tab_id, &source);
+        let pending = self.pending_optimistic_entry(tab_id, &source, cx);
         if task_id.is_none() && pending.is_none() {
             self.conversation_views
                 .entry_projections
@@ -2062,7 +2100,7 @@ impl ChroShell {
             .active_conversation_list_state(
                 tab_id,
                 previous_total,
-                self.conversation_anchor_active(tab_id),
+                self.conversation_anchor_active(tab_id, cx),
             )
             .logical_scroll_top();
         let history_limit = self
@@ -2204,6 +2242,7 @@ impl ChroShell {
             tab_id,
             &self.projected_conversation_entries(tab_id, cx),
             true,
+            cx,
         );
         if let Some(row) = scrolling::latest_prompt_row(
             rows.iter()
@@ -2393,8 +2432,8 @@ impl ChroShell {
         self.conversation_views.anchored_tabs.remove(&tab_id);
     }
 
-    fn conversation_anchor_active(&self, tab_id: TabId) -> bool {
-        self.conversation_views.anchored_tabs.contains(&tab_id) && self.tab_is_sending(tab_id)
+    fn conversation_anchor_active(&self, tab_id: TabId, cx: &App) -> bool {
+        self.conversation_views.anchored_tabs.contains(&tab_id) && self.tab_is_sending(tab_id, cx)
     }
 
     fn restore_conversation_history_anchor(&self, tab_id: TabId, offset: ListOffset) {
@@ -2433,6 +2472,7 @@ impl ChroShell {
             tab_id,
             &self.projected_conversation_entries(tab_id, cx),
             true,
+            cx,
         )
         .len()
     }
@@ -2529,10 +2569,11 @@ impl ChroShell {
         const MAX_INLINED_SOURCE_RUNS: usize = 5;
 
         let mut ordered_runs = self
-            .session_state
-            .task_runs
+            .sessions
+            .read(cx)
+            .task_runs()
             .get(&edge.source_task_id)
-            .map(|state| state.runs.to_vec())
+            .map(|state| state.runs().to_vec())
             .unwrap_or_default();
         ordered_runs.sort_by_key(|run| run.created_at);
         if let Some(anchor) = edge.anchor_run_id {
@@ -2563,13 +2604,17 @@ impl ChroShell {
     ) -> Option<String> {
         let locale = self.locale();
         let task_id = self.task_id_for_tab(tab_id)?;
-        let edge = conversation_fork_origin_state(self.task_context_refs.get(&task_id)?)?;
+        let edge = conversation_fork_origin_state(
+            self.sessions.read(cx).task_context_refs().get(&task_id)?,
+        )?;
         if edge.source_task_id == task_id {
             return None;
         }
         let is_digest = edge.mode != "native";
         let mut parts = if is_digest {
-            self.task_last_messages
+            self.sessions
+                .read(cx)
+                .task_last_messages()
                 .get(&edge.source_task_id)
                 .into_iter()
                 .flat_map(|exchange| [exchange.user.as_deref(), exchange.assistant.as_deref()])
@@ -2599,7 +2644,9 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let task_id = self.task_id_for_tab(tab_id)?;
-        let edge = conversation_fork_origin_state(self.task_context_refs.get(&task_id)?)?;
+        let edge = conversation_fork_origin_state(
+            self.sessions.read(cx).task_context_refs().get(&task_id)?,
+        )?;
         if edge.source_task_id == task_id {
             return None;
         }
@@ -2607,7 +2654,8 @@ impl ChroShell {
             .label
             .clone()
             .or_else(|| {
-                self.session_state
+                self.sessions
+                    .read(cx)
                     .backend_task(edge.source_task_id)
                     .map(|task| task.title.clone())
             })
@@ -2615,8 +2663,11 @@ impl ChroShell {
         let is_digest = edge.mode != "native";
 
         let inherited = if is_digest {
-            self.task_last_messages
+            self.sessions
+                .read(cx)
+                .task_last_messages()
                 .get(&edge.source_task_id)
+                .cloned()
                 .and_then(|exchange| {
                     (exchange.user.is_some() || exchange.assistant.is_some()).then(|| {
                         div()
@@ -2663,7 +2714,7 @@ impl ChroShell {
 
         let source_task_id = edge.source_task_id;
         let title_for_open = source_title.clone();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         Some(
             div()
                 .w_full()
@@ -2700,7 +2751,7 @@ impl ChroShell {
                                 .on_click(move |event: &ClickEvent, _window, cx| {
                                     if event.standard_click() {
                                         cx.stop_propagation();
-                                        shell.update(cx, |shell, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
                                             shell.open_session(
                                                 source_task_id,
                                                 title_for_open.clone(),
@@ -2727,7 +2778,7 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let loading = self
             .task_id_for_tab(tab_id)
             .is_some_and(|task| self.api.conversation_history_progress(task).1);
@@ -2765,7 +2816,7 @@ impl ChroShell {
                         if !event.standard_click() || loading {
                             return;
                         }
-                        shell.update(cx, |shell, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
                             shell.reveal_older_history_runs(tab_id, cx);
                         });
                     })
@@ -2810,11 +2861,12 @@ impl ChroShell {
             return view;
         }
         let shell = cx.entity();
+        let settings = self.settings.clone();
         let registry = self.conversation_views.selection_registry(tab_id);
         let view = cx.new(|cx| {
             let mut view = ConversationListView::new(
                 tab_id,
-                shell.clone(),
+                shell.downgrade(),
                 state,
                 content,
                 registry,
@@ -2825,6 +2877,12 @@ impl ChroShell {
             // dirty in the same frame that synchronizes its row projection.
             view.subscriptions
                 .push(cx.observe(&shell, |_, _, cx| cx.notify()));
+            // The language, theme and fonts the rows draw with.
+            view.subscriptions.push(
+                cx.subscribe(&settings, |_, _, _: &settings::SettingsChanges, cx| {
+                    cx.notify()
+                }),
+            );
             view.subscriptions.push(cx.subscribe(
                 &shell,
                 move |_, _, change: &regions::RegionInvalidation, cx| {
@@ -2852,7 +2910,7 @@ impl ChroShell {
         entries: &Arc<Vec<backend_protocol::DisplayEntry>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = self.cached_rich_conversation_rows(tab_id, entries, true);
+        let rows = self.cached_rich_conversation_rows(tab_id, entries, true, cx);
         let can_load_earlier = self.has_more_conversation_history(tab_id, cx);
         let active_find_row = self.active_conversation_find_row(tab_id);
         if rows.is_empty() {
@@ -2881,7 +2939,7 @@ impl ChroShell {
             }
             return self.conversation_empty_state(cx);
         }
-        let anchored = self.conversation_anchor_active(tab_id);
+        let anchored = self.conversation_anchor_active(tab_id, cx);
         let anchor_row = anchored
             .then(|| {
                 rows.iter()
@@ -2914,10 +2972,10 @@ impl ChroShell {
             .into_any_element()
     }
 
-    pub(super) fn tab_shows_conversation(&self, tab: &Tab) -> bool {
+    pub(super) fn tab_shows_conversation(&self, tab: &Tab, cx: &App) -> bool {
         shows_conversation(
             &tab.kind,
-            self.pending_optimistic_entry(tab.id, &[]).is_some(),
+            self.pending_optimistic_entry(tab.id, &[], cx).is_some(),
         )
     }
 
@@ -2925,8 +2983,14 @@ impl ChroShell {
         &self,
         tab_id: TabId,
         entries: &[backend_protocol::DisplayEntry],
+        cx: &App,
     ) -> Option<backend_protocol::DisplayEntry> {
-        let pending = self.session_state.pending_prompts.get(&tab_id)?;
+        let pending = self
+            .sessions
+            .read(cx)
+            .local()
+            .pending_prompts
+            .get(&tab_id)?;
         let restoration = pending.restoration.as_ref()?;
         let run_id = match pending.phase {
             PendingPromptPhase::Running { run_id }
@@ -2959,15 +3023,16 @@ impl ChroShell {
         entries: &[backend_protocol::DisplayEntry],
         allow_fork: bool,
         timeline: Option<&automations::AutomationTimelineRows>,
+        cx: &App,
     ) -> Vec<RichConversationRow> {
         let groups = backend_protocol::group_conversation_entries(entries);
         with_turn_times(match timeline {
             Some(timeline) => self.timeline_rows(groups, timeline, |group, hide_request| {
-                self.rich_group_rows(group, allow_fork, hide_request)
+                self.rich_group_rows(group, allow_fork, hide_request, cx)
             }),
             None => groups
                 .into_iter()
-                .flat_map(|group| self.rich_group_rows(group, allow_fork, false))
+                .flat_map(|group| self.rich_group_rows(group, allow_fork, false, cx))
                 .collect(),
         })
     }
@@ -2979,6 +3044,7 @@ impl ChroShell {
         group: backend_protocol::ConversationGroup,
         allow_fork: bool,
         hide_request: bool,
+        cx: &App,
     ) -> Vec<RichConversationRow> {
         let locale = self.locale();
         let group_key = group.key.clone();
@@ -3024,7 +3090,7 @@ impl ChroShell {
                         let markdown_key = format!("{}:{}", entry.run_id, entry.key);
                         let entry = Arc::new(entry);
                         let markdown =
-                            self.conversation_markdown_document(Some(&markdown_key), &content);
+                            self.conversation_markdown_document(Some(&markdown_key), &content, cx);
                         let block_count = markdown.blocks.len().max(1);
                         let actions_owner =
                             last_assistant_key.as_deref() == Some(entry.key.as_str());
@@ -3104,6 +3170,7 @@ impl ChroShell {
         tab_id: TabId,
         entries: &Arc<Vec<backend_protocol::DisplayEntry>>,
         allow_fork: bool,
+        cx: &App,
     ) -> Arc<Vec<RichConversationRow>> {
         let start = self.conversation_window_start(tab_id, entries);
         let timeline = self.conversation_timeline(tab_id);
@@ -3122,8 +3189,14 @@ impl ChroShell {
             return projection.rows.clone();
         }
 
-        let rows =
-            Arc::new(self.rich_conversation_rows(&entries[start..], allow_fork, timeline.as_ref()));
+        let builds = &self.conversation_views.row_projection_builds;
+        builds.set(builds.get() + 1);
+        let rows = Arc::new(self.rich_conversation_rows(
+            &entries[start..],
+            allow_fork,
+            timeline.as_ref(),
+            cx,
+        ));
         self.conversation_views.row_projections.borrow_mut().insert(
             tab_id,
             ConversationRowProjection::new(
@@ -3142,6 +3215,7 @@ impl ChroShell {
         tab_id: TabId,
         display: &backend_protocol::DisplayEntry,
         allow_fork: bool,
+        cx: &App,
     ) -> Option<(
         TaskId,
         backend_protocol::RunId,
@@ -3150,11 +3224,13 @@ impl ChroShell {
         allow_fork.then(|| {
             self.task_id_for_tab(tab_id).map(|task_id| {
                 let is_general = self
-                    .session_state
+                    .sessions
+                    .read(cx)
                     .backend_task(task_id)
                     .and_then(|task| {
-                        self.session_state
-                            .backend_projects
+                        self.sessions
+                            .read(cx)
+                            .backend_projects()
                             .iter()
                             .find(|project| project.id == task.project_id)
                     })
@@ -3210,8 +3286,8 @@ impl ChroShell {
             })
             .unwrap_or_else(|| div().w_full().into_any_element());
         let hover_key = entry.key.clone();
-        let hover_shell = cx.entity();
-        let fork_anchor = self.assistant_fork_anchor(tab_id, entry, *allow_fork);
+        let hover_shell = cx.weak_entity();
+        let fork_anchor = self.assistant_fork_anchor(tab_id, entry, *allow_fork, cx);
         let first_block = block_index.is_none_or(|index| index == 0);
         let last_block = block_index.is_none_or(|index| index + 1 == markdown.blocks.len());
         div()
@@ -3232,11 +3308,11 @@ impl ChroShell {
             }))
             .when(first_block && !self.is_edge(), |row| row.pt(px(4.0)))
             .when(last_block && !self.is_edge(), |row| row.pb(px(4.0)))
-            .text_size(px(CONVERSATION_BODY_FONT_SIZE))
+            .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
             .line_height(px(self.conversation_body_line_height()))
             .on_hover(move |hovered, _window, cx| {
                 if actions_owner {
-                    hover_shell.update(cx, |shell, cx| {
+                    let _ = hover_shell.update(cx, |shell, cx| {
                         shell.set_message_action_hover(hover_key.clone(), *hovered, cx);
                     });
                 }
@@ -3658,7 +3734,7 @@ impl ChroShell {
             let text = div()
                 .relative()
                 .w_full()
-                .text_size(px(CONVERSATION_BODY_FONT_SIZE))
+                .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
                 .line_height(px(self.conversation_body_line_height()))
                 .whitespace_normal()
                 .cursor(CursorStyle::IBeam)
@@ -3705,7 +3781,7 @@ impl ChroShell {
                 .into_any_element();
         }
         let hover_key = entry.key.clone();
-        let hover_shell = cx.entity();
+        let hover_shell = cx.weak_entity();
         div()
             .id(SharedString::from(format!(
                 "user-message-hover-{}",
@@ -3718,7 +3794,7 @@ impl ChroShell {
             .relative()
             .pt(px(self.request_row_padding()))
             .on_hover(move |hovered, _window, cx| {
-                hover_shell.update(cx, |shell, cx| {
+                let _ = hover_shell.update(cx, |shell, cx| {
                     shell.set_message_action_hover(hover_key.clone(), *hovered, cx);
                 });
             })
@@ -3757,7 +3833,7 @@ impl ChroShell {
                     let title = task_id
                         .parse::<TaskId>()
                         .ok()
-                        .and_then(|id| self.task_for_ui(id))
+                        .and_then(|id| self.sessions.read(cx).display_task(id))
                         .map(|task| task.title)
                         .unwrap_or_default();
                     (
@@ -3785,7 +3861,8 @@ impl ChroShell {
                 ContextEntry::Session { task_id, .. } => task_id.parse::<TaskId>().ok(),
                 _ => None,
             };
-            let preview = session.filter(|task_id| self.task_for_ui(*task_id).is_some());
+            let preview =
+                session.filter(|task_id| self.sessions.read(cx).display_task(*task_id).is_some());
             let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
             let paint_bounds = bounds.clone();
             pills.push(
@@ -3894,7 +3971,7 @@ impl ChroShell {
             };
             let tooltip = image_entry.path.clone();
             let preview_url = attached_image_path(&image_entry.path)
-                .and_then(|path| self.image_metadata.get(&path))
+                .and_then(|path| self.documents.read(cx).images().get(&path))
                 .and_then(|state| match state {
                     ImageMetadataState::Ready(metadata) if metadata.exists => {
                         metadata.proxy_url.clone()
@@ -4112,7 +4189,7 @@ impl ChroShell {
         let fork_api = self.api.clone();
         let copied = self.conversation_views.copied_messages.contains_key(key);
         let copy_key = key.to_string();
-        let copy_shell = cx.entity();
+        let copy_shell = cx.weak_entity();
         let visible = pinned || hovered;
         let transition = (!pinned)
             .then(|| {
@@ -4155,7 +4232,7 @@ impl ChroShell {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         let copy_key = copy_key.clone();
-                        copy_shell.update(cx, |shell, cx| {
+                        let _ = copy_shell.update(cx, |shell, cx| {
                             shell.mark_message_copied(copy_key, cx);
                         });
                     })
@@ -4303,11 +4380,13 @@ impl ChroShell {
                     .then(|| {
                         self.task_id_for_tab(tab_id).map(|task_id| {
                             let is_general = self
-                                .session_state
+                                .sessions
+                                .read(cx)
                                 .backend_task(task_id)
                                 .and_then(|task| {
-                                    self.session_state
-                                        .backend_projects
+                                    self.sessions
+                                        .read(cx)
+                                        .backend_projects()
                                         .iter()
                                         .find(|project| project.id == task.project_id)
                                 })
@@ -4319,7 +4398,7 @@ impl ChroShell {
                     })
                     .flatten();
                 let hover_key = display.key.clone();
-                let hover_shell = cx.entity();
+                let hover_shell = cx.weak_entity();
                 div()
                     .id(SharedString::from(format!(
                         "assistant-message-hover-{}",
@@ -4335,7 +4414,7 @@ impl ChroShell {
                     }))
                     .on_hover(move |hovered, _window, cx| {
                         if render_context.show_actions {
-                            hover_shell.update(cx, |shell, cx| {
+                            let _ = hover_shell.update(cx, |shell, cx| {
                                 shell.set_message_action_hover(hover_key.clone(), *hovered, cx);
                             });
                         }
@@ -4391,7 +4470,7 @@ impl ChroShell {
                     &display.key,
                     localized.as_deref().unwrap_or(&entry.content),
                     true,
-                    error_type.as_ref(),
+                    Some(error_type),
                     tab_id,
                     cx,
                 )
@@ -4439,7 +4518,13 @@ impl ChroShell {
 
     /// Absolute images load directly; relative ones stay pending until the
     /// server confirms either a file or a miss in this conversation's scope.
-    fn resolved_local_image(&self, tab_id: TabId, src: &str, now: Tick) -> ResolvedLocalImage {
+    fn resolved_local_image(
+        &self,
+        tab_id: TabId,
+        src: &str,
+        now: Tick,
+        cx: &App,
+    ) -> ResolvedLocalImage {
         if attached_image_path(src).is_some() || remote_image_source(src).is_some() {
             return ResolvedLocalImage::Missing;
         }
@@ -4448,11 +4533,11 @@ impl ChroShell {
         let probe = if let Some(probe) = direct.as_ref() {
             probe
         } else {
-            let Some(scope) = self.conversation_path_probe_scope(tab_id) else {
+            let Some(scope) = self.conversation_path_probe_scope(tab_id, cx) else {
                 return ResolvedLocalImage::Missing;
             };
             self.api.request_path_probes(scope, vec![raw.clone()], now);
-            match self.session_state.path_probes.get(&(scope, raw)) {
+            match self.sessions.read(cx).path_probes().get(&(scope, raw)) {
                 None => return ResolvedLocalImage::Pending,
                 Some(None) => return ResolvedLocalImage::Missing,
                 Some(Some(probe)) => probe,
@@ -4475,8 +4560,8 @@ impl ChroShell {
         let image = conversation_markdown_image_state(
             url,
             alt,
-            &self.image_metadata,
-            self.resolved_local_image(tab_id, url, ShellHost::now(cx)),
+            self.documents.read(cx).images(),
+            self.resolved_local_image(tab_id, url, ShellHost::now(cx), cx),
         );
         match image {
             ConversationMarkdownImage::Content {
@@ -4536,9 +4621,9 @@ impl ChroShell {
         let Some(open_path) = open_path else {
             return div().py(px(3.0)).child(image).into_any_element();
         };
-        let task_run_id = self.selected_run_id_for_tab(tab_id);
-        let outlined = self.edge_panel_file_is_open(&open_path, task_run_id);
-        let shell = cx.entity();
+        let task_run_id = self.selected_run_id_for_tab(tab_id, cx);
+        let outlined = self.edge_panel_file_is_open(&open_path, task_run_id, cx);
+        let shell = cx.weak_entity();
         div()
             .when(outlined, |view| view.border_1().border_color(p::blue()))
             .id(SharedString::from(format!(
@@ -4550,7 +4635,7 @@ impl ChroShell {
             .tooltip_text(cx, label, ui_core::MOTION.tooltip_delay)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                shell.update(cx, |shell, cx| {
+                let _ = shell.update(cx, |shell, cx| {
                     shell.open_conversation_file_path(open_path.clone(), task_run_id, cx);
                 });
             })
@@ -4568,6 +4653,7 @@ impl ChroShell {
     fn conversation_path_probe_scope(
         &self,
         tab_id: TabId,
+        cx: &App,
     ) -> Option<backend_protocol::PathProbeScope> {
         if let Some(scope) = self.conversation_views.markdown_path_scope.get() {
             return Some(scope);
@@ -4577,7 +4663,9 @@ impl ChroShell {
             return None;
         };
         let task_id = task_id?;
-        self.task_for_ui(task_id)
+        self.sessions
+            .read(cx)
+            .display_task(task_id)
             .map(|_| backend_protocol::PathProbeScope::Task(task_id))
     }
 
@@ -4621,6 +4709,7 @@ impl ChroShell {
             &self.projected_conversation_entries(tab_id, cx),
             true,
             self.conversation_timeline(tab_id).as_ref(),
+            cx,
         );
         let owner = owner_row
             .and_then(|row| rows.get(row))
@@ -4674,6 +4763,7 @@ impl ChroShell {
         tab_id: TabId,
         links: Vec<ConversationLink>,
         now: Tick,
+        cx: &App,
     ) -> Vec<ConversationLink> {
         // Edge clicks resolve against the card's run in edge_open_file. Keep
         // missing/unreadable targets clickable too, so that route can show its
@@ -4681,7 +4771,7 @@ impl ChroShell {
         if self.is_edge() {
             return links;
         }
-        let Some(scope) = self.conversation_path_probe_scope(tab_id) else {
+        let Some(scope) = self.conversation_path_probe_scope(tab_id, cx) else {
             return links
                 .into_iter()
                 .filter(|link| !matches!(link.action, ConversationLinkAction::File(_)))
@@ -4705,8 +4795,9 @@ impl ChroShell {
                 | ConversationLinkAction::Session { .. } => Some(link),
                 ConversationLinkAction::File(raw) => {
                     let probe = self
-                        .session_state
-                        .path_probes
+                        .sessions
+                        .read(cx)
+                        .path_probes()
                         .get(&(scope, raw.clone()))
                         .and_then(Option::as_ref)?;
                     let mut target = probe.absolute_path.clone()?;
@@ -4734,7 +4825,8 @@ impl ChroShell {
         text_size: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut inline = resolve_session_mentions(inline, |slug| self.session_mention_target(slug));
+        let mut inline =
+            resolve_session_mentions(inline, |slug| self.session_mention_target(slug, cx));
         let owner_row = self
             .conversation_views
             .selection_registry(tab_id)
@@ -4748,7 +4840,8 @@ impl ChroShell {
                 *owner = owner_row;
             }
         }
-        inline.links = self.resolved_conversation_links(tab_id, inline.links, ShellHost::now(cx));
+        inline.links =
+            self.resolved_conversation_links(tab_id, inline.links, ShellHost::now(cx), cx);
         for run in &mut inline.runs {
             let linked = inline
                 .links
@@ -4799,7 +4892,8 @@ impl ChroShell {
                     if self.is_edge()
                         && self.edge_panel_file_is_open(
                             path,
-                            self.selected_run_id_for_tab(tab_id),
+                            self.selected_run_id_for_tab(tab_id, cx),
+                            cx,
                         ) =>
                 {
                     Some(link.hit_range.clone())
@@ -4903,8 +4997,8 @@ impl ChroShell {
         } else {
             styled.with_highlights(highlights)
         };
-        let task_run_id = self.selected_run_id_for_tab(tab_id);
-        let shell = cx.entity();
+        let task_run_id = self.selected_run_id_for_tab(tab_id, cx);
+        let shell = cx.weak_entity();
         let links = Rc::new(inline.links);
         let mentions = self.conversation_session_mentions(&element_id, &links, cx);
         let text: AnyElement = if links.is_empty() {
@@ -4941,7 +5035,7 @@ impl ChroShell {
                         return;
                     }
                     window.refresh();
-                    hover_shell.update(cx, |shell, cx| {
+                    let _ = hover_shell.update(cx, |shell, cx| {
                         if let Some(task_id) = mentioned_session_at(&hover_links, previous.as_ref())
                         {
                             shell.mention_preview_leave(task_id, cx);
@@ -4997,7 +5091,7 @@ impl ChroShell {
                     };
                     window.refresh();
                     if let Some(task_id) = mentioned_session_at(&leave_links, Some(&left)) {
-                        leave_shell.update(cx, |shell, cx| {
+                        let _ = leave_shell.update(cx, |shell, cx| {
                             shell.mention_preview_leave(task_id, cx);
                         });
                     }
@@ -5017,7 +5111,7 @@ impl ChroShell {
                         return;
                     };
                     cx.stop_propagation();
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         shell.activate_conversation_link(tab_id, action, task_run_id, cx);
                     });
                 })
@@ -5052,9 +5146,9 @@ impl ChroShell {
     }
 
     /// The session a slug names, in the form a mention renders.
-    fn session_mention_target(&self, slug: &str) -> Option<SessionMentionTarget> {
-        let task_id = *self.session_state.sessions_by_slug.get(slug)?;
-        let task = self.task_for_ui(task_id)?;
+    fn session_mention_target(&self, slug: &str, cx: &App) -> Option<SessionMentionTarget> {
+        let task_id = self.sessions.read(cx).session_by_slug(slug)?;
+        let task = self.sessions.read(cx).display_task(task_id)?;
         let has_logo = agent_logo(task.last_executor.as_deref(), 0.0, p::muted());
         Some(SessionMentionTarget {
             task_id,
@@ -5175,13 +5269,16 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let line = document.lines.get(line_index)?;
-        let theme = conversation_markdown_theme();
+        let mut theme = conversation_markdown_theme();
+        theme.font_size = self.conversation_size(theme.font_size);
+        theme.line_height = self.conversation_size(theme.line_height);
         let links = self.resolved_conversation_links(
             tab_id,
             conversation_links(document, content),
             ShellHost::now(cx),
+            cx,
         );
-        let task_run_id = self.selected_run_id_for_tab(tab_id);
+        let task_run_id = self.selected_run_id_for_tab(tab_id, cx);
         if let Some(spec) = parser::parse_image(&content[line.line_range.clone()]) {
             return Some(self.conversation_markdown_image(tab_id, &spec.url, &spec.alt, cx));
         }
@@ -5245,7 +5342,7 @@ impl ChroShell {
                     .into_any_element(),
             );
         }
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         Some(
             div()
                 .id(SharedString::from(format!(
@@ -5272,7 +5369,7 @@ impl ChroShell {
                         return;
                     };
                     cx.stop_propagation();
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         shell.activate_conversation_link(tab_id, action, task_run_id, cx);
                     });
                 })
@@ -5302,6 +5399,11 @@ impl ChroShell {
             5 => (14.0, 23.0, 0.0, true),
             _ => (14.0, 23.0, 0.0, true),
         };
+        let (font_size, line_height, top_padding) = (
+            self.conversation_size(font_size),
+            self.conversation_size(line_height),
+            self.conversation_size(top_padding),
+        );
         div()
             .w_full()
             .min_w_0()
@@ -5332,7 +5434,9 @@ impl ChroShell {
         body: &str,
     ) -> AnyElement {
         let code_lines = if body.is_empty() {
-            vec![div().min_h(px(18.0)).into_any_element()]
+            vec![div()
+                .min_h(px(self.conversation_size(CONVERSATION_CODE_LINE_HEIGHT)))
+                .into_any_element()]
         } else {
             body.split('\n')
                 .map(|line| {
@@ -5360,8 +5464,8 @@ impl ChroShell {
             .bg(p::hover())
             .px(px(14.0))
             .py(px(12.0))
-            .text_size(px(CONVERSATION_CODE_FONT_SIZE))
-            .line_height(px(CONVERSATION_CODE_LINE_HEIGHT))
+            .text_size(px(self.conversation_size(CONVERSATION_CODE_FONT_SIZE)))
+            .line_height(px(self.conversation_size(CONVERSATION_CODE_LINE_HEIGHT)))
             .font_family(p::MONO_FONT)
             .children(code_lines)
             .into_any_element()
@@ -5437,12 +5541,12 @@ impl ChroShell {
             .contains(identity);
         let show_raw = raw_selected || (!loading && rendered.is_err());
         let render_key = identity.to_string();
-        let render_shell = cx.entity();
+        let render_shell = cx.weak_entity();
         let raw_key = identity.to_string();
-        let raw_shell = cx.entity();
+        let raw_shell = cx.weak_entity();
         let expand = rendered.as_ref().ok().cloned().map(|diagram| {
             let expand_key = identity.to_string();
-            let expand_shell = cx.entity();
+            let expand_shell = cx.weak_entity();
             div()
                 .id(SharedString::from(format!("expand-mermaid-{identity}")))
                 .size(px(22.0))
@@ -5460,10 +5564,12 @@ impl ChroShell {
                         return;
                     }
                     cx.stop_propagation();
-                    expand_shell.update(cx, |shell, cx| {
+                    let _ = expand_shell.update(cx, |shell, cx| {
                         shell.conversation_views.expanded_mermaid = Some(ExpandedMermaidState {
                             identity: expand_key.clone(),
                             diagram: diagram.clone(),
+                            scale: 1.0,
+                            scroll: ScrollHandle::new(),
                         });
                         cx.notify();
                     });
@@ -5572,7 +5678,7 @@ impl ChroShell {
                                                     return;
                                                 }
                                                 cx.stop_propagation();
-                                                render_shell.update(cx, |shell, cx| {
+                                                let _ = render_shell.update(cx, |shell, cx| {
                                                     shell
                                                         .conversation_views
                                                         .mermaid_raw_blocks
@@ -5603,7 +5709,7 @@ impl ChroShell {
                                                     return;
                                                 }
                                                 cx.stop_propagation();
-                                                raw_shell.update(cx, |shell, cx| {
+                                                let _ = raw_shell.update(cx, |shell, cx| {
                                                     shell
                                                         .conversation_views
                                                         .mermaid_raw_blocks
@@ -5651,10 +5757,13 @@ impl ChroShell {
         &self,
         message_key: Option<&str>,
         content: &str,
+        cx: &App,
     ) -> Arc<ConversationMarkdownDocument> {
         let content = normalize_conversation_chapter_headings(content);
-        let content =
-            gfm::prepare_source(&resolve_markdown_image_urls(&content, &self.image_metadata));
+        let content = gfm::prepare_source(&resolve_markdown_image_urls(
+            &content,
+            self.documents.read(cx).images(),
+        ));
         if let Some(message_key) = message_key {
             if let Some(cached) = self
                 .conversation_views
@@ -5744,7 +5853,7 @@ impl ChroShell {
                     &identity,
                     source,
                     false,
-                    CONVERSATION_BODY_FONT_SIZE,
+                    self.conversation_size(CONVERSATION_BODY_FONT_SIZE),
                     cx,
                 ))
             }
@@ -5889,8 +5998,16 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let rows = conversation_table_rows(content, &document.lines, line_indices);
-        let widths =
-            conversation_table_columns(&rows, self.conversation_views.markdown_width(tab_id))?;
+        // Columns are fitted at 100% and drawn at the conversation scale, so
+        // a zoomed table wraps where the unzoomed one would at that width.
+        let scale = self.conversation_views.scale.get();
+        let widths = conversation_table_columns(
+            &rows,
+            self.conversation_views.markdown_width(tab_id) / scale,
+        )?
+        .into_iter()
+        .map(|width| width * scale)
+        .collect::<Vec<_>>();
         let aligns = conversation_table_aligns(content, &document.lines, line_indices);
         let last_row = rows.len().checked_sub(1)?;
         let last_column = widths.len().checked_sub(1)?;
@@ -5914,7 +6031,9 @@ impl ChroShell {
                         .border_l_1()
                         .when(right, |cell| cell.border_r_1())
                         .when(bottom, |cell| cell.border_b_1())
-                        .line_height(px(CONVERSATION_TABLE_CELL_LINE_HEIGHT))
+                        .line_height(px(
+                            self.conversation_size(CONVERSATION_TABLE_CELL_LINE_HEIGHT)
+                        ))
                         .flex()
                         // A wrapped cell keeps its neighbours' single line at the
                         // top of the row instead of centering them against it.
@@ -5945,7 +6064,7 @@ impl ChroShell {
                             &format!("{identity}-{row}-{column}"),
                             source,
                             false,
-                            CONVERSATION_BODY_FONT_SIZE,
+                            self.conversation_size(CONVERSATION_BODY_FONT_SIZE),
                             cx,
                         ))
                 });
@@ -5998,11 +6117,11 @@ impl ChroShell {
 
     /// The transcript's prose leading; edge cards set it tighter.
     pub(super) fn conversation_body_line_height(&self) -> f32 {
-        if self.is_edge() {
+        self.conversation_size(if self.is_edge() {
             EDGE_CONVERSATION_BODY_LINE_HEIGHT
         } else {
             CONVERSATION_BODY_LINE_HEIGHT
-        }
+        })
     }
 
     pub(super) fn markdown_body(
@@ -6011,7 +6130,7 @@ impl ChroShell {
         content: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let markdown = self.conversation_markdown_document(None, content);
+        let markdown = self.conversation_markdown_document(None, content, cx);
         let identity = markdown.content_hash.to_string();
         let rendered = (0..markdown.blocks.len())
             .filter_map(|block_index| {
@@ -6024,7 +6143,7 @@ impl ChroShell {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .text_size(px(CONVERSATION_BODY_FONT_SIZE))
+            .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
             .line_height(px(self.conversation_body_line_height()))
             .children(rendered)
             .into_any_element()
@@ -6059,13 +6178,13 @@ impl ChroShell {
         let selection_probe = SelectionRegistry::end_row(&registry);
         // Tables are fitted in pixels before the surface is laid out, so they
         // use the width the last frame painted at, exactly as a message does.
-        let measure_shell = cx.entity();
+        let measure_shell = cx.weak_entity();
         let width_probe = canvas(
             move |bounds, _window, cx| {
                 let width = conversation_markdown_width(f32::from(bounds.size.width));
                 let shell = measure_shell.clone();
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         if (shell.conversation_views.markdown_width(tab_id) - width).abs() > 0.5 {
                             shell.conversation_views.set_markdown_width(tab_id, width);
                             cx.notify();
@@ -6077,8 +6196,8 @@ impl ChroShell {
         )
         .w_full()
         .h_0();
-        let selection_shell = cx.entity();
-        let dismiss_shell = cx.entity();
+        let selection_shell = cx.weak_entity();
+        let dismiss_shell = cx.weak_entity();
         let surface = div()
             .id(SharedString::from(element_id))
             .track_scroll(&scroll)
@@ -6088,7 +6207,7 @@ impl ChroShell {
             .py(px(18.0))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                selection_shell.update(cx, |shell, cx| {
+                let _ = selection_shell.update(cx, |shell, cx| {
                     shell.begin_text_selection(tab_id, event, cx);
                 });
             })
@@ -6096,7 +6215,7 @@ impl ChroShell {
                 if event.button != MouseButton::Left {
                     return;
                 }
-                dismiss_shell.update(cx, |shell, cx| {
+                let _ = dismiss_shell.update(cx, |shell, cx| {
                     shell.clear_text_selection(tab_id, cx);
                 });
             })
@@ -6330,8 +6449,12 @@ impl ChroShell {
     /// Wall-clock time the run behind these steps spent working, used by the
     /// work section's heading. Absent while the run is still going or when the
     /// backend never recorded a start.
-    fn work_section_elapsed(&self, entries: &[backend_protocol::DisplayEntry]) -> Option<Duration> {
-        let run = self.run_by_id(entries.first()?.run_id)?;
+    fn work_section_elapsed(
+        &self,
+        entries: &[backend_protocol::DisplayEntry],
+        cx: &App,
+    ) -> Option<Duration> {
+        let run = self.run_by_id(entries.first()?.run_id, cx)?;
         let started = run.started_at?;
         let completed = run.completed_at?;
         (completed - started).to_std().ok()
@@ -6349,6 +6472,7 @@ impl ChroShell {
     /// `None` while the heading has nothing under it yet, because a chevron
     /// that opens onto nothing is not an affordance.
     fn activity_header_line(
+        &self,
         label: AnyElement,
         disclosure: Option<bool>,
         motion: crate::motion::Motion,
@@ -6356,12 +6480,12 @@ impl ChroShell {
         div()
             .w_full()
             .min_w_0()
-            .h(px(ACTIVITY_ROW_HEIGHT))
+            .h(px(self.conversation_size(ACTIVITY_ROW_HEIGHT)))
             .flex()
             .items_center()
             .gap(px(ACTIVITY_CHEVRON_GAP))
-            .text_size(px(CONVERSATION_BODY_FONT_SIZE))
-            .line_height(px(ACTIVITY_ROW_LINE_HEIGHT))
+            .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
+            .line_height(px(self.conversation_size(ACTIVITY_ROW_LINE_HEIGHT)))
             .child(label)
             .when_some(disclosure, |line, expanded| {
                 line.child(crate::icons::disclosure_chevron(
@@ -6389,7 +6513,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let toggle_key = key.to_string();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let focus = self.transcript_control_focus(&format!("tool-{key}"), cx);
         let step_group = SharedString::from(format!("activity-step-{key}"));
         div()
@@ -6405,18 +6529,18 @@ impl ChroShell {
                     .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
                     .w_full()
                     .min_w_0()
-                    .h(px(ACTIVITY_ROW_HEIGHT))
+                    .h(px(self.conversation_size(ACTIVITY_ROW_HEIGHT)))
                     .flex()
                     .items_center()
                     .gap(px(ACTIVITY_VERB_GAP))
-                    .text_size(px(CONVERSATION_BODY_FONT_SIZE))
-                    .line_height(px(ACTIVITY_ROW_LINE_HEIGHT))
+                    .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
+                    .line_height(px(self.conversation_size(ACTIVITY_ROW_LINE_HEIGHT)))
                     .cursor_default()
                     .on_click(move |event: &ClickEvent, _window, cx| {
                         if !transcript_control_click(event) || !expandable {
                             return;
                         }
-                        shell.update(cx, |shell, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
                             shell.toggle_tool_detail(&toggle_key, expanded, cx);
                         });
                     })
@@ -6486,14 +6610,14 @@ impl ChroShell {
             .copied();
         let content = self.rich_working_entry(tab_id, entry, live, cx);
         let measure_key = step_key.clone();
-        let measure_shell = cx.entity();
+        let measure_shell = cx.weak_entity();
         let measurement = canvas(
             move |bounds, _window, cx| {
                 let measured_height = f32::from(bounds.size.height);
                 let key = measure_key.clone();
                 let shell = measure_shell.clone();
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         shell.record_thinking_step_height(key, measured_height, cx);
                     });
                 });
@@ -6571,9 +6695,9 @@ impl ChroShell {
                         .collapsed_activity_groups
                         .contains(&group_key);
                     let toggle_key = group_key.clone();
-                    let toggle_shell = cx.entity();
+                    let toggle_shell = cx.weak_entity();
                     blocks.push(
-                        Self::activity_header_line(
+                        self.activity_header_line(
                             div()
                                 .min_w_0()
                                 .flex()
@@ -6599,7 +6723,7 @@ impl ChroShell {
                                 return;
                             }
                             cx.stop_propagation();
-                            toggle_shell.update(cx, |shell, cx| {
+                            let _ = toggle_shell.update(cx, |shell, cx| {
                                 shell.set_activity_group_expanded(
                                     toggle_key.clone(),
                                     !expanded,
@@ -6704,7 +6828,7 @@ impl ChroShell {
             .copied();
         let render_detail = !entries.is_empty() && (expanded || disclosure_transition.is_some());
         let toggle_key = key.to_string();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let focus_handle = self
             .conversation_views
             .thinking_focus_handles
@@ -6716,7 +6840,7 @@ impl ChroShell {
             live,
             expanded,
             label,
-            self.work_section_elapsed(entries),
+            self.work_section_elapsed(entries, cx),
             self.locale(),
         );
         let label = self.work_section_label(tab_id, key, &label_text, live);
@@ -6727,14 +6851,14 @@ impl ChroShell {
         };
         let detail_region = if render_detail {
             let measure_key = key.to_string();
-            let measure_shell = cx.entity();
+            let measure_shell = cx.weak_entity();
             let measurement = canvas(
                 move |bounds, _window, cx| {
                     let measured_height = f32::from(bounds.size.height);
                     let key = measure_key.clone();
                     let shell = measure_shell.clone();
                     cx.defer(move |cx| {
-                        shell.update(cx, |shell, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
                             shell.record_thinking_detail_height(key, measured_height, cx);
                         });
                     });
@@ -6801,7 +6925,7 @@ impl ChroShell {
             .flex()
             .flex_col()
             .child(
-                Self::activity_header_line(
+                self.activity_header_line(
                     label,
                     (!entries.is_empty()).then_some(expanded),
                     crate::motion::Motion::new(80, framer_spring_no_bounce_progress),
@@ -6816,7 +6940,7 @@ impl ChroShell {
                         return;
                     }
                     focus_handle.focus(window, cx);
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         shell.set_thinking_segment_expanded(
                             toggle_key.clone(),
                             !expanded,
@@ -6857,11 +6981,11 @@ impl ChroShell {
                 .gap(px(ACTIVITY_PROSE_GAP))
                 .child(
                     div()
-                        .h(px(ACTIVITY_ROW_HEIGHT))
+                        .h(px(self.conversation_size(ACTIVITY_ROW_HEIGHT)))
                         .flex()
                         .items_center()
-                        .text_size(px(CONVERSATION_BODY_FONT_SIZE))
-                        .line_height(px(ACTIVITY_ROW_LINE_HEIGHT))
+                        .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
+                        .line_height(px(self.conversation_size(ACTIVITY_ROW_LINE_HEIGHT)))
                         .child(activity_step_verb(self.selectable_styled_text(
                             tab_id,
                             self.locale().original_text(T::ThoughtLabel),
@@ -6872,7 +6996,7 @@ impl ChroShell {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(CONVERSATION_BODY_FONT_SIZE))
+                            .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
                             .line_height(px(self.conversation_body_line_height()))
                             .child(self.markdown_body(tab_id, &entry.content, cx)),
                     )
@@ -6934,7 +7058,7 @@ impl ChroShell {
             && self
                 .activity_step_expanded(&display.key, tool_should_default_expand(action, status));
         let summary_key = display.key.clone();
-        let summary_shell = cx.entity();
+        let summary_shell = cx.weak_entity();
         let now = ShellHost::now(cx);
         let summary_action = conversation_tool_link_action(action).and_then(|action| {
             self.resolved_conversation_links(
@@ -6944,6 +7068,7 @@ impl ChroShell {
                     action,
                 }],
                 now,
+                cx,
             )
             .into_iter()
             .next()
@@ -6983,7 +7108,7 @@ impl ChroShell {
                             return;
                         }
                         cx.stop_propagation();
-                        summary_shell.update(cx, |shell, cx| {
+                        let _ = summary_shell.update(cx, |shell, cx| {
                             shell.activate_conversation_link(
                                 tab_id,
                                 action.clone(),
@@ -7053,9 +7178,9 @@ impl ChroShell {
     ) -> AnyElement {
         let (panel_visible, submitting) = match status {
             backend_protocol::NormalizedToolStatus::PendingApproval { approval_id, .. } => (
-                self.session_state.approval_flows.contains_key(approval_id),
-                self.session_state.approval_submitting.contains(approval_id)
-                    || self.session_state.approval_completed.contains(approval_id),
+                self.session_ui.approval_flows.contains_key(approval_id),
+                self.session_ui.approval_submitting.contains(approval_id)
+                    || self.session_ui.approval_completed.contains(approval_id),
             ),
             _ => (false, false),
         };
@@ -7162,7 +7287,7 @@ impl ChroShell {
     /// when the local backend is unreachable, its retry affordance.
     pub(super) fn conversation_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
         let can_retry_backend = matches!(self.hydration, HydrationState::Degraded(_));
-        let retry_shell = cx.entity();
+        let retry_shell = cx.weak_entity();
         let (title, detail) = hydration_empty_state_copy(&self.hydration);
         div()
             .flex_1()
@@ -7215,7 +7340,7 @@ impl ChroShell {
                                 .text_color(p::text())
                                 .hover(|style| style.bg(p::hover()))
                                 .on_click(move |_event, _window, cx| {
-                                    retry_shell.update(cx, |shell, cx| {
+                                    let _ = retry_shell.update(cx, |shell, cx| {
                                         shell.lifecycle(
                                             ui_core::host::Lifecycle::RestartBackend,
                                             cx,
@@ -7251,7 +7376,7 @@ impl ChroShell {
             .cloned()
             .map(|item| {
                 let client_id = item.client_id;
-                let retry_shell = cx.entity();
+                let retry_shell = cx.weak_entity();
                 let image = crate::user_images::user_img(item.preview.0)
                     .w_full()
                     .h(px(80.0))
@@ -7388,7 +7513,7 @@ impl ChroShell {
                                             .on_click(move |event: &ClickEvent, _window, cx| {
                                                 if event.standard_click() {
                                                     cx.stop_propagation();
-                                                    retry_shell.update(cx, |shell, cx| {
+                                                    let _ = retry_shell.update(cx, |shell, cx| {
                                                         shell.retry_image_upload(
                                                             tab_id, client_id, cx,
                                                         );
@@ -7415,7 +7540,7 @@ impl ChroShell {
             (self.composer_tools_menu == Some(tab_id)).then_some(()),
             POPUP_DURATION,
             |()| {
-                let photos_shell = cx.entity();
+                let photos_shell = cx.weak_entity();
                 let skills_shell = photos_shell.clone();
                 let files_shell = photos_shell.clone();
                 let sessions_shell = photos_shell.clone();
@@ -7439,7 +7564,7 @@ impl ChroShell {
                         move |event, _window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                photos_shell.update(cx, |shell, cx| {
+                                let _ = photos_shell.update(cx, |shell, cx| {
                                     shell.choose_composer_images(tab_id, cx);
                                 });
                             }
@@ -7460,7 +7585,7 @@ impl ChroShell {
                         move |event, window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                skills_shell.update(cx, |shell, cx| {
+                                let _ = skills_shell.update(cx, |shell, cx| {
                                     shell.open_composer_context_category(
                                         tab_id,
                                         ComposerPopoverView::Skills,
@@ -7479,7 +7604,7 @@ impl ChroShell {
                         move |event, window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                files_shell.update(cx, |shell, cx| {
+                                let _ = files_shell.update(cx, |shell, cx| {
                                     shell.open_composer_context_category(
                                         tab_id,
                                         ComposerPopoverView::Files,
@@ -7498,7 +7623,7 @@ impl ChroShell {
                         move |event, window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                sessions_shell.update(cx, |shell, cx| {
+                                let _ = sessions_shell.update(cx, |shell, cx| {
                                     shell.open_composer_context_category(
                                         tab_id,
                                         ComposerPopoverView::Sessions,
@@ -7525,7 +7650,7 @@ impl ChroShell {
                             move |event, window, cx| {
                                 if event.standard_click() {
                                     cx.stop_propagation();
-                                    automation_shell.update(cx, |shell, cx| {
+                                    let _ = automation_shell.update(cx, |shell, cx| {
                                         shell.make_automation_from_session(tab_id, window, cx);
                                     });
                                 }
@@ -7542,14 +7667,14 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let profile = self.profile_for_tab(tab_id)?.clone();
+        let profile = self.profile_for_tab(tab_id, cx)?.clone();
         self.surfaces.render(
             format!("runtime-{tab_id}"),
             self.runtime_menu.filter(|menu| menu.tab_id == tab_id),
             POPUP_DURATION,
             |state| {
-                let items = self.runtime_menu_items(state);
-                let locks = self.executor_locks(tab_id);
+                let items = self.runtime_menu_items(state, cx);
+                let locks = self.executor_locks(tab_id, cx);
                 let show_model_search = state.view == RuntimeMenuView::Model;
                 let searching = !self.runtime_model_query(tab_id).is_empty();
                 let model_search = show_model_search.then(|| {
@@ -7558,7 +7683,7 @@ impl ChroShell {
                         .expect("mounted session owns a model search input")
                         .clone()
                 });
-                let shell = cx.entity();
+                let shell = cx.weak_entity();
                 let mut rows = items
                     .into_iter()
                     .enumerate()
@@ -7594,7 +7719,7 @@ impl ChroShell {
                             .when(selected_row && !disabled, |row| row.bg(p::hover()))
                             .on_hover(move |hovering, _window, cx| {
                                 if *hovering && !disabled {
-                                    hover_shell.update(cx, |shell, cx| {
+                                    let _ = hover_shell.update(cx, |shell, cx| {
                                         if let Some(menu) = shell.runtime_menu.as_mut() {
                                             menu.active_index = index;
                                             cx.notify();
@@ -7605,7 +7730,7 @@ impl ChroShell {
                             .on_click(move |event: &ClickEvent, window, cx| {
                                 if event.standard_click() && !disabled {
                                     cx.stop_propagation();
-                                    click_shell.update(cx, |shell, cx| {
+                                    let _ = click_shell.update(cx, |shell, cx| {
                                         shell.activate_runtime_menu_item(
                                             tab_id,
                                             click_item.clone(),
@@ -7750,7 +7875,7 @@ impl ChroShell {
                 if self.runtime_menu_reveal_active.take() && state.active_index > 0 {
                     self.runtime_menu_scroll.scroll_to_item(state.active_index - 1);
                 }
-                let rail = runtime_options::picker_runtimes(&self.picker_models(tab_id))
+                let rail = runtime_options::picker_runtimes(&self.picker_models(tab_id, cx))
                     .into_iter()
                     .map(|runtime| {
                         let selected = !searching && runtime == state.runtime;
@@ -7781,7 +7906,7 @@ impl ChroShell {
                             .on_click(move |event: &ClickEvent, _window, cx| {
                                 if event.standard_click() && !unavailable {
                                     cx.stop_propagation();
-                                    click_shell.update(cx, |shell, cx| {
+                                    let _ = click_shell.update(cx, |shell, cx| {
                                         shell.select_runtime_menu_runtime(tab_id, runtime, cx);
                                     });
                                 }
@@ -7884,7 +8009,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let state = self.composer_popovers.get(&tab_id)?;
-        let items = Rc::new(self.composer_popover_items(tab_id));
+        let items = Rc::new(self.composer_popover_items(tab_id, cx));
         let show_back = state.kind == ComposerSuggestionKind::At
             && state.view != ComposerPopoverView::Categories;
         let back = usize::from(show_back);
@@ -7926,31 +8051,33 @@ impl ChroShell {
         } else {
             // Only the rows in view are built: a project can hold thousands
             // of sessions, and the popover repaints on every keystroke.
-            let shell = cx.entity();
+            let shell = cx.weak_entity();
             uniform_list(
                 SharedString::from(format!("composer-popover-list-{tab_id}")),
                 items.len() + back,
                 move |range, _window, cx| {
-                    shell.update(cx, |shell, cx| {
-                        let active = shell
-                            .composer_popovers
-                            .get(&tab_id)
-                            .map_or(0, |state| state.active_index);
-                        let profile = shell.profile_for_tab(tab_id).cloned();
-                        range
-                            .map(|row| match row.checked_sub(back) {
-                                None => shell.composer_popover_back_row(tab_id, cx),
-                                Some(index) => shell.composer_popover_row(
-                                    tab_id,
-                                    index,
-                                    items[index].clone(),
-                                    index == active,
-                                    profile.as_ref(),
-                                    cx,
-                                ),
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                    shell
+                        .update(cx, |shell, cx| {
+                            let active = shell
+                                .composer_popovers
+                                .get(&tab_id)
+                                .map_or(0, |state| state.active_index);
+                            let profile = shell.profile_for_tab(tab_id, cx).cloned();
+                            range
+                                .map(|row| match row.checked_sub(back) {
+                                    None => shell.composer_popover_back_row(tab_id, cx),
+                                    Some(index) => shell.composer_popover_row(
+                                        tab_id,
+                                        index,
+                                        items[index].clone(),
+                                        index == active,
+                                        profile.as_ref(),
+                                        cx,
+                                    ),
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|_| Vec::new())
                 },
             )
             .with_sizing_behavior(ListSizingBehavior::Infer)
@@ -8240,14 +8367,14 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, Option<AnyElement>)> {
-        let tray_kind = self.execution_tray(tab_id)?;
+        let tray_kind = self.execution_tray(tab_id, cx)?;
         let state = self.execution_options.get(&tab_id)?.clone();
         let project_chip = self
             .composer_picks_project(tab_id)
             .then(|| self.execution_project_chip(tab_id, state.project_id, cx));
         let popover = self.execution_popover(tab_id, &state, cx);
         if tray_kind == ExecutionTrayKind::Initialize {
-            let initialize_shell = cx.entity();
+            let initialize_shell = cx.weak_entity();
             let label = if state.loading {
                 self.text(T::ComposerInitializingGit)
             } else {
@@ -8296,7 +8423,7 @@ impl ChroShell {
                                             button.opacity(0.5).cursor_not_allowed()
                                         })
                                         .on_click(move |_, _, cx| {
-                                            initialize_shell.update(cx, |shell, cx| {
+                                            let _ = initialize_shell.update(cx, |shell, cx| {
                                                 shell.initialize_composer_repository(tab_id, cx)
                                             });
                                         })
@@ -8317,7 +8444,7 @@ impl ChroShell {
             ));
         }
 
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let branch_shell = shell.clone();
         let mode_shell = shell.clone();
         let branches = tray_kind == ExecutionTrayKind::Branches;
@@ -8325,7 +8452,8 @@ impl ChroShell {
         // A remote host keeps no files here: no branch, no worktree.
         let git_chips = branches
             && crate::remote_hosts::shows_git_chips(
-                self.cloud_submission_location(tab_id).unwrap_or_default(),
+                self.cloud_submission_location(tab_id, cx)
+                    .unwrap_or_default(),
             );
         let branch_label = state.base_branch.clone().unwrap_or_else(|| "main".into());
         let mode_label = if state.use_worktree {
@@ -8372,7 +8500,7 @@ impl ChroShell {
                                 .on_click(move |event: &ClickEvent, window, cx| {
                                     if event.standard_click() {
                                         cx.stop_propagation();
-                                        branch_shell.update(cx, |shell, cx| {
+                                        let _ = branch_shell.update(cx, |shell, cx| {
                                             shell.open_execution_menu(
                                                 tab_id,
                                                 ExecutionMenuView::Branch,
@@ -8407,7 +8535,7 @@ impl ChroShell {
                                 .on_click(move |event: &ClickEvent, window, cx| {
                                     if event.standard_click() {
                                         cx.stop_propagation();
-                                        mode_shell.update(cx, |shell, cx| {
+                                        let _ = mode_shell.update(cx, |shell, cx| {
                                             shell.open_execution_menu(
                                                 tab_id,
                                                 ExecutionMenuView::Mode,
@@ -8444,8 +8572,9 @@ impl ChroShell {
     ) -> AnyElement {
         let (glyph, label) = project_id
             .and_then(|id| {
-                self.session_state
-                    .backend_projects
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == id)
             })
@@ -8498,7 +8627,7 @@ impl ChroShell {
         state: &ExecutionOptionsState,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         self.surfaces.render(
             format!("execution-{tab_id}"),
             self.execution_menu.filter(|menu| menu.tab_id == tab_id),
@@ -8511,13 +8640,14 @@ impl ChroShell {
                         .expect("execution picker owns search")
                         .clone();
                     let rows = self
-                        .filtered_project_choices(tab_id)
+                        .filtered_project_choices(tab_id, cx)
                         .into_iter()
                         .enumerate()
                         .filter_map(|(index, project_id)| {
                             let project = self
-                                .session_state
-                                .backend_projects
+                                .sessions
+                                .read(cx)
+                                .backend_projects()
                                 .iter()
                                 .find(|project| project.id == project_id)?;
                             let (glyph, label) = project_choice_label(project, self.locale());
@@ -8544,7 +8674,7 @@ impl ChroShell {
                                         .hover(|style| style.bg(p::hover()))
                                         .on_hover(move |hovering, _window, cx| {
                                             if *hovering {
-                                                hover_shell.update(cx, |shell, cx| {
+                                                let _ = hover_shell.update(cx, |shell, cx| {
                                                     if let Some(menu) =
                                                         shell.execution_menu.as_mut()
                                                     {
@@ -8562,7 +8692,7 @@ impl ChroShell {
                                         .on_click(move |event: &ClickEvent, window, cx| {
                                             if event.standard_click() {
                                                 cx.stop_propagation();
-                                                click_shell.update(cx, |shell, cx| {
+                                                let _ = click_shell.update(cx, |shell, cx| {
                                                     shell.retarget_new_session_card(
                                                         tab_id, project_id, window, cx,
                                                     );
@@ -8656,7 +8786,7 @@ impl ChroShell {
                                     .hover(|style| style.bg(p::hover()))
                                     .on_hover(move |hovering, _window, cx| {
                                         if *hovering {
-                                            hover_shell.update(cx, |shell, cx| {
+                                            let _ = hover_shell.update(cx, |shell, cx| {
                                                 if let Some(menu) = shell.execution_menu.as_mut() {
                                                     if menu.tab_id == tab_id
                                                         && menu.view == ExecutionMenuView::Branch
@@ -8672,14 +8802,14 @@ impl ChroShell {
                                         if event.standard_click() {
                                             cx.stop_propagation();
                                             let close_shell = click_shell.clone();
-                                            click_shell.update(cx, |shell, cx| {
+                                            let _ = click_shell.update(cx, |shell, cx| {
                                                 if let Some(state) =
                                                     shell.execution_options.get_mut(&tab_id)
                                                 {
                                                     state.base_branch = Some(branch_name.clone());
                                                 }
                                                 window.defer(cx, move |window, cx| {
-                                                    close_shell.update(cx, |shell, cx| {
+                                                    let _ = close_shell.update(cx, |shell, cx| {
                                                         shell.execution_menu = None;
                                                         if let Some(composer) =
                                                             shell.composers.get(&tab_id)
@@ -8859,7 +8989,7 @@ impl ChroShell {
                                     .hover(|style| style.bg(p::hover()))
                                     .on_hover(move |hovering, _window, cx| {
                                         if *hovering {
-                                            hover_shell.update(cx, |shell, cx| {
+                                            let _ = hover_shell.update(cx, |shell, cx| {
                                                 if let Some(menu) = shell.execution_menu.as_mut() {
                                                     if menu.tab_id == tab_id
                                                         && menu.view == ExecutionMenuView::Mode
@@ -8875,14 +9005,14 @@ impl ChroShell {
                                         if event.standard_click() {
                                             cx.stop_propagation();
                                             let close_shell = click_shell.clone();
-                                            click_shell.update(cx, |shell, cx| {
+                                            let _ = click_shell.update(cx, |shell, cx| {
                                                 if let Some(state) =
                                                     shell.execution_options.get_mut(&tab_id)
                                                 {
                                                     state.use_worktree = use_worktree;
                                                 }
                                                 window.defer(cx, move |window, cx| {
-                                                    close_shell.update(cx, |shell, cx| {
+                                                    let _ = close_shell.update(cx, |shell, cx| {
                                                         shell.execution_menu = None;
                                                         if let Some(composer) =
                                                             shell.composers.get(&tab_id)
@@ -8969,7 +9099,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = self.prompt_queue_item_for_tab(tab_id)?.clone();
-        let send_shell = cx.entity();
+        let send_shell = cx.weak_entity();
         let remove_shell = send_shell.clone();
         let send_id = item.id;
         let remove_id = item.id;
@@ -9030,7 +9160,7 @@ impl ChroShell {
                                 .on_click(move |event: &ClickEvent, _window, cx| {
                                     if event.standard_click() {
                                         cx.stop_propagation();
-                                        send_shell.update(cx, |shell, cx| {
+                                        let _ = send_shell.update(cx, |shell, cx| {
                                             shell.send_prompt_queue_item_now(tab_id, send_id, cx);
                                         });
                                     }
@@ -9053,7 +9183,7 @@ impl ChroShell {
                                 .on_click(move |event: &ClickEvent, _window, cx| {
                                     if event.standard_click() {
                                         cx.stop_propagation();
-                                        remove_shell.update(cx, |shell, cx| {
+                                        let _ = remove_shell.update(cx, |shell, cx| {
                                             shell.remove_prompt_queue_item(tab_id, remove_id, cx);
                                         });
                                     }
@@ -9084,14 +9214,14 @@ impl ChroShell {
         let task_id = self.task_id_for_tab(tab_id)?;
         // A refresh keeps showing the last count: only a first load spins.
         let loading = matches!(
-            self.task_references.get(&task_id),
+            self.sessions.read(cx).task_references().get(&task_id),
             None | Some(TaskReferencesState::Loading(None))
         );
         let count = self
-            .relations_for_task(task_id)
+            .relations_for_task(task_id, cx)
             .map_or(0, |rows| rows.len());
         let open = self.references_popover == Some(tab_id);
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         Some(
             div()
                 .id(SharedString::from(format!("session-references-{tab_id}")))
@@ -9120,7 +9250,7 @@ impl ChroShell {
                         return;
                     }
                     cx.stop_propagation();
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         let opening = shell.references_popover != Some(tab_id);
                         shell.composer_tools_menu = None;
                         shell.runtime_menu = None;
@@ -9159,14 +9289,18 @@ impl ChroShell {
     fn relations_for_task(
         &self,
         task_id: TaskId,
+        cx: &App,
     ) -> Option<Vec<crate::session_relations::SessionRelation>> {
         let refs = self
-            .task_references
+            .sessions
+            .read(cx)
+            .task_references()
             .get(&task_id)
             .and_then(TaskReferencesState::current)?;
         let tasks_by_id = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .map(|task| (task.id, task))
             .collect();
@@ -9175,6 +9309,7 @@ impl ChroShell {
             &refs.outgoing,
             &refs.incoming,
             &tasks_by_id,
+            |task| self.session_activity(task, cx),
         ))
     }
 
@@ -9188,9 +9323,10 @@ impl ChroShell {
         use crate::session_relations::{DelegationState, RelationTarget, SessionRelationKind};
 
         let task = match &relation.target {
-            RelationTarget::Task(task_id) => self.session_state.backend_task(*task_id),
+            RelationTarget::Task(task_id) => self.sessions.read(cx).backend_task(*task_id).cloned(),
             RelationTarget::Path { .. } => None,
         };
+        let task = task.as_ref();
         let mark = match (&relation.target, task) {
             (_, Some(task)) => self.session_leading_marker(task, cx),
             (RelationTarget::Path { is_directory, .. }, None) => icon(
@@ -9212,9 +9348,9 @@ impl ChroShell {
             SessionRelationKind::ReferencedBy => T::RelationReferencedBy,
         });
         let state = match relation.state {
-            Some(DelegationState::Running) => {
-                Some(self.session_activity_indicator(task.is_some_and(|task| task.awaiting_input)))
-            }
+            Some(DelegationState::Running) => Some(self.session_activity_indicator(
+                task.is_some_and(|task| self.session_activity(task, cx).needs_input()),
+            )),
             Some(DelegationState::Done) => {
                 Some(format!("· {}", self.text(T::DelegationDone)).into_any_element())
             }
@@ -9237,7 +9373,7 @@ impl ChroShell {
             ),
             RelationTarget::Path { .. } => None,
         };
-        let run_id = self.selected_run_id_for_tab(tab_id);
+        let run_id = self.selected_run_id_for_tab(tab_id, cx);
         let title = relation.title;
         let target = relation.target;
         let path_tooltip = match &target {
@@ -9245,7 +9381,7 @@ impl ChroShell {
             RelationTarget::Task(_) => None,
         };
         let outlined = match &target {
-            RelationTarget::Path { path, .. } => self.edge_panel_file_is_open(path, run_id),
+            RelationTarget::Path { path, .. } => self.edge_panel_file_is_open(path, run_id, cx),
             _ => false,
         };
         let row = div()
@@ -9303,13 +9439,13 @@ impl ChroShell {
                     .when_some(host, |labels, host| labels.child(format!("· {host}")))
                     .children(state),
             );
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let row = row.on_click(move |event: &ClickEvent, _window, cx| {
             if !event.standard_click() {
                 return;
             }
             cx.stop_propagation();
-            shell.update(cx, |shell, cx| {
+            let _ = shell.update(cx, |shell, cx| {
                 shell.references_popover = None;
                 match &target {
                     RelationTarget::Path { path, .. } => {
@@ -9351,10 +9487,10 @@ impl ChroShell {
             (self.references_popover == Some(tab_id)).then_some(()),
             POPUP_DURATION,
             |()| {
-                let relations = self.relations_for_task(task_id);
+                let relations = self.relations_for_task(task_id, cx);
                 let total = relations.as_ref().map_or(0, Vec::len);
                 let failed = matches!(
-                    self.task_references.get(&task_id),
+                    self.sessions.read(cx).task_references().get(&task_id),
                     Some(TaskReferencesState::Failed { .. })
                 );
                 let body = if failed {
@@ -9458,6 +9594,7 @@ impl ChroShell {
         &self,
         tab_id: TabId,
         accessory: Option<AnyElement>,
+        viewport_height: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let card = self.card_surface(tab_id).is_some();
@@ -9468,7 +9605,7 @@ impl ChroShell {
         let voice_mic = (!self.is_edge())
             .then(|| self.dictation_microphone(tab_id, cx))
             .flatten();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let send_shell = shell.clone();
         let queue_shell = shell.clone();
         let plus_shell = shell.clone();
@@ -9481,8 +9618,8 @@ impl ChroShell {
             .clone();
         let send_composer = composer.clone();
         let queue_composer = composer.clone();
-        let (model, model_secondary) = self.runtime_pill_labels(tab_id);
-        let runtime_mark = self.profile_for_tab(tab_id).and_then(|profile| {
+        let (model, model_secondary) = self.runtime_pill_labels(tab_id, cx);
+        let runtime_mark = self.profile_for_tab(tab_id, cx).and_then(|profile| {
             let executor = profile.executor.to_string();
             agent_logo(Some(&executor), 14.0, p::muted())
         });
@@ -9502,12 +9639,13 @@ impl ChroShell {
         let conflict_menu_open = self.conflict_menu == Some(tab_id);
         let has_conflict_tray = conflict_tray.is_some();
         let approval_panel = self.approval_panel(tab_id, cx);
+        let composer_question = self.composer_question(tab_id, card, viewport_height, cx);
         let session_queue = self.session_queue_list(tab_id, cx);
         let queue_indicator = self.prompt_queue_indicator(tab_id, cx);
-        let sending = self.tab_is_sending(tab_id);
-        let stopping = self.tab_is_stopping(tab_id);
-        let destination_available = self.composer_destination_available(tab_id);
-        let runtime_enabled = self.runtime_picker_enabled(tab_id);
+        let sending = self.tab_is_sending(tab_id, cx);
+        let stopping = self.tab_is_stopping(tab_id, cx);
+        let destination_available = self.composer_destination_available(tab_id, cx);
+        let runtime_enabled = self.runtime_picker_enabled(tab_id, cx);
         let input_for_state = composer.clone();
         let drop_placeholder = self.text(T::DropFilesPlaceholder);
         cx.defer(move |cx| {
@@ -9519,16 +9657,16 @@ impl ChroShell {
         // Housekeeping reclaims idle worktrees. The branch survives and the
         // next follow-up rebuilds the worktree from it, so the composer stays
         // open and only says what sending will do.
-        let worktree_cleaned = self.tab_worktree_cleaned_up(tab_id);
+        let worktree_cleaned = self.tab_worktree_cleaned_up(tab_id, cx);
         let remote_notice = self.remote_turn_notice(tab_id, cx);
         // A remote host takes no image attachments; its files are not here.
-        let attach_disabled = stopping || self.tab_on_remote_host(tab_id);
+        let attach_disabled = stopping || self.tab_on_remote_host(tab_id, cx);
         let composer_text = composer.read(cx).content().to_string();
         let composer_empty = self
             .stored_draft(tab_id)
             .map(|draft| draft.is_empty_with_text(&composer_text))
             .unwrap_or_else(|| composer_text.trim().is_empty());
-        let prompt_error = self.session_state.prompt_errors.get(&tab_id).cloned();
+        let prompt_error = self.session_ui.prompt_errors.get(&tab_id).cloned();
         let uploading = self.image_uploads.get(&tab_id).is_some_and(|items| {
             items.iter().any(|item| {
                 matches!(
@@ -9542,10 +9680,11 @@ impl ChroShell {
                 return;
             }
             if sending {
-                cancel_shell.update(cx, |shell, cx| shell.cancel_tab_prompt(tab_id, cx));
+                let _ = cancel_shell.update(cx, |shell, cx| shell.cancel_tab_prompt(tab_id, cx));
             } else if !uploading && !composer_empty {
                 let text = send_composer.read(cx).content().to_string();
-                send_shell.update(cx, |shell, cx| shell.submit_tab_composer(tab_id, text, cx));
+                let _ =
+                    send_shell.update(cx, |shell, cx| shell.submit_tab_composer(tab_id, text, cx));
             }
         };
         let queue_button_label = self.text(T::QueuePromptButtonLabel).to_string();
@@ -9556,7 +9695,7 @@ impl ChroShell {
                 return;
             }
             let text = queue_composer.read(cx).content().to_string();
-            queue_shell.update(cx, |shell, cx| shell.submit_tab_composer(tab_id, text, cx));
+            let _ = queue_shell.update(cx, |shell, cx| shell.submit_tab_composer(tab_id, text, cx));
         };
         let action_disabled =
             stopping || (!sending && (uploading || composer_empty || !destination_available));
@@ -9621,144 +9760,154 @@ impl ChroShell {
                             },
                         ))
                     })
-                    .child(
-                        input_chrome(&composer, cx)
-                            .id(SharedString::from(format!("composer-card-{tab_id}")))
-                            .when(has_conflict_tray, |card| card.mt(px(-16.0)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(if card { 6.0 } else { 12.0 }))
-                            .p(px(if card { 10.0 } else { 16.0 }))
-                            .rounded(px(16.0))
-                            .bg(p::card_bg())
-                            .border_1()
-                            .border_color(p::card_border())
-                            .when(!card, |composer_box| composer_box.shadow_sm())
-                            // The original keeps the blue drop frame scoped to
-                            // native OS files. Session-card drags are accepted
-                            // without lighting the composer frame.
-                            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                                style.outline(gpui::Outline {
-                                    color: p::primary_alpha(0.6).into(),
-                                    width: px(2.0),
-                                    offset: px(2.0),
+                    // A pending question answers in the composer's place;
+                    // the draft stays in the composer and returns after it.
+                    .map(|wrapper| match composer_question {
+                        Some(question) => wrapper.child(question),
+                        None => wrapper.child(
+                            input_chrome(&composer, cx)
+                                .id(SharedString::from(format!("composer-card-{tab_id}")))
+                                .when(has_conflict_tray, |card| card.mt(px(-16.0)))
+                                .flex()
+                                .flex_col()
+                                .gap(px(if card { 6.0 } else { 12.0 }))
+                                .p(px(if card { 10.0 } else { 16.0 }))
+                                .rounded(px(16.0))
+                                .bg(p::card_bg())
+                                .border_1()
+                                .border_color(p::card_border())
+                                .when(!card, |composer_box| composer_box.shadow_sm())
+                                // The original keeps the blue drop frame scoped to
+                                // native OS files. Session-card drags are accepted
+                                // without lighting the composer frame.
+                                .drag_over::<ExternalPaths>(|style, _, _, _| {
+                                    style.outline(gpui::Outline {
+                                        color: p::primary_alpha(0.6).into(),
+                                        width: px(2.0),
+                                        offset: px(2.0),
+                                    })
                                 })
-                            })
-                            .on_drag_move(cx.surface_listener(
-                                move |shell, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
-                                    if let Some(input) = shell.composers.get(&tab_id) {
-                                        input.update(cx, |input, cx| {
-                                            input.set_drop_hovered(
-                                                event.bounds.contains(&event.event.position),
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                },
-                            ))
-                            .drag_over::<SessionDrag>(|style, _drag, _window, _cx| style)
-                            .on_drop(cx.surface_listener(
-                                move |shell, drag: &SessionDrag, window, cx| {
-                                    if drag.data_type != SESSION_DRAG_DATA_TYPE {
-                                        return;
-                                    }
-                                    let Some(payload) =
-                                        parse_session_drag_payload(Some(&drag.wire_payload))
-                                    else {
-                                        return;
-                                    };
-                                    let Ok(task_id) = payload.task_id.parse() else {
-                                        return;
-                                    };
-                                    if let Some(composer) = shell.composers.get(&tab_id) {
-                                        composer.update(cx, |input, cx| {
-                                            input.set_cursor_from_point(drag.position, cx)
-                                        });
-                                    }
-                                    shell.attach_session_to_composer(
-                                        tab_id,
-                                        task_id,
-                                        payload.branch,
-                                        payload.title,
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ))
-                            .drag_over::<FileTreeDrag>(|style, _drag, _window, _cx| style)
-                            .on_drop(cx.surface_listener(
-                                move |shell, drag: &FileTreeDrag, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(composer) = shell.composers.get(&tab_id) {
-                                        composer.update(cx, |input, cx| {
-                                            input.set_cursor_from_point(window.mouse_position(), cx)
-                                        });
-                                    }
-                                    for (path, directory) in &drag.entries {
-                                        shell.attach_file_to_composer(
+                                .on_drag_move(cx.surface_listener(
+                                    move |shell,
+                                          event: &gpui::DragMoveEvent<ExternalPaths>,
+                                          _,
+                                          cx| {
+                                        if let Some(input) = shell.composers.get(&tab_id) {
+                                            input.update(cx, |input, cx| {
+                                                input.set_drop_hovered(
+                                                    event.bounds.contains(&event.event.position),
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    },
+                                ))
+                                .drag_over::<SessionDrag>(|style, _drag, _window, _cx| style)
+                                .on_drop(cx.surface_listener(
+                                    move |shell, drag: &SessionDrag, window, cx| {
+                                        if drag.data_type != SESSION_DRAG_DATA_TYPE {
+                                            return;
+                                        }
+                                        let Some(payload) =
+                                            parse_session_drag_payload(Some(&drag.wire_payload))
+                                        else {
+                                            return;
+                                        };
+                                        let Ok(task_id) = payload.task_id.parse() else {
+                                            return;
+                                        };
+                                        if let Some(composer) = shell.composers.get(&tab_id) {
+                                            composer.update(cx, |input, cx| {
+                                                input.set_cursor_from_point(drag.position, cx)
+                                            });
+                                        }
+                                        shell.attach_session_to_composer(
                                             tab_id,
-                                            path.clone(),
-                                            !directory,
+                                            task_id,
+                                            payload.branch,
+                                            payload.title,
                                             window,
                                             cx,
                                         );
-                                    }
-                                },
-                            ))
-                            .on_drop(cx.surface_listener(
-                                move |shell, paths: &ExternalPaths, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.queue_image_paths(tab_id, paths.paths().to_vec(), cx);
-                                },
-                            ))
-                            .when_some(remote_notice, |composer_box, notice| {
-                                composer_box.child(notice)
-                            })
-                            .when(worktree_cleaned, |composer_box| {
-                                composer_box.child(
-                                    div()
-                                        .mt(px(-4.0))
-                                        .mb(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .px(px(10.0))
-                                        .py(px(8.0))
-                                        .rounded(px(8.0))
-                                        .bg(p::hover())
-                                        .text_size(px(12.0))
-                                        .text_color(p::muted())
-                                        .child(icon("circle-slash", 14.0, p::muted()))
-                                        .child(self.text(T::SessionWorktreeCleanedNotice)),
+                                    },
+                                ))
+                                .drag_over::<FileTreeDrag>(|style, _drag, _window, _cx| style)
+                                .on_drop(cx.surface_listener(
+                                    move |shell, drag: &FileTreeDrag, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(composer) = shell.composers.get(&tab_id) {
+                                            composer.update(cx, |input, cx| {
+                                                input.set_cursor_from_point(
+                                                    window.mouse_position(),
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                        for (path, directory) in &drag.entries {
+                                            shell.attach_file_to_composer(
+                                                tab_id,
+                                                path.clone(),
+                                                !directory,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .on_drop(cx.surface_listener(
+                                    move |shell, paths: &ExternalPaths, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.queue_image_paths(tab_id, paths.paths().to_vec(), cx);
+                                    },
+                                ))
+                                .when_some(remote_notice, |composer_box, notice| {
+                                    composer_box.child(notice)
+                                })
+                                .when(worktree_cleaned, |composer_box| {
+                                    composer_box.child(
+                                        div()
+                                            .mt(px(-4.0))
+                                            .mb(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(p::hover())
+                                            .text_size(px(12.0))
+                                            .text_color(p::muted())
+                                            .child(icon("circle-slash", 14.0, p::muted()))
+                                            .child(self.text(T::SessionWorktreeCleanedNotice)),
+                                    )
+                                })
+                                .when(!image_previews.is_empty(), |composer_box| {
+                                    composer_box.child(
+                                        div()
+                                            .mt(px(-4.0))
+                                            .mb(px(8.0))
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(8.0))
+                                            .children(image_previews),
+                                    )
+                                })
+                                .child(
+                                    self.laid_out_for(
+                                        vec![format!("composer.input:{tab_id}")],
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "composer-drop-ring-{tab_id}"
+                                            )))
+                                            .min_h(px(24.0))
+                                            .text_size(px(CONVERSATION_BODY_FONT_SIZE))
+                                            .child(AnyView::from(composer)),
+                                    ),
                                 )
-                            })
-                            .when(!image_previews.is_empty(), |composer_box| {
-                                composer_box.child(
-                                    div()
-                                        .mt(px(-4.0))
-                                        .mb(px(8.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(8.0))
-                                        .children(image_previews),
-                                )
-                            })
-                            .child(
-                                self.laid_out_for(
-                                    vec![format!("composer.input:{tab_id}")],
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "composer-drop-ring-{tab_id}"
-                                        )))
-                                        .min_h(px(24.0))
-                                        .text_size(px(CONVERSATION_BODY_FONT_SIZE))
-                                        .child(AnyView::from(composer)),
-                                ),
-                            )
-                            .when_some(voice_notice, |card, notice| card.child(notice))
-                            .when_some(voice_controls, |card, controls| card.child(controls))
-                            .when(!dictating, |card| {
-                                card.child(
+                                .when_some(voice_notice, |card, notice| card.child(notice))
+                                .when_some(voice_controls, |card, controls| card.child(controls))
+                                .when(!dictating, |card| {
+                                    card.child(
                                     div()
                                         .flex()
                                         .items_center()
@@ -9786,7 +9935,7 @@ impl ChroShell {
                                                                 && !attach_disabled
                                                             {
                                                                 cx.stop_propagation();
-                                                                plus_shell.update(
+                                                                let _ = plus_shell.update(
                                                                     cx,
                                                                     |shell, cx| {
                                                                         shell
@@ -9845,7 +9994,7 @@ impl ChroShell {
                                                                 && runtime_enabled
                                                             {
                                                                 cx.stop_propagation();
-                                                                runtime_shell.update(
+                                                                let _ = runtime_shell.update(
                                                                     cx,
                                                                     |shell, cx| {
                                                                         shell.toggle_runtime_menu(
@@ -9950,8 +10099,9 @@ impl ChroShell {
                                             ),
                                         ),
                                 )
-                            }),
-                    )
+                                }),
+                        ),
+                    })
                     .when_some(popover, |composer_wrapper, popover| {
                         composer_wrapper.child(popover)
                     })
@@ -10033,9 +10183,8 @@ mod tests {
         backend_protocol::ActionType::CommandRun {
             command: command.to_string(),
             description: None,
-            result: output.map(|output| backend_protocol::CommandRunResult {
-                exit_status: None,
-                output: Some(output.to_string()),
+            result: output.map(|output| {
+                backend_protocol::CommandRunResult::new(None, Some(output.to_string()))
             }),
         }
     }
@@ -10129,6 +10278,32 @@ mod link_outline_tests {
                 rect(9.0, 20.0, 8.0)
             ]),
             vec![rect(310.0, 0.0, 20.0), rect(0.0, 20.0, 17.0)]
+        );
+    }
+    #[test]
+    fn glyph_at_a_wrap_boundary_is_painted_at_the_start_of_the_next_line() {
+        // The start index resolves to the end of line one, the end index to
+        // the glyph's right edge on line two.
+        assert_eq!(
+            glyph_bounds(
+                point(px(312.0), px(0.0)),
+                point(px(9.0), px(20.0)),
+                px(9.0),
+                px(20.0)
+            ),
+            Bounds::new(point(px(0.0), px(20.0)), size(px(9.0), px(20.0)))
+        );
+    }
+    #[test]
+    fn glyph_within_a_line_starts_at_its_own_position() {
+        assert_eq!(
+            glyph_bounds(
+                point(px(40.0), px(20.0)),
+                point(px(48.0), px(20.0)),
+                px(8.0),
+                px(20.0)
+            ),
+            Bounds::new(point(px(40.0), px(20.0)), size(px(8.0), px(20.0)))
         );
     }
     #[test]

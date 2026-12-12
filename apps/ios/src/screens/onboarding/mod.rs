@@ -1,3 +1,3 @@
-//! First-run setup of the desktop and the folder picker (SwiftUI app: Onboarding/).
+//! First-run setup of the desktop and the folder picker.
 pub mod flow;
 pub mod folder_picker;

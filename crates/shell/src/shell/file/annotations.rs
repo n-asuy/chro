@@ -4,7 +4,7 @@
 
 use super::conversation::annotation_number;
 use super::*;
-use crate::drafts::{AnnotationViewport, PageAnnotation};
+use domain_rules::prompt_markup::{AnnotationViewport, PageAnnotation};
 
 /// Session tabs in pane order, with the one the user was last in first: when
 /// another pane sends content "to the session", that is the conversation meant.

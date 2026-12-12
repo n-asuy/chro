@@ -175,9 +175,9 @@ impl ChroShell {
                         if can_clear {
                             labels.push(SharedString::from("Clear"));
                         }
-                        let toggle_shell = cx.entity();
+                        let toggle_shell = cx.weak_entity();
                         let toggle_resource = resource.clone();
-                        let select_shell = cx.entity();
+                        let select_shell = cx.weak_entity();
                         let select_resource = resource.clone();
                         let select_options = options.clone();
                         let input_focus = input.read(cx).focus_handle();
@@ -194,7 +194,7 @@ impl ChroShell {
                         .placeholder("Choose value")
                         .open(true)
                         .on_toggle(move |open, _window, cx| {
-                            toggle_shell.update(cx, |shell, cx| {
+                            let _ = toggle_shell.update(cx, |shell, cx| {
                                 if let Some(editor) = shell
                                     .knowledge_views
                                     .sessions
@@ -209,14 +209,14 @@ impl ChroShell {
                         .on_select(move |index, window, cx| {
                             if let Some(value) = select_options.get(index) {
                                 let value = value.clone();
-                                select_shell.update(cx, |shell, cx| {
+                                let _ = select_shell.update(cx, |shell, cx| {
                                     shell.commit_cbase_cell_edit(select_resource.clone(), value, cx)
                                 });
                                 if let Some(focus) = committed_focus.as_ref() {
                                     focus.focus(window, cx);
                                 }
                             } else if index == option_count {
-                                select_shell.update(cx, |shell, cx| {
+                                let _ = select_shell.update(cx, |shell, cx| {
                                     if let Some(editor) = shell
                                         .knowledge_views
                                         .sessions
@@ -229,7 +229,7 @@ impl ChroShell {
                                 });
                                 input_focus.focus(window, cx);
                             } else if can_clear && index == option_count + 1 {
-                                select_shell.update(cx, |shell, cx| {
+                                let _ = select_shell.update(cx, |shell, cx| {
                                     shell.commit_cbase_cell_edit(
                                         select_resource.clone(),
                                         String::new(),
@@ -728,10 +728,10 @@ impl ChroShell {
             properties: properties.clone(),
             row_height,
         };
-        let list_shell = cx.entity();
+        let list_shell = cx.weak_entity();
         let path_hash = stable_text_hash(&resource.relative_path);
-        let property_toggle_shell = cx.entity();
-        let property_select_shell = cx.entity();
+        let property_toggle_shell = cx.weak_entity();
+        let property_select_shell = cx.weak_entity();
         let property_resource = resource.clone();
         let property_select_resource = resource.clone();
         let property_choices = all_columns.clone();
@@ -748,7 +748,7 @@ impl ChroShell {
         .placeholder(self.text(T::FileFilter))
         .open(filter_property_menu_open)
         .on_toggle(move |open, _window, cx| {
-            property_toggle_shell.update(cx, |shell, cx| {
+            let _ = property_toggle_shell.update(cx, |shell, cx| {
                 if let Some(session) = shell.knowledge_views.sessions.get_mut(&property_resource) {
                     session.filter_property_menu_open = open;
                     cx.notify();
@@ -759,7 +759,7 @@ impl ChroShell {
             let Some((property_id, _, _)) = property_choices.get(index) else {
                 return;
             };
-            property_select_shell.update(cx, |shell, cx| {
+            let _ = property_select_shell.update(cx, |shell, cx| {
                 shell.set_cbase_filter_property(
                     property_select_resource.clone(),
                     property_id.clone(),
@@ -791,8 +791,8 @@ impl ChroShell {
             }
         }
         let sort_selected = sort_values.iter().position(|sort| sort == &active_sort);
-        let sort_toggle_shell = cx.entity();
-        let sort_select_shell = cx.entity();
+        let sort_toggle_shell = cx.weak_entity();
+        let sort_select_shell = cx.weak_entity();
         let sort_resource = resource.clone();
         let sort_select_resource = resource.clone();
         let sort_select = Select::new(
@@ -804,22 +804,22 @@ impl ChroShell {
         .placeholder(self.text(T::FileSort))
         .open(session.sort_menu_open)
         .on_toggle(move |open, _window, cx| {
-            sort_toggle_shell.update(cx, |shell, cx| {
+            let _ = sort_toggle_shell.update(cx, |shell, cx| {
                 if let Some(session) = shell.knowledge_views.sessions.get_mut(&sort_resource) {
                     session.sort_menu_open = open;
                     cx.notify();
                 }
-            })
+            });
         })
         .on_select(move |index, _window, cx| {
             if let Some(sort) = sort_values.get(index).cloned() {
-                sort_select_shell.update(cx, |shell, cx| {
+                let _ = sort_select_shell.update(cx, |shell, cx| {
                     shell.set_cbase_sort(sort_select_resource.clone(), sort, cx)
                 });
             }
         });
-        let value_toggle_shell = cx.entity();
-        let value_select_shell = cx.entity();
+        let value_toggle_shell = cx.weak_entity();
+        let value_select_shell = cx.weak_entity();
         let value_toggle_resource = resource.clone();
         let value_select_resource = resource.clone();
         let boolean_select = Select::new(
@@ -832,7 +832,7 @@ impl ChroShell {
         )
         .open(session.filter_value_menu_open)
         .on_toggle(move |open, _window, cx| {
-            value_toggle_shell.update(cx, |shell, cx| {
+            let _ = value_toggle_shell.update(cx, |shell, cx| {
                 if let Some(session) = shell
                     .knowledge_views
                     .sessions
@@ -841,10 +841,10 @@ impl ChroShell {
                     session.filter_value_menu_open = open;
                     cx.notify();
                 }
-            })
+            });
         })
         .on_select(move |index, _window, cx| {
-            value_select_shell.update(cx, |shell, cx| {
+            let _ = value_select_shell.update(cx, |shell, cx| {
                 if let Some(session) = shell
                     .knowledge_views
                     .sessions
@@ -856,10 +856,10 @@ impl ChroShell {
                     });
                     cx.notify();
                 }
-            })
+            });
         });
-        let operator_toggle_shell = cx.entity();
-        let operator_select_shell = cx.entity();
+        let operator_toggle_shell = cx.weak_entity();
+        let operator_select_shell = cx.weak_entity();
         let operator_resource = resource.clone();
         let operator_select_resource = resource.clone();
         let operator_values = filter_operators.clone();
@@ -874,7 +874,7 @@ impl ChroShell {
         )
         .open(filter_operator_menu_open)
         .on_toggle(move |open, _window, cx| {
-            operator_toggle_shell.update(cx, |shell, cx| {
+            let _ = operator_toggle_shell.update(cx, |shell, cx| {
                 if let Some(session) = shell.knowledge_views.sessions.get_mut(&operator_resource) {
                     session.filter_operator_menu_open = open;
                     cx.notify();
@@ -885,7 +885,7 @@ impl ChroShell {
             let Some(operator) = operator_values.get(index).copied() else {
                 return;
             };
-            operator_select_shell.update(cx, |shell, cx| {
+            let _ = operator_select_shell.update(cx, |shell, cx| {
                 shell.set_cbase_filter_operator(operator_select_resource.clone(), operator, cx)
             });
         });
@@ -1400,7 +1400,7 @@ impl ChroShell {
                                                     row,
                                                     cx,
                                                 )
-                                            })
+                                            }).unwrap_or_else(|_| div().into_any_element())
                                             })
                                             .size_full(),
                                         ))

@@ -1,5 +1,4 @@
-//! The right dock as a sheet and what its family of screens shares
-//! (SwiftUI app: Dock/DockSheet.swift, Dock/PanelWiring.swift).
+//! The right dock as a sheet and what its family of screens shares.
 //!
 //! `Panels` is the module's one dependency bundle: the services over the
 //! active desktop, the shell's sheets and toasts, the navigator, the device's

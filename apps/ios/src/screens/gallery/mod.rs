@@ -1,7 +1,7 @@
-//! The gallery as a pushed screen (SwiftUI app: Gallery/;
-//! gallery/gallery-panel.tsx): the renderable images and videos of a run's
-//! worktree (with a session) or the project's main checkout. A tile opens the
-//! file in the editor's viewer; a video's tile shows its first frame.
+//! The gallery as a pushed screen (gallery/gallery-panel.tsx): the renderable
+//! images and videos of a run's worktree (with a session) or the project's main
+//! checkout. A tile opens the file in the editor's viewer; a video's tile shows
+//! its first frame.
 use crate::bridge::media::first_frame;
 use crate::screens::diff::image_of;
 use crate::screens::dock::Panels;

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use backend_client::{
-    start, AppTheme, BackendClient, BackendConfig, BackendHandle, LanguagePreference,
+    start, AppTheme, BackendConfig, BackendHandle, LanguagePreference,
     UpdateAppearanceConfigRequest, UpdateEditorConfigRequest, UpdateNotificationConfigRequest,
     UpdatePreferencesRequest,
 };
@@ -39,6 +39,8 @@ async fn start_at(
 #[tokio::test]
 #[ignore = "requires CHRO_GPUI_SERVER_BIN and an isolated database"]
 async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss() {
+    tokio::task::LocalSet::new().run_until(async {
+        let _driver_runtime = backend_api::test_support::install_tokio();
     let _environment = super::support::real_server_environment().await;
     let binary = configured_server()
         .expect("set CHRO_GPUI_SERVER_BIN and unset CHRO_GPUI_SERVER_DB to run this ignored test");
@@ -51,7 +53,7 @@ async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss(
     // a black-box restart test can never read or mutate the desktop user's
     // real Chro preferences.
     let mut first_process = start_at(&binary, &db_path, &config_path).await;
-    let client = BackendClient::new(first_process.base_url());
+    let client = backend_client::native_client(first_process.base_url());
     client
         .update_preferences(&UpdatePreferencesRequest {
             language: LanguagePreference::Ja,
@@ -60,7 +62,7 @@ async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss(
         .await
         .expect("update preferences");
     client
-        .update_appearance_config(&UpdateAppearanceConfigRequest {
+        .update_appearance_config(&UpdateAppearanceConfigRequest { accent: None,
             theme: Some(AppTheme::Dark),
         })
         .await
@@ -125,7 +127,7 @@ async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss(
     std::fs::write(&config_path, serde_json::to_vec(&stored).unwrap()).unwrap();
 
     let mut second_process = start_at(&binary, &db_path, &config_path).await;
-    let restarted = BackendClient::new(second_process.base_url());
+    let restarted = backend_client::native_client(second_process.base_url());
     let preferences = restarted
         .preferences()
         .await
@@ -179,7 +181,7 @@ async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss(
     second_process.shutdown().await.expect("second shutdown");
 
     let mut third_process = start_at(&binary, &db_path, &config_path).await;
-    let third = BackendClient::new(third_process.base_url());
+    let third = backend_client::native_client(third_process.base_url());
     assert_eq!(
         third.get_ui_state().await.expect("post-removal restart"),
         without_draft
@@ -198,4 +200,5 @@ async fn preferences_and_scoped_ui_state_survive_restart_without_cross_key_loss(
         config_path.is_file(),
         "the exact sidecar must persist only inside the isolated config root"
     );
+    }).await;
 }

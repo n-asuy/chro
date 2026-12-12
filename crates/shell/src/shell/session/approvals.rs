@@ -19,12 +19,14 @@ impl ChroShell {
     pub(in crate::shell) fn approval_prompt_by_id(
         &self,
         approval_id: &str,
+        cx: &App,
     ) -> Option<(TaskId, ApprovalPrompt)> {
-        if self.session_state.approval_completed.contains(approval_id) {
+        if self.session_ui.approval_completed.contains(approval_id) {
             return None;
         }
-        self.session_state
-            .approvals
+        self.sessions
+            .read(cx)
+            .approvals()
             .iter()
             .find_map(|(task_id, approvals)| {
                 approvals.iter().find_map(|approval| {
@@ -34,29 +36,35 @@ impl ChroShell {
             })
     }
 
-    pub(in crate::shell) fn approvals_for_tab(&self, tab_id: TabId) -> Vec<ApprovalPrompt> {
+    pub(in crate::shell) fn approvals_for_tab(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> Vec<ApprovalPrompt> {
         let Some(task_id) = self.task_id_for_tab(tab_id) else {
             return Vec::new();
         };
-        let Some(run_id) = self.selected_run_id_for_tab(tab_id) else {
+        let Some(run_id) = self.selected_run_id_for_tab(tab_id, cx) else {
             return Vec::new();
         };
         crate::approval_ui::pending_prompts(
-            self.session_state
-                .approvals
+            self.sessions
+                .read(cx)
+                .approvals()
                 .get(&task_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             run_id,
-            &self.session_state.approval_completed,
+            &self.session_ui.approval_completed,
         )
     }
 
     pub(in crate::shell) fn active_approval_for_tab(
         &self,
         tab_id: TabId,
+        cx: &App,
     ) -> Option<ApprovalPrompt> {
-        self.approvals_for_tab(tab_id).into_iter().next()
+        self.approvals_for_tab(tab_id, cx).into_iter().next()
     }
 
     pub(in crate::shell) fn approval_focused_control(
@@ -83,12 +91,12 @@ impl ChroShell {
             .filter(|(key, _)| {
                 key.strip_prefix("approval:")
                     .and_then(|key| key.split_once(':'))
-                    .is_some_and(|(id, _)| self.approval_prompt_by_id(id).is_some())
+                    .is_some_and(|(id, _)| self.approval_prompt_by_id(id, cx).is_some())
             })
             .map(|(key, focus)| (key.clone(), focus.clone()))
             .collect::<Vec<_>>();
         handles.extend(
-            self.session_state
+            self.session_ui
                 .approval_other_inputs
                 .iter()
                 .map(|(id, input)| {
@@ -102,12 +110,12 @@ impl ChroShell {
             .iter()
             .map(|(key, _)| key.clone())
             .collect::<HashSet<_>>();
-        self.session_state
+        self.session_ui
             .approval_focus_subscriptions
             .retain(|key, _| keys.contains(key));
         for (key, focus) in handles {
             if self
-                .session_state
+                .session_ui
                 .approval_focus_subscriptions
                 .get(&key)
                 .is_some_and(|(observed, _)| observed == &focus)
@@ -118,7 +126,7 @@ impl ChroShell {
                 cx.on_focus(&focus, window, |_shell, _window, cx| cx.notify()),
                 cx.on_focus_out(&focus, window, |_shell, _event, _window, cx| cx.notify()),
             ];
-            self.session_state
+            self.session_ui
                 .approval_focus_subscriptions
                 .insert(key, (focus, subscriptions));
         }
@@ -140,7 +148,7 @@ impl ChroShell {
         control: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         canvas(
             move |bounds, _, cx| {
                 let rect = ApprovalRowGeometry {
@@ -152,20 +160,16 @@ impl ChroShell {
                 let shell = shell.clone();
                 let control = control.clone();
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, cx| {
-                        if shell
-                            .session_state
-                            .approval_control_geometries
-                            .get(&control)
-                            != Some(&rect)
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.session_ui.approval_control_geometries.get(&control) != Some(&rect)
                         {
                             shell
-                                .session_state
+                                .session_ui
                                 .approval_control_geometries
                                 .insert(control, rect);
                             cx.notify();
                         }
-                    })
+                    });
                 });
             },
             |_, _, _, _| {},
@@ -177,8 +181,9 @@ impl ChroShell {
 
     pub(in crate::shell) fn sync_approval_state(&mut self, cx: &mut Context<Self>) {
         let pending = self
-            .session_state
-            .approvals
+            .sessions
+            .read(cx)
+            .approvals()
             .values()
             .flat_map(|approvals| {
                 approvals.iter().filter_map(|approval| {
@@ -191,10 +196,10 @@ impl ChroShell {
             .iter()
             .map(|(approval_id, _)| approval_id.clone())
             .collect::<HashSet<_>>();
-        self.session_state
+        self.session_ui
             .approval_completed
             .retain(|id| pending_ids.contains(id));
-        self.session_state
+        self.session_ui
             .approval_control_geometries
             .retain(|control, _| {
                 control
@@ -205,19 +210,19 @@ impl ChroShell {
         let other_placeholder = self.text(T::QuestionOtherPlaceholder);
         for (approval_id, prompt) in pending {
             if let ApprovalPrompt::Questions { questions, .. } = prompt {
-                self.session_state
+                self.session_ui
                     .approval_flows
                     .entry(approval_id.clone())
                     .or_insert_with(|| QuestionFlow::new(approval_id.clone()));
                 if let std::collections::hash_map::Entry::Vacant(entry) = self
-                    .session_state
+                    .session_ui
                     .approval_other_inputs
                     .entry(approval_id.clone())
                 {
                     let input = Self::build_approval_other_input(
                         approval_id,
                         other_placeholder,
-                        cx.entity(),
+                        cx.weak_entity(),
                         cx,
                     );
                     entry.insert(input.clone());
@@ -232,31 +237,31 @@ impl ChroShell {
                 }
             }
         }
-        self.session_state
+        self.session_ui
             .approval_flows
             .retain(|approval_id, _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_other_inputs
             .retain(|approval_id, _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_submitting
             .retain(|approval_id| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_errors
             .retain(|approval_id, _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_question_heights
             .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_question_transitions
             .retain(|approval_id, _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_selection_transitions
             .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_row_geometries
             .retain(|(approval_id, _, _), _| pending_ids.contains(approval_id));
-        self.session_state
+        self.session_ui
             .approval_hover_transitions
             .retain(|(approval_id, _), _| pending_ids.contains(approval_id));
     }
@@ -268,15 +273,15 @@ impl ChroShell {
         response: backend_protocol::ApprovalResponse,
         cx: &mut Context<Self>,
     ) {
-        if self.session_state.approval_completed.contains(&approval_id)
+        if self.session_ui.approval_completed.contains(&approval_id)
             || !self
-                .session_state
+                .session_ui
                 .approval_submitting
                 .insert(approval_id.clone())
         {
             return;
         }
-        if let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) {
+        if let Some(flow) = self.session_ui.approval_flows.get_mut(&approval_id) {
             flow.submitting = true;
             flow.error = None;
         }
@@ -290,12 +295,12 @@ impl ChroShell {
             )
             .then_some(tab.id)
         }) else {
-            self.session_state.approval_submitting.remove(&approval_id);
+            self.session_ui.approval_submitting.remove(&approval_id);
             return;
         };
-        self.session_state.approval_errors.remove(&approval_id);
+        self.session_ui.approval_errors.remove(&approval_id);
         if let Some(input) = self
-            .session_state
+            .session_ui
             .approval_other_inputs
             .get(&approval_id)
             .cloned()
@@ -317,14 +322,14 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some(input) = self
-            .session_state
+            .session_ui
             .approval_other_inputs
             .get(approval_id)
             .cloned()
         else {
             return;
         };
-        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get(approval_id) else {
             return;
         };
         let content = flow
@@ -333,7 +338,7 @@ impl ChroShell {
             .map(|answer| answer.other.clone())
             .unwrap_or_default();
         let submit_on_plain_enter = self
-            .approval_prompt_by_id(approval_id)
+            .approval_prompt_by_id(approval_id, cx)
             .and_then(|(_, prompt)| match prompt {
                 ApprovalPrompt::Questions { questions, .. } => questions
                     .get(flow.index)
@@ -357,12 +362,12 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let from_height = self
-            .session_state
+            .session_ui
             .approval_question_transitions
             .get(approval_id)
             .and_then(|transition| transition.to_height)
             .or_else(|| {
-                self.session_state
+                self.session_ui
                     .approval_question_heights
                     .get(&(approval_id.to_string(), from_index))
                     .copied()
@@ -371,16 +376,16 @@ impl ChroShell {
             return;
         };
         let to_height = self
-            .session_state
+            .session_ui
             .approval_question_heights
             .get(&(approval_id.to_string(), to_index))
             .copied();
-        self.session_state.approval_question_transition_generation = self
-            .session_state
+        self.session_ui.approval_question_transition_generation = self
+            .session_ui
             .approval_question_transition_generation
             .wrapping_add(1);
-        let generation = self.session_state.approval_question_transition_generation;
-        self.session_state.approval_question_transitions.insert(
+        let generation = self.session_ui.approval_question_transition_generation;
+        self.session_ui.approval_question_transitions.insert(
             approval_id.to_string(),
             ApprovalQuestionTransition {
                 from_height,
@@ -411,17 +416,17 @@ impl ChroShell {
         }
         let cache_key = (approval_id.clone(), question_index);
         let changed = self
-            .session_state
+            .session_ui
             .approval_question_heights
             .get(&cache_key)
             .is_none_or(|previous| (previous - height).abs() > 0.5);
         if changed {
-            self.session_state
+            self.session_ui
                 .approval_question_heights
                 .insert(cache_key, height);
         }
         let transition_waiting = self
-            .session_state
+            .session_ui
             .approval_question_transitions
             .get(&approval_id)
             .is_some_and(|transition| {
@@ -429,7 +434,7 @@ impl ChroShell {
             });
         if transition_waiting {
             if let Some(transition) = self
-                .session_state
+                .session_ui
                 .approval_question_transitions
                 .get_mut(&approval_id)
             {
@@ -447,7 +452,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some(transition) = self
-            .session_state
+            .session_ui
             .approval_question_transitions
             .get_mut(approval_id)
         else {
@@ -466,13 +471,13 @@ impl ChroShell {
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 if shell
-                    .session_state
+                    .session_ui
                     .approval_question_transitions
                     .get(&approval_id)
                     .is_some_and(|transition| transition.generation == generation)
                 {
                     shell
-                        .session_state
+                        .session_ui
                         .approval_question_transitions
                         .remove(&approval_id);
                     cx.notify();
@@ -501,7 +506,7 @@ impl ChroShell {
         }
         let key = (approval_id, question_index, row_index);
         let changed = self
-            .session_state
+            .session_ui
             .approval_row_geometries
             .get(&key)
             .is_none_or(|previous| {
@@ -511,7 +516,7 @@ impl ChroShell {
                     || (previous.height - geometry.height).abs() > 0.5
             });
         if changed {
-            self.session_state
+            self.session_ui
                 .approval_row_geometries
                 .insert(key, geometry);
             cx.notify();
@@ -532,16 +537,16 @@ impl ChroShell {
             return;
         }
         if from_row.is_none() && to_row.is_none() {
-            self.session_state.approval_hover_transitions.remove(&key);
+            self.session_ui.approval_hover_transitions.remove(&key);
             return;
         }
         let previous_transition = self
-            .session_state
+            .session_ui
             .approval_hover_transitions
             .get(&key)
             .copied();
         let geometry_for = |row: usize| {
-            self.session_state
+            self.session_ui
                 .approval_row_geometries
                 .get(&(approval_id.to_string(), question_index, row))
                 .copied()
@@ -588,12 +593,12 @@ impl ChroShell {
                 )
             },
         );
-        self.session_state.approval_hover_transition_generation = self
-            .session_state
+        self.session_ui.approval_hover_transition_generation = self
+            .session_ui
             .approval_hover_transition_generation
             .wrapping_add(1);
-        let generation = self.session_state.approval_hover_transition_generation;
-        self.session_state.approval_hover_transitions.insert(
+        let generation = self.session_ui.approval_hover_transition_generation;
+        self.session_ui.approval_hover_transitions.insert(
             key.clone(),
             ApprovalHoverTransition {
                 from_row,
@@ -612,12 +617,12 @@ impl ChroShell {
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 if shell
-                    .session_state
+                    .session_ui
                     .approval_hover_transitions
                     .get(&key)
                     .is_some_and(|transition| transition.generation == generation)
                 {
-                    shell.session_state.approval_hover_transitions.remove(&key);
+                    shell.session_ui.approval_hover_transitions.remove(&key);
                     cx.notify();
                 }
             });
@@ -632,7 +637,7 @@ impl ChroShell {
         row: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) else {
             return;
         };
         let cleared_focus = flow.focused_row.take().is_some();
@@ -655,17 +660,17 @@ impl ChroShell {
     ) -> Option<AnyElement> {
         let key = (approval_id.to_string(), question_index);
         let transition = self
-            .session_state
+            .session_ui
             .approval_hover_transitions
             .get(&key)
             .copied();
-        let origin = self.session_state.approval_row_geometries.get(&(
+        let origin = self.session_ui.approval_row_geometries.get(&(
             approval_id.to_string(),
             question_index,
             0,
         ))?;
         let geometry_for = |row: usize| {
-            self.session_state
+            self.session_ui
                 .approval_row_geometries
                 .get(&(approval_id.to_string(), question_index, row))
                 .copied()
@@ -751,7 +756,7 @@ impl ChroShell {
         questions: &[crate::approval_ui::UserQuestion],
         cx: &mut Context<Self>,
     ) {
-        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get(approval_id) else {
             return;
         };
         if flow.submitting {
@@ -761,7 +766,7 @@ impl ChroShell {
             let from_index = flow.index;
             let to_index = from_index + 1;
             self.begin_approval_question_transition(approval_id, from_index, to_index, cx);
-            if let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) {
+            if let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) {
                 flow.change_question(to_index);
             }
             self.sync_approval_other_content(approval_id, cx);
@@ -788,9 +793,7 @@ impl ChroShell {
         let now = ShellHost::now(cx);
         let key = (approval_id.to_string(), question_index);
         let Some((kind, gap_index)) = approval_selection_boundary(before, after) else {
-            self.session_state
-                .approval_selection_transitions
-                .remove(&key);
+            self.session_ui.approval_selection_transitions.remove(&key);
             return;
         };
         let (default_coverage, default_radius) = match kind {
@@ -798,7 +801,7 @@ impl ChroShell {
             ApprovalSelectionBoundaryKind::Split => (1.0, 0.0),
         };
         let (from_coverage, from_inner_radius) = self
-            .session_state
+            .session_ui
             .approval_selection_transitions
             .get(&key)
             .filter(|transition| transition.gap_index == gap_index)
@@ -813,12 +816,12 @@ impl ChroShell {
                 )
             })
             .unwrap_or((default_coverage, default_radius));
-        self.session_state.approval_selection_transition_generation = self
-            .session_state
+        self.session_ui.approval_selection_transition_generation = self
+            .session_ui
             .approval_selection_transition_generation
             .wrapping_add(1);
-        let generation = self.session_state.approval_selection_transition_generation;
-        self.session_state.approval_selection_transitions.insert(
+        let generation = self.session_ui.approval_selection_transition_generation;
+        self.session_ui.approval_selection_transitions.insert(
             key.clone(),
             ApprovalSelectionBoundaryTransition {
                 kind,
@@ -842,15 +845,12 @@ impl ChroShell {
                 .await;
             let _ = shell.update(cx, |shell, cx| {
                 if shell
-                    .session_state
+                    .session_ui
                     .approval_selection_transitions
                     .get(&key)
                     .is_some_and(|transition| transition.generation == generation)
                 {
-                    shell
-                        .session_state
-                        .approval_selection_transitions
-                        .remove(&key);
+                    shell.session_ui.approval_selection_transitions.remove(&key);
                     cx.notify();
                 }
             });
@@ -865,11 +865,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some((_task_id, ApprovalPrompt::Questions { questions, .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };
-        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) else {
             return;
         };
         if flow.submitting {
@@ -895,11 +895,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };
-        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) else {
             return;
         };
         if flow.submitting {
@@ -943,11 +943,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((_, ApprovalPrompt::Questions { questions, .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return false;
         };
-        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) else {
             return false;
         };
         if flow.submitting {
@@ -980,10 +980,10 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let multi = self
-            .approval_prompt_by_id(approval_id)
+            .approval_prompt_by_id(approval_id, cx)
             .and_then(|(_, prompt)| match prompt {
                 ApprovalPrompt::Questions { questions, .. } => self
-                    .session_state
+                    .session_ui
                     .approval_flows
                     .get(approval_id)
                     .and_then(|flow| questions.get(flow.index))
@@ -993,7 +993,7 @@ impl ChroShell {
             .unwrap_or(false);
         if multi
             || self
-                .session_state
+                .session_ui
                 .approval_flows
                 .get(approval_id)
                 .is_some_and(QuestionFlow::can_submit_other)
@@ -1008,11 +1008,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };
-        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get(approval_id) else {
             return;
         };
         let has_answer = flow
@@ -1025,17 +1025,40 @@ impl ChroShell {
         self.finish_or_advance_question_approval(approval_id, task_id, &questions, cx);
     }
 
+    /// The answer row's single button (and the pager's forward arrow):
+    /// skip while nothing is answered, otherwise continue or finish.
+    pub(in crate::shell) fn run_question_action(
+        &mut self,
+        approval_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, ApprovalPrompt::Questions { questions, .. })) =
+            self.approval_prompt_by_id(approval_id, cx)
+        else {
+            return;
+        };
+        let Some(flow) = self.session_ui.approval_flows.get(approval_id) else {
+            return;
+        };
+        match flow.action(questions.len()) {
+            QuestionAction::Skip => self.skip_question_approval(approval_id, cx),
+            QuestionAction::Next | QuestionAction::Submit => {
+                self.continue_question_approval(approval_id, cx)
+            }
+        }
+    }
+
     pub(in crate::shell) fn skip_question_approval(
         &mut self,
         approval_id: &str,
         cx: &mut Context<Self>,
     ) {
         let Some((task_id, ApprovalPrompt::Questions { questions, .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };
-        let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) else {
             return;
         };
         if flow.submitting {
@@ -1050,14 +1073,14 @@ impl ChroShell {
         approval_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(flow) = self.session_state.approval_flows.get(approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get(approval_id) else {
             return;
         };
         if flow.index > 0 && !flow.submitting {
             let from_index = flow.index;
             let to_index = from_index - 1;
             self.begin_approval_question_transition(approval_id, from_index, to_index, cx);
-            if let Some(flow) = self.session_state.approval_flows.get_mut(approval_id) {
+            if let Some(flow) = self.session_ui.approval_flows.get_mut(approval_id) {
                 flow.change_question(to_index);
             }
             self.sync_approval_other_content(approval_id, cx);
@@ -1093,7 +1116,7 @@ impl ChroShell {
         else {
             return false;
         };
-        let prompts = self.approvals_for_tab(tab_id);
+        let prompts = self.approvals_for_tab(tab_id, cx);
         let prompt = prompts
             .iter()
             .find(|prompt| {
@@ -1114,10 +1137,7 @@ impl ChroShell {
                     && !(self.focus.is_focused(window)
                         || self.inbox_question_keys_enabled(window, cx))),
             modifiers.modified(),
-        ) || self
-            .session_state
-            .approval_submitting
-            .contains(&approval_id)
+        ) || self.session_ui.approval_submitting.contains(&approval_id)
         {
             return false;
         }
@@ -1218,11 +1238,11 @@ impl ChroShell {
             approval_id,
             questions,
             ..
-        }) = self.active_approval_for_tab(tab_id)
+        }) = self.active_approval_for_tab(tab_id, cx)
         else {
             return false;
         };
-        let Some(flow) = self.session_state.approval_flows.get(&approval_id) else {
+        let Some(flow) = self.session_ui.approval_flows.get(&approval_id) else {
             return false;
         };
         let question_index = flow.index.min(questions.len().saturating_sub(1));
@@ -1240,7 +1260,7 @@ impl ChroShell {
         // questions, so it participates in the same row cursor.
         let row_count = option_count + 1;
         let other_input = self
-            .session_state
+            .session_ui
             .approval_other_inputs
             .get(&approval_id)
             .cloned();
@@ -1282,11 +1302,7 @@ impl ChroShell {
                         question.options[row].label.clone(),
                         cx,
                     );
-                    if !self
-                        .session_state
-                        .approval_submitting
-                        .contains(&approval_id)
-                    {
+                    if !self.session_ui.approval_submitting.contains(&approval_id) {
                         self.focus_approval_row(&approval_id, row, window, cx);
                     }
                     return true;
@@ -1312,16 +1328,8 @@ impl ChroShell {
                     self.back_question_approval(&approval_id, cx);
                     return true;
                 }
-                Some("skip") => {
-                    self.skip_question_approval(&approval_id, cx);
-                    return true;
-                }
-                Some("continue") => {
-                    self.continue_question_approval(&approval_id, cx);
-                    return true;
-                }
-                Some("other-submit") => {
-                    self.submit_question_other(&approval_id, cx);
+                Some("forward" | "action") => {
+                    self.run_question_action(&approval_id, cx);
                     return true;
                 }
                 _ => {}
@@ -1390,7 +1398,7 @@ impl ChroShell {
             }
             "up" | "arrowup" | "down" | "arrowdown" | "home" | "end" => {
                 let (previous, next) = {
-                    let Some(flow) = self.session_state.approval_flows.get_mut(&approval_id) else {
+                    let Some(flow) = self.session_ui.approval_flows.get_mut(&approval_id) else {
                         return false;
                     };
                     let previous = flow.active_row;
@@ -1443,16 +1451,8 @@ impl ChroShell {
                         self.back_question_approval(&approval_id, cx);
                         return true;
                     }
-                    Some("skip") => {
-                        self.skip_question_approval(&approval_id, cx);
-                        return true;
-                    }
-                    Some("other-submit") => {
-                        self.submit_question_other(&approval_id, cx);
-                        return true;
-                    }
-                    Some("continue") => {
-                        self.continue_question_approval(&approval_id, cx);
+                    Some("forward" | "action") => {
+                        self.run_question_action(&approval_id, cx);
                         return true;
                     }
                     _ => {}
@@ -1478,7 +1478,8 @@ impl ChroShell {
         decision: McpDecision,
         cx: &mut Context<Self>,
     ) {
-        let Some((task_id, ApprovalPrompt::Mcp { .. })) = self.approval_prompt_by_id(approval_id)
+        let Some((task_id, ApprovalPrompt::Mcp { .. })) =
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };
@@ -1492,7 +1493,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some((task_id, ApprovalPrompt::Guarded { .. })) =
-            self.approval_prompt_by_id(approval_id)
+            self.approval_prompt_by_id(approval_id, cx)
         else {
             return;
         };

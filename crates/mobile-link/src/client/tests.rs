@@ -2,7 +2,7 @@
 //! reconnect schedule run instantly and deterministically.
 use super::testing::*;
 use super::*;
-use crate::{Endpoint, HostKey};
+use crate::{routes, Endpoint, HostKey};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -110,7 +110,7 @@ async fn router_calls_return_json_text_and_binary_replies() {
                 &r.id,
                 json!({"status": 404, "contentType": "text/plain; charset=utf-8", "text": "Task not found"}),
             )],
-            "/rpc/images/i1/file" => {
+            "/rpc/projects/p/binary-file" => {
                 let chunks: Vec<&[u8]> = served.chunks(768 * 1024).collect();
                 let count = chunks.len();
                 let frames = chunks
@@ -137,7 +137,7 @@ async fn router_calls_return_json_text_and_binary_replies() {
     });
     let link = connected(&desk).await;
     assert_eq!(
-        link.send(&RawRequest::get("/rpc/projects"), None)
+        link.send(&RawRequest::route(&routes::PROJECTS, &[]), None)
             .await
             .unwrap(),
         RawResponse::Json {
@@ -147,8 +147,7 @@ async fn router_calls_return_json_text_and_binary_replies() {
     );
     let text = link
         .send(
-            &RawRequest::new(HttpMethod::Patch, "/rpc/tasks/t/status")
-                .body(json!({"status": "cancelled"})),
+            &RawRequest::route(&routes::TASK_STATUS, &["t"]).body(&json!({"status": "cancelled"})),
             None,
         )
         .await
@@ -165,9 +164,12 @@ async fn router_calls_return_json_text_and_binary_replies() {
     assert_eq!(sent["method"], "PATCH");
     assert_eq!(sent["body"], json!({"status": "cancelled"}));
     assert_eq!(
-        link.send(&RawRequest::get("/rpc/images/i1/file"), None)
-            .await
-            .unwrap(),
+        link.send(
+            &RawRequest::route(&routes::BINARY_FILE.project, &["p"]),
+            None
+        )
+        .await
+        .unwrap(),
         RawResponse::Binary {
             status: 200,
             content_type: "image/png".into(),
@@ -176,7 +178,7 @@ async fn router_calls_return_json_text_and_binary_replies() {
     );
     assert!(link.request("status.get", json!({}), None).await.is_ok());
     let forbidden = link
-        .send(&RawRequest::get("/rpc/developer/x"), None)
+        .send(&RawRequest::route(&routes::CLI_STATUS, &[]), None)
         .await
         .unwrap_err();
     assert!(
@@ -199,7 +201,13 @@ async fn uploads_travel_in_binary_frames() {
     let link = connected(&desk).await;
     let body: Vec<u8> = (0..1_700_000).map(|i: usize| i as u8).collect();
     let response = link
-        .upload("/rpc/images/upload", "IMG.png", "image/png", &body, None)
+        .upload(
+            &RawRequest::route(&routes::IMAGES_UPLOAD, &[]),
+            "IMG.png",
+            "image/png",
+            &body,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -221,7 +229,13 @@ async fn uploads_travel_in_binary_frames() {
     );
     let too_big = vec![0u8; 20 * 1024 * 1024 + 1];
     let refused = link
-        .upload("/rpc/images/upload", "x", "image/png", &too_big, None)
+        .upload(
+            &RawRequest::route(&routes::IMAGES_UPLOAD, &[]),
+            "x",
+            "image/png",
+            &too_big,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(refused, LinkError::RequestTooLarge);
@@ -235,7 +249,7 @@ async fn a_text_request_over_the_listener_limit_is_refused_locally() {
     let huge = json!({"content": "x".repeat(900 * 1024)});
     let error = link
         .send(
-            &RawRequest::new(HttpMethod::Put, "/rpc/projects/p/file").body(huge),
+            &RawRequest::route(&routes::FILE_WRITE.project, &["p"]).body(&huge),
             None,
         )
         .await
@@ -578,8 +592,11 @@ async fn at_most_eight_router_calls_are_in_flight() {
         .map(|n| {
             let link = link.clone();
             tokio::spawn(async move {
-                link.send(&RawRequest::get(format!("/rpc/x/{n}")), None)
-                    .await
+                link.send(
+                    &RawRequest::route(&routes::TASK_RUNS, &[&n.to_string()]),
+                    None,
+                )
+                .await
             })
         })
         .collect();

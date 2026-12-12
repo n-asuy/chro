@@ -7,7 +7,7 @@
 
 use db::models::{TaskContextRefInput, TaskRecord, TaskRun};
 use db::types::{RunStatus, TaskStatus};
-use runtime::{Runtime, StartExecutionSessionParams, TaskService};
+use local_runtime::{StartExecutionSessionParams, TaskService};
 use server_contract::ExecutionLocation;
 use uuid::Uuid;
 

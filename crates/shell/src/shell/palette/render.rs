@@ -57,7 +57,7 @@ impl ChroShell {
                 .id
                 .parse::<TaskId>()
                 .ok()
-                .and_then(|task_id| self.session_state.task_previews.get(&task_id))
+                .and_then(|task_id| self.sessions.read(cx).task_previews().get(&task_id))
                 .filter(|preview| {
                     preview.updated_at == session.updated_at
                         && preview.awaiting_input == session.needs_input
@@ -115,7 +115,7 @@ impl ChroShell {
                         .id
                         .parse::<TaskId>()
                         .ok()
-                        .and_then(|id| self.task_for_ui(id))
+                        .and_then(|id| self.sessions.read(cx).display_task(id))
                         .map(|task| self.session_leading_marker(&task, cx)),
                     _ => None,
                 }

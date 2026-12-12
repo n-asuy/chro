@@ -32,9 +32,8 @@ native-editor = [
 text.workspace = true
 indexmap.workspace = true
 ropey.workspace = true
-similar = { version = "2", features = ["text"] }
+document = { path = "../document" }
 serde_yaml.workspace = true
-thiserror.workspace = true
 gpui = { workspace = true, optional = true }
 fluid-ui = { workspace = true, optional = true }
 render-gpui = { workspace = true, optional = true }

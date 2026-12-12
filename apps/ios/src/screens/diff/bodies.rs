@@ -1,9 +1,10 @@
-//! A changed file's body (SwiftUI app: Diff/DiffBodies.swift): code as
-//! hunks, unified or side by side, scrolling sideways instead of wrapping;
-//! prose as the whole document with additions and deletions tinted in place.
-use crate::services::diff::{self, DiffLine, LineKind};
+//! A changed file's body: code as hunks, unified or side by side, scrolling
+//! sideways instead of wrapping; prose as the whole document with additions and
+//! deletions tinted in place.
+use crate::services::diff;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::code_palette::CodePalette;
+use domain_rules::line_diff::{diff_lines, pair_diff_rows, DiffLine, DiffLineKind};
 use gpui::{
     div, prelude::*, px, AnyElement, App, HighlightStyle, IntoElement, SharedString, StyledText,
 };
@@ -19,15 +20,14 @@ const CODE_SIZE: f32 = 12.;
 const LINE_HEIGHT: f32 = 19.;
 const NUMBER_COLUMN: f32 = 34.;
 
+/// What a body says in place of a diff past the size cap.
+const TOO_LARGE: &str = "Content omitted due to file size.";
+
 /// `.dtable`: a code file's hunks with line numbers on the left.
-pub fn code_diff(
-    path: &str,
-    old: &str,
-    new: &str,
-    layout: DiffLayout,
-    cx: &App,
-) -> impl IntoElement {
-    let hunks = diff::hunks(old, new);
+pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App) -> AnyElement {
+    let Some(hunks) = diff::hunks(old, new) else {
+        return super::note(TOO_LARGE, false, cx).into_any_element();
+    };
     let code = CodePalette::current(cx);
     let p = cx.palette().clone();
     let id = SharedString::from(format!("code-diff:{path}"));
@@ -40,7 +40,7 @@ pub fn code_diff(
                     column = column.child(code_row(
                         path,
                         line,
-                        &[line.old_number, line.new_number],
+                        &[line.old_line, line.new_line],
                         false,
                         &code,
                         cx,
@@ -59,14 +59,14 @@ pub fn code_diff(
                 let mut column = div().flex().flex_col().min_w_full();
                 for hunk in &hunks {
                     column = column.child(hunk_header(&hunk.header, 1, cx));
-                    for pair in diff::split_pairs(&hunk.lines) {
-                        let line = if old_side { pair.old } else { pair.new };
+                    for (old, new) in pair_diff_rows(&hunk.lines) {
+                        let line = if old_side { old } else { new };
                         column = column.child(match line {
                             Some(line) => {
                                 let number = if old_side {
-                                    line.old_number
+                                    line.old_line
                                 } else {
-                                    line.new_number
+                                    line.new_line
                                 };
                                 code_row(path, &line, &[number], true, &code, cx).into_any_element()
                             }
@@ -136,21 +136,21 @@ fn code_row(
 ) -> impl IntoElement {
     let p = cx.palette();
     let (line_tint, number_tint) = match line.kind {
-        LineKind::Added => (Some(code.added_line), Some(code.added_number)),
-        LineKind::Removed => (Some(code.removed_line), Some(code.removed_number)),
-        LineKind::Context => (None, None),
+        DiffLineKind::Addition => (Some(code.added_line), Some(code.added_number)),
+        DiffLineKind::Deletion => (Some(code.removed_line), Some(code.removed_number)),
+        DiffLineKind::Context => (None, None),
     };
     let marker = match line.kind {
-        LineKind::Added => "+",
-        LineKind::Removed => "-",
-        LineKind::Context => " ",
+        DiffLineKind::Addition => "+",
+        DiffLineKind::Deletion => "-",
+        DiffLineKind::Context => " ",
     };
     let mut row = div()
         .flex()
         .flex_row()
         .w_full()
         .h(px(LINE_HEIGHT))
-        .bg(if line.kind == LineKind::Context {
+        .bg(if line.kind == DiffLineKind::Context {
             p.bg90
         } else {
             p.bg
@@ -168,9 +168,10 @@ fn code_row(
                 .justify_end()
                 .when_some(number_tint, |n, tint| n.bg(tint))
                 .text_color(p.t300)
-                .when(dims_context_number && line.kind == LineKind::Context, |n| {
-                    n.opacity(0.5)
-                })
+                .when(
+                    dims_context_number && line.kind == DiffLineKind::Context,
+                    |n| n.opacity(0.5),
+                )
                 .child(number.map(|n| n.to_string()).unwrap_or_default()),
         );
     }
@@ -210,8 +211,10 @@ pub fn highlighted_code(marker: &str, text: &str, path: &str, code: &CodePalette
 
 /// The document diff of prose files: every line, numbered, additions and
 /// deletions tinted in place; Split puts the base on the left.
-pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> impl IntoElement {
-    let rows = diff::document(old, new);
+pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> AnyElement {
+    let Some(rows) = diff_lines(old, new) else {
+        return super::note(TOO_LARGE, false, cx).into_any_element();
+    };
     let p = cx.palette().clone();
     let code = CodePalette::current(cx);
     let column = |rows: Vec<DiffLine>, number: fn(&DiffLine) -> Option<usize>| -> AnyElement {
@@ -221,9 +224,9 @@ pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> impl In
             .py(px(8.))
             .children(rows.into_iter().map(|row| {
                 let tint = match row.kind {
-                    LineKind::Added => Some(code.added_line),
-                    LineKind::Removed => Some(code.removed_line),
-                    LineKind::Context => None,
+                    DiffLineKind::Addition => Some(code.added_line),
+                    DiffLineKind::Deletion => Some(code.removed_line),
+                    DiffLineKind::Context => None,
                 };
                 div()
                     .flex()
@@ -256,21 +259,21 @@ pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> impl In
     };
     match layout {
         DiffLayout::Unified => column(rows, |r| {
-            if r.kind == LineKind::Removed {
-                r.old_number
+            if r.kind == DiffLineKind::Deletion {
+                r.old_line
             } else {
-                r.new_number
+                r.new_line
             }
         }),
         DiffLayout::Split => {
             let old_rows = rows
                 .iter()
-                .filter(|r| r.kind != LineKind::Added)
+                .filter(|r| r.kind != DiffLineKind::Addition)
                 .cloned()
                 .collect();
             let new_rows = rows
                 .into_iter()
-                .filter(|r| r.kind != LineKind::Removed)
+                .filter(|r| r.kind != DiffLineKind::Deletion)
                 .collect();
             div()
                 .flex()
@@ -280,14 +283,14 @@ pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> impl In
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(column(old_rows, |r| r.old_number)),
+                        .child(column(old_rows, |r| r.old_line)),
                 )
                 .child(div().w(px(1.5)).self_stretch().bg(p.border))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(column(new_rows, |r| r.new_number)),
+                        .child(column(new_rows, |r| r.new_line)),
                 )
                 .into_any_element()
         }

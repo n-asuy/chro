@@ -11,7 +11,7 @@ use crate::shell::{
     ConversationMarkdownBlock, ConversationMarkdownImage, ResolvedLocalImage, CONTENT_MAX_WIDTH,
     CONVERSATION_BODY_FONT_SIZE, CONVERSATION_TABLE_CELL_PADDING_X,
 };
-use crate::user_content::parse_context_from_content;
+use domain_rules::prompt_markup::parse_context_from_content;
 
 pub(in crate::shell) fn conversation_fork_origin_state(
     refs: &[backend_protocol::TaskContextRef],

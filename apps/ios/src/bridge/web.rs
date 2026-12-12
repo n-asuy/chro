@@ -1,5 +1,4 @@
-//! A `WKWebView` over the GPUI window (the SwiftUI app's
-//! HtmlPreviewView.swift and the page of ChroDiagrams' DiagramPage.swift).
+//! A `WKWebView` over the GPUI window.
 //!
 //! # API
 //!

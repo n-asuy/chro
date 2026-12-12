@@ -6,6 +6,7 @@
 //! thing more a reply needs: an image file, at a path the session's own run
 //! logs name. Anything else answers "not found", as a missing file would.
 
+use server_contract::ReplyImageQuery;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::{
@@ -16,8 +17,8 @@ use axum::{
     Router,
 };
 use filesystem::WorkspaceBinaryFile;
-use runtime::TaskService;
-use serde::Deserialize;
+use local_runtime::TaskService;
+
 use tokio::io::AsyncReadExt;
 
 use super::path_resolve::stream_binary_response;
@@ -25,12 +26,6 @@ use crate::{identifiers::resolve_task_id, ApiError, AppState, MAX_IMAGE_UPLOAD_B
 
 pub(super) fn router() -> Router<AppState> {
     Router::new().route("/tasks/:id/reply-image", get(reply_image))
-}
-
-#[derive(Deserialize)]
-struct ReplyImageQuery {
-    /// The absolute path as the reply wrote it, percent-decoded.
-    path: String,
 }
 
 async fn reply_image(
@@ -188,7 +183,6 @@ mod tests {
         };
         use db::models::TaskRun;
         use log_types::LogEntry;
-        use runtime::Runtime;
         use tower::ServiceExt;
 
         let app = crate::test_support::app().await;

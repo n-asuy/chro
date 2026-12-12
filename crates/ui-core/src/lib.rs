@@ -4,7 +4,6 @@
 
 pub mod external_url;
 pub mod host;
-pub mod host_events;
 pub mod i18n;
 pub mod speech_text;
 

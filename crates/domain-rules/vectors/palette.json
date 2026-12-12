@@ -1,0 +1,700 @@
+{
+  "cases": [
+    {
+      "query": "",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 0,
+              "kind": "command"
+            },
+            {
+              "index": 1,
+              "kind": "command"
+            },
+            {
+              "index": 2,
+              "kind": "command"
+            }
+          ],
+          "id": "commands"
+        },
+        {
+          "entries": [
+            {
+              "index": 3,
+              "kind": "session"
+            },
+            {
+              "index": 4,
+              "kind": "session"
+            },
+            {
+              "index": 1,
+              "kind": "session"
+            },
+            {
+              "index": 9,
+              "kind": "session"
+            },
+            {
+              "index": 16,
+              "kind": "session"
+            }
+          ],
+          "id": "attention"
+        },
+        {
+          "entries": [
+            {
+              "index": 0,
+              "kind": "session"
+            },
+            {
+              "index": 2,
+              "kind": "session"
+            },
+            {
+              "index": 5,
+              "kind": "session"
+            },
+            {
+              "index": 6,
+              "kind": "session"
+            },
+            {
+              "index": 7,
+              "kind": "session"
+            },
+            {
+              "index": 8,
+              "kind": "session"
+            },
+            {
+              "index": 10,
+              "kind": "session"
+            },
+            {
+              "index": 11,
+              "kind": "session"
+            },
+            {
+              "index": 12,
+              "kind": "session"
+            },
+            {
+              "index": 13,
+              "kind": "session"
+            },
+            {
+              "index": 14,
+              "kind": "session"
+            },
+            {
+              "index": 15,
+              "kind": "session"
+            },
+            {
+              "index": 17,
+              "kind": "session"
+            },
+            {
+              "index": 18,
+              "kind": "session"
+            },
+            {
+              "index": 19,
+              "kind": "session"
+            }
+          ],
+          "id": "recent"
+        }
+      ]
+    },
+    {
+      "query": "  ",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 0,
+              "kind": "command"
+            },
+            {
+              "index": 1,
+              "kind": "command"
+            },
+            {
+              "index": 2,
+              "kind": "command"
+            }
+          ],
+          "id": "commands"
+        },
+        {
+          "entries": [
+            {
+              "index": 3,
+              "kind": "session"
+            },
+            {
+              "index": 4,
+              "kind": "session"
+            },
+            {
+              "index": 1,
+              "kind": "session"
+            },
+            {
+              "index": 9,
+              "kind": "session"
+            },
+            {
+              "index": 16,
+              "kind": "session"
+            }
+          ],
+          "id": "attention"
+        },
+        {
+          "entries": [
+            {
+              "index": 0,
+              "kind": "session"
+            },
+            {
+              "index": 2,
+              "kind": "session"
+            },
+            {
+              "index": 5,
+              "kind": "session"
+            },
+            {
+              "index": 6,
+              "kind": "session"
+            },
+            {
+              "index": 7,
+              "kind": "session"
+            },
+            {
+              "index": 8,
+              "kind": "session"
+            },
+            {
+              "index": 10,
+              "kind": "session"
+            },
+            {
+              "index": 11,
+              "kind": "session"
+            },
+            {
+              "index": 12,
+              "kind": "session"
+            },
+            {
+              "index": 13,
+              "kind": "session"
+            },
+            {
+              "index": 14,
+              "kind": "session"
+            },
+            {
+              "index": 15,
+              "kind": "session"
+            },
+            {
+              "index": 17,
+              "kind": "session"
+            },
+            {
+              "index": 18,
+              "kind": "session"
+            },
+            {
+              "index": 19,
+              "kind": "session"
+            }
+          ],
+          "id": "recent"
+        }
+      ]
+    },
+    {
+      "query": "alpha",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 1,
+              "kind": "project"
+            },
+            {
+              "index": 2,
+              "kind": "project"
+            },
+            {
+              "index": 4,
+              "kind": "project"
+            }
+          ],
+          "id": "projects"
+        },
+        {
+          "entries": [
+            {
+              "index": 2,
+              "kind": "session"
+            },
+            {
+              "index": 8,
+              "kind": "session"
+            },
+            {
+              "index": 11,
+              "kind": "session"
+            },
+            {
+              "index": 14,
+              "kind": "session"
+            },
+            {
+              "index": 17,
+              "kind": "session"
+            },
+            {
+              "index": 20,
+              "kind": "session"
+            },
+            {
+              "index": 23,
+              "kind": "session"
+            },
+            {
+              "index": 1,
+              "kind": "session"
+            },
+            {
+              "index": 0,
+              "kind": "session"
+            }
+          ],
+          "id": "sessions"
+        }
+      ]
+    },
+    {
+      "query": " ALPHA ",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 1,
+              "kind": "project"
+            },
+            {
+              "index": 2,
+              "kind": "project"
+            },
+            {
+              "index": 4,
+              "kind": "project"
+            }
+          ],
+          "id": "projects"
+        },
+        {
+          "entries": [
+            {
+              "index": 2,
+              "kind": "session"
+            },
+            {
+              "index": 8,
+              "kind": "session"
+            },
+            {
+              "index": 11,
+              "kind": "session"
+            },
+            {
+              "index": 14,
+              "kind": "session"
+            },
+            {
+              "index": 17,
+              "kind": "session"
+            },
+            {
+              "index": 20,
+              "kind": "session"
+            },
+            {
+              "index": 23,
+              "kind": "session"
+            },
+            {
+              "index": 1,
+              "kind": "session"
+            },
+            {
+              "index": 0,
+              "kind": "session"
+            }
+          ],
+          "id": "sessions"
+        }
+      ]
+    },
+    {
+      "query": "tab",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 1,
+              "kind": "command"
+            },
+            {
+              "index": 2,
+              "kind": "command"
+            }
+          ],
+          "id": "commands"
+        }
+      ]
+    },
+    {
+      "query": "delta",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 6,
+              "kind": "session"
+            },
+            {
+              "index": 7,
+              "kind": "session"
+            },
+            {
+              "index": 8,
+              "kind": "session"
+            },
+            {
+              "index": 9,
+              "kind": "session"
+            },
+            {
+              "index": 10,
+              "kind": "session"
+            },
+            {
+              "index": 11,
+              "kind": "session"
+            },
+            {
+              "index": 12,
+              "kind": "session"
+            },
+            {
+              "index": 13,
+              "kind": "session"
+            },
+            {
+              "index": 14,
+              "kind": "session"
+            },
+            {
+              "index": 15,
+              "kind": "session"
+            },
+            {
+              "index": 16,
+              "kind": "session"
+            },
+            {
+              "index": 17,
+              "kind": "session"
+            },
+            {
+              "index": 18,
+              "kind": "session"
+            },
+            {
+              "index": 19,
+              "kind": "session"
+            },
+            {
+              "index": 20,
+              "kind": "session"
+            },
+            {
+              "index": 21,
+              "kind": "session"
+            },
+            {
+              "index": 22,
+              "kind": "session"
+            },
+            {
+              "index": 23,
+              "kind": "session"
+            },
+            {
+              "index": 24,
+              "kind": "session"
+            },
+            {
+              "index": 25,
+              "kind": "session"
+            }
+          ],
+          "id": "sessions"
+        }
+      ]
+    },
+    {
+      "query": "work",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 1,
+              "kind": "session"
+            },
+            {
+              "index": 6,
+              "kind": "session"
+            },
+            {
+              "index": 7,
+              "kind": "session"
+            },
+            {
+              "index": 9,
+              "kind": "session"
+            },
+            {
+              "index": 10,
+              "kind": "session"
+            },
+            {
+              "index": 12,
+              "kind": "session"
+            },
+            {
+              "index": 13,
+              "kind": "session"
+            },
+            {
+              "index": 15,
+              "kind": "session"
+            },
+            {
+              "index": 16,
+              "kind": "session"
+            },
+            {
+              "index": 18,
+              "kind": "session"
+            },
+            {
+              "index": 19,
+              "kind": "session"
+            },
+            {
+              "index": 21,
+              "kind": "session"
+            },
+            {
+              "index": 22,
+              "kind": "session"
+            },
+            {
+              "index": 24,
+              "kind": "session"
+            },
+            {
+              "index": 25,
+              "kind": "session"
+            }
+          ],
+          "id": "sessions"
+        }
+      ]
+    },
+    {
+      "query": "zzz",
+      "sections": []
+    },
+    {
+      "query": "älpha",
+      "sections": [
+        {
+          "entries": [
+            {
+              "index": 5,
+              "kind": "session"
+            }
+          ],
+          "id": "sessions"
+        }
+      ]
+    }
+  ],
+  "commands": [
+    "New chat",
+    "Next tab",
+    "Previous tab"
+  ],
+  "limits": {
+    "attention": 5,
+    "projects": 8,
+    "recent": 15,
+    "sessions": 50
+  },
+  "projects": [
+    "Beta",
+    "alpha",
+    "Alpha team",
+    "Gamma",
+    "Alphabet soup"
+  ],
+  "sessions": [
+    {
+      "attention": null,
+      "projectName": "Alpha team",
+      "title": "Unrelated"
+    },
+    {
+      "attention": "failed",
+      "projectName": "Beta",
+      "title": "Ship alpha work"
+    },
+    {
+      "attention": null,
+      "projectName": "Beta",
+      "title": "Alphabetize"
+    },
+    {
+      "attention": "needs_input",
+      "projectName": null,
+      "title": "Approve the plan"
+    },
+    {
+      "attention": "needs_input",
+      "projectName": "Gamma",
+      "title": "Nothing"
+    },
+    {
+      "attention": null,
+      "projectName": null,
+      "title": "ÄLPHA umlaut"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": "failed",
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": "failed",
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    },
+    {
+      "attention": "failed",
+      "projectName": "Delta",
+      "title": "Alpha notes"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Recent work"
+    },
+    {
+      "attention": null,
+      "projectName": "Delta",
+      "title": "Older work"
+    }
+  ]
+}

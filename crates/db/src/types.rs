@@ -145,6 +145,50 @@ impl<'r> Decode<'r, Sqlite> for RunStatus {
     }
 }
 
+/// Where a run is in its lifecycle.
+///
+/// The persisted [`RunStatus`] has no stopping value (shipped clients reject
+/// unknown statuses), so a stop request is recorded beside it: a run asked to
+/// stop stays `running`, and therefore busy, until its process is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhase {
+    Pending,
+    Running,
+    Stopping,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RunPhase {
+    pub fn of(status: RunStatus, stop_requested: bool) -> Self {
+        match status {
+            RunStatus::Pending | RunStatus::Running if stop_requested => Self::Stopping,
+            RunStatus::Pending => Self::Pending,
+            RunStatus::Running => Self::Running,
+            RunStatus::Completed => Self::Completed,
+            RunStatus::Failed => Self::Failed,
+            RunStatus::Cancelled => Self::Cancelled,
+        }
+    }
+
+    /// The status this phase is stored and sent as.
+    pub fn status(self) -> RunStatus {
+        match self {
+            Self::Pending => RunStatus::Pending,
+            Self::Running | Self::Stopping => RunStatus::Running,
+            Self::Completed => RunStatus::Completed,
+            Self::Failed => RunStatus::Failed,
+            Self::Cancelled => RunStatus::Cancelled,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
 /// Draft type for task drafts
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "draft-type.ts")]

@@ -1,16 +1,29 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use backend_protocol::{DisplayEntry, ProjectId, RunConversationState, RunId, TaskId, TaskSession};
+use backend_protocol::{
+    DisplayEntry, KeyedEvent, ProjectId, RunConversationState, RunId, TaskId, TaskSession,
+};
 use uuid::Uuid;
 
 use super::{
     ApprovalResponseResult, ConversationStreamState, PendingApprovalResponse, ProjectOpenResult,
     PromptCancelRequest, PromptDispatchResult, QueuedPrompt, SessionQueueCommand,
     SessionQueueCommandResult, SharedApiState, TaskDraftsState, TaskPreview, TaskPreviewContent,
-    TaskPreviewKey, TaskPreviewState, TaskPromotion, TaskReferencesState, TaskRunsState,
-    TaskSessionPreviewState, INITIAL_CONVERSATION_HISTORY_RUN_COUNT,
+    TaskPreviewKey, TaskPreviewState, TaskPromotion, TaskReferencesState, TaskSessionPreviewState,
+    TurnPageState, INITIAL_CONVERSATION_HISTORY_RUN_COUNT,
 };
+
+/// Rows of a keyed stream as `T`, skipping rows that do not decode.
+fn decode_rows<T: serde::de::DeserializeOwned>(rows: Vec<serde_json::Value>) -> Vec<T> {
+    rows.into_iter().filter_map(decode_row).collect()
+}
+
+fn decode_row<T: serde::de::DeserializeOwned>(row: serde_json::Value) -> Option<T> {
+    serde_json::from_value(row)
+        .inspect_err(|error| tracing::warn!(target: "backend", %error, "undecodable stream row"))
+        .ok()
+}
 
 impl SharedApiState {
     /// Queue a new task to be created on the backend (shell thread).
@@ -127,60 +140,186 @@ impl SharedApiState {
 
     pub fn publish_task_runs_loading(&self, task_id: TaskId) {
         let mut inner = self.inner.lock().unwrap();
-        let changed = match inner.conversation.task_runs.entry(task_id) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(TaskRunsState::default());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().loading {
-                    false
-                } else {
-                    entry.get_mut().loading = true;
-                    true
-                }
-            }
-        };
+        let changed = inner
+            .conversation
+            .task_runs
+            .update_or_default(task_id, |state| {
+                !std::mem::replace(&mut state.loading, true)
+            });
         if changed {
             self.bump_ui_revision(&mut inner);
         }
     }
 
-    pub fn publish_task_runs(&self, task_id: TaskId, mut runs: Vec<backend_protocol::Run>) {
-        runs.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| right.id.cmp(&left.id))
-        });
+    /// Apply what the session's run stream changed, run by run (see
+    /// [`backend_protocol::RunWindow`]). Only the changed runs are decoded.
+    pub fn publish_task_run_changes(&self, task_id: TaskId, changes: Vec<KeyedEvent>) {
         let mut inner = self.inner.lock().unwrap();
-        inner
+        let changed = inner
             .conversation
-            .resolved_prompt_runs
-            .retain(|_, (resolved_task, run_id)| {
-                *resolved_task != task_id
-                    || runs.iter().all(|run| {
-                        run.id != *run_id
-                            || matches!(
-                                run.status,
-                                backend_protocol::RunStatus::Pending
-                                    | backend_protocol::RunStatus::Running
-                            )
-                    })
+            .task_runs
+            .update_or_default(task_id, |state| {
+                let mut changed = std::mem::replace(&mut state.loading, false);
+                for change in changes {
+                    changed |= match change {
+                        KeyedEvent::Snapshot { rows, meta } => {
+                            let has_older = meta
+                                .and_then(|meta| {
+                                    serde_json::from_value::<backend_protocol::RunWindowMeta>(meta)
+                                        .ok()
+                                })
+                                .is_some_and(|meta| meta.has_older);
+                            state.window.reset(decode_rows(rows), has_older);
+                            true
+                        }
+                        KeyedEvent::Upsert(row) => decode_row::<backend_protocol::Run>(row)
+                            .is_some_and(|run| state.window.upsert(run)),
+                        KeyedEvent::Remove(key) => key
+                            .parse::<RunId>()
+                            .is_ok_and(|run_id| state.window.remove(&run_id)),
+                        KeyedEvent::Meta(_) => false,
+                    };
+                }
+                changed
             });
-        let next = TaskRunsState {
-            loading: false,
-            runs: runs.into(),
-        };
-        let mut changed = false;
-        if inner.conversation.task_runs.get(&task_id) != Some(&next) {
-            inner.conversation.task_runs.insert(task_id, next);
-            changed = true;
-        }
-        changed |= Self::rebuild_conversation_locked(&mut inner, task_id);
         if changed {
+            Self::settle_task_runs_locked(&mut inner, task_id);
             self.bump_ui_revision(&mut inner);
         }
+    }
+
+    /// Replace the session's runs with a complete list.
+    #[cfg(test)]
+    pub fn publish_task_runs(&self, task_id: TaskId, runs: Vec<backend_protocol::Run>) {
+        let mut inner = self.inner.lock().unwrap();
+        let next = super::TaskRunsState {
+            loading: false,
+            window: backend_protocol::RunWindow::from_snapshot(runs, false),
+        };
+        if inner.conversation.task_runs.get(&task_id) == Some(&next) {
+            return;
+        }
+        inner.conversation.task_runs.insert(task_id, next);
+        Self::settle_task_runs_locked(&mut inner, task_id);
+        self.bump_ui_revision(&mut inner);
+    }
+
+    /// The session's run window as last published.
+    pub(super) fn task_run_window(
+        &self,
+        task_id: TaskId,
+    ) -> backend_protocol::RunWindow<backend_protocol::Run> {
+        self.inner
+            .lock()
+            .unwrap()
+            .conversation
+            .task_runs
+            .get(&task_id)
+            .map(|state| state.window.clone())
+            .unwrap_or_default()
+    }
+
+    /// After the runs changed: forget prompt runs that finished, and re-derive
+    /// the transcript.
+    fn settle_task_runs_locked(inner: &mut super::ApiInner, task_id: TaskId) {
+        let conversation = &mut inner.conversation;
+        if let Some(state) = conversation.task_runs.get(&task_id) {
+            let runs = state.runs();
+            conversation
+                .resolved_prompt_runs
+                .retain(|_, (resolved_task, run_id)| {
+                    *resolved_task != task_id
+                        || runs.iter().all(|run| {
+                            run.id != *run_id
+                                || matches!(
+                                    run.status,
+                                    backend_protocol::RunStatus::Pending
+                                        | backend_protocol::RunStatus::Running
+                                )
+                        })
+                });
+        }
+        Self::rebuild_conversation_locked(inner, task_id);
+    }
+
+    /// Ask the services loop for a page of the session's turns, once.
+    fn request_turn_page_locked(
+        inner: &mut super::ApiInner,
+        task_id: TaskId,
+        start: backend_protocol::TurnPageStart,
+    ) {
+        inner
+            .conversation
+            .turn_pages
+            .entry((task_id, start))
+            .or_insert(TurnPageState::Requested);
+    }
+
+    /// The turn pages asked for and not yet started; they are loading from
+    /// here on.
+    pub(super) fn drain_turn_page_requests(
+        &self,
+    ) -> Vec<(TaskId, backend_protocol::TurnPageStart)> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut started = Vec::new();
+        for (key, state) in &mut inner.conversation.turn_pages {
+            if *state == TurnPageState::Requested {
+                *state = TurnPageState::Loading;
+                started.push(*key);
+            }
+        }
+        started
+    }
+
+    /// Commit a page of turns: a page just older than the window extends its
+    /// range, one read through a fork's anchor is held apart. The history
+    /// load that asked for it then continues.
+    pub(super) fn publish_turn_page(
+        &self,
+        task_id: TaskId,
+        start: backend_protocol::TurnPageStart,
+        page: Result<backend_protocol::TaskTurnsPage, String>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.conversation.turn_pages.remove(&(task_id, start));
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(target: "backend", task = %task_id, ?start, %error, "turn page unavailable");
+                inner
+                    .conversation
+                    .conversation_streams
+                    .insert(task_id, ConversationStreamState::HistoryLoadFailed);
+                self.bump_ui_revision(&mut inner);
+                return;
+            }
+        };
+        if !inner.conversation.task_runs.contains_key(&task_id) {
+            return;
+        }
+        inner.conversation.task_runs.update(&task_id, |state| {
+            match start {
+                backend_protocol::TurnPageStart::Before(floor)
+                    if state.window.floor_id() == Some(floor) =>
+                {
+                    state.window.extend_older(page.runs, page.has_older);
+                }
+                // The window moved while the page was read (a new snapshot):
+                // its runs are still true, just not adjacent to the range.
+                _ => state.window.hold(page.runs),
+            }
+            true
+        });
+        let sessions = inner.conversation.task_sessions.entry(task_id).or_default();
+        for session in page.sessions {
+            match sessions.iter_mut().find(|held| held.id == session.id) {
+                Some(held) => *held = session,
+                None => sessions.push(session),
+            }
+        }
+        inner.conversation.pending_history_loads.insert(task_id);
+        Self::settle_task_runs_locked(&mut inner, task_id);
+        self.bump_ui_revision(&mut inner);
     }
 
     /// Mark a live log socket as the authoritative owner of this task's turn.
@@ -217,19 +356,26 @@ impl SharedApiState {
             return (0, true);
         };
         let active = inner.conversation.streaming_run_ids.get(&task_id);
-        let historic = state.runs.iter().filter(|run| {
+        let historic = state.window.contiguous().filter(|run| {
             Some(&run.id) != active
                 && !matches!(
                     run.status,
                     backend_protocol::RunStatus::Running | backend_protocol::RunStatus::Pending
                 )
         });
+        // Runs past the window are missing too; the next page reads them.
         let missing = historic
             .clone()
             .filter(|run| !inner.conversation.historic_runs_loaded.contains(&run.id))
-            .count();
+            .count()
+            + usize::from(state.window.has_older());
         let loading = state.loading
             || inner.conversation.pending_history_loads.contains(&task_id)
+            || inner
+                .conversation
+                .turn_pages
+                .keys()
+                .any(|(page_task, _)| *page_task == task_id)
             || historic
                 .clone()
                 .any(|run| inner.conversation.historic_runs_loading.contains(&run.id));
@@ -244,8 +390,8 @@ impl SharedApiState {
             .get(&task_id)
             .map_or(0, |state| {
                 state
-                    .runs
-                    .iter()
+                    .window
+                    .contiguous()
                     .filter(|run| inner.conversation.historic_runs_loaded.contains(&run.id))
                     .count()
             })
@@ -262,9 +408,10 @@ impl SharedApiState {
             .get(&task_id)
             .copied()
             .unwrap_or(INITIAL_CONVERSATION_HISTORY_RUN_COUNT);
+        let contiguous = state.window.contiguous().cloned().collect::<Vec<_>>();
         state.loading
             || backend_protocol::unloaded_historic_runs(
-                &state.runs,
+                &contiguous,
                 inner.conversation.streaming_run_ids.get(&task_id).copied(),
                 &HashSet::new(),
                 limit,
@@ -343,12 +490,13 @@ impl SharedApiState {
             .get(&task_id)
             .copied()
             .unwrap_or(INITIAL_CONVERSATION_HISTORY_RUN_COUNT);
-        let runs = inner
+        let window = inner
             .conversation
             .task_runs
             .get(&task_id)
-            .map(|state| state.runs.clone())
+            .map(|state| state.window.clone())
             .unwrap_or_default();
+        let runs = window.rows();
         let active_run_id = inner
             .conversation
             .streaming_run_ids
@@ -366,16 +514,59 @@ impl SharedApiState {
                     .max_by_key(|run| run.created_at)
                     .map(|run| run.id)
             });
-        let mut candidates =
-            backend_protocol::unloaded_historic_runs(&runs, active_run_id, &HashSet::new(), limit);
-        if let Some(anchors) = inner.conversation.fork_history_anchors.get(&task_id) {
+        let contiguous = window.contiguous().cloned().collect::<Vec<_>>();
+        let mut candidates = backend_protocol::unloaded_historic_runs(
+            &contiguous,
+            active_run_id,
+            &HashSet::new(),
+            limit,
+        );
+        // The window ends before the history the reader asked for: read the
+        // next page just older than it.
+        let historic_in_window = contiguous
+            .iter()
+            .filter(|run| {
+                Some(run.id) != active_run_id
+                    && !matches!(
+                        run.status,
+                        backend_protocol::RunStatus::Pending | backend_protocol::RunStatus::Running
+                    )
+            })
+            .count();
+        if window.has_older() && historic_in_window < limit {
+            if let Some(floor) = window.floor_id() {
+                Self::request_turn_page_locked(
+                    &mut inner,
+                    task_id,
+                    backend_protocol::TurnPageStart::Before(floor),
+                );
+            }
+        }
+        if let Some(anchors) = inner
+            .conversation
+            .fork_history_anchors
+            .get(&task_id)
+            .cloned()
+        {
             let mut ordered = runs.iter().collect::<Vec<_>>();
             ordered.sort_by_key(|run| run.created_at);
             for anchor in anchors {
+                // A fork's anchor older than the window is read with the runs
+                // just before it, held apart from the window's range.
+                if let Some(anchor) = anchor.filter(|anchor| {
+                    window.has_older() && !ordered.iter().any(|run| run.id == *anchor)
+                }) {
+                    Self::request_turn_page_locked(
+                        &mut inner,
+                        task_id,
+                        backend_protocol::TurnPageStart::Through(anchor),
+                    );
+                    continue;
+                }
                 let end = match anchor {
                     Some(anchor) => ordered
                         .iter()
-                        .position(|run| run.id == *anchor)
+                        .position(|run| run.id == anchor)
                         .map(|index| index + 1)
                         .unwrap_or(0),
                     None => ordered.len(),
@@ -446,7 +637,7 @@ impl SharedApiState {
                     .conversation
                     .task_runs
                     .get(&task_id)
-                    .and_then(|state| state.runs.iter().find(|run| run.id == run_id))
+                    .and_then(|state| state.runs().iter().find(|run| run.id == run_id))
                     .is_some_and(|run| {
                         matches!(
                             run.status,
@@ -514,7 +705,7 @@ impl SharedApiState {
                 .conversation
                 .task_runs
                 .get(&task_id)
-                .and_then(|state| state.runs.iter().find(|run| run.id == run_id))
+                .and_then(|state| state.runs().iter().find(|run| run.id == run_id))
                 .is_some_and(|run| {
                     matches!(
                         run.status,
@@ -548,16 +739,84 @@ impl SharedApiState {
         }
     }
 
-    pub fn publish_task_sessions(&self, task_id: TaskId, sessions: Vec<TaskSession>) {
+    /// Apply what the session stream changed, session by session. A change
+    /// to the session of a run the window does not reach is ignored, like a
+    /// change to that run.
+    pub fn publish_task_session_changes(&self, task_id: TaskId, changes: Vec<KeyedEvent>) {
         let mut inner = self.inner.lock().unwrap();
-        let sessions_changed = inner.conversation.task_sessions.get(&task_id) != Some(&sessions);
-        if sessions_changed {
-            inner.conversation.task_sessions.insert(task_id, sessions);
+        let conversation = &mut inner.conversation;
+        let window = conversation
+            .task_runs
+            .get(&task_id)
+            .map(|state| state.window.clone())
+            .unwrap_or_default();
+        let sessions = conversation.task_sessions.entry(task_id).or_default();
+        let mut changed = false;
+        for change in changes {
+            match change {
+                KeyedEvent::Snapshot { rows, .. } => {
+                    let next = decode_rows::<TaskSession>(rows);
+                    // Sessions of runs read by pages stay: the snapshot only
+                    // covers the window it opens with.
+                    let kept = sessions
+                        .iter()
+                        .filter(|held| {
+                            !next.iter().any(|session| session.id == held.id)
+                                && held.task_run_id.is_some_and(|run_id| {
+                                    window.rows().iter().any(|run| run.id == run_id)
+                                })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    *sessions = next;
+                    sessions.extend(kept);
+                    changed = true;
+                }
+                KeyedEvent::Upsert(row) => {
+                    let Some(session) = decode_row::<TaskSession>(row) else {
+                        continue;
+                    };
+                    if let Some(held) = sessions.iter_mut().find(|held| held.id == session.id) {
+                        if *held != session {
+                            *held = session;
+                            changed = true;
+                        }
+                    } else if window.reaches(session.created_at)
+                        || session
+                            .task_run_id
+                            .is_none_or(|run_id| window.rows().iter().any(|run| run.id == run_id))
+                    {
+                        sessions.push(session);
+                        changed = true;
+                    }
+                }
+                KeyedEvent::Remove(key) => {
+                    let before = sessions.len();
+                    sessions.retain(|held| held.id.to_string() != key);
+                    changed |= sessions.len() != before;
+                }
+                KeyedEvent::Meta(_) => {}
+            }
         }
-        let flattened_changed = Self::rebuild_conversation_locked(&mut inner, task_id);
-        if sessions_changed || flattened_changed {
+        if changed {
+            Self::rebuild_conversation_locked(&mut inner, task_id);
             self.bump_ui_revision(&mut inner);
         }
+    }
+
+    /// The runs of the sessions held for a task, in order held.
+    #[cfg(test)]
+    pub(super) fn task_session_run_ids(&self, task_id: TaskId) -> Vec<RunId> {
+        self.inner
+            .lock()
+            .unwrap()
+            .conversation
+            .task_sessions
+            .get(&task_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|session| session.task_run_id)
+            .collect()
     }
 
     /// Publish a session's queue in the order its messages become turns.
@@ -642,6 +901,29 @@ impl SharedApiState {
         }
         inner.conversation.task_drafts.insert(project_id, state);
         self.bump_ui_revision(&mut inner);
+    }
+
+    /// The projects whose draft feeds the window reads. Projects leaving the
+    /// set lose their feed and their drafts.
+    pub fn sync_task_draft_projects(&self, projects: HashSet<ProjectId>) {
+        let mut inner = self.inner.lock().unwrap();
+        let conversation = &mut inner.conversation;
+        if conversation.task_draft_projects.as_ref() == Some(&projects) {
+            return;
+        }
+        conversation
+            .task_drafts
+            .retain(|project, _| projects.contains(project));
+        conversation.task_draft_projects = Some(projects);
+        conversation.task_draft_projects_changed = true;
+    }
+
+    pub fn take_task_draft_projects_change(&self) -> Option<HashSet<ProjectId>> {
+        let mut inner = self.inner.lock().unwrap();
+        let conversation = &mut inner.conversation;
+        std::mem::take(&mut conversation.task_draft_projects_changed)
+            .then(|| conversation.task_draft_projects.clone())
+            .flatten()
     }
 
     pub fn task_drafts_state(&self, project_id: ProjectId) -> Option<TaskDraftsState> {
@@ -796,18 +1078,18 @@ impl SharedApiState {
     pub fn publish_approval_response_result(&self, result: ApprovalResponseResult) {
         let mut inner = self.inner.lock().unwrap();
         if let Ok(status) = &result.result {
-            if let Some(approval) = inner
+            inner
                 .conversation
                 .approvals
-                .get_mut(&result.task_id)
-                .and_then(|approvals| {
+                .update(&result.task_id, |approvals| {
                     approvals
                         .iter_mut()
                         .find(|approval| approval.id == result.approval_id)
-                })
-            {
-                approval.status = status.clone();
-            }
+                        .is_some_and(|approval| {
+                            approval.status = status.clone();
+                            true
+                        })
+                });
             if let Some(by_run) = inner.conversation.approval_runs.get_mut(&result.task_id) {
                 for approvals in by_run.values_mut() {
                     if let Some(approval) = approvals
@@ -847,10 +1129,15 @@ impl SharedApiState {
                 .insert(task_id);
             changed = true;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            inner.conversation.conversation_streams.entry(task_id)
+        if !inner
+            .conversation
+            .conversation_streams
+            .contains_key(&task_id)
         {
-            entry.insert(ConversationStreamState::Loading);
+            inner
+                .conversation
+                .conversation_streams
+                .insert(task_id, ConversationStreamState::Loading);
             changed = true;
         }
         if changed {
@@ -860,6 +1147,68 @@ impl SharedApiState {
 
     pub fn drain_open_tasks(&self) -> Vec<TaskId> {
         std::mem::take(&mut self.inner.lock().unwrap().conversation.pending_open_tasks)
+    }
+
+    /// The sessions this window shows, in tabs and cards. One that leaves
+    /// the set is released: its follower stops and its conversation is
+    /// forgotten, and showing it again loads it afresh. A session the
+    /// services opened on their own (one just started) is kept until the
+    /// window has shown it and stopped.
+    pub fn sync_shown_tasks(&self, shown: HashSet<TaskId>) {
+        let mut inner = self.inner.lock().unwrap();
+        let conversation = &mut inner.conversation;
+        if conversation.shown_tasks == shown {
+            return;
+        }
+        let released = conversation
+            .shown_tasks
+            .difference(&shown)
+            .copied()
+            .collect::<Vec<_>>();
+        conversation
+            .pending_open_tasks
+            .retain(|task| !released.contains(task));
+        conversation.released_tasks.extend(released);
+        conversation.shown_tasks = shown;
+    }
+
+    pub fn drain_released_tasks(&self) -> Vec<TaskId> {
+        std::mem::take(&mut self.inner.lock().unwrap().conversation.released_tasks)
+    }
+
+    /// Drops everything followed for `task_id`. Call it once the task's
+    /// follower has stopped, so nothing publishes it back.
+    pub fn forget_task(&self, task_id: TaskId) {
+        let mut inner = self.inner.lock().unwrap();
+        let conversation = &mut inner.conversation;
+        let runs = conversation
+            .conversation_runs
+            .remove(&task_id)
+            .unwrap_or_default();
+        for run_id in runs.keys() {
+            conversation.historic_runs_loading.remove(run_id);
+            conversation.historic_runs_loaded.remove(run_id);
+        }
+        conversation.task_runs.remove(&task_id);
+        conversation.streaming_run_ids.remove(&task_id);
+        conversation.conversation_history_limits.remove(&task_id);
+        conversation.pending_history_loads.remove(&task_id);
+        conversation.fork_history_anchors.remove(&task_id);
+        conversation.task_sessions.remove(&task_id);
+        conversation
+            .turn_pages
+            .retain(|(page_task, _), _| *page_task != task_id);
+        conversation.session_queues.remove(&task_id);
+        conversation.task_context_refs.remove(&task_id);
+        conversation.task_references.remove(&task_id);
+        conversation.pending_reference_refreshes.remove(&task_id);
+        conversation.conversation_entries.remove(&task_id);
+        conversation.dirty_conversation_entries.remove(&task_id);
+        conversation.conversation_streams.remove(&task_id);
+        conversation.approvals.remove(&task_id);
+        conversation.approval_runs.remove(&task_id);
+        conversation.forgotten_tasks.push(task_id);
+        self.bump_ui_revision(&mut inner);
     }
 
     pub fn request_run_lookup(&self, run_id: RunId) {
@@ -883,57 +1232,23 @@ impl SharedApiState {
 
     pub fn publish_run_lookup(&self, response: backend_protocol::TaskRunTaskProjectResponse) {
         let mut inner = self.inner.lock().unwrap();
-        let record = response.project;
-        let project = backend_protocol::Project {
-            id: record.id,
-            slug: record.slug,
-            name: record.name,
-            git_repo_path: record.git_repo_path,
-            setup_script: record.setup_script,
-            dev_script: record.dev_script,
-            cleanup_script: record.cleanup_script,
-            copy_files: record.copy_files,
-            badge_color: record.badge_color,
-            created_at: record.created_at,
-            updated_at: record.updated_at,
-            is_general: false,
-        };
-        if let Some(existing) = inner
+        inner
             .core
             .projects
-            .iter_mut()
-            .find(|candidate| candidate.id == project.id)
-        {
-            *existing = project;
-        } else {
-            inner.core.projects.push(project);
-        }
-
-        let task = response.task;
-        let task_id = task.id;
-        if let Some(existing) = inner
+            .upsert(response.project, |held, project| held.id == project.id);
+        let task_id = response.task.id;
+        inner
             .core
             .tasks
-            .iter_mut()
-            .find(|candidate| candidate.id == task_id)
-        {
-            *existing = task;
-        } else {
-            inner.core.tasks.push(task);
-        }
-
-        let run = response.task_run;
-        let state = inner.conversation.task_runs.entry(task_id).or_default();
-        let mut runs = state.runs.to_vec();
-        if let Some(existing) = runs.iter_mut().find(|candidate| candidate.id == run.id) {
-            *existing = run;
-        } else {
-            runs.push(run);
-        }
-        *state = TaskRunsState {
-            loading: false,
-            runs: runs.into(),
-        };
+            .upsert(response.task, |held, task| held.id == task.id);
+        inner
+            .conversation
+            .task_runs
+            .update_or_default(task_id, |state| {
+                state.window.hold(vec![response.task_run]);
+                state.loading = false;
+                true
+            });
         self.bump_ui_revision(&mut inner);
     }
 
@@ -1085,16 +1400,10 @@ impl SharedApiState {
     pub fn publish_project_open(&self, result: ProjectOpenResult) {
         let mut inner = self.inner.lock().unwrap();
         if let Ok(project) = &result.result {
-            if let Some(existing) = inner
+            inner
                 .core
                 .projects
-                .iter_mut()
-                .find(|existing| existing.id == project.id)
-            {
-                *existing = project.clone();
-            } else {
-                inner.core.projects.push(project.clone());
-            }
+                .upsert(project.clone(), |held, project| held.id == project.id);
         }
         inner.conversation.project_open_results.push(result);
         self.bump_ui_revision(&mut inner);
@@ -1111,16 +1420,10 @@ impl SharedApiState {
     pub fn publish_general_chat(&self, result: Result<backend_protocol::Project, String>) {
         let mut inner = self.inner.lock().unwrap();
         if let Ok(project) = &result {
-            if let Some(existing) = inner
+            inner
                 .core
                 .projects
-                .iter_mut()
-                .find(|existing| existing.id == project.id)
-            {
-                *existing = project.clone();
-            } else {
-                inner.core.projects.push(project.clone());
-            }
+                .upsert(project.clone(), |held, project| held.id == project.id);
         }
         inner.conversation.general_chat_results.push(result);
         self.bump_ui_revision(&mut inner);

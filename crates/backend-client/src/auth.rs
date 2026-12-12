@@ -56,23 +56,6 @@ pub fn authorization_for_url(url: &str) -> Option<String> {
     token_for_url(url).map(|token| format!("Bearer {token}"))
 }
 
-pub(crate) fn websocket_request(
-    url: &str,
-    token: Option<&str>,
-) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-
-    let mut request = url.into_client_request()?;
-    if let Some(token) = token {
-        let value = format!("Bearer {token}").parse()?;
-        request.headers_mut().insert(
-            tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
-            value,
-        );
-    }
-    Ok(request)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

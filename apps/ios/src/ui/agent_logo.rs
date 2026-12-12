@@ -1,16 +1,12 @@
 //! components/agent-logo.tsx: the bundled Claude mark, the Codex mark in the
-//! text colour, and a glyph for the other agents (the SwiftUI app's `AgentLogo`).
+//! text colour, and a glyph for the other agents.
 use crate::theme::{TextStyle, TextStyled};
 use gpui::{div, img, prelude::*, px, AnyElement, Hsla, Image, ImageFormat, Rgba};
 use server_contract::BaseCodingAgent;
 use std::sync::{Arc, OnceLock};
 
-const CLAUDE_PNG: &[u8] = include_bytes!(
-    "../../ChroMobile/Resources/Assets.xcassets/Brand/agent-claude.imageset/agent-claude.png"
-);
-const CODEX_SVG: &str = include_str!(
-    "../../ChroMobile/Resources/Assets.xcassets/Brand/agent-codex.imageset/agent-codex.svg"
-);
+const CLAUDE_PNG: &[u8] = include_bytes!("../../assets/brand/agent-claude.png");
+const CODEX_SVG: &str = include_str!("../../assets/brand/agent-codex.svg");
 
 fn claude() -> Arc<Image> {
     static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();

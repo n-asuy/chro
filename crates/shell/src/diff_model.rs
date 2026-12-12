@@ -1,20 +1,10 @@
-const MAX_INLINE_BYTES: usize = 512 * 1024;
-const MAX_TRACE_CELLS: usize = 8_000_000;
+//! The desktop's diff view model: how a changed file renders, the rows a
+//! hunk view shows, syntax colours, and a small cache of rendered diffs. The
+//! line diff itself and the change-marker base are the shared rules in
+//! `domain_rules::line_diff`.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Context,
-    Addition,
-    Deletion,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub old_line: Option<usize>,
-    pub new_line: Option<usize>,
-    pub text: String,
-}
+use domain_rules::line_diff::{diff_lines, ChangeBase, ChangedFile};
+pub use domain_rules::line_diff::{pair_diff_rows, DiffLine, DiffLineKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffRenderPolicy {
@@ -25,56 +15,23 @@ pub enum DiffRenderPolicy {
     TooLarge,
 }
 
-/// What an open file is compared against for its change markers: the base
-/// version from the diff the user sees for this scope (uncommitted changes in
-/// a project, the session's changes in a worktree).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChangeBase {
-    /// The diff has not loaded yet; show no markers rather than wrong ones.
-    Unknown,
-    /// Not in the diff: the file on disk is its own base.
-    Unchanged,
-    Changed(String),
-    /// In the diff but without comparable text (binary, too large).
-    Unavailable,
-}
-
+/// The change-marker base of `path` in the scope's diff.
 pub fn resolve_change_base(
     path: &str,
     diffs: &[backend_protocol::WorkingDiffEntry],
     is_loading: bool,
 ) -> ChangeBase {
-    let target = path.trim_start_matches('/');
-    let Some(entry) = diffs
-        .iter()
-        .find(|entry| entry.path.trim_start_matches('/') == target)
-    else {
-        return if is_loading {
-            ChangeBase::Unknown
-        } else {
-            ChangeBase::Unchanged
-        };
-    };
-    if entry.diff.is_binary || entry.diff.content_omitted {
-        return ChangeBase::Unavailable;
-    }
-    ChangeBase::Changed(entry.diff.old_content.clone().unwrap_or_default())
+    let changes = diffs.iter().map(|entry| ChangedFile {
+        path: &entry.path,
+        old_text: (!entry.diff.is_binary && !entry.diff.content_omitted)
+            .then(|| entry.diff.old_content.as_deref().unwrap_or_default()),
+    });
+    ChangeBase::resolve(path, changes, is_loading)
 }
 
 /// The text to mark changes against, given the file as last read from disk.
 pub fn change_base_text(base: ChangeBase, disk_text: Option<&str>) -> Option<String> {
-    match base {
-        ChangeBase::Changed(text) => Some(text),
-        ChangeBase::Unchanged => disk_text.map(str::to_string),
-        ChangeBase::Unknown | ChangeBase::Unavailable => None,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Edit {
-    Equal(usize, usize),
-    Delete(usize),
-    Insert(usize),
+    base.text(disk_text).map(str::to_owned)
 }
 
 pub fn render_policy(
@@ -94,177 +51,7 @@ pub fn render_policy(
     if old == new {
         return DiffRenderPolicy::Equal;
     }
-    if old.len().saturating_add(new.len()) > MAX_INLINE_BYTES {
-        return DiffRenderPolicy::TooLarge;
-    }
-    let old_lines = split_lines(old);
-    let new_lines = split_lines(new);
-    let edits = myers_edits(&old_lines, &new_lines)
-        .unwrap_or_else(|| bounded_fallback_edits(&old_lines, &new_lines));
-    let mut old_number = 1usize;
-    let mut new_number = 1usize;
-    let rows = edits
-        .into_iter()
-        .map(|edit| match edit {
-            Edit::Equal(old_index, _) => {
-                let row = DiffLine {
-                    kind: DiffLineKind::Context,
-                    old_line: Some(old_number),
-                    new_line: Some(new_number),
-                    text: old_lines[old_index].to_string(),
-                };
-                old_number += 1;
-                new_number += 1;
-                row
-            }
-            Edit::Delete(old_index) => {
-                let row = DiffLine {
-                    kind: DiffLineKind::Deletion,
-                    old_line: Some(old_number),
-                    new_line: None,
-                    text: old_lines[old_index].to_string(),
-                };
-                old_number += 1;
-                row
-            }
-            Edit::Insert(new_index) => {
-                let row = DiffLine {
-                    kind: DiffLineKind::Addition,
-                    old_line: None,
-                    new_line: Some(new_number),
-                    text: new_lines[new_index].to_string(),
-                };
-                new_number += 1;
-                row
-            }
-        })
-        .collect();
-    DiffRenderPolicy::Inline(rows)
-}
-
-fn split_lines(content: &str) -> Vec<&str> {
-    if content.is_empty() {
-        Vec::new()
-    } else {
-        content.lines().collect()
-    }
-}
-
-fn myers_edits(old: &[&str], new: &[&str]) -> Option<Vec<Edit>> {
-    let n = isize::try_from(old.len()).ok()?;
-    let m = isize::try_from(new.len()).ok()?;
-    let max = usize::try_from(n + m).ok()?;
-    let offset = isize::try_from(max + 1).ok()?;
-    let mut frontier = vec![-1isize; max.saturating_mul(2).saturating_add(3)];
-    frontier[usize::try_from(offset + 1).ok()?] = 0;
-    let mut trace = Vec::new();
-
-    for depth in 0..=max {
-        if trace.len().saturating_add(1).saturating_mul(frontier.len()) > MAX_TRACE_CELLS {
-            return None;
-        }
-        trace.push(frontier.clone());
-        let depth = isize::try_from(depth).ok()?;
-        let mut diagonal = -depth;
-        while diagonal <= depth {
-            let index = usize::try_from(offset + diagonal).ok()?;
-            let down = diagonal == -depth
-                || (diagonal != depth && frontier[index - 1] < frontier[index + 1]);
-            let mut x = if down {
-                frontier[index + 1]
-            } else {
-                frontier[index - 1] + 1
-            };
-            let mut y = x - diagonal;
-            while x < n && y < m && old[usize::try_from(x).ok()?] == new[usize::try_from(y).ok()?] {
-                x += 1;
-                y += 1;
-            }
-            frontier[index] = x;
-            if x >= n && y >= m {
-                return backtrack(&trace, old.len(), new.len(), offset);
-            }
-            diagonal += 2;
-        }
-    }
-    None
-}
-
-fn backtrack(
-    trace: &[Vec<isize>],
-    old_len: usize,
-    new_len: usize,
-    offset: isize,
-) -> Option<Vec<Edit>> {
-    let mut x = isize::try_from(old_len).ok()?;
-    let mut y = isize::try_from(new_len).ok()?;
-    let mut edits = Vec::with_capacity(old_len.saturating_add(new_len));
-
-    for depth in (0..trace.len()).rev() {
-        let frontier = &trace[depth];
-        let depth_i = isize::try_from(depth).ok()?;
-        let diagonal = x - y;
-        let index = usize::try_from(offset + diagonal).ok()?;
-        let previous_diagonal = if diagonal == -depth_i
-            || (diagonal != depth_i && frontier[index - 1] < frontier[index + 1])
-        {
-            diagonal + 1
-        } else {
-            diagonal - 1
-        };
-        let previous_x = frontier[usize::try_from(offset + previous_diagonal).ok()?].max(0);
-        let previous_y = previous_x - previous_diagonal;
-
-        while x > previous_x && y > previous_y {
-            x -= 1;
-            y -= 1;
-            edits.push(Edit::Equal(
-                usize::try_from(x).ok()?,
-                usize::try_from(y).ok()?,
-            ));
-        }
-        if depth == 0 {
-            break;
-        }
-        if x == previous_x {
-            y -= 1;
-            edits.push(Edit::Insert(usize::try_from(y).ok()?));
-        } else {
-            x -= 1;
-            edits.push(Edit::Delete(usize::try_from(x).ok()?));
-        }
-    }
-    edits.reverse();
-    Some(edits)
-}
-
-/// Memory-safe degradation for adversarial completely different files. It
-/// preserves exact common prefix/suffix and represents only the unmatched
-/// middle as delete+insert, avoiding a UI freeze while retaining every line.
-fn bounded_fallback_edits(old: &[&str], new: &[&str]) -> Vec<Edit> {
-    let prefix = old
-        .iter()
-        .zip(new)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let max_suffix = old.len().min(new.len()).saturating_sub(prefix);
-    let suffix = old
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take(max_suffix)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut edits = (0..prefix)
-        .map(|index| Edit::Equal(index, index))
-        .collect::<Vec<_>>();
-    edits.extend((prefix..old.len() - suffix).map(Edit::Delete));
-    edits.extend((prefix..new.len() - suffix).map(Edit::Insert));
-    edits.extend(
-        (0..suffix)
-            .map(|offset| Edit::Equal(old.len() - suffix + offset, new.len() - suffix + offset)),
-    );
-    edits
+    diff_lines(old, new).map_or(DiffRenderPolicy::TooLarge, DiffRenderPolicy::Inline)
 }
 
 #[cfg(test)]
@@ -272,28 +59,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn myers_projection_retains_line_numbers_and_internal_context() {
+    fn line_ending_changes_are_changes_as_git_and_the_phone_count_them() {
         let DiffRenderPolicy::Inline(rows) =
-            render_policy(Some("a\nb\nc\nd\n"), Some("a\nB\nc\ne\nd\n"), false, false)
+            render_policy(Some("a\r\nb\r\n"), Some("a\nb\n"), false, false)
         else {
             panic!("expected inline diff");
         };
-        assert_eq!(
-            rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
-            [
-                DiffLineKind::Context,
-                DiffLineKind::Deletion,
-                DiffLineKind::Addition,
-                DiffLineKind::Context,
-                DiffLineKind::Addition,
-                DiffLineKind::Context,
-            ]
+        assert!(
+            rows.iter().any(|row| row.kind != DiffLineKind::Context),
+            "a CRLF to LF conversion must not read as unchanged: {rows:?}"
         );
-        assert_eq!(rows[1].old_line, Some(2));
-        assert_eq!(rows[2].new_line, Some(2));
-        assert_eq!(rows[4].new_line, Some(4));
-        assert_eq!(rows[5].old_line, Some(4));
-        assert_eq!(rows[5].new_line, Some(5));
     }
 
     #[test]
@@ -310,7 +85,12 @@ mod tests {
             render_policy(Some("x"), Some("x"), false, false),
             DiffRenderPolicy::Equal
         );
-        let huge = "x".repeat(MAX_INLINE_BYTES);
+        // The client stops diffing where the server stops sending contents.
+        assert_eq!(
+            domain_rules::line_diff::MAX_DIFF_BYTES,
+            backend_protocol::MAX_INLINE_DIFF_BYTES
+        );
+        let huge = "x".repeat(backend_protocol::MAX_INLINE_DIFF_BYTES);
         assert_eq!(
             render_policy(Some(&huge), Some("changed"), false, false),
             DiffRenderPolicy::TooLarge
@@ -468,39 +248,6 @@ pub fn diff_hunk_rows(
                 rows.extend((start..index).map(DiffHunkRow::Line));
             } else {
                 rows.push(DiffHunkRow::Gap { start, end: index });
-            }
-        }
-    }
-    rows
-}
-
-pub type DiffPair = (Option<DiffLine>, Option<DiffLine>);
-
-pub fn pair_diff_rows(lines: &[DiffLine]) -> Vec<DiffPair> {
-    let mut rows = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        if lines[index].kind == DiffLineKind::Context {
-            rows.push((Some(lines[index].clone()), Some(lines[index].clone())));
-            index += 1;
-        } else {
-            let start = index;
-            while index < lines.len() && lines[index].kind != DiffLineKind::Context {
-                index += 1;
-            }
-            let old = lines[start..index]
-                .iter()
-                .filter(|line| line.kind == DiffLineKind::Deletion)
-                .collect::<Vec<_>>();
-            let new = lines[start..index]
-                .iter()
-                .filter(|line| line.kind == DiffLineKind::Addition)
-                .collect::<Vec<_>>();
-            for i in 0..old.len().max(new.len()) {
-                rows.push((
-                    old.get(i).map(|line| (*line).clone()),
-                    new.get(i).map(|line| (*line).clone()),
-                ));
             }
         }
     }

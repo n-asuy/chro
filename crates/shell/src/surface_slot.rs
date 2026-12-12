@@ -2,12 +2,11 @@
 //! a drawing): the host creates it the first time the view shows it and
 //! again whenever what it shows changes, and destroys it with the slot.
 //!
-//! The slot keeps what the surface reported since the view last asked
-//! (readiness, an error, a focus or Escape request, content messages, a
-//! browser's address), so the view reads them on its own schedule.
+//! The slot hands each event the surface reports (its messages, a focus or
+//! Escape request, an error, a browser's address) to the listener its owner
+//! set, when the event arrives. It keeps only whether the surface is ready.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
 use browser_view::SurfaceMount;
@@ -24,6 +23,10 @@ use ui_core::host::{
 #[derive(Clone, Default)]
 pub struct SurfaceSlot(Rc<RefCell<SlotState>>);
 
+/// What an owner runs, on the foreground, for each event its surface
+/// reports. It holds the owner weakly: the slot lives inside the owner.
+type SurfaceListener = Rc<dyn Fn(&SurfaceEvent, &mut App)>;
+
 #[derive(Default)]
 struct SlotState {
     host: Option<Rc<dyn Host>>,
@@ -37,11 +40,7 @@ struct SlotState {
     ready: bool,
     visible: bool,
     suppressed: bool,
-    escape: bool,
-    focus: bool,
-    error: Option<String>,
-    messages: VecDeque<String>,
-    url: Option<String>,
+    listener: Option<SurfaceListener>,
     /// The role the owner gives the surface (`file-surface`), which the
     /// parity probe reports it by; only probe builds read it.
     #[cfg_attr(not(feature = "parity-probe"), allow(dead_code))]
@@ -54,17 +53,6 @@ struct SlotState {
 }
 
 impl SlotState {
-    fn apply(&mut self, event: SurfaceEvent) {
-        match event {
-            SurfaceEvent::Ready => self.ready = true,
-            SurfaceEvent::Url(url) => self.url = Some(url),
-            SurfaceEvent::Message(message) => self.messages.push_back(message),
-            SurfaceEvent::Focused => self.focus = true,
-            SurfaceEvent::Escape => self.escape = true,
-            SurfaceEvent::Error(error) => self.error = Some(error),
-        }
-    }
-
     /// Destroys the current surface, if any, and forgets what it reported.
     fn release(&mut self) {
         if let (Some(host), Some(handle)) = (self.host.clone(), self.handle.take()) {
@@ -75,11 +63,6 @@ impl SlotState {
         self._events = None;
         self.ready = false;
         self.visible = false;
-        self.escape = false;
-        self.focus = false;
-        self.error = None;
-        self.messages.clear();
-        self.url = None;
     }
 
     fn send_frame(&self) {
@@ -202,11 +185,11 @@ impl SurfaceSlot {
                     let (handle, mut events) = match created.await {
                         Ok(created) => created,
                         Err(error) => {
-                            if let Some(slot) = slot.upgrade() {
-                                let mut state = slot.borrow_mut();
-                                if state.generation == generation {
-                                    state.error = Some(error.to_string());
-                                }
+                            let current = slot
+                                .upgrade()
+                                .filter(|slot| slot.borrow().generation == generation);
+                            if let Some(slot) = current {
+                                deliver(&slot, SurfaceEvent::Error(error.to_string()), cx);
                             }
                             return;
                         }
@@ -227,10 +210,9 @@ impl SurfaceSlot {
                         let Some(slot) = slot.upgrade() else {
                             return;
                         };
-                        match event {
-                            Ok(event) => slot.borrow_mut().apply(event),
-                            Err(error) => slot.borrow_mut().error = Some(error.to_string()),
-                        }
+                        let event =
+                            event.unwrap_or_else(|error| SurfaceEvent::Error(error.to_string()));
+                        deliver(&slot, event, cx);
                     }
                 }));
             }
@@ -242,6 +224,12 @@ impl SurfaceSlot {
         state.mount = Some(mount.clone());
         drop(state);
         mount.element(handle)
+    }
+
+    /// Runs `listener` for every event the surface reports from now on,
+    /// after the slot recorded it. The listener must hold its owner weakly.
+    pub fn set_listener(&self, listener: impl Fn(&SurfaceEvent, &mut App) + 'static) {
+        self.0.borrow_mut().listener = Some(Rc::new(listener));
     }
 
     /// Whether the host has shown the surface at least once.
@@ -272,32 +260,6 @@ impl SurfaceSlot {
             state.suppressed = suppressed;
             state.send_frame();
         }
-    }
-
-    pub fn take_escape_request(&self) -> bool {
-        std::mem::take(&mut self.0.borrow_mut().escape)
-    }
-
-    pub fn take_focus_request(&self) -> bool {
-        std::mem::take(&mut self.0.borrow_mut().focus)
-    }
-
-    /// The last error the surface reported, left for the next reader.
-    pub fn error(&self) -> Option<String> {
-        self.0.borrow().error.clone()
-    }
-
-    pub fn take_error(&self) -> Option<String> {
-        self.0.borrow_mut().error.take()
-    }
-
-    pub fn take_messages(&self) -> Vec<String> {
-        self.0.borrow_mut().messages.drain(..).collect()
-    }
-
-    /// A browser surface's address, once it reported one.
-    pub fn current_url(&self) -> Option<String> {
-        self.0.borrow().url.clone()
     }
 
     /// Sends `command` to the surface; an absent surface or a refused
@@ -445,6 +407,19 @@ impl Element for SlotElement {
         if let Some(child) = &mut self.child {
             child.paint(window, cx);
         }
+    }
+}
+
+/// Hands `event` to the owner's listener with the slot released, so the
+/// listener may read or command the slot.
+fn deliver(slot: &RefCell<SlotState>, event: SurfaceEvent, cx: &mut gpui::AsyncApp) {
+    let listener = {
+        let mut state = slot.borrow_mut();
+        state.ready |= event == SurfaceEvent::Ready;
+        state.listener.clone()
+    };
+    if let Some(listener) = listener {
+        cx.update(|cx| listener(&event, cx));
     }
 }
 
@@ -616,29 +591,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reported_events_wait_until_the_view_reads_them() {
-        let slot = SurfaceSlot::new();
-        {
-            let mut state = slot.0.borrow_mut();
-            for event in [
-                SurfaceEvent::Ready,
-                SurfaceEvent::Message("first".into()),
-                SurfaceEvent::Focused,
-                SurfaceEvent::Escape,
-                SurfaceEvent::Message("second".into()),
-                SurfaceEvent::Url("https://example.test/".into()),
-                SurfaceEvent::Error("blocked".into()),
-            ] {
-                state.apply(event);
+    /// The owner hears each event when it arrives, after the slot recorded
+    /// it, without polling the slot.
+    #[gpui::test]
+    fn the_listener_hears_each_event_when_it_arrives(cx: &mut gpui::TestAppContext) {
+        use gpui::{div, px, AppContext as _, ParentElement as _, Render, Styled as _};
+
+        struct NoMount;
+        impl SurfaceMount for NoMount {
+            fn element(&self, _id: Handle) -> AnyElement {
+                gpui::Empty.into_any_element()
+            }
+            fn focus(&self, _: Handle, _: &mut Window, _: &mut App) -> Result<(), HostError> {
+                Ok(())
             }
         }
+        struct Shows {
+            slot: SurfaceSlot,
+            host: Rc<dyn Host>,
+        }
+        impl Render for Shows {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().size(px(100.)).child(self.slot.element(
+                    spec("https://a.test/", 1.0),
+                    self.host.clone(),
+                    Rc::new(NoMount),
+                ))
+            }
+        }
+
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let host = Rc::new(crate::shell::test_host::TestHost::with_surfaces(clock));
+        let slot = SurfaceSlot::new();
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        slot.set_listener({
+            let heard = heard.clone();
+            move |event, _cx| heard.borrow_mut().push(event.clone())
+        });
+        let window = cx.add_window({
+            let slot = slot.clone();
+            let host: Rc<dyn Host> = host.clone();
+            move |_, _| Shows { slot, host }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(host.created_surfaces().len(), 1);
+
+        host.report(0, SurfaceEvent::Ready);
+        host.report(0, SurfaceEvent::Url("https://b.test/".into()));
+        cx.run_until_parked();
+        assert_eq!(
+            *heard.borrow(),
+            [
+                SurfaceEvent::Ready,
+                SurfaceEvent::Url("https://b.test/".into())
+            ]
+        );
         assert!(slot.is_mounted());
-        assert_eq!(slot.take_messages(), ["first", "second"]);
-        assert!(slot.take_messages().is_empty());
-        assert!(slot.take_focus_request() && !slot.take_focus_request());
-        assert!(slot.take_escape_request() && !slot.take_escape_request());
-        assert_eq!(slot.take_error().as_deref(), Some("blocked"));
-        assert_eq!(slot.current_url().as_deref(), Some("https://example.test/"));
+
+        slot.command(SurfaceCommand::Back);
+        cx.run_until_parked();
+        assert_eq!(host.surface_commands(), [(Handle(1), SurfaceCommand::Back)]);
     }
 }

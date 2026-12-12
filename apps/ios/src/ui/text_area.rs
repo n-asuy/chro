@@ -1,9 +1,9 @@
-//! A multi-line text field that wraps at its width and grows with its text
-//! (the SwiftUI app's `TextField(axis: .vertical)`), up to `max_lines` when
-//! set (`lineLimit(1...5)`); past that it scrolls and keeps the caret in
-//! view. It takes its font, size and colour from the element around it. The keyboard, IME composition and
-//! the iOS delete key reach it through the platform input handler; on macOS a
-//! few editing keys are bound for the development window.
+//! A multi-line text field that wraps at its width and grows with its text, up
+//! to `max_lines` when set (`lineLimit(1...5)`); past that it scrolls and keeps
+//! the caret in view. It takes its font, size and colour from the element
+//! around it. The keyboard, IME composition and the iOS delete key reach it
+//! through the platform input handler; on macOS a few editing keys are bound
+//! for the development window.
 use crate::theme::ThemeExt;
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds,
@@ -49,6 +49,8 @@ pub struct TextArea {
     scroll_top: Pixels,
     /// The caret moved: the next layout scrolls it into view.
     reveal_caret: bool,
+    /// Programmatic edits notify the platform input session on the next paint.
+    native_dirty: bool,
     lines: Vec<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     line_height: Pixels,
@@ -71,6 +73,7 @@ impl TextArea {
             placeholder_color: None,
             scroll_top: px(0.),
             reveal_caret: false,
+            native_dirty: false,
             lines: Vec::new(),
             bounds: None,
             line_height: px(18.),
@@ -106,6 +109,7 @@ impl TextArea {
         self.selection_reversed = false;
         self.marked_range = None;
         self.reveal_caret = true;
+        self.native_dirty = true;
         cx.notify();
     }
 
@@ -146,6 +150,8 @@ impl TextArea {
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_caret = true;
+        self.native_dirty = false;
+        window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
         if let Some(handler) = self.on_change.clone() {
             let content = self.content.clone();
@@ -213,7 +219,7 @@ impl TextArea {
         self.replace(None, "", window, cx);
     }
 
-    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         let at = if self.selected_range.is_empty() {
             self.previous_boundary(self.cursor())
         } else {
@@ -221,10 +227,11 @@ impl TextArea {
         };
         self.selected_range = at..at;
         self.reveal_caret = true;
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
-    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
         let at = if self.selected_range.is_empty() {
             self.next_boundary(self.cursor())
         } else {
@@ -232,6 +239,7 @@ impl TextArea {
         };
         self.selected_range = at..at;
         self.reveal_caret = true;
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -239,8 +247,9 @@ impl TextArea {
         self.replace(None, "\n", window, cx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -275,9 +284,11 @@ impl TextArea {
             return;
         }
         window.focus(&self.focus_handle, cx);
+        window.request_virtual_keyboard();
         let at = self.index_for_point(event.position);
         self.selected_range = at..at;
         self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -404,8 +415,10 @@ impl EntityInputHandler for TextArea {
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -474,6 +487,26 @@ impl EntityInputHandler for TextArea {
         ))
     }
 
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let (Some(start), Some(end)) = (
+            self.position_for_index(range.start),
+            self.position_for_index(range.end),
+        ) else {
+            return Vec::new();
+        };
+        selection_rows(bounds, start, end, self.line_height)
+    }
+
     fn character_index_for_point(
         &mut self,
         position: Point<Pixels>,
@@ -482,6 +515,56 @@ impl EntityInputHandler for TextArea {
     ) -> Option<usize> {
         Some(self.utf8_to_utf16(self.index_for_point(position)))
     }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let range = self.range_from_utf16(&range_utf16);
+        self.selected_range = range.start.min(range.end)..range.start.max(range.end);
+        self.selection_reversed = false;
+        self.reveal_caret = true;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.content.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.enabled
+    }
+}
+
+fn selection_rows(
+    bounds: Bounds<Pixels>,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    let row = |y: Pixels, from: Pixels, to: Pixels| {
+        Bounds::from_corners(
+            bounds.origin + point(from, y),
+            bounds.origin + point(to, y + line_height),
+        )
+    };
+    if start.y >= end.y {
+        return vec![row(start.y, start.x.min(end.x), start.x.max(end.x))];
+    }
+    let mut rows = vec![row(start.y, start.x, bounds.size.width)];
+    let mut y = start.y + line_height;
+    while y < end.y {
+        rows.push(row(y, px(0.), bounds.size.width));
+        y += line_height;
+    }
+    rows.push(row(end.y, px(0.), end.x));
+    rows
 }
 
 /// The text itself: shapes the content at the field's width, paints the
@@ -701,25 +784,8 @@ impl Element for TextAreaElement {
             let mut highlight = self.caret_color;
             highlight.a = 0.25;
             let (start, end) = (position(selection.start), position(selection.end));
-            let row = |y: Pixels, from: Pixels, to: Pixels| {
-                fill(
-                    Bounds::from_corners(
-                        bounds.origin + point(from, y),
-                        bounds.origin + point(to, y + line_height),
-                    ),
-                    highlight,
-                )
-            };
-            if start.y == end.y {
-                quads.push(row(start.y, start.x, end.x));
-            } else {
-                quads.push(row(start.y, start.x, bounds.size.width));
-                let mut y = start.y + line_height;
-                while y < end.y {
-                    quads.push(row(y, px(0.), bounds.size.width));
-                    y += line_height;
-                }
-                quads.push(row(end.y, px(0.), end.x));
+            for rect in selection_rows(bounds, start, end, line_height) {
+                quads.push(fill(rect, highlight));
             }
         }
         Prepaint {
@@ -741,10 +807,13 @@ impl Element for TextAreaElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, enabled) = {
+        let (focus, enabled, native_dirty) = {
             let area = self.area.read(cx);
-            (area.focus_handle.clone(), area.enabled)
+            (area.focus_handle.clone(), area.enabled, area.native_dirty)
         };
+        if native_dirty {
+            window.notify_text_input_changed(&focus);
+        }
         if enabled {
             window.handle_input(
                 &focus,
@@ -784,6 +853,7 @@ impl Element for TextAreaElement {
             area.line_height = line_height;
             area.scroll_top = scroll_top;
             area.reveal_caret = false;
+            area.native_dirty = false;
         });
     }
 }
@@ -920,6 +990,66 @@ mod tests {
         assert_eq!(reveal(0., Some(120.)), px(40.));
         assert_eq!(reveal(60., Some(20.)), px(20.));
         assert_eq!(reveal(150., None), px(100.), "never past the end");
+    }
+
+    #[gpui::test]
+    fn tapping_focuses_the_field_and_exposes_the_uikit_text_input_contract(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{TouchEvent, TouchId, TouchPhase};
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = TextArea::build(cx);
+            area.update(cx, |area, _| area.set_placeholder("Ask anything..."));
+            TextAreaHost(area)
+        });
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        cx.run_until_parked();
+
+        let center = area.read_with(cx, |area, _| area.bounds.unwrap().center());
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position: center,
+                predicted_position: None,
+                force: None,
+            });
+        }
+
+        area.update_in(cx, |area, window, cx| {
+            assert!(area.focus_handle().is_focused(window));
+            assert!(area.accepts_text_input(window, cx));
+            assert_eq!(area.text_length_utf16(window, cx), Some(0));
+
+            area.set_content("a😀き\n二行目", cx);
+        });
+        cx.run_until_parked();
+
+        area.update_in(cx, |area, window, cx| {
+            // "a" (1) + "😀" (2) + "き" (1) + "\n" (1) + "二行目" (3) = 8 UTF-16 code units.
+            assert_eq!(area.text_length_utf16(window, cx), Some(8));
+
+            area.set_selected_text_range(1..3, window, cx);
+            assert_eq!(&area.content()[area.selected_range()], "😀");
+            assert_eq!(
+                area.selected_text_range(false, window, cx).unwrap().range,
+                1..3
+            );
+
+            area.set_selected_text_range(3..4, window, cx);
+            assert_eq!(&area.content()[area.selected_range()], "き");
+
+            let bounds = area.bounds.unwrap();
+            let single_line = area.selection_bounds_for_range(0..4, bounds, window, cx);
+            assert_eq!(single_line.len(), 1);
+            let multi_line = area.selection_bounds_for_range(0..8, bounds, window, cx);
+            assert!(multi_line.len() >= 2);
+
+            area.set_enabled(false);
+            assert!(!area.accepts_text_input(window, cx));
+        });
     }
 
     struct TextAreaHost(Entity<TextArea>);

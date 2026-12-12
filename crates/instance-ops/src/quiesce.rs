@@ -5,8 +5,9 @@
 //! work, and flush, and only then reports that the machine is safe to stop.
 
 use serde::{Deserialize, Serialize};
+use server_contract::{QuiesceAcknowledgement, ResumeAcknowledgement};
 
-use crate::Quiesced;
+use crate::{QuiesceState, Quiesced};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +20,8 @@ pub enum QuiesceOutcome {
     /// The server could not be reached, so nothing could be settled. Stopping
     /// now risks losing whatever it was doing.
     ServerUnreachable,
+    /// The server answered without a valid settlement acknowledgement.
+    Unknown,
 }
 
 impl QuiesceOutcome {
@@ -41,7 +44,7 @@ impl QuiesceRequest {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .unwrap_or_default(),
+                .expect("HTTP client configuration is valid"),
             token: std::env::var("CHRO_API_TOKEN")
                 .ok()
                 .map(|token| token.trim().to_string())
@@ -59,46 +62,160 @@ impl QuiesceRequest {
 
     /// Asks the server to stop taking work and flush what it has.
     pub async fn run(&self, quiesced: &Quiesced) -> QuiesceOutcome {
-        #[derive(Deserialize, Default)]
-        struct Settle {
-            #[serde(default)]
-            running_runs: u32,
-        }
-
-        // Set first: from this moment the machine reports itself as held, even
-        // if the call below fails. A stop that is refused is recoverable; one
-        // that proceeds while the server is still writing is not.
-        quiesced.set(true);
-
-        let response = self.post("/rpc/quiesce").send().await;
-
-        match response {
+        let _operation = quiesced.operation().await;
+        quiesced.set(QuiesceState::Requested);
+        let outcome = match self.post("/rpc/quiesce").send().await {
             Ok(response) if response.status().is_success() => {
-                let settle: Settle = response.json().await.unwrap_or_default();
-                if settle.running_runs == 0 {
-                    QuiesceOutcome::Settled
-                } else {
-                    QuiesceOutcome::Busy {
-                        running_runs: settle.running_runs,
+                match response.json::<QuiesceAcknowledgement>().await {
+                    Ok(QuiesceAcknowledgement {
+                        running_runs: 0, ..
+                    }) => QuiesceOutcome::Settled,
+                    Ok(QuiesceAcknowledgement { running_runs, .. }) => {
+                        QuiesceOutcome::Busy { running_runs }
                     }
+                    Err(_) => QuiesceOutcome::Unknown,
                 }
             }
-            // A server that cannot be asked has not been settled. Saying so is
-            // what lets the caller choose to wait rather than lose work.
             _ => QuiesceOutcome::ServerUnreachable,
-        }
+        };
+        quiesced.set(match &outcome {
+            QuiesceOutcome::Settled => QuiesceState::Settled,
+            QuiesceOutcome::Busy { running_runs } => QuiesceState::Busy {
+                running_runs: *running_runs,
+            },
+            QuiesceOutcome::Unknown | QuiesceOutcome::ServerUnreachable => QuiesceState::Unknown,
+        });
+        outcome
     }
 
     /// Lets the machine take work again after a stop was abandoned.
-    pub async fn resume(&self, quiesced: &Quiesced) {
-        quiesced.set(false);
-        let _ = self.post("/rpc/resume").send().await;
+    pub async fn resume(&self, quiesced: &Quiesced) -> bool {
+        let _operation = quiesced.operation().await;
+        quiesced.set(QuiesceState::Unknown);
+        let acknowledged = match self.post("/rpc/resume").send().await {
+            Ok(response) if response.status().is_success() => response
+                .json::<ResumeAcknowledgement>()
+                .await
+                .is_ok_and(|ack| ack.accepting_turns),
+            _ => false,
+        };
+        if acknowledged {
+            quiesced.set(QuiesceState::Running);
+        }
+        acknowledged
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_acknowledgements_are_never_safe_to_stop() {
+        use axum::{Router, routing::post};
+        for body in [
+            "",
+            "{}",
+            "not json",
+            r#"{"running_runs":"invalid"}"#,
+            r#"{"running_runs":0}"#,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().route("/rpc/quiesce", post(move || async move { body })),
+                )
+                .await
+                .unwrap();
+            });
+            let request = QuiesceRequest::new(format!("http://{address}"));
+            let held = Quiesced::new();
+            let outcome = request.run(&held).await;
+            assert_eq!(outcome, QuiesceOutcome::Unknown, "body: {body}");
+            assert!(!outcome.safe_to_stop(), "body: {body}");
+            assert_eq!(held.state(), QuiesceState::Unknown);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_decoded_acknowledgements_establish_busy_or_settled() {
+        use axum::{Json, Router, routing::post};
+        for running in [0_u32, 3] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().route(
+                        "/rpc/quiesce",
+                        post(move || async move {
+                            Json(serde_json::json!({"running_runs":running,"generation":1}))
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+            });
+            let held = Quiesced::new();
+            let outcome = QuiesceRequest::new(format!("http://{address}"))
+                .run(&held)
+                .await;
+            assert_eq!(outcome.safe_to_stop(), running == 0);
+            assert_eq!(
+                held.state(),
+                if running == 0 {
+                    QuiesceState::Settled
+                } else {
+                    QuiesceState::Busy {
+                        running_runs: running,
+                    }
+                }
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_requires_a_decoded_open_admission_acknowledgement() {
+        use axum::{Router, routing::post};
+        for (body, expected) in [
+            ("", false),
+            ("{}", false),
+            (r#"{"accepting_turns":false,"generation":2}"#, false),
+            (r#"{"accepting_turns":true,"generation":2}"#, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().route("/rpc/resume", post(move || async move { body })),
+                )
+                .await
+                .unwrap();
+            });
+            let held = Quiesced::new();
+            held.set(QuiesceState::Settled);
+            assert_eq!(
+                QuiesceRequest::new(format!("http://{address}"))
+                    .resume(&held)
+                    .await,
+                expected
+            );
+            assert_eq!(
+                held.state(),
+                if expected {
+                    QuiesceState::Running
+                } else {
+                    QuiesceState::Unknown
+                }
+            );
+            server.abort();
+        }
+    }
 
     #[test]
     fn only_a_settled_machine_is_safe_to_stop() {
@@ -110,26 +227,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_machine_reports_itself_held_even_when_the_call_fails() {
+    async fn failed_requests_report_unknown_instead_of_settled() {
         let request = QuiesceRequest::new("http://127.0.0.1:1".into());
         let quiesced = Quiesced::new();
 
         let outcome = request.run(&quiesced).await;
 
         assert_eq!(outcome, QuiesceOutcome::ServerUnreachable);
-        // The flag stays set: a refused stop is recoverable, a stop that races
-        // an unresponsive server is not.
-        assert!(quiesced.is_set());
+        // The request is not evidence that the server stopped writing.
+        assert_eq!(quiesced.state(), QuiesceState::Unknown);
     }
 
     #[tokio::test]
-    async fn resuming_clears_the_hold() {
+    async fn failed_resume_does_not_claim_the_server_is_running() {
         let request = QuiesceRequest::new("http://127.0.0.1:1".into());
         let quiesced = Quiesced::new();
-        quiesced.set(true);
+        quiesced.set(QuiesceState::Settled);
 
         request.resume(&quiesced).await;
 
-        assert!(!quiesced.is_set());
+        assert_eq!(quiesced.state(), QuiesceState::Unknown);
     }
 }

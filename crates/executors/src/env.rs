@@ -85,30 +85,6 @@ impl ExecutionEnv {
         }
     }
 
-    pub fn apply_to_command(&self, command: &mut Command) {
-        for (key, value) in &self.vars {
-            command.env(key, value);
-        }
-        command.env_remove("CHRO_API_TOKEN");
-        command.env_remove("CHRO_OWNER_TOKEN");
-    }
-
-    /// Apply the variables to a command that may start a process shared
-    /// across sessions: chro's session identity is neither passed on nor
-    /// inherited from this server's own environment.
-    pub fn apply_to_shared_process_command(&self, command: &mut Command) {
-        for (key, value) in &self.vars {
-            if !SESSION_IDENTITY_ENV.contains(&key.as_str()) {
-                command.env(key, value);
-            }
-        }
-        command.env_remove("CHRO_API_TOKEN");
-        command.env_remove("CHRO_OWNER_TOKEN");
-        for key in SESSION_IDENTITY_ENV {
-            command.env_remove(key);
-        }
-    }
-
     pub fn contains_key(&self, key: &str) -> bool {
         self.vars.contains_key(key)
     }
@@ -118,62 +94,100 @@ impl ExecutionEnv {
     }
 }
 
-#[cfg(test)]
-mod shared_process_tests {
-    use super::*;
-
-    #[test]
-    fn a_shared_process_gets_no_session_identity() {
-        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
-        env.insert(SESSION_ENV, "fix-login");
-        env.insert(SESSION_TOKEN_ENV, "secret");
-        env.insert("NO_COLOR", "1");
-
-        let mut command = process::tokio_command("true");
-        command.env(RUNTIME_FILE_ENV, "/data/chro/runtime.json");
-        env.apply_to_shared_process_command(&mut command);
-
-        let envs: std::collections::HashMap<_, _> = command
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.map(|v| v.to_owned()),
-                )
-            })
-            .collect();
-        assert_eq!(envs.get("NO_COLOR"), Some(&Some("1".into())));
-        for key in SESSION_IDENTITY_ENV {
-            // Removed: `None` means unset in the child, not inherited.
-            assert_eq!(envs.get(key), Some(&None), "{key} must be removed");
-        }
-    }
+/// Environment at the executor process boundary. Only a session process may
+/// receive the server routing markers and explicitly supplied session identity.
+/// Owner credentials never cross this boundary, including when a profile
+/// attempts to supply them.
+#[derive(Debug, Clone, Default)]
+pub struct EnvPolicy {
+    vars: HashMap<String, String>,
+    session_identity: bool,
+    remove_inherited: Vec<String>,
+    remove_prefixes: Vec<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    #[cfg(unix)]
-    use super::*;
+impl EnvPolicy {
+    pub fn session(env: &ExecutionEnv) -> Self {
+        let mut vars: HashMap<String, String> = [RUNTIME_FILE_ENV, "CHRO_SERVER_INSTANCE"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
+            .collect();
+        vars.extend(env.vars.clone());
+        Self {
+            vars,
+            session_identity: true,
+            ..Self::default()
+        }
+    }
 
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn agent_cannot_inherit_or_override_sidecar_credential() {
-        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
-        env.insert("CHRO_API_TOKEN", "profile-token");
-        env.insert("CHRO_SESSION_TOKEN", "turn-token");
-        let mut command = process::tokio_command("/bin/sh");
-        command.env("CHRO_API_TOKEN", "inherited-token");
-        command.args([
-            "-c",
-            "printf '%s:%s' \"${CHRO_API_TOKEN-unset}\" \"$CHRO_SESSION_TOKEN\"",
-        ]);
-        env.apply_to_command(&mut command);
-        let output = command.output().await.unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            "unset:turn-token"
-        );
+    pub fn shared(env: &ExecutionEnv) -> Self {
+        Self {
+            vars: env.vars.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn helper() -> Self {
+        Self::default()
+    }
+
+    /// Harness defaults yield to explicit profile settings.
+    pub fn defaults(mut self, vars: &[(&str, &str)]) -> Self {
+        for (key, value) in vars {
+            self.vars
+                .entry((*key).into())
+                .or_insert_with(|| (*value).into());
+        }
+        self
+    }
+
+    pub fn set(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.vars.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn without_inherited(mut self, key: &str) -> Self {
+        self.remove_inherited.push(key.into());
+        self
+    }
+
+    pub fn without_inherited_prefix(mut self, prefix: &str) -> Self {
+        self.remove_prefixes.push(prefix.into());
+        self
+    }
+
+    pub(crate) fn apply(&self, command: &mut Command) {
+        for key in SESSION_IDENTITY_ENV {
+            command.env_remove(key);
+        }
+        for key in &self.remove_inherited {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            if self
+                .remove_prefixes
+                .iter()
+                .any(|prefix| key.to_string_lossy().starts_with(prefix))
+            {
+                command.env_remove(key);
+            }
+        }
+        for (key, value) in &self.vars {
+            if ["CHRO_API_TOKEN", "CHRO_OWNER_TOKEN"]
+                .iter()
+                .any(|credential| credential.eq_ignore_ascii_case(key))
+            {
+                continue;
+            }
+            if self.session_identity
+                || !SESSION_IDENTITY_ENV
+                    .iter()
+                    .any(|identity| identity.eq_ignore_ascii_case(key))
+            {
+                command.env(key, value);
+            }
+        }
+        command.env_remove("CHRO_API_TOKEN");
+        command.env_remove("CHRO_OWNER_TOKEN");
     }
 }

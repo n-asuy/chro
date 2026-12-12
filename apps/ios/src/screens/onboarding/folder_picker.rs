@@ -1,6 +1,5 @@
-//! "Select workspace" (folder-picker-dialog.tsx): browse the desktop's
-//! folders, then open the chosen one as a project (lib/open-workspace.ts)
-//! (SwiftUI app: Onboarding/FolderPickerScreen.swift).
+//! "Select workspace" (folder-picker-dialog.tsx): browse the desktop's folders,
+//! then open the chosen one as a project (lib/open-workspace.ts).
 use crate::screens::sessions::store::Workspace;
 use crate::services::projects::{DirectoryEntry, DirectoryListing, ProjectSummary};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};

@@ -5,13 +5,9 @@
 //! changes; every other read shares the previous result.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use ::workspace::TabId;
-use backend_protocol::{Task, TaskId};
-
-use crate::shell::PendingTaskOverlay;
+use backend_protocol::Task;
 
 /// A derived session list and the generation that names its contents. Two
 /// reads with the same generation saw the same list.
@@ -66,13 +62,12 @@ impl PartialEq for SameFeed {
     }
 }
 
-/// Everything the displayed session list depends on.
+/// Everything the displayed session list depends on: the feed, and the
+/// writes in flight named by the revision they were last edited at.
 #[derive(PartialEq)]
 pub(in crate::shell) struct DisplayInputs {
     pub(in crate::shell) feed: SameFeed,
-    pub(in crate::shell) promoted_tasks: HashMap<TaskId, Task>,
-    pub(in crate::shell) pending_task_rows: HashMap<TabId, PendingTaskOverlay>,
-    pub(in crate::shell) title_overrides: HashMap<TaskId, String>,
+    pub(in crate::shell) local_revision: u64,
 }
 
 #[cfg(test)]

@@ -144,13 +144,14 @@ impl ChroShell {
     pub(super) fn edge_customize_lines(
         &self,
         submenu: Option<crate::sidebar_view::CustomizeSubmenu>,
+        cx: &App,
     ) -> Vec<sidebar_customize::Line> {
         use sidebar_customize::{CustomizeAction, Item, Line};
         match submenu {
-            Some(submenu) => self.customize_submenu_lines(submenu),
+            Some(submenu) => self.customize_submenu_lines(submenu, cx),
             None => {
                 let mut lines = self
-                    .customize_main_lines()
+                    .customize_main_lines(cx)
                     .into_iter()
                     .filter(|line| {
                         !matches!(
@@ -174,6 +175,7 @@ impl ChroShell {
     pub(super) fn edge_customize_height(
         &self,
         submenu: Option<crate::sidebar_view::CustomizeSubmenu>,
+        cx: &App,
     ) -> f32 {
         let back = if submenu.is_some() {
             CUSTOMIZE_ITEM_HEIGHT
@@ -183,7 +185,7 @@ impl ChroShell {
         CUSTOMIZE_PADDING * 2.0
             + back
             + self
-                .edge_customize_lines(submenu)
+                .edge_customize_lines(submenu, cx)
                 .iter()
                 .map(|line| match line {
                     sidebar_customize::Line::Heading { .. } => CUSTOMIZE_HEADING_HEIGHT,
@@ -233,7 +235,7 @@ impl ChroShell {
         if let Some(open) = submenu {
             // The submenu replaces the main items; its first row steps back.
             let title = self
-                .customize_main_lines()
+                .customize_main_lines(cx)
                 .into_iter()
                 .find_map(|line| match line {
                     Line::Item(item)
@@ -259,7 +261,11 @@ impl ChroShell {
                     })),
             );
         }
-        for (index, line) in self.edge_customize_lines(submenu).into_iter().enumerate() {
+        for (index, line) in self
+            .edge_customize_lines(submenu, cx)
+            .into_iter()
+            .enumerate()
+        {
             menu = menu.child(match line {
                 Line::Separator => div()
                     .pixel_snap_border()
@@ -649,7 +655,7 @@ impl ChroShell {
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             shell.edge.prefs.side = side;
                             shell.edge_save_preferences(cx);
-                            shell.dock_edge_panel_frame(window, true);
+                            shell.dock_edge_panel_frame(window, true, cx);
                             cx.notify();
                         })),
                 );

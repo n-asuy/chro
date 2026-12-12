@@ -1,6 +1,5 @@
-//! Colours of code and diffs (SwiftUI app: ChroDomain `ColorTokens.syntax`
-//! and the diff tokens). Light keeps the approved mock's colours; dark is the
-//! desktop diff viewer's dark theme.
+//! Colours of code and diffs. Light keeps the approved mock's colours; dark is
+//! the desktop diff viewer's dark theme.
 use crate::services::diff::TokenKind;
 use crate::theme::{Appearance, Theme};
 use gpui::{rgb, App, Hsla};

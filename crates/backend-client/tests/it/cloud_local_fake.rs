@@ -4,7 +4,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use backend_client::{BackendClient, ExecutionLocation, SendTaskMessageRequest};
+use backend_client::{ExecutionLocation, SendTaskMessageRequest};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,8 @@ type Requests = Arc<Mutex<Vec<(String, Value)>>>;
 
 #[tokio::test]
 async fn cloud_access_machine_actions_and_locations_match_the_wire() {
+    tokio::task::LocalSet::new().run_until(async {
+        let _driver_runtime = backend_api::test_support::install_tokio();
     let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let app = Router::new()
         .route("/rpc/cloud/status", get(|| async { Json(json!({"configured":true,"signed_in":true,"email":"fake@example.test","busy":false,"sign_in_url":null,"error":null})) }))
@@ -22,7 +24,7 @@ async fn cloud_access_machine_actions_and_locations_match_the_wire() {
         .route("/rpc/executions/claude", post(|State(seen): State<Requests>, Json(body): Json<Value>| async move { seen.lock().unwrap().push(("start".into(), body)); Json(json!({"execution_id": uuid::Uuid::nil(),"task_run_id":uuid::Uuid::nil(),"task_id":uuid::Uuid::nil(),"project_id":uuid::Uuid::nil(),"executor_session_id":uuid::Uuid::nil(),"task_slug":null,"task_run_slug":null})) }))
         .with_state(seen.clone());
     let (address, server) = super::support::serve(app).await;
-    let client = BackendClient::new(address);
+    let client = backend_client::native_client(address);
     let status = client.cloud_status().await.unwrap();
     assert_eq!(status.email.as_deref(), Some("fake@example.test"));
     let task = backend_client::TaskId::from_uuid(uuid::Uuid::nil());
@@ -47,7 +49,7 @@ async fn cloud_access_machine_actions_and_locations_match_the_wire() {
     let screen = client.cloud_screen(task).await.unwrap();
     assert_eq!(screen.url, "https://example.test/_screen/");
     let mut message = SendTaskMessageRequest::auto("hello");
-    message.execution_location = Some(ExecutionLocation::Cloud);
+    message.execution_location = Some(ExecutionLocation::Cloud.to_string());
     client.send_task_message(task, &message).await.unwrap();
     client
         .send_task_message(task, &SendTaskMessageRequest::auto("again"))
@@ -64,4 +66,5 @@ async fn cloud_access_machine_actions_and_locations_match_the_wire() {
     assert!(requests[4].1.get("execution_location").is_none());
     assert_eq!(requests[5].1["execution_location"], "cloud");
     server.abort();
+    }).await;
 }

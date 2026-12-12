@@ -189,7 +189,6 @@ impl ChroShell {
         if self.workspace.active_project().is_none() || self.modal_surface_covers_panes() {
             return;
         }
-        self.apply_native_pane_focus(cx);
         self.pane_maximized = !self.pane_maximized;
         cx.notify();
     }
@@ -228,14 +227,14 @@ impl ChroShell {
     pub(super) fn ensure_archived_limit(&mut self, cx: &mut Context<Self>) {
         if self.polish_state.limit_input.is_none() {
             let input = crate::input_chrome::build_text_input(cx, "GB");
-            let owner = cx.entity();
+            let owner = cx.weak_entity();
             input.update(cx, |input, _cx| {
                 input.set_on_submit(move |_, window, cx| {
                     // TextInput still holds its entity lease during submit.
                     let owner = owner.clone();
                     let window = window.window_handle();
                     cx.defer(move |cx| {
-                        owner.update(cx, |shell, cx| {
+                        let _ = owner.update(cx, |shell, cx| {
                             let _ =
                                 window.update(cx, |_, window, cx| shell.focus.focus(window, cx));
                             shell.save_archived_limit(cx);
@@ -549,10 +548,11 @@ impl ChroShell {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .p(px(16.0))
-            .rounded(px(16.0))
+            .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
+            .py(px(crate::settings_view::SETTINGS_ROW_PADDING_Y))
+            .rounded(px(crate::settings_view::SETTINGS_CARD_RADIUS))
             .border_1()
-            .border_color(p::card_border_alpha(0.3))
+            .border_color(p::card_border_alpha(0.35))
             .bg(p::card_bg())
             .child(self.merge_auto_archive_row(cx))
             .child(
@@ -566,16 +566,22 @@ impl ChroShell {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT,
+                                    ))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .child(self.text(T::ArchivedWorktreeLimitTitle)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_DESCRIPTION_LINE_HEIGHT,
+                                    ))
                                     .text_color(p::muted())
                                     .child(self.text(T::ArchivedWorktreeLimitDescription)),
                             ),
@@ -587,6 +593,14 @@ impl ChroShell {
                                 input_chrome(&input, cx)
                                     .w(px(80.0))
                                     .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p::card_border())
+                                    .bg(p::canvas())
+                                    .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
                                     .when(self.polish_state.limit_loading, |input| {
                                         input.opacity(0.4)
                                     })
@@ -594,18 +608,24 @@ impl ChroShell {
                             ),
                         )
                     })
-                    .child(div().text_size(px(12.0)).text_color(p::muted()).child("GB")),
+                    .child(
+                        div()
+                            .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                            .text_color(p::muted())
+                            .child("GB"),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(crate::settings_view::SETTINGS_DESCRIPTION_LINE_HEIGHT))
                     .text_color(p::muted())
                     .child(usage),
             )
             .when(!kept.is_empty(), |section| {
                 section.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(crate::settings_view::SETTINGS_META_SIZE))
                         .text_color(p::muted())
                         .child(self.text(T::ArchivedWorktreeLimitKeptTitle)),
                 )
@@ -615,10 +635,16 @@ impl ChroShell {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(12.0)).child(kept.worktree.path))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .font_family(p::MONO_FONT)
+                            .text_size(px(crate::settings_view::SETTINGS_META_SIZE))
+                            .line_height(px(crate::settings_view::SETTINGS_META_LINE_HEIGHT))
+                            .child(kept.worktree.path),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::settings_view::SETTINGS_META_SIZE))
                             .text_color(p::muted())
                             .child(format!(
                                 "{} · {}",
@@ -653,7 +679,9 @@ impl ChroShell {
 
     pub(super) fn request_session_delete(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
         let title = self
-            .task_for_ui(task_id)
+            .sessions
+            .read(cx)
+            .display_task(task_id)
             .map(|task| task.title)
             .or_else(|| {
                 self.archive_list
@@ -706,10 +734,11 @@ impl ChroShell {
             return;
         };
         let id = task.id;
+        let busy = self.session_activity(&task, cx).is_busy();
         let previous = task.status;
         let request = async move {
             let client = backend;
-            if task.active_session_id.is_some() {
+            if busy {
                 client.cancel_task(id).await?;
             }
             client.update_task_status(id, TaskStatus::Cancelled).await

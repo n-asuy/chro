@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ::workspace::TabId;
 use backend_protocol::TaskId;
-use gpui::{Entity, ListOffset, ListState, Pixels, Point};
+use gpui::{ListOffset, ListState, Pixels, Point, WeakEntity};
 use ui_core::host::Tick;
 
 use crate::mermaid::MermaidDiagram;
@@ -235,7 +235,7 @@ pub(in crate::shell) struct ConversationListView {
     pub(super) renders: u64,
     pub(super) subscriptions: Vec<gpui::Subscription>,
     pub(in crate::shell) tab_id: TabId,
-    pub(in crate::shell) shell: Entity<ChroShell>,
+    pub(in crate::shell) shell: WeakEntity<ChroShell>,
     pub(in crate::shell) state: ListState,
     pub(in crate::shell) content: ConversationListContent,
     pub(in crate::shell) registry: SharedSelectionRegistry,
@@ -276,7 +276,7 @@ pub(in crate::shell) struct ConversationMessageNavView {
     pub(super) tick_motion: Vec<crate::motion::ValueTween<2>>,
     pub(super) tick_geometry: Option<(usize, u32, u32, Arc<Vec<f32>>)>,
     pub(in crate::shell) tab_id: TabId,
-    pub(in crate::shell) shell: Entity<ChroShell>,
+    pub(in crate::shell) shell: WeakEntity<ChroShell>,
     pub(in crate::shell) state: ListState,
     pub(in crate::shell) items: Arc<Vec<ConversationNavTurn>>,
     pub(super) presence: crate::motion::SurfaceStore,
@@ -486,6 +486,10 @@ pub(in crate::shell) struct ConversationInlineText {
 pub(in crate::shell) struct ExpandedMermaidState {
     pub(in crate::shell) identity: String,
     pub(in crate::shell) diagram: MermaidDiagram,
+    /// The diagram's zoom, 1.0 at its natural size.
+    pub(in crate::shell) scale: f32,
+    /// The modal's scroll area, so a pinch keeps the point under the pointer.
+    pub(in crate::shell) scroll: gpui::ScrollHandle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

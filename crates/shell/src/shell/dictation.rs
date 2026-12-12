@@ -326,7 +326,7 @@ impl ChroShell {
             self.finish_dictation(false, cx);
             return;
         }
-        if !self.voice_supported() || !self.composer_destination_available(tab) {
+        if !self.voice_supported() || !self.composer_destination_available(tab, cx) {
             return;
         }
         if !self.dictation.model_installed() {
@@ -821,70 +821,109 @@ impl ChroShell {
             .get(LANGUAGE_KEY)
             .and_then(serde_json::Value::as_str);
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .p(px(20.))
-            .rounded(px(16.))
-            .border_1()
-            .border_color(p::card_border())
-            .bg(p::card_bg())
-            .text_size(px(13.))
+            .gap(px(8.))
             .child(
                 div()
+                    .px(px(2.))
+                    .text_size(px(crate::settings_view::SETTINGS_SECTION_TITLE_SIZE))
+                    .line_height(px(crate::settings_view::SETTINGS_SECTION_TITLE_LINE_HEIGHT))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p::text())
                     .child(self.voice_text("Dictation", "音声入力")),
             )
-            .child(self.laid_out_for(
-                vec!["dictation.model".into()],
-                self.dictation_notice_row(
-                    self.voice_model_notice(),
-                    |shell, cx| shell.voice_model_action(cx),
-                    cx,
-                ),
-            ))
             .child(
                 div()
-                    .mt(px(8.))
-                    .child(self.voice_text("Spoken language", "話す言語")),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p::muted())
-                    .child(self.voice_text(
-                        "Automatic follows your Mac’s preferred languages.",
-                        "自動ではMacの優先言語を使用します。",
-                    )),
-            )
-            .child(
-                div().flex().flex_wrap().gap(px(6.)).children(
-                    std::iter::once((
-                        String::new(),
-                        self.voice_text("Automatic", "自動").to_owned(),
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
+                    .rounded(px(crate::settings_view::SETTINGS_CARD_RADIUS))
+                    .border_1()
+                    .border_color(p::card_border_alpha(0.35))
+                    .bg(p::card_bg())
+                    .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                    .child(self.laid_out_for(
+                        vec!["dictation.model".into()],
+                        self.dictation_notice_row(
+                            self.voice_model_notice(),
+                            |shell, cx| shell.voice_model_action(cx),
+                            cx,
+                        ),
                     ))
-                    .chain(self.dictation.languages().iter().cloned())
-                    .map(|(code, label)| {
-                        let active = chosen.unwrap_or("") == code;
-                        let control = format!("dictation.language:{code}");
-                        self.laid_out_for(
-                            vec![control],
-                            div()
-                                .id(SharedString::from(format!("dictation-language-{code}")))
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(if active { p::blue() } else { p::card_border() })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p::hover()))
-                                .on_click(cx.listener(move |shell, _, _, cx| {
-                                    shell.set_dictation_language(&code, cx);
-                                }))
-                                .child(label),
-                        )
-                    }),
-                ),
+                    .child(
+                        div()
+                            .pt(px(10.))
+                            .border_t_1()
+                            .border_color(p::card_border_alpha(0.3))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT,
+                                    ))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.voice_text("Spoken language", "話す言語")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_DESCRIPTION_LINE_HEIGHT,
+                                    ))
+                                    .text_color(p::muted())
+                                    .child(self.voice_text(
+                                        "Automatic follows your Mac’s preferred languages.",
+                                        "自動ではMacの優先言語を使用します。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div().flex().flex_wrap().gap(px(6.)).children(
+                            std::iter::once((
+                                String::new(),
+                                self.voice_text("Automatic", "自動").to_owned(),
+                            ))
+                            .chain(self.dictation.languages().iter().cloned())
+                            .map(|(code, label)| {
+                                let active = chosen.unwrap_or("") == code;
+                                let control = format!("dictation.language:{code}");
+                                self.laid_out_for(
+                                    vec![control],
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "dictation-language-{code}"
+                                        )))
+                                        .h(px(crate::settings_view::SETTINGS_BUTTON_HEIGHT))
+                                        .px(px(9.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(if active {
+                                            p::blue()
+                                        } else {
+                                            p::card_border()
+                                        })
+                                        .text_size(px(
+                                            crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                                        ))
+                                        .when(active, |chip| chip.font_weight(FontWeight::MEDIUM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p::hover()))
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.set_dictation_language(&code, cx);
+                                        }))
+                                        .child(label),
+                                )
+                            }),
+                        ),
+                    ),
             )
             .into_any_element()
     }

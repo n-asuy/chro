@@ -13,8 +13,8 @@ use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use db::types::{ArchiveReason, MergeStatus, RunStatus, TaskStatus};
 #[cfg(unix)]
 use local_runtime::GhCli;
+use local_runtime::TaskService;
 use local_runtime::{KeepReason, LocalRuntime, MergeArchiveOutcome};
-use runtime::{Runtime, TaskService};
 use uuid::Uuid;
 
 use super::support::git;

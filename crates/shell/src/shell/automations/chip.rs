@@ -10,11 +10,11 @@ use crate::automations::list::schedule_chip_label;
 
 impl ChroShell {
     /// "Codex · GPT-5.6 Sol · Medium": the agent, then the overrides it carries.
-    fn automation_agent_detail(&self, profile: Option<&ExecutorProfileId>) -> String {
+    fn automation_agent_detail(&self, profile: Option<&ExecutorProfileId>, cx: &App) -> String {
         let Some(profile) = profile else {
             return self.text(T::AutomationAgentDefault).to_owned();
         };
-        let catalog = self.runtime_models();
+        let catalog = self.agents.read(cx).runtime_models();
         let mut parts = vec![self.executor_option_label(profile.executor).to_owned()];
         if profile.model.is_some() {
             parts.push(runtime_options::model_label(profile, &catalog));
@@ -101,7 +101,7 @@ impl ChroShell {
             (self.text(T::AutomationFieldNext), next, false),
             (
                 self.text(T::AutomationFieldAgent),
-                self.automation_agent_detail(automation.executor_profile.as_ref()),
+                self.automation_agent_detail(automation.executor_profile.as_ref(), cx),
                 false,
             ),
             (

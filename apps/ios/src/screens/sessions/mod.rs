@@ -1,4 +1,4 @@
-//! The session list, the workspace's root screen (SwiftUI app: Sessions/).
+//! The session list, the workspace's root screen.
 pub mod layout;
 pub mod list;
 pub mod palette;

@@ -7,7 +7,7 @@ pub(super) use preview::*;
 use super::*;
 
 impl ChroShell {
-    pub(super) fn palette_sections(&self) -> Vec<PaletteSection> {
+    pub(super) fn palette_sections(&self, cx: &App) -> Vec<PaletteSection> {
         let mut commands = vec![PaletteCommand {
             id: "new-chat".into(),
             label: self.text(T::NewChat).into(),
@@ -29,8 +29,9 @@ impl ChroShell {
             });
         }
         let projects = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .filter(|project| !project.is_general && !project.git_repo_path.is_empty())
             .map(|project| PaletteProject {
@@ -39,7 +40,8 @@ impl ChroShell {
             })
             .collect::<Vec<_>>();
         let mut palette_tasks = self
-            .session_state
+            .sessions
+            .read(cx)
             .display_tasks()
             .tasks
             .iter()
@@ -51,14 +53,12 @@ impl ChroShell {
             .into_iter()
             .map(|task| {
                 let task_id = task.id.to_string();
-                let marker = crate::session_read_state::marker(
-                    &task,
-                    crate::session_read_state::last_viewed_at(&self.draft_ui_state, &task_id),
-                    self.automations.store.is_quiet(task.id),
-                );
+                let activity = self.session_activity(&task, cx);
+                let marker = self.session_marker(&task, cx);
                 let project_name = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == task.project_id)
                     .and_then(|project| (!project.is_general).then(|| project.name.clone()));
@@ -69,11 +69,11 @@ impl ChroShell {
                         self.text(T::SessionUnresolved),
                     ),
                     project_name,
-                    needs_input: task.awaiting_input,
+                    needs_input: activity.needs_input(),
                     failed: marker == TaskStatusMarker::FailedUnread,
                     completed: marker == TaskStatusMarker::CompletedUnread,
                     cleaned: marker == TaskStatusMarker::Cleaned,
-                    running: task.active_session_id.is_some(),
+                    running: activity.is_busy(),
                     updated_at: task.updated_at.to_rfc3339(),
                 }
             })
@@ -86,8 +86,8 @@ impl ChroShell {
         )
     }
 
-    pub(super) fn palette_items(&self) -> Vec<PaletteItem> {
-        self.palette_sections()
+    pub(super) fn palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+        self.palette_sections(cx)
             .into_iter()
             .flat_map(|section| section.items)
             .collect()
@@ -136,7 +136,7 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = self.palette_items();
+        let items = self.palette_items(cx);
         let Some(item) = items
             .get(self.workspace.command_palette.active_index)
             .cloned()
@@ -149,9 +149,6 @@ impl ChroShell {
             PaletteItem::Command(command) if command.id == "new-chat" => self.open_general_chat(cx),
             PaletteItem::Command(command) if command.id == "open-browser" => {
                 self.open_browser_tab(cx)
-            }
-            PaletteItem::Command(command) if command.id == "open-cdp-browser" => {
-                self.open_cdp_browser_tab(cx)
             }
             PaletteItem::Command(command) if command.id == "open-terminal" => {
                 self.open_terminal_tab(window, cx)
@@ -184,9 +181,9 @@ impl ChroShell {
         }
     }
 
-    fn active_palette_preview_key(&self) -> Option<TaskPreviewKey> {
+    fn active_palette_preview_key(&self, cx: &App) -> Option<TaskPreviewKey> {
         let item = self
-            .palette_items()
+            .palette_items(cx)
             .get(self.workspace.command_palette.active_index)
             .cloned()?;
         let PaletteItem::Session(session) = item else {
@@ -205,12 +202,13 @@ impl ChroShell {
         if !self.workspace.command_palette.open {
             return;
         }
-        let Some(key) = self.active_palette_preview_key() else {
+        let Some(key) = self.active_palette_preview_key(cx) else {
             return;
         };
         if self
-            .session_state
-            .task_previews
+            .sessions
+            .read(cx)
+            .task_previews()
             .get(&key.task_id)
             .is_some_and(|preview| {
                 preview.updated_at == key.updated_at && preview.awaiting_input == key.awaiting_input
@@ -222,10 +220,10 @@ impl ChroShell {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
-            let _ = shell.update(cx, |shell, _cx| {
+            let _ = shell.update(cx, |shell, cx| {
                 if shell.workspace.command_palette.open
                     && shell.palette_preview_generation == generation
-                    && shell.active_palette_preview_key().as_ref() == Some(&key)
+                    && shell.active_palette_preview_key(cx).as_ref() == Some(&key)
                 {
                     shell.api.request_task_preview(key);
                 }

@@ -6,15 +6,15 @@ use super::components::{
 };
 use super::SettingsSheet;
 use crate::services::cloud::{text as cloud_text, CloudAccess, CloudControl};
-use crate::services::flags::FeatureFlag;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use domain_rules::flags::Flag;
 use gpui::{div, prelude::*, px, AnyElement, App, Context, IntoElement};
 
 /// A feature with wording. This list, not the flag registry, decides what
 /// appears: a flag for half-built work stays invisible. The edge toolbar is a
 /// desktop window and is left out.
-const FEATURES: [(FeatureFlag, &str, &str); 1] = [(
-    FeatureFlag::SessionReferencesPopover,
+const FEATURES: [(Flag, &str, &str); 1] = [(
+    Flag::SessionReferencesPopover,
     "Task references",
     "Show which tasks a session uses, and which reference it, from the composer.",
 )];

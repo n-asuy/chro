@@ -2,6 +2,7 @@
 //!
 //! This module provides the `CodingAgent` enum and `StandardCodingAgentExecutor` trait.
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod acp;
 pub mod antigravity;
 pub mod claude;
@@ -21,8 +22,7 @@ use events::MsgStore;
 use log_types::LogEntry;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sqlx::Type;
-use strum_macros::{Display, EnumDiscriminants, EnumString, VariantNames};
+use strum_macros::{Display, VariantNames};
 use thiserror::Error;
 use ts_rs::TS;
 
@@ -34,7 +34,7 @@ use crate::{
         antigravity::Antigravity, claude::ClaudeCode, codex::Codex, gemini::Gemini, grok::Grok,
         hermes::Hermes, pi::Pi,
     },
-    process::ExecutionProcess,
+    process::{ExecutionProcess, ProcessExit},
     profile::ExecutorConfig,
 };
 
@@ -86,32 +86,13 @@ pub enum ExecutorError {
     UnsafeWindowsBatchArguments(String),
 }
 
-/// CodingAgent enum with enum_dispatch for trait dispatch.
-/// The BaseCodingAgent discriminant is auto-generated.
+pub use agent_identity::BaseCodingAgent;
+
+/// Executor implementations keyed by the shared agent identity.
 #[enum_dispatch]
-#[derive(
-    Debug, Clone, Serialize, Deserialize, PartialEq, TS, Display, EnumDiscriminants, VariantNames,
-)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, Display, VariantNames)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-#[strum_discriminants(
-    name(BaseCodingAgent),
-    derive(
-        EnumString,
-        Hash,
-        PartialOrd,
-        Ord,
-        strum_macros::Display,
-        Serialize,
-        Deserialize,
-        TS,
-        Type
-    ),
-    strum(serialize_all = "SCREAMING_SNAKE_CASE"),
-    ts(export),
-    serde(rename_all = "SCREAMING_SNAKE_CASE"),
-    sqlx(type_name = "TEXT", rename_all = "SCREAMING_SNAKE_CASE")
-)]
 pub enum CodingAgent {
     ClaudeCode(ClaudeCode),
     Codex(Codex),
@@ -120,15 +101,6 @@ pub enum CodingAgent {
     Grok(Grok),
     Antigravity(Antigravity),
     Hermes(Hermes),
-}
-
-impl BaseCodingAgent {
-    /// Whether a cloud machine can run this agent: its image carries the
-    /// Claude Code, Codex and pi CLIs. Hermes needs the person's own gateway
-    /// and Antigravity a desktop install, so both run only on this computer.
-    pub fn runs_in_cloud(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex | Self::Pi)
-    }
 }
 
 impl Default for CodingAgent {
@@ -143,24 +115,19 @@ impl CodingAgent {
     }
 
     pub fn capabilities(&self) -> Vec<BaseAgentCapability> {
-        match self {
-            Self::ClaudeCode(_) => vec![BaseAgentCapability::SessionFork],
-            Self::Codex(_) => vec![
-                BaseAgentCapability::SessionFork,
-                BaseAgentCapability::SetupHelper,
-            ],
-            Self::Pi(_) | Self::Hermes(_) => vec![BaseAgentCapability::SessionFork],
-            // Gemini has no fork primitive: a follow-up always appends to the
-            // resumed session, so branching is not advertised.
-            Self::Gemini(_) => vec![],
-            Self::Grok(_) => vec![BaseAgentCapability::SessionFork],
-            // The CLI cannot branch a conversation.
-            Self::Antigravity(_) => Vec::new(),
-        }
+        self.base_agent().capabilities()
     }
 
     pub fn base_agent(&self) -> BaseCodingAgent {
-        BaseCodingAgent::from(self)
+        match self {
+            Self::ClaudeCode(_) => BaseCodingAgent::ClaudeCode,
+            Self::Codex(_) => BaseCodingAgent::Codex,
+            Self::Pi(_) => BaseCodingAgent::Pi,
+            Self::Gemini(_) => BaseCodingAgent::Gemini,
+            Self::Grok(_) => BaseCodingAgent::Grok,
+            Self::Antigravity(_) => BaseCodingAgent::Antigravity,
+            Self::Hermes(_) => BaseCodingAgent::Hermes,
+        }
     }
 }
 
@@ -182,25 +149,128 @@ impl AvailabilityInfo {
     }
 }
 
-/// Result communicated through the exit signal
-#[derive(Debug, Clone, Copy)]
-pub enum ExecutorExitResult {
-    Success,
-    Failure,
+/// How a turn ended.
+///
+/// An executor reports `Succeeded`, `Failed` or `Cancelled` when its own
+/// protocol says so. It reports nothing when the process ends before the
+/// protocol has spoken (end of output, a read error, a crash); the runtime
+/// then records the process's end as `Crashed`. Nothing is ever assumed to
+/// have succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    Succeeded,
+    /// The agent's protocol reported the turn as failed.
+    Failed {
+        reason: String,
+    },
+    /// The turn was stopped on request.
+    Cancelled,
+    /// The process ended before its protocol reported how the turn ended.
+    Crashed {
+        exit: ProcessExit,
+    },
 }
 
-pub type ExecutorExitSignal = tokio::sync::oneshot::Receiver<ExecutorExitResult>;
+impl RunOutcome {
+    /// The outcome of a one-shot CLI, whose exit status is its protocol: a
+    /// clean exit succeeded, an exit code failed, and a signal is a crash.
+    pub fn from_exit_status(exit: ProcessExit) -> Self {
+        match (exit.code, &exit.signal) {
+            (Some(0), _) => Self::Succeeded,
+            (Some(code), _) => Self::Failed {
+                reason: format!("The agent exited with code {code}."),
+            },
+            (None, _) => Self::Crashed { exit },
+        }
+    }
+}
+
+pub type OutcomeReceiver = tokio::sync::oneshot::Receiver<RunOutcome>;
+
+/// Reports a turn's outcome once. The first report wins and later ones are
+/// ignored. When every sender is dropped without a report the receiver
+/// closes, which means the protocol never decided.
+#[derive(Clone)]
+pub struct OutcomeSender {
+    inner: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<RunOutcome>>>>,
+}
+
+impl OutcomeSender {
+    pub fn channel() -> (Self, OutcomeReceiver) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                inner: Arc::new(std::sync::Mutex::new(Some(sender))),
+            },
+            receiver,
+        )
+    }
+
+    pub fn report(&self, outcome: RunOutcome) {
+        let sender = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(sender) = sender {
+            let _ = sender.send(outcome);
+        }
+    }
+}
+
+/// How the runtime learns how a turn ended.
+#[derive(Debug)]
+pub enum TurnReport {
+    /// The agent's protocol reports it on this channel.
+    Protocol(OutcomeReceiver),
+    /// A one-shot CLI with no terminal event: its exit status is the outcome
+    /// (see [`RunOutcome::from_exit_status`]).
+    ExitStatus,
+}
+
+/// Mirror a child's stdout into the synthetic stream the runtime reads, and
+/// report the turn's outcome from the first line `outcome_of` recognizes as
+/// ending it. Output that ends without one reports nothing.
+pub(crate) fn report_from_stdout(
+    child: &mut AsyncGroupChild,
+    agent: &str,
+    outcome_of: fn(&str) -> Option<RunOutcome>,
+) -> Result<OutcomeReceiver, ExecutorError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let stdout = child.inner().stdout.take().ok_or_else(|| {
+        ExecutorError::Io(std::io::Error::other(format!(
+            "{agent} process missing stdout"
+        )))
+    })?;
+    let log =
+        crate::stdout_dup::LogWriter::new(crate::stdout_dup::create_stdout_pipe_writer(child)?);
+    let (outcome, receiver) = OutcomeSender::channel();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if log.log_raw(&line).await.is_err() {
+                break;
+            }
+            if let Some(ended) = outcome_of(&line) {
+                outcome.report(ended);
+            }
+        }
+    });
+    Ok(receiver)
+}
+
 pub type CancellationToken = tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct SpawnedChild {
     pub child: ExecutionProcess,
-    pub exit_signal: Option<ExecutorExitSignal>,
+    pub report: TurnReport,
     pub cancel: Option<CancellationToken>,
-    /// How long a stopped run waits for `exit_signal` after `cancel` before
-    /// the process is terminated. `None` terminates at once. An agent whose
-    /// turn outlives its process (Hermes' gateway runs it) needs the time to
-    /// cancel the turn itself.
+    /// How long a stopped run waits for the turn to end after `cancel`
+    /// before the process is terminated. `None` terminates at once. An agent
+    /// whose turn outlives its process (Hermes' gateway runs it) needs the
+    /// time to cancel the turn itself.
     pub stop_grace: Option<std::time::Duration>,
 }
 
@@ -208,7 +278,7 @@ impl From<AsyncGroupChild> for SpawnedChild {
     fn from(child: AsyncGroupChild) -> Self {
         Self {
             child: child.into(),
-            exit_signal: None,
+            report: TurnReport::ExitStatus,
             cancel: None,
             stop_grace: None,
         }
@@ -298,6 +368,15 @@ pub trait StandardCodingAgentExecutor {
         Ok(None)
     }
 
+    /// A commit proposal from a bounded prompt, without tools or a saved session.
+    async fn generate_commit_message(
+        &self,
+        _request: &str,
+        _env: &ExecutionEnv,
+    ) -> Result<Option<String>, ExecutorError> {
+        Ok(None)
+    }
+
     async fn get_availability_info(&self) -> AvailabilityInfo {
         let config_files_found = self
             .default_mcp_config_path()
@@ -333,6 +412,7 @@ pub type CodingAgentKind = BaseCodingAgent;
 #[cfg(test)]
 mod cloud_support_tests {
     use super::BaseCodingAgent;
+    use crate::agent_spec::AgentExecutionExt;
 
     #[test]
     fn only_the_agents_in_the_cloud_image_run_in_cloud() {
@@ -354,6 +434,41 @@ mod cloud_support_tests {
                 BaseCodingAgent::ClaudeCode,
                 BaseCodingAgent::Codex,
                 BaseCodingAgent::Pi
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_fork_tests {
+    use super::BaseCodingAgent;
+    use crate::agent_spec::AgentExecutionExt;
+
+    /// Antigravity's ACP server offers no `session/fork` and Gemini's CLI has
+    /// no fork flag: forking either has to carry a digest, or the first turn
+    /// fails (Antigravity) or appends to the source session (Gemini).
+    #[test]
+    fn only_agents_with_a_fork_primitive_fork_sessions() {
+        let forking: Vec<_> = [
+            BaseCodingAgent::ClaudeCode,
+            BaseCodingAgent::Codex,
+            BaseCodingAgent::Pi,
+            BaseCodingAgent::Gemini,
+            BaseCodingAgent::Grok,
+            BaseCodingAgent::Antigravity,
+            BaseCodingAgent::Hermes,
+        ]
+        .into_iter()
+        .filter(|agent| agent.forks_sessions())
+        .collect();
+        assert_eq!(
+            forking,
+            [
+                BaseCodingAgent::ClaudeCode,
+                BaseCodingAgent::Codex,
+                BaseCodingAgent::Pi,
+                BaseCodingAgent::Grok,
+                BaseCodingAgent::Hermes,
             ]
         );
     }

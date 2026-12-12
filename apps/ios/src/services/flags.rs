@@ -5,99 +5,50 @@
 use super::model::Observed;
 use super::Client;
 use crate::store::Defaults;
+use domain_rules::flags::{self, Flag, UserSwitches};
 use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// The desktop's flags the phone gates something with (lib/flags.generated.ts;
-/// the edge toolbar's is the desktop's own).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FeatureFlag {
-    CloudSessions,
-    SessionReferencesPopover,
-}
-
-impl FeatureFlag {
-    pub const ALL: [Self; 2] = [Self::CloudSessions, Self::SessionReferencesPopover];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::CloudSessions => "cloud_sessions",
-            Self::SessionReferencesPopover => "session_references_popover",
-        }
-    }
-
-    /// The value until the desktop's registry says otherwise.
-    pub fn is_on_by_default(self) -> bool {
-        false
-    }
-
-    /// Off until switched on; the others are on until switched off.
-    pub fn is_opt_in(self) -> bool {
-        self == Self::CloudSessions
-    }
-}
-
-/// The registry overlaid on the defaults, and this phone's switches.
+/// The registry overlaid on its defaults, and this phone's switches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeatureFlagState {
     resolved: HashMap<String, bool>,
-    /// Opt-out features switched off on this phone.
-    opted_out: BTreeSet<String>,
-    /// Opt-in features switched on on this phone.
-    opted_in: BTreeSet<String>,
+    switches: UserSwitches,
 }
 
 impl FeatureFlagState {
-    pub fn new(opted_out: BTreeSet<String>, opted_in: BTreeSet<String>) -> Self {
+    pub fn new(switches: UserSwitches) -> Self {
         let mut state = Self {
             resolved: HashMap::new(),
-            opted_out,
-            opted_in,
+            switches,
         };
         state.adopt(&HashMap::new());
         state
     }
 
-    /// The desktop's values over the defaults; a flag it does not name is at its default.
+    /// The desktop's values over the registry's defaults; a flag it does not
+    /// name (an older desktop) is at its default.
     pub fn adopt(&mut self, registry: &HashMap<String, bool>) {
-        self.resolved = FeatureFlag::ALL
-            .iter()
-            .map(|flag| (flag.key().to_owned(), flag.is_on_by_default()))
-            .collect();
+        self.resolved = flags::resolve_all().into_iter().collect();
         self.resolved
             .extend(registry.iter().map(|(k, v)| (k.clone(), *v)));
     }
 
-    pub fn is_offered(&self, flag: FeatureFlag) -> bool {
+    pub fn is_offered(&self, flag: Flag) -> bool {
         self.resolved.get(flag.key()).copied().unwrap_or(false)
     }
 
-    pub fn is_enabled(&self, flag: FeatureFlag) -> bool {
+    pub fn is_enabled(&self, flag: Flag) -> bool {
         // Cloud is offered locally; the desktop's Access separately authorizes its use.
-        if flag != FeatureFlag::CloudSessions && !self.is_offered(flag) {
-            return false;
-        }
-        if flag.is_opt_in() {
-            self.opted_in.contains(flag.key())
-        } else {
-            !self.opted_out.contains(flag.key())
-        }
+        let offered = flag == Flag::CloudSessions || self.is_offered(flag);
+        self.switches.is_on(flag.key(), offered)
     }
 
-    pub fn set_enabled(&mut self, flag: FeatureFlag, on: bool) {
-        let key = flag.key().to_owned();
-        let set = if flag.is_opt_in() {
-            &mut self.opted_in
-        } else {
-            &mut self.opted_out
-        };
-        if on == flag.is_opt_in() {
-            set.insert(key);
-        } else {
-            set.remove(&key);
-        }
+    pub fn set_enabled(&mut self, flag: Flag, on: bool) {
+        self.switches.set(flag.key(), on);
     }
 }
 
@@ -116,10 +67,7 @@ pub struct FeatureFlags {
 }
 
 impl FeatureFlags {
-    /// The UserDefaults keys of the phone's switches.
-    pub const OPT_OUTS_KEY: &'static str = "chro:beta-features-off";
-    pub const OPT_INS_KEY: &'static str = "chro:beta-features-on";
-
+    /// The phone's switches live in UserDefaults under the registry's keys.
     pub fn new(defaults: Arc<dyn Defaults>) -> Self {
         let read = |key| {
             defaults
@@ -127,7 +75,10 @@ impl FeatureFlags {
                 .and_then(|json| serde_json::from_str::<BTreeSet<String>>(&json).ok())
                 .unwrap_or_default()
         };
-        let state = FeatureFlagState::new(read(Self::OPT_OUTS_KEY), read(Self::OPT_INS_KEY));
+        let state = FeatureFlagState::new(UserSwitches {
+            opted_in: read(flags::OPT_INS_KEY),
+            opted_out: read(flags::OPT_OUTS_KEY),
+        });
         Self {
             flags: Observed::new(Flags {
                 state,
@@ -149,7 +100,7 @@ impl FeatureFlags {
             flags: Vec<Flag>,
         }
         let Ok(registry) = client
-            .json::<Registry>(RawRequest::get("/rpc/flags/registry"))
+            .json::<Registry>(RawRequest::route(&routes::FLAGS_REGISTRY, &[]))
             .await
         else {
             return;
@@ -177,24 +128,24 @@ impl FeatureFlags {
         self.flags.read(|f| f.loaded)
     }
 
-    pub fn is_offered(&self, flag: FeatureFlag) -> bool {
+    pub fn is_offered(&self, flag: Flag) -> bool {
         self.flags.read(|f| f.state.is_offered(flag))
     }
 
-    pub fn is_enabled(&self, flag: FeatureFlag) -> bool {
+    pub fn is_enabled(&self, flag: Flag) -> bool {
         self.flags.read(|f| f.state.is_enabled(flag))
     }
 
-    pub fn set_enabled(&self, flag: FeatureFlag, on: bool) {
-        let (out, ins) = self.flags.update(|flags| {
+    pub fn set_enabled(&self, flag: Flag, on: bool) {
+        let switches = self.flags.update(|flags| {
             flags.state.set_enabled(flag, on);
-            (flags.state.opted_out.clone(), flags.state.opted_in.clone())
+            flags.state.switches.clone()
         });
         let encode = |set: &BTreeSet<String>| serde_json::to_string(set).expect("strings encode");
         self.defaults
-            .set_string(Self::OPT_OUTS_KEY, Some(&encode(&out)));
+            .set_string(flags::OPT_OUTS_KEY, Some(&encode(&switches.opted_out)));
         self.defaults
-            .set_string(Self::OPT_INS_KEY, Some(&encode(&ins)));
+            .set_string(flags::OPT_INS_KEY, Some(&encode(&switches.opted_in)));
     }
 
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -216,10 +167,20 @@ mod tests {
     }
 
     #[test]
+    fn defaults_follow_the_desktops_registry() {
+        // The registry ships the references popover on; before the desktop
+        // answers, the phone must not hide it.
+        let state = FeatureFlagState::new(UserSwitches::default());
+        assert!(state.is_offered(Flag::SessionReferencesPopover));
+        assert!(state.is_enabled(Flag::SessionReferencesPopover));
+        assert!(!state.is_offered(Flag::CloudSessions));
+    }
+
+    #[test]
     fn the_desktop_offers_and_the_phone_switches_within_it() {
-        let mut state = FeatureFlagState::default();
-        state.adopt(&HashMap::new());
-        let references = FeatureFlag::SessionReferencesPopover;
+        let mut state = FeatureFlagState::new(UserSwitches::default());
+        let references = Flag::SessionReferencesPopover;
+        state.adopt(&HashMap::from([(references.key().to_owned(), false)]));
         assert!(!state.is_offered(references));
         assert!(!state.is_enabled(references));
         state.adopt(&HashMap::from([(references.key().to_owned(), true)]));
@@ -227,9 +188,9 @@ mod tests {
         state.set_enabled(references, false);
         assert!(!state.is_enabled(references));
         // Cloud is opt-in and not gated on the registry.
-        assert!(!state.is_enabled(FeatureFlag::CloudSessions));
-        state.set_enabled(FeatureFlag::CloudSessions, true);
-        assert!(state.is_enabled(FeatureFlag::CloudSessions));
+        assert!(!state.is_enabled(Flag::CloudSessions));
+        state.set_enabled(Flag::CloudSessions, true);
+        assert!(state.is_enabled(Flag::CloudSessions));
         // Withdrawn by the desktop: off whatever the switch says.
         state.set_enabled(references, true);
         state.adopt(&HashMap::from([(references.key().to_owned(), false)]));
@@ -244,7 +205,7 @@ mod tests {
                 &r.id,
                 json!({"status": 200, "body": {"flags": [
                     {"key": "session_references_popover", "enabled": true},
-                    {"key": "edge_toolbar", "enabled": true}
+                    {"key": "remote_hosts", "enabled": true}
                 ]}}),
             )],
             _ => default_answer(r),
@@ -255,16 +216,20 @@ mod tests {
         assert!(!flags.is_loaded());
         flags.load(&client).await;
         assert!(flags.is_loaded());
-        assert!(flags.is_enabled(FeatureFlag::SessionReferencesPopover));
-        flags.set_enabled(FeatureFlag::SessionReferencesPopover, false);
-        flags.set_enabled(FeatureFlag::CloudSessions, true);
+        assert!(flags.is_offered(Flag::RemoteHosts));
+        assert!(flags.is_enabled(Flag::SessionReferencesPopover));
+        flags.set_enabled(Flag::SessionReferencesPopover, false);
+        flags.set_enabled(Flag::CloudSessions, true);
 
         let relaunched = FeatureFlags::new(defaults.clone());
         relaunched.load(&client).await;
-        assert!(!relaunched.is_enabled(FeatureFlag::SessionReferencesPopover));
-        assert!(relaunched.is_enabled(FeatureFlag::CloudSessions));
+        assert!(!relaunched.is_enabled(Flag::SessionReferencesPopover));
+        assert!(relaunched.is_enabled(Flag::CloudSessions));
         relaunched.reset();
-        assert!(!relaunched.is_offered(FeatureFlag::SessionReferencesPopover));
+        assert!(
+            !relaunched.is_offered(Flag::RemoteHosts),
+            "back to the defaults"
+        );
         assert!(!relaunched.is_loaded());
         client.link().stop();
     }

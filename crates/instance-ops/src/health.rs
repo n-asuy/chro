@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::{HealthReport, OpsState, Quiesced};
+use crate::{HealthReport, OpsState, QuiesceState, Quiesced};
 
 /// Where the chro server is expected to answer.
 pub struct ServerProbe {
@@ -90,18 +90,18 @@ pub async fn report(probe: &ServerProbe, quiesced: &Quiesced, workspace: &str) -
     let server_healthy = probe.healthy().await;
     let (disk_free_bytes, memory_available_bytes) = machine_resources(workspace);
 
-    let state = if quiesced.is_set() {
-        // Deliberately reported ahead of server health: a quiesced server may
-        // legitimately be refusing work, and calling that "down" would make a
-        // successful stop look like a failure.
-        OpsState::Quiesced
-    } else if server_healthy {
-        OpsState::Running
-    } else {
-        OpsState::ServerDown
+    let quiesce_state = quiesced.state();
+    let state = match &quiesce_state {
+        QuiesceState::Settled => OpsState::Quiesced,
+        QuiesceState::Requested => OpsState::QuiesceRequested,
+        QuiesceState::Busy { .. } => OpsState::QuiesceBusy,
+        QuiesceState::Unknown => OpsState::QuiesceUnknown,
+        QuiesceState::Running if server_healthy => OpsState::Running,
+        QuiesceState::Running => OpsState::ServerDown,
     };
 
     HealthReport {
+        quiesce_state,
         state,
         server_healthy,
         last_activity_ms: probe.last_activity_ms().await,
@@ -113,6 +113,25 @@ pub async fn report(probe: &ServerProbe, quiesced: &Quiesced, workspace: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn health_never_calls_an_unacknowledged_quiesce_settled() {
+        let probe = ServerProbe::new("http://127.0.0.1:1".into());
+        let held = Quiesced::new();
+        for (state, expected) in [
+            (QuiesceState::Requested, OpsState::QuiesceRequested),
+            (
+                QuiesceState::Busy { running_runs: 2 },
+                OpsState::QuiesceBusy,
+            ),
+            (QuiesceState::Unknown, OpsState::QuiesceUnknown),
+        ] {
+            held.set(state.clone());
+            let report = report(&probe, &held, "/").await;
+            assert_eq!(report.quiesce_state, state);
+            assert_eq!(report.state, expected);
+        }
+    }
 
     #[test]
     fn the_workspace_disk_is_the_one_reported() {
@@ -140,7 +159,7 @@ mod tests {
     async fn a_quiesced_instance_is_not_mistaken_for_a_broken_one() {
         let probe = ServerProbe::new("http://127.0.0.1:1".into());
         let quiesced = Quiesced::new();
-        quiesced.set(true);
+        quiesced.set(QuiesceState::Settled);
 
         let report = report(&probe, &quiesced, "/").await;
 

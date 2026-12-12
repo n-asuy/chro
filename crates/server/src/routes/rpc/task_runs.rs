@@ -1,5 +1,20 @@
 //! Task run (execution) endpoints: CRUD, logs, merge, rebase, diff streaming.
 
+pub(crate) use server_contract::{
+    BranchStatusResponse, DelegateRequest, DelegateResponse, ForkRequest, ForkResponse,
+    MergeTaskRunRequest, MergeTaskRunResponse, QueueTaskMessageResponse, RebaseTaskRunRequest,
+    RebaseTaskRunResponse, ResolveFileResponse as TaskRunResolveFileResponse,
+    SendQueuedMessageNowResponse, SendTaskMessageRequest, StartExecutionSessionRequest,
+    StartExecutionSessionResponse, TaskDiffResponse, TaskRunAbsolutePathResponse,
+    TaskRunBranchListResponse as BranchListResponse, TaskRunEntriesQuery, TaskRunEnvelope,
+    TaskRunFileEnvelope, TaskRunFileQuery, TaskRunFileResponse, TaskRunRevealRequest,
+    TaskRunSelector, TaskRunTaskProjectResponse, TaskRunWithTaskResponse, TaskRunsResponse,
+    TaskTranscriptResponse, UpdateGitRequest,
+};
+use server_contract::{
+    EditQueuedMessageRequest, ReorderSessionQueueRequest, TaskRunResolveFileQuery, TaskTurnsQuery,
+    TaskTurnsResponse, WriteTaskRunFileRequest,
+};
 use std::{path::PathBuf, time::Instant};
 
 use axum::{
@@ -9,25 +24,19 @@ use axum::{
     routing::{delete, get, patch, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
-use db::{
-    models::{ForkMode, ProjectRecord, TaskMerge, TaskRecord, TaskRun},
-    types::RunStatus,
-};
-use executors::ExecutorProfileId;
+use db::models::{ProjectRecord, RunPageStart, TaskRecord, TaskRun, TaskSession};
+
 use filesystem::WorkspaceEntryDetail;
-use log_types::LogEntry;
-use runtime::{
-    ForkWorkspace, MessageOptions, ProjectFileService, Runtime, RuntimeError, SendOutcome,
-    SendTaskMessageParams, StartExecutionProcessParams, StartExecutionSessionParams,
-    TaskMessageMode, TaskService, WhenBusy,
+use local_runtime::{
+    MessageOptions, ProjectFileService, RuntimeError, SendOutcome, SendTaskMessageParams,
+    StartExecutionSessionParams, TaskMessageMode, TaskService, WhenBusy,
 };
-use serde::{Deserialize, Serialize};
+
 use uuid::Uuid;
 
 use super::asset_response::{read_asset, AssetQuery};
-use super::context_refs::{resolve_context_refs, ContextRefRequest};
-use super::images::{ImageListResponse, ImageResponse};
+use super::context_refs::resolve_context_refs;
+use super::images::ImageListResponse;
 use super::path_resolve::{
     read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
 };
@@ -44,10 +53,7 @@ pub(super) fn router() -> Router<AppState> {
 
     Router::new()
         .route("/executions/claude", post(start_execution_session))
-        .route("/task-runs", post(create_task_run))
         .route("/task-runs/:id/git", patch(update_task_run_git))
-        .route("/task-runs/:id/executions", post(start_execution_process))
-        .route("/task-runs/:id/status", patch(update_execution_status))
         .route("/task-runs/:id/cancel", post(cancel_execution))
         .route("/task-runs/:id/fork", post(fork_task_run))
         .route("/tasks/:id/fork", post(fork_task_latest))
@@ -64,10 +70,6 @@ pub(super) fn router() -> Router<AppState> {
         .route(
             "/tasks/:id/queue/:item_id/send",
             post(send_queued_message_now),
-        )
-        .route(
-            "/task-runs/:id/logs",
-            get(get_task_run_logs).post(append_task_run_logs),
         )
         .route("/task-runs/:id/diff", get(stream_task_run_diff))
         .route("/tasks/:id/transcript", get(get_task_transcript))
@@ -126,6 +128,7 @@ pub(super) fn router() -> Router<AppState> {
             get(get_latest_active_run),
         )
         .route("/tasks/:id/runs", get(get_task_runs))
+        .route("/tasks/:id/turns", get(get_task_turns))
         .route("/tasks/:id/images", get(list_task_images))
         .route(
             "/tasks/:id/images/upload",
@@ -133,45 +136,8 @@ pub(super) fn router() -> Router<AppState> {
         )
 }
 
-#[derive(Debug, Serialize)]
-struct TaskRunEnvelope {
-    task_run: TaskRun,
-}
-
-#[derive(Debug, Serialize)]
-struct ExecutionEnvelope {
-    execution: ExecutionProcessRecord,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunsResponse {
-    runs: Vec<TaskRun>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateTaskRunRequest {
-    task_id: Uuid,
-    executor: Option<String>,
-}
-
-async fn create_task_run(
-    State(state): State<AppState>,
-    Json(payload): Json<CreateTaskRunRequest>,
-) -> Result<Json<TaskRunEnvelope>, ApiError> {
-    let run = TaskService::new(state.runtime())
-        .create_task_run(payload.task_id, payload.executor)
-        .await?;
-
-    Ok(Json(TaskRunEnvelope { task_run: run }))
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateGitRequest {
-    branch: Option<String>,
-    target_branch: Option<String>,
-    container_ref: Option<String>,
-    workspace_path: Option<String>,
-}
+/// Most runs one turn page reads.
+const MAX_TURN_PAGE: usize = 200;
 
 async fn update_task_run_git(
     State(state): State<AppState>,
@@ -188,81 +154,9 @@ async fn update_task_run_git(
     let run = TaskService::new(state.runtime())
         .update_task_run_git(id, branch, target_branch, container_ref, workspace_path)
         .await?;
-    Ok(Json(TaskRunEnvelope { task_run: run }))
-}
-
-#[derive(Debug, Deserialize)]
-struct StartExecutionProcessRequest {
-    task_attempt_id: Uuid,
-    run_reason: Option<String>,
-    executor: Option<String>,
-    resume_session_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StartExecutionSessionRequest {
-    execution_location: Option<String>,
-    prompt: String,
-    workspace_path: String,
-    resume_session_id: Option<String>,
-    force_new_attempt: Option<bool>,
-    task_id: Option<Uuid>,
-    executor_profile_id: Option<ExecutorProfileId>,
-    image_ids: Option<Vec<Uuid>>,
-    /// If false, skip worktree creation and work directly in workspace_path.
-    /// Defaults to true for backward compatibility.
-    use_worktree: Option<bool>,
-    /// Base branch to create the worktree from.
-    /// If None, falls back to the current branch of the workspace (then "main").
-    target_branch: Option<String>,
-    #[serde(default)]
-    selected_skill_ids: Vec<String>,
-    #[serde(default)]
-    context_refs: Vec<ContextRefRequest>,
-}
-
-#[derive(Debug, Serialize)]
-struct StartExecutionSessionResponse {
-    execution_id: Uuid,
-    task_run_id: Uuid,
-    task_id: Uuid,
-    project_id: Uuid,
-    executor_session_id: Uuid,
-    task_slug: Option<String>,
-    task_run_slug: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TaskMessageRequestMode {
-    #[default]
-    Auto,
-    New,
-}
-
-impl From<TaskMessageRequestMode> for TaskMessageMode {
-    fn from(value: TaskMessageRequestMode) -> Self {
-        match value {
-            TaskMessageRequestMode::Auto => TaskMessageMode::Auto,
-            TaskMessageRequestMode::New => TaskMessageMode::New,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct SendTaskMessageRequest {
-    execution_location: Option<String>,
-    prompt: String,
-    #[serde(default)]
-    mode: TaskMessageRequestMode,
-    executor_profile_id: Option<ExecutorProfileId>,
-    image_ids: Option<Vec<Uuid>>,
-    use_worktree: Option<bool>,
-    target_branch: Option<String>,
-    #[serde(default)]
-    selected_skill_ids: Vec<String>,
-    #[serde(default)]
-    context_refs: Vec<ContextRefRequest>,
+    Ok(Json(TaskRunEnvelope {
+        task_run: super::wire::response(run)?,
+    }))
 }
 
 /// Run an execution-start flow on its own task, detached from the HTTP
@@ -286,40 +180,17 @@ where
 }
 
 fn start_execution_response(
-    result: &runtime::ExecutionSessionStart,
+    result: &local_runtime::ExecutionSessionStart,
 ) -> StartExecutionSessionResponse {
     StartExecutionSessionResponse {
         execution_id: result.task_run.id,
-        task_run_id: result.task_run.id,
-        task_id: result.task.id,
-        project_id: result.project.id,
+        task_run_id: result.task_run.id.into(),
+        task_id: result.task.id.into(),
+        project_id: result.project.id.into(),
         executor_session_id: result.executor_session_id,
         task_slug: result.task.slug.clone(),
         task_run_slug: result.task_run.slug.clone(),
     }
-}
-
-async fn start_execution_process(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(payload): Json<StartExecutionProcessRequest>,
-) -> Result<Json<ExecutionEnvelope>, ApiError> {
-    let id = resolve_task_run_id(state.pool(), &id).await?;
-    let runtime = state.runtime().clone();
-    let params = StartExecutionProcessParams {
-        run_reason: payload.run_reason.clone(),
-        executor: payload.executor.clone(),
-        resume_session_id: payload.resume_session_id.clone(),
-    };
-    let run = run_detached(async move {
-        TaskService::new(&runtime)
-            .start_execution_process(id, params)
-            .await
-    })
-    .await?;
-    Ok(Json(ExecutionEnvelope {
-        execution: ExecutionProcessRecord::from_run(&run, payload.task_attempt_id),
-    }))
 }
 
 async fn start_execution_session(
@@ -360,8 +231,8 @@ async fn start_execution_session(
         workspace_path: PathBuf::from(&payload.workspace_path),
         resume_session_id: payload.resume_session_id.clone(),
         force_new_attempt: payload.force_new_attempt,
-        task_id: payload.task_id,
-        executor_profile_id: payload.executor_profile_id.clone(),
+        task_id: payload.task_id.map(Into::into),
+        executor_profile_id: super::wire::request(payload.executor_profile_id.clone())?,
         image_ids: payload.image_ids.clone(),
         use_worktree: payload.use_worktree,
         target_branch: payload.target_branch.clone(),
@@ -407,67 +278,6 @@ async fn start_execution_session(
     Ok(Json(start_execution_response(&result)))
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateStatusRequest {
-    status: RunStatus,
-    exit_code: Option<i32>,
-}
-
-async fn update_execution_status(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(payload): Json<UpdateStatusRequest>,
-) -> Result<Json<ExecutionEnvelope>, ApiError> {
-    let id = resolve_task_run_id(state.pool(), &id).await?;
-    let run = TaskService::new(state.runtime())
-        .update_execution_status(id, payload.status, payload.exit_code)
-        .await?;
-
-    Ok(Json(ExecutionEnvelope {
-        execution: ExecutionProcessRecord::from_run(&run, id),
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct AppendLogsRequest {
-    entries: Vec<LogEntry>,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunLogsResponse {
-    entries: Vec<LogEntry>,
-}
-
-async fn append_task_run_logs(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(payload): Json<AppendLogsRequest>,
-) -> Result<StatusCode, ApiError> {
-    let id = resolve_task_run_id(state.pool(), &id).await?;
-    if payload.entries.is_empty() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let _ = TaskRun::get(state.pool(), id).await?;
-    state.runtime().append_logs(id, &payload.entries).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn get_task_run_logs(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<TaskRunLogsResponse>, ApiError> {
-    let id = resolve_task_run_id(state.pool(), &id).await?;
-    let entries = state.runtime().fetch_logs(id).await?;
-    Ok(Json(TaskRunLogsResponse { entries }))
-}
-
-#[derive(Debug, Serialize)]
-struct TaskTranscriptResponse {
-    task_id: Uuid,
-    markdown: String,
-}
-
 /// Render the markdown transcript for a task without writing to disk. The
 /// runtime inlines this content into prompts at execution time, so the
 /// desktop UI and CLI both rely on this read-only endpoint.
@@ -477,14 +287,10 @@ async fn get_task_transcript(
 ) -> Result<Json<TaskTranscriptResponse>, ApiError> {
     let task_id = resolve_task_id(state.pool(), &task_id).await?;
     let markdown = state.runtime().task_transcript_markdown(task_id).await?;
-    Ok(Json(TaskTranscriptResponse { task_id, markdown }))
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskRunSelector {
-    /// 1-indexed run sequence (chronological). When omitted, the latest run
-    /// for the task is used.
-    run: Option<u32>,
+    Ok(Json(TaskTranscriptResponse {
+        task_id: task_id.into(),
+        markdown,
+    }))
 }
 
 async fn resolve_task_run_for_task(
@@ -517,19 +323,9 @@ async fn cancel_task_execution(
 ) -> Result<StatusCode, ApiError> {
     let task_id = resolve_task_id(state.pool(), &task_id).await?;
     let run = resolve_task_run_for_task(&state, task_id, selector.run).await?;
-    state.runtime().cancel_execution(run.id).await?;
+    // A request: the run is stopping until its process is gone.
+    let _ended = state.runtime().stop_run(run.id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Serialize)]
-struct TaskDiffResponse {
-    task_id: Uuid,
-    task_run_id: Uuid,
-    branch_name: Option<String>,
-    target_branch: Option<String>,
-    status: RunStatus,
-    before_head_commit: Option<String>,
-    after_head_commit: Option<String>,
 }
 
 async fn get_task_diff(
@@ -540,11 +336,11 @@ async fn get_task_diff(
     let task_id = resolve_task_id(state.pool(), &task_id).await?;
     let run = resolve_task_run_for_task(&state, task_id, selector.run).await?;
     Ok(Json(TaskDiffResponse {
-        task_id,
-        task_run_id: run.id,
+        task_id: task_id.into(),
+        task_run_id: run.id.into(),
         branch_name: run.branch_name.clone(),
         target_branch: run.target_branch.clone(),
-        status: run.status,
+        status: super::wire::response(run.status)?,
         before_head_commit: run.before_head_commit.clone(),
         after_head_commit: run.after_head_commit.clone(),
     }))
@@ -595,24 +391,9 @@ async fn cancel_execution(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = resolve_task_run_id(state.pool(), &id).await?;
-    state.runtime().cancel_execution(id).await?;
+    // A request: the run is stopping until its process is gone.
+    let _ended = state.runtime().stop_run(id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize)]
-struct ForkRequest {
-    /// Omitted for General chats and non-git projects, where there is nothing to
-    /// choose: the fork always shares the source directory.
-    #[serde(default)]
-    workspace: Option<ForkWorkspace>,
-}
-
-#[derive(Debug, Serialize)]
-struct ForkResponse {
-    task: TaskRecord,
-    /// `digest` tells the client the conversation could not be duplicated, so it
-    /// can say why instead of silently starting a thinner session.
-    mode: ForkMode,
 }
 
 /// Branch the session at this run into a new task.
@@ -626,11 +407,18 @@ async fn fork_task_run(
 ) -> Result<Json<ForkResponse>, ApiError> {
     let id = resolve_task_run_id(state.pool(), &id).await?;
     let outcome = TaskService::new(state.runtime())
-        .fork_task(id, payload.workspace.unwrap_or(ForkWorkspace::Same))
+        .fork_task(
+            id,
+            super::wire::request(
+                payload
+                    .workspace
+                    .unwrap_or(server_contract::ForkWorkspace::Same),
+            )?,
+        )
         .await?;
     Ok(Json(ForkResponse {
-        task: outcome.task,
-        mode: outcome.mode,
+        task: super::wire::response(outcome.task)?,
+        mode: super::wire::response(outcome.mode)?,
     }))
 }
 
@@ -645,25 +433,19 @@ async fn fork_task_latest(
 ) -> Result<Json<ForkResponse>, ApiError> {
     let id = resolve_task_id(state.pool(), &id).await?;
     let outcome = TaskService::new(state.runtime())
-        .fork_task_latest(id, payload.workspace.unwrap_or(ForkWorkspace::Same))
+        .fork_task_latest(
+            id,
+            super::wire::request(
+                payload
+                    .workspace
+                    .unwrap_or(server_contract::ForkWorkspace::Same),
+            )?,
+        )
         .await?;
     Ok(Json(ForkResponse {
-        task: outcome.task,
-        mode: outcome.mode,
+        task: super::wire::response(outcome.task)?,
+        mode: super::wire::response(outcome.mode)?,
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct DelegateRequest {
-    /// The brief for the delegated work; becomes the child session's first
-    /// prompt (its boot prompt also carries a digest of the delegating
-    /// session).
-    prompt: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DelegateResponse {
-    task: TaskRecord,
 }
 
 /// Delegate a piece of this session's work to a new session.
@@ -679,7 +461,9 @@ async fn delegate_task(
     let task = TaskService::new(state.runtime())
         .delegate_task(id, payload.prompt, None, None)
         .await?;
-    Ok(Json(DelegateResponse { task }))
+    Ok(Json(DelegateResponse {
+        task: super::wire::response(task)?,
+    }))
 }
 
 async fn send_task_message(
@@ -692,7 +476,7 @@ async fn send_task_message(
     let request_started_at = Instant::now();
     let request_id = perf::request_id_from_headers(&headers);
     let image_count = payload.image_ids.as_ref().map_or(0, Vec::len);
-    let requested_mode = payload.mode;
+    let requested_mode = payload.mode.clone();
 
     perf::record_backend_event(
         "execution_request_received",
@@ -768,8 +552,17 @@ async fn message_params(
         prompt: payload.prompt.clone(),
         options: MessageOptions {
             execution_location,
-            mode: payload.mode.into(),
-            executor_profile_id: payload.executor_profile_id.clone(),
+            mode: match payload.mode {
+                server_contract::TaskMessageMode::Auto => TaskMessageMode::Auto,
+                server_contract::TaskMessageMode::New => TaskMessageMode::New,
+                ref other => {
+                    return Err(ApiError::BadRequest(format!(
+                        "unsupported message mode: {}",
+                        other.as_str()
+                    )))
+                }
+            },
+            executor_profile_id: super::wire::request(payload.executor_profile_id.clone())?,
             image_ids: payload.image_ids.clone(),
             use_worktree: payload.use_worktree,
             target_branch: payload.target_branch.clone(),
@@ -777,14 +570,6 @@ async fn message_params(
             context_refs,
         },
     })
-}
-
-#[derive(Debug, Serialize)]
-struct QueueTaskMessageResponse {
-    /// False when the session was idle and the message started a turn at once.
-    queued: bool,
-    /// The message's 1-based place in the queue, when it waits.
-    position: Option<u32>,
 }
 
 /// Send a message the composer wrote while a turn runs: it waits in the
@@ -835,11 +620,6 @@ async fn withdraw_queued_message(
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct EditQueuedMessageRequest {
-    prompt: String,
-}
-
 /// Rewrite a waiting message's text. Its place in the queue and the images,
 /// references and skills it carries stay as they were.
 async fn edit_queued_message(
@@ -854,12 +634,6 @@ async fn edit_queued_message(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
-struct ReorderSessionQueueRequest {
-    /// Every waiting message, in the order they should become turns.
-    item_ids: Vec<Uuid>,
-}
-
 /// Put the session's queue in a new order. Answers 409 if the queue changed
 /// since the caller read it; nothing moves then.
 async fn reorder_session_queue(
@@ -872,13 +646,6 @@ async fn reorder_session_queue(
         .reorder_queue(task_id, &payload.item_ids)
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Serialize)]
-struct SendQueuedMessageNowResponse {
-    /// False if the stopped turn was still winding down; the message then
-    /// waits at the front and starts as soon as it ends.
-    started: bool,
 }
 
 /// Send a waiting message now: stop the turn in flight and start this one.
@@ -926,17 +693,6 @@ async fn mark_worktree_deleted(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct MergeTaskRunRequest {
-    commit_message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct MergeTaskRunResponse {
-    merge_commit: String,
-    target_branch: String,
-}
-
 async fn merge_task_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -951,18 +707,6 @@ async fn merge_task_run(
         merge_commit: result.merge_commit,
         target_branch: result.target_branch,
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct RebaseTaskRunRequest {
-    new_base_branch: String,
-    old_base_branch: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct RebaseTaskRunResponse {
-    success: bool,
-    new_base_branch: String,
 }
 
 async fn rebase_task_run(
@@ -996,11 +740,6 @@ async fn abort_conflicts(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Serialize)]
-struct BranchListResponse {
-    branches: Vec<git::BranchInfo>,
-}
-
 async fn list_task_run_branches(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1010,19 +749,9 @@ async fn list_task_run_branches(
         .list_task_run_branches(id)
         .await?;
 
-    Ok(Json(BranchListResponse { branches }))
-}
-
-#[derive(Debug, Serialize)]
-struct BranchStatusResponse {
-    commits_ahead: Option<usize>,
-    commits_behind: Option<usize>,
-    has_changes_to_merge: Option<bool>,
-    target_branch: Option<String>,
-    is_rebase_in_progress: bool,
-    merges: Vec<TaskMerge>,
-    conflicted_files: Vec<String>,
-    conflict_op: Option<git::ConflictOp>,
+    Ok(Json(BranchListResponse {
+        branches: super::wire::response(branches)?,
+    }))
 }
 
 async fn get_task_run_branch_status(
@@ -1040,9 +769,9 @@ async fn get_task_run_branch_status(
         has_changes_to_merge: status.has_changes_to_merge,
         target_branch: status.target_branch,
         is_rebase_in_progress: status.is_rebase_in_progress,
-        merges: status.merges,
+        merges: super::wire::response(status.merges)?,
         conflicted_files: status.conflicted_files,
-        conflict_op: status.conflict_op,
+        conflict_op: super::wire::response(status.conflict_op)?,
     }))
 }
 
@@ -1054,7 +783,42 @@ async fn get_task_runs(
     let runs = TaskService::new(state.runtime())
         .list_task_runs(task_id)
         .await?;
-    Ok(Json(TaskRunsResponse { runs }))
+    Ok(Json(TaskRunsResponse {
+        runs: super::wire::response(runs)?,
+    }))
+}
+
+/// One page of a session's turns: its runs newest first, with the sessions
+/// that prompted them. Clients open a run stream on a window of the newest
+/// runs and read older ones here as the reader scrolls back.
+async fn get_task_turns(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<TaskTurnsQuery>,
+) -> Result<Json<TaskTurnsResponse>, ApiError> {
+    let task_id = resolve_task_id(state.pool(), &task_id).await?;
+    let limit = query
+        .limit
+        .unwrap_or(server_contract::TURN_PAGE_SIZE)
+        .clamp(1, MAX_TURN_PAGE);
+    let start = match (query.before, query.through) {
+        (None, None) => RunPageStart::Newest,
+        (Some(run_id), None) => RunPageStart::Before(run_id),
+        (None, Some(run_id)) => RunPageStart::Through(run_id),
+        (Some(_), Some(_)) => {
+            return Err(ApiError::BadRequest(
+                "pass `before` or `through`, not both".into(),
+            ))
+        }
+    };
+    let page = TaskRun::list_page(state.pool(), task_id, start, limit).await?;
+    let run_ids = page.runs.iter().map(|run| run.id).collect::<Vec<_>>();
+    let sessions = TaskSession::list_by_run_ids(state.pool(), task_id, &run_ids).await?;
+    Ok(Json(TaskTurnsResponse {
+        runs: super::wire::response(page.runs)?,
+        sessions: super::wire::response(sessions)?,
+        has_older: page.has_older,
+    }))
 }
 
 async fn get_latest_active_run(
@@ -1067,8 +831,8 @@ async fn get_latest_active_run(
         .await?;
 
     Ok(Json(TaskRunWithTaskResponse {
-        task_run: bundle.run,
-        task: bundle.task,
+        task_run: super::wire::response(bundle.run)?,
+        task: super::wire::response(bundle.task)?,
     }))
 }
 
@@ -1092,9 +856,9 @@ async fn get_task_run_with_task(
         .await?;
 
     Ok(Json(TaskRunTaskProjectResponse {
-        task_run: bundle.run,
-        task: bundle.task,
-        project: bundle.project,
+        task_run: super::wire::response(bundle.run)?,
+        task: super::wire::response(bundle.task)?,
+        project: super::projects::resolve_project_list_item(state.pool(), bundle.project).await?,
     }))
 }
 
@@ -1158,14 +922,9 @@ async fn list_task_images(
     let images = image_service.get_task_images(task_id).await?;
     let responses = images
         .into_iter()
-        .map(|image| ImageResponse::from_asset(image, image_service))
+        .map(|image| super::images::from_asset(image, image_service))
         .collect();
     Ok(Json(ImageListResponse { images: responses }))
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskRunFileQuery {
-    relative_path: String,
 }
 
 /// Resolve a task run to its worktree root plus the project's main-checkout
@@ -1294,17 +1053,6 @@ async fn workspace_extra_roots(
     roots
 }
 
-#[derive(Debug, Deserialize)]
-struct TaskRunResolveFileQuery {
-    name: String,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunResolveFileResponse {
-    root: Option<String>,
-    relative_path: Option<String>,
-}
-
 async fn resolve_task_run_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1399,21 +1147,6 @@ pub(super) async fn task_run_asset_directory(
     Ok(PathBuf::from(worktree))
 }
 
-#[derive(Debug, Serialize)]
-struct TaskRunFileEnvelope {
-    file: TaskRunFileResponse,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunFileResponse {
-    relative_path: String,
-    content: String,
-    size: u64,
-    truncated: bool,
-    modified_at: Option<String>,
-    revision: String,
-}
-
 async fn read_task_run_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1433,7 +1166,7 @@ async fn read_task_run_file(
 
     Ok(Json(TaskRunFileEnvelope {
         file: TaskRunFileResponse {
-            revision: super::projects::content_revision(&file.content),
+            revision: Some(super::projects::content_revision(&file.content)),
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
@@ -1441,14 +1174,6 @@ async fn read_task_run_file(
             modified_at: crate::format_system_time(file.modified),
         },
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct WriteTaskRunFileRequest {
-    relative_path: String,
-    content: String,
-    #[serde(default)]
-    expected_revision: Option<String>,
 }
 
 /// Write a text file inside the run's worktree. Unlike reads, which fall back
@@ -1477,7 +1202,7 @@ async fn write_task_run_file(
 
     Ok(Json(TaskRunFileEnvelope {
         file: TaskRunFileResponse {
-            revision: super::projects::content_revision(&file.content),
+            revision: Some(super::projects::content_revision(&file.content)),
             relative_path: file.relative_path,
             content: file.content,
             size: file.size,
@@ -1522,11 +1247,6 @@ async fn resolve_task_run_full_path(
     Ok(full_path)
 }
 
-#[derive(Debug, Serialize)]
-struct TaskRunAbsolutePathResponse {
-    absolute_path: String,
-}
-
 /// Resolve a worktree-relative path to its absolute on-disk path. Powers the
 /// session-sandbox "Copy Absolute Path" action, where the client lacks the
 /// worktree root and so cannot join the path itself.
@@ -1547,11 +1267,6 @@ async fn get_task_run_absolute_path(
     Ok(Json(TaskRunAbsolutePathResponse {
         absolute_path: full_path.to_string_lossy().into_owned(),
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskRunRevealRequest {
-    relative_path: String,
 }
 
 /// Reveal a worktree-relative path in the platform's file manager. The
@@ -1576,16 +1291,6 @@ async fn reveal_task_run_in_finder(
     .map_err(ApiError::Filesystem)?;
 
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskRunEntriesQuery {
-    relative_path: Option<String>,
-    /// If true, returns the entire tree structure recursively.
-    #[serde(default)]
-    recursive: bool,
-    /// Entry payload detail level: "basic" | "full" (default: "full").
-    detail: Option<String>,
 }
 
 /// List entries inside a task run's worktree. Mirrors `list_project_entries`
@@ -1621,9 +1326,7 @@ async fn list_task_run_entries(
             .await?
     };
 
-    Ok(Json(super::projects::ProjectEntriesEnvelope::from_entries(
-        entries,
-    )))
+    Ok(Json(super::projects::project_entries(entries)))
 }
 
 /// List renderable media inside a task run's worktree for the gallery. Mirrors
@@ -1641,62 +1344,7 @@ async fn list_task_run_media(
     let (items, truncated) = service
         .list_media(super::projects::media_limit(query.limit))
         .await?;
-    Ok(Json(super::projects::MediaEnvelope::from_media(
-        items, truncated,
-    )))
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunWithTaskResponse {
-    task_run: TaskRun,
-    task: TaskRecord,
-}
-
-#[derive(Debug, Serialize)]
-struct TaskRunTaskProjectResponse {
-    task_run: TaskRun,
-    task: TaskRecord,
-    project: ProjectRecord,
-}
-
-#[derive(Debug, Serialize)]
-struct ExecutionProcessRecord {
-    id: Uuid,
-    task_attempt_id: Uuid,
-    run_reason: Option<String>,
-    status: RunStatus,
-    exit_code: Option<i32>,
-    executor: Option<String>,
-    resume_from_session_id: Option<String>,
-    before_head_commit: Option<String>,
-    after_head_commit: Option<String>,
-    started_at: Option<DateTime<Utc>>,
-    completed_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-}
-
-impl ExecutionProcessRecord {
-    fn from_run(run: &TaskRun, attempt_id: Uuid) -> Self {
-        Self {
-            id: run.id,
-            task_attempt_id: attempt_id,
-            run_reason: run.run_reason.clone(),
-            status: run.status,
-            exit_code: run.exit_code,
-            executor: run
-                .executor_action
-                .clone()
-                .or_else(|| run.executor_label.clone()),
-            resume_from_session_id: run.resume_session_id.clone(),
-            before_head_commit: run.before_head_commit.clone(),
-            after_head_commit: run.after_head_commit.clone(),
-            started_at: run.started_at,
-            completed_at: run.completed_at,
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-        }
-    }
+    Ok(Json(super::projects::media_envelope(items, truncated)))
 }
 
 #[cfg(test)]
@@ -1786,5 +1434,133 @@ mod path_scope_tests {
             task_path_candidates(&app.state, task.id).await.unwrap(),
             vec![primary.git_repo_path]
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_page_tests {
+    use axum::{body::Body, http::Request};
+    use db::models::{AgentProfile, TaskSession};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{routes::api_router, test_support};
+
+    async fn get(app: &test_support::TestApp, path: String) -> (axum::http::StatusCode, Value) {
+        let response = api_router(app.state.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn prompts(page: &Value) -> Vec<String> {
+        let mut prompts = page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["prompt"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        prompts.sort();
+        prompts
+    }
+
+    /// Pages of turns walk back from the newest run with the prompts of the
+    /// runs they hold, and end once no older run exists.
+    #[tokio::test]
+    async fn turn_pages_walk_back_with_their_prompts() {
+        let app = test_support::app().await;
+        let project = app.project("repo").await;
+        let task = app.task(&project, "Long session").await;
+        let agent = AgentProfile::ensure_default_desktop_profile(app.pool())
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for minute in 0..5u32 {
+            let mut run = TaskRun::new_local(task.id, None);
+            run.created_at = format!("2026-12-01T10:{minute:02}:00Z").parse().unwrap();
+            run.insert(app.pool()).await.unwrap();
+            let mut session = TaskSession::new(task.id, agent, Some(format!("turn {minute}")));
+            session.task_run_id = Some(run.id);
+            session.insert(app.pool()).await.unwrap();
+            runs.push(run);
+        }
+
+        let (status, newest) = get(&app, format!("/rpc/tasks/{}/turns?limit=2", task.id)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(newest["runs"][0]["id"], runs[4].id.to_string());
+        assert_eq!(prompts(&newest), ["turn 3", "turn 4"]);
+        assert_eq!(newest["has_older"], true);
+
+        let (_, older) = get(
+            &app,
+            format!("/rpc/tasks/{}/turns?limit=2&before={}", task.id, runs[3].id),
+        )
+        .await;
+        assert_eq!(prompts(&older), ["turn 1", "turn 2"]);
+        assert_eq!(older["has_older"], true);
+
+        let (_, through) = get(
+            &app,
+            format!(
+                "/rpc/tasks/{}/turns?limit=5&through={}",
+                task.id, runs[1].id
+            ),
+        )
+        .await;
+        assert_eq!(prompts(&through), ["turn 0", "turn 1"]);
+        assert_eq!(through["has_older"], false);
+
+        let (status, _) = get(
+            &app,
+            format!(
+                "/rpc/tasks/{}/turns?before={}&through={}",
+                task.id, runs[3].id, runs[1].id
+            ),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        let (status, _) = get(
+            &app,
+            format!(
+                "/rpc/tasks/{}/turns?before={}",
+                task.id,
+                uuid::Uuid::new_v4()
+            ),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// The run lookup a client makes after every send names the run's project
+    /// the way the project list does: a chat run's project stays the chats
+    /// project instead of reading as a repository called "General".
+    #[tokio::test]
+    async fn run_lookup_says_whether_the_project_holds_chats() {
+        let app = test_support::app().await;
+        let chats = app.project("chats").await;
+        ProjectRecord::register_general_project(app.pool(), chats.id)
+            .await
+            .unwrap();
+        let repo = app.project("repo").await;
+
+        for (project, is_general) in [(&chats, true), (&repo, false)] {
+            let task = app.task(project, "session").await;
+            let run = TaskRun::new_local(task.id, None);
+            run.insert(app.pool()).await.unwrap();
+            let (status, body) = get(&app, format!("/rpc/task-runs/{}/with-task", run.id)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(body["project"]["id"], project.id.to_string());
+            assert_eq!(body["project"]["is_general"], is_general);
+        }
     }
 }

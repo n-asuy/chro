@@ -1,24 +1,26 @@
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
-    path::{Path, PathBuf},
-    sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    ops::ControlFlow,
+    path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
+use filesystem::IgnorePolicy;
 use git2::{Repository, Sort};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch, Semaphore};
-use tokio::task::JoinSet;
-use tokio::time::Instant as TokioInstant;
-use tracing::{debug, info, warn};
+use tracing::warn;
 use unicode_normalization::UnicodeNormalization;
 
+mod cache;
 mod matcher;
 mod query;
+
+pub use cache::FileSearchCache;
 
 use matcher::{
     match_contiguous, match_fuzzy, reference_keys, reference_matches, shorter_path, HISTORY_MAX,
@@ -213,6 +215,33 @@ impl RepoIndex {
         self.names.overflowed
     }
 
+    /// Approximate heap footprint, for the cache's byte budget.
+    fn estimated_bytes(&self) -> usize {
+        const ENTRY_OVERHEAD: usize = 96;
+        const STAT_OVERHEAD: usize = 64;
+        let files: usize = self
+            .names
+            .files
+            .iter()
+            .map(|file| {
+                file.path.len()
+                    + file.path_key.len()
+                    + file
+                        .alias_keys
+                        .iter()
+                        .map(|alias| alias.len())
+                        .sum::<usize>()
+                    + ENTRY_OVERHEAD
+            })
+            .sum();
+        let stats: usize = self
+            .stats
+            .keys()
+            .map(|path| path.len() + STAT_OVERHEAD)
+            .sum();
+        files + stats
+    }
+
     fn entry_by_path_key(&self, path_key: &str) -> Option<&IndexedFile> {
         let basename = path_key.rsplit('/').next().unwrap_or(path_key);
         self.names
@@ -268,179 +297,7 @@ const HISTORY_QUIET_PERIOD: Duration = Duration::from_secs(10);
 /// ranking: at most one history build per this period per root.
 const HISTORY_MAX_DELAY: Duration = Duration::from_secs(60);
 
-/// Which side of a [`RepoIndex`] a request wants rebuilt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rebuild {
-    /// Filesystem walk: files appeared, vanished, moved or changed aliases.
-    Names,
-    /// Git revwalk: HEAD moved. Deferred until HEAD settles; see
-    /// [`HISTORY_QUIET_PERIOD`].
-    History,
-    Full,
-}
-
-impl Rebuild {
-    fn merge(self, other: Rebuild) -> Rebuild {
-        if self == other {
-            self
-        } else {
-            Rebuild::Full
-        }
-    }
-}
-
-struct BuildRequest {
-    repo: PathBuf,
-    scope: Rebuild,
-    /// When the request was made; history deferral counts from here, not from
-    /// when the worker got to it.
-    at: TokioInstant,
-}
-
-/// The history rebuilds waiting for their root's HEAD to settle.
-#[derive(Default)]
-struct HistoryDebounce {
-    pending: HashMap<PathBuf, DeferredHistory>,
-}
-
-#[derive(Clone, Copy)]
-struct DeferredHistory {
-    first: TokioInstant,
-    last: TokioInstant,
-}
-
-impl DeferredHistory {
-    fn due(&self) -> TokioInstant {
-        (self.last + HISTORY_QUIET_PERIOD).min(self.first + HISTORY_MAX_DELAY)
-    }
-}
-
-impl HistoryDebounce {
-    /// Record a history request for `repo` made at `at`.
-    fn note(&mut self, repo: PathBuf, at: TokioInstant) {
-        self.pending
-            .entry(repo)
-            .and_modify(|deferred| deferred.last = deferred.last.max(at))
-            .or_insert(DeferredHistory {
-                first: at,
-                last: at,
-            });
-    }
-
-    /// Drop `repo`'s deferred request: a build that refreshes history anyway
-    /// is about to run.
-    fn cancel(&mut self, repo: &Path) {
-        self.pending.remove(repo);
-    }
-
-    /// When the earliest deferred request falls due.
-    fn next_due(&self) -> Option<TokioInstant> {
-        self.pending.values().map(DeferredHistory::due).min()
-    }
-
-    /// Remove and return every root whose request is due at `now`.
-    fn take_due(&mut self, now: TokioInstant) -> Vec<PathBuf> {
-        let due: Vec<PathBuf> = self
-            .pending
-            .iter()
-            .filter(|(_, deferred)| deferred.due() <= now)
-            .map(|(repo, _)| repo.clone())
-            .collect();
-        for repo in &due {
-            self.pending.remove(repo);
-        }
-        due
-    }
-}
-
-type IndexMap = Arc<RwLock<HashMap<PathBuf, Arc<RepoIndex>>>>;
-
-/// Per-root name indexes with watcher-driven freshness.
-///
-/// Reads never touch the filesystem or git: a warm index is served as-is, and
-/// stays served while a rebuild runs in the background. Freshness is the
-/// watchers' job (see `invalidate` / `invalidate_history` /
-/// `note_worktree_changes`), not something a read re-verifies. A cold read
-/// waits for the first build instead of answering from a directory walk, so
-/// warm and cold callers can never disagree about what a name resolves to.
-pub struct FileSearchCache {
-    indexes: IndexMap,
-    build_queue: mpsc::Sender<BuildRequest>,
-    /// Bumped after every completed build; cold readers wait on it.
-    built: watch::Sender<u64>,
-}
-
 impl FileSearchCache {
-    pub fn new() -> Self {
-        // A bounded queue prevents rapid watcher invalidations from retaining
-        // an unbounded number of repository paths; the worker coalesces.
-        let (build_sender, build_receiver) = mpsc::channel(64);
-        let (built, _) = watch::channel(0u64);
-        let indexes: IndexMap = Arc::new(RwLock::new(HashMap::new()));
-
-        tokio::spawn(Self::background_worker(
-            build_receiver,
-            indexes.clone(),
-            built.clone(),
-        ));
-
-        Self {
-            indexes,
-            build_queue: build_sender,
-            built,
-        }
-    }
-
-    pub fn subscribe_updates(&self) -> watch::Receiver<u64> {
-        self.built.subscribe()
-    }
-
-    fn cached(&self, repo_path: &Path) -> Option<Arc<RepoIndex>> {
-        self.indexes
-            .read()
-            .expect("index map poisoned")
-            .get(repo_path)
-            .cloned()
-    }
-
-    fn enqueue(&self, repo_path: &Path, scope: Rebuild) {
-        let request = BuildRequest {
-            repo: repo_path.to_path_buf(),
-            scope,
-            at: TokioInstant::now(),
-        };
-        match self.build_queue.try_send(request) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(request)) => {
-                debug!(repo = %request.repo.display(), "index build queue full; request coalesces with a queued one")
-            }
-            Err(mpsc::error::TrySendError::Closed(request)) => {
-                warn!(repo = %request.repo.display(), "index build queue closed")
-            }
-        }
-    }
-
-    /// The root's index, building it first if this is the root's first
-    /// request. Waits only for a cold build; a stale index is returned
-    /// immediately while its rebuild runs.
-    pub async fn index(&self, repo_path: &Path) -> Arc<RepoIndex> {
-        let mut built = self.built.subscribe();
-        loop {
-            // Mark the current generation seen *before* the lookup so a build
-            // that lands between the lookup and the wait still wakes us.
-            built.borrow_and_update();
-            if let Some(index) = self.cached(repo_path) {
-                return index;
-            }
-            self.enqueue(repo_path, Rebuild::Full);
-            if built.changed().await.is_err() {
-                // The worker is gone; an empty index answers "nothing here"
-                // rather than hanging every caller.
-                return Arc::new(RepoIndex::new(Vec::new(), Arc::new(FileStats::new())));
-            }
-        }
-    }
-
     /// Search files by name/path in a repository.
     ///
     /// This is a pure name/path search: it never falls back to scanning file
@@ -463,168 +320,6 @@ impl FileSearchCache {
         let index = self.index(repo_path).await;
         resolve_name_in_index(&index, reference)
     }
-
-    /// Build the root's index ahead of its first request. A no-op for a root
-    /// that already has one.
-    pub fn warm(&self, repo_path: &Path) {
-        if self.cached(repo_path).is_none() {
-            self.enqueue(repo_path, Rebuild::Full);
-        }
-    }
-
-    /// Rebuild both sides. For the watcher's overflow signal, when it cannot
-    /// say what changed.
-    pub fn invalidate(&self, repo_path: &Path) {
-        self.enqueue(repo_path, Rebuild::Full);
-    }
-
-    /// HEAD moved: refresh the git history ranking once HEAD settles (see
-    /// [`HISTORY_QUIET_PERIOD`] and [`HISTORY_MAX_DELAY`]). The files on disk
-    /// are the watcher's concern, so this never walks the tree.
-    ///
-    /// A repository nobody has searched yet has no index to keep fresh (its
-    /// first build reads history anyway), so the request is dropped.
-    pub fn invalidate_history(&self, repo_path: &Path) {
-        if self.cached(repo_path).is_none() {
-            return;
-        }
-        self.enqueue(repo_path, Rebuild::History);
-    }
-
-    /// Feed a batch of worktree file events into the freshness logic. Queues a
-    /// walk only when the batch can change the name index (create, delete,
-    /// rename, ignore-rule change, alias edit); pure content modifications are
-    /// ignored.
-    ///
-    /// A repository nobody has searched yet has no index to keep fresh, so
-    /// those batches are dropped instead of triggering speculative builds.
-    pub fn note_worktree_changes(&self, repo_path: &Path, changes: &[WorktreeChange]) {
-        let Some(index) = self.cached(repo_path) else {
-            return;
-        };
-        if changes_require_rebuild(&index, repo_path, changes) {
-            self.enqueue(repo_path, Rebuild::Names);
-        }
-    }
-
-    async fn background_worker(
-        mut requests: mpsc::Receiver<BuildRequest>,
-        indexes: IndexMap,
-        built: watch::Sender<u64>,
-    ) {
-        let limiter = Arc::new(Semaphore::new(BUILD_CONCURRENCY));
-        let mut deferred = HistoryDebounce::default();
-        loop {
-            let next_due = deferred.next_due();
-            let first = tokio::select! {
-                request = requests.recv() => match request {
-                    Some(request) => Some(request),
-                    None => break,
-                },
-                () = tokio::time::sleep_until(next_due.unwrap_or_else(TokioInstant::now)),
-                    if next_due.is_some() => None,
-            };
-
-            // Coalesce everything already waiting: one build per root, with
-            // the union of the requested scopes. History requests wait in
-            // `deferred` until their root's HEAD settles.
-            let mut pending: HashMap<PathBuf, Rebuild> = HashMap::new();
-            let mut add = |repo: PathBuf, scope: Rebuild| {
-                pending
-                    .entry(repo)
-                    .and_modify(|current| *current = current.merge(scope))
-                    .or_insert(scope);
-            };
-            let waiting = first
-                .into_iter()
-                .chain(std::iter::from_fn(|| requests.try_recv().ok()));
-            for request in waiting {
-                match request.scope {
-                    Rebuild::History => deferred.note(request.repo, request.at),
-                    scope => add(request.repo, scope),
-                }
-            }
-            for repo in deferred.take_due(TokioInstant::now()) {
-                add(repo, Rebuild::History);
-            }
-            // A full build reads history too; it serves any deferred request.
-            for (repo, scope) in &pending {
-                if *scope == Rebuild::Full {
-                    deferred.cancel(repo);
-                }
-            }
-            if pending.is_empty() {
-                continue;
-            }
-
-            let mut builds = JoinSet::new();
-            for (repo, scope) in pending {
-                let current = indexes
-                    .read()
-                    .expect("index map poisoned")
-                    .get(&repo)
-                    .cloned();
-                let limiter = limiter.clone();
-                builds.spawn(async move {
-                    let _permit = limiter.acquire_owned().await;
-                    let build_repo = repo.clone();
-                    let index = tokio::task::spawn_blocking(move || {
-                        build_index(&build_repo, scope, current)
-                    })
-                    .await;
-                    (repo, index)
-                });
-            }
-            while let Some(joined) = builds.join_next().await {
-                match joined {
-                    Ok((repo, Ok(index))) => {
-                        indexes
-                            .write()
-                            .expect("index map poisoned")
-                            .insert(repo, Arc::new(index));
-                        built.send_modify(|generation| *generation += 1);
-                    }
-                    Ok((repo, Err(error))) => {
-                        warn!(repo = %repo.display(), %error, "index build panicked");
-                    }
-                    Err(error) => warn!(%error, "index build task failed"),
-                }
-            }
-        }
-    }
-}
-
-impl Default for FileSearchCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Produce the index a request asked for, reusing the untouched side of the
-/// current one. Without a current index every scope is a full build.
-fn build_index(repo_path: &Path, scope: Rebuild, current: Option<Arc<RepoIndex>>) -> RepoIndex {
-    let started = Instant::now();
-    let index = match (scope, current) {
-        (Rebuild::History, Some(current)) => {
-            current.with_stats(Arc::new(collect_file_stats(repo_path)))
-        }
-        (Rebuild::Names, Some(current)) => {
-            RepoIndex::from_walk(walk_index(repo_path), current.stats.clone())
-        }
-        _ => RepoIndex::from_walk(
-            walk_index(repo_path),
-            Arc::new(collect_file_stats(repo_path)),
-        ),
-    };
-    info!(
-        repo = %repo_path.display(),
-        ?scope,
-        entries = index.files().len(),
-        overflowed = index.is_overflowed(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "built name index"
-    );
-    index
 }
 
 /// File statistics from recent git history. A root that is not a repository
@@ -698,102 +393,58 @@ fn walk_index(repo_path: &Path) -> IndexWalk {
 
 /// Walk the root into index entries, giving up past `limit` entries. A root
 /// that does not exist or cannot be read yields an empty walk.
+///
+/// Visibility is the shared worktree [`IgnorePolicy`], the one the watchers
+/// apply. Ignored entries are kept for config lookups (`.env`), but an
+/// ignored directory is listed without its contents: a virtualenv or dataset
+/// can hold hundreds of thousands of files that nothing resolves against, and
+/// counting them toward `limit` would discard the whole project's index.
 fn walk_index_with_limit(repo_path: &Path, limit: usize) -> IndexWalk {
-    let mut indexed_files = Vec::new();
-
-    let ignore_walker = WalkBuilder::new(repo_path)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .hidden(false)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name != ".git"
-        })
-        .build();
-
-    let mut non_ignored_paths = HashSet::new();
-    for result in ignore_walker.flatten() {
-        if let Ok(relative_path) = result.path().strip_prefix(repo_path) {
-            non_ignored_paths.insert(relative_path.to_path_buf());
+    let mut files = Vec::new();
+    let mut overflowed = false;
+    let walked = IgnorePolicy::new(repo_path).walk(repo_path, |entry| {
+        if files.len() >= limit {
+            overflowed = true;
+            return ControlFlow::Break(());
         }
-        if non_ignored_paths.len() > limit {
-            return IndexWalk {
-                files: Vec::new(),
-                overflowed: true,
-            };
-        }
-    }
-
-    // Ignored entries are kept for config lookups (`.env`), but an ignored
-    // directory is listed without its contents: a virtualenv or dataset can
-    // hold hundreds of thousands of files that nothing resolves against, and
-    // counting them toward `limit` would discard the whole project's index.
-    let non_ignored_paths = Arc::new(non_ignored_paths);
-    let visible = non_ignored_paths.clone();
-    let root = repo_path.to_path_buf();
-    let walker = WalkBuilder::new(repo_path)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .hidden(false)
-        .filter_entry(move |entry| {
-            let name = entry.file_name().to_string_lossy();
-            if matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | "dist" | "build"
-            ) {
-                return false;
-            }
-            entry
-                .path()
-                .parent()
-                .and_then(|parent| parent.strip_prefix(&root).ok())
-                .is_none_or(|parent| visible.contains(parent))
-        })
-        .build();
-
-    for entry in walker.flatten() {
-        let path = entry.path();
-
-        if path == repo_path {
-            continue;
-        }
-
-        let Ok(relative_path) = path.strip_prefix(repo_path) else {
-            continue;
+        let Ok(relative_path) = entry.path.strip_prefix(repo_path) else {
+            return ControlFlow::Continue(());
         };
         let relative_path_str = relative_path.to_string_lossy().to_string();
         let relative_path_key = normalize_key(&relative_path_str);
-
         if relative_path_key.is_empty() {
-            continue;
+            return ControlFlow::Continue(());
         }
-
-        let is_ignored = !non_ignored_paths.contains(relative_path);
-        let is_file = path.is_file();
-
-        if indexed_files.len() >= limit {
-            return IndexWalk {
-                files: Vec::new(),
-                overflowed: true,
-            };
-        }
-        indexed_files.push(IndexedFile {
-            alias_keys: if is_file && !is_ignored {
-                read_alias_keys(path)
+        // A symlink counts as what it points at.
+        let is_file = if entry.metadata.file_type().is_symlink() {
+            entry.path.is_file()
+        } else {
+            entry.metadata.is_file()
+        };
+        files.push(IndexedFile {
+            alias_keys: if is_file && !entry.ignored {
+                read_alias_keys(entry.path)
             } else {
                 Vec::new()
             },
             path: relative_path_str,
             is_file,
             path_key: Arc::from(relative_path_key.as_str()),
-            is_ignored,
+            is_ignored: entry.ignored,
         });
+        ControlFlow::Continue(())
+    });
+    if let Err(error) = walked {
+        warn!(repo = %repo_path.display(), %error, "name index walk failed");
     }
-
+    if overflowed {
+        return IndexWalk {
+            files: Vec::new(),
+            overflowed: true,
+        };
+    }
     IndexWalk {
-        files: indexed_files,
+        files,
         overflowed: false,
     }
 }
@@ -1354,61 +1005,31 @@ fn search_names_in_index(
     rank(scored, options.limit)
 }
 
-/// A worktree file event in the minimal shape the freshness logic needs.
-/// Mirrors the filesystem watcher's event kinds without depending on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorktreeChangeKind {
-    Created,
-    Modified,
-    Deleted,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorktreeChange {
-    pub kind: WorktreeChangeKind,
-    /// Path relative to the repository root, `/`-separated. An empty path is
-    /// the watcher's overflow/resync marker.
-    pub relative_path: String,
-}
-
-/// Whether a batch of worktree events can change the name index.
+/// Whether modified paths can change the name index.
 ///
-/// Creates and deletes always can. Modifications need a closer look because
-/// macOS reports renames as `Modified` on both the old and the new path:
-/// - the overflow marker (empty path) means events were dropped, so assume yes;
-/// - a `.gitignore` edit changes which entries are `is_ignored`;
+/// Watchers report renames as modifications on some platforms, and a note's
+/// aliases are part of the index, so a modification needs a closer look:
 /// - a path that no longer exists on disk is the old side of a rename (or a
 ///   delete reported as modify);
 /// - a path missing from the index is the new side of a rename;
+/// - an alias-bearing note whose declared aliases changed re-keys the index;
 /// - anything else is a pure content write and cannot move the index.
-fn changes_require_rebuild(
-    index: &RepoIndex,
-    repo_path: &Path,
-    changes: &[WorktreeChange],
-) -> bool {
-    changes.iter().any(|change| match change.kind {
-        WorktreeChangeKind::Created | WorktreeChangeKind::Deleted => true,
-        WorktreeChangeKind::Modified => {
-            if change.relative_path.is_empty() {
-                return true;
-            }
-            if change.relative_path == ".gitignore" || change.relative_path.ends_with("/.gitignore")
-            {
-                return true;
-            }
-            if !repo_path.join(&change.relative_path).exists() {
-                return true;
-            }
-            let key = normalize_key(&change.relative_path);
-            let Some(indexed) = index.entry_by_path_key(&key) else {
-                // Not in the index: the new side of a rename.
-                return true;
-            };
-            // Editing a note can change its declared aliases, which are part
-            // of the index. Re-read the block (cheap: markdown only, and only
-            // its head) instead of assuming the write was body-only.
-            read_alias_keys(&repo_path.join(&change.relative_path)) != indexed.alias_keys
+///
+/// Reads the filesystem; runs on a blocking worker.
+fn changes_require_rebuild(index: &RepoIndex, repo_path: &Path, modified: &[String]) -> bool {
+    modified.iter().any(|relative_path| {
+        let path = repo_path.join(relative_path);
+        if !path.exists() {
+            return true;
         }
+        let key = normalize_key(relative_path);
+        let Some(indexed) = index.entry_by_path_key(&key) else {
+            // Not in the index: the new side of a rename.
+            return true;
+        };
+        // Re-read the block (cheap: markdown only, and only its head)
+        // instead of assuming the write was body-only.
+        read_alias_keys(&path) != indexed.alias_keys
     })
 }
 
@@ -1968,24 +1589,6 @@ mod tests {
         assert_eq!(resolve_name_in_index(&index, "0.md"), None);
     }
 
-    #[tokio::test]
-    async fn rebuild_subscription_observes_ready_indexes() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("first"), "one").unwrap();
-        let cache = FileSearchCache::new();
-        let first = cache.index(temp.path()).await;
-        let mut updates = cache.subscribe_updates();
-        std::fs::write(temp.path().join("second"), "two").unwrap();
-        cache.invalidate(temp.path());
-        tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let next = cache.index(temp.path()).await;
-        assert!(!Arc::ptr_eq(&first, &next));
-        assert!(next.files().iter().any(|file| file.path == "second"));
-    }
-
     #[test]
     fn ignored_directory_contents_do_not_overflow_the_tree() {
         let temp = tempfile::tempdir().unwrap();
@@ -2007,6 +1610,46 @@ mod tests {
             .files
             .iter()
             .any(|file| file.path.starts_with("ignored/")));
+    }
+
+    /// The index sees the worktree the watchers see: workspace rules only,
+    /// so `.ignore` files do not hide sources and unignored `build/` and
+    /// `dist/` trees are indexed.
+    #[test]
+    fn the_walk_applies_the_shared_worktree_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in [
+            "build/gen.rs",
+            "dist/app.js",
+            "kept.md",
+            "hidden.md",
+            "node_modules/x/y.js",
+        ] {
+            let path = temp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        std::fs::write(temp.path().join(".ignore"), "kept.md\n").unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "hidden.md\n").unwrap();
+        let walk = walk_index(temp.path());
+        let visible: HashSet<&str> = walk
+            .files
+            .iter()
+            .filter(|file| !file.is_ignored)
+            .map(|file| file.path.as_str())
+            .collect();
+        for path in ["build/gen.rs", "dist/app.js", "kept.md"] {
+            assert!(visible.contains(path), "missing {path}");
+        }
+        assert!(!visible.contains("hidden.md"));
+        assert!(walk
+            .files
+            .iter()
+            .any(|file| file.path == "hidden.md" && file.is_ignored));
+        assert!(!walk
+            .files
+            .iter()
+            .any(|file| file.path.starts_with("node_modules")));
     }
 
     #[test]
@@ -2037,265 +1680,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cold_reads_wait_for_the_first_build_and_stale_reads_do_not_wait() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "docs/note.md", "x");
-        let cache = FileSearchCache::new();
-
-        assert_eq!(
-            cache.resolve(dir.path(), "note").await,
-            Some("docs/note.md".to_string())
-        );
-
-        // A structural change queues a rebuild; the read that follows is
-        // answered by the index already in hand, never by a walk.
-        write(&dir, "docs/other.md", "x");
-        cache.note_worktree_changes(
-            dir.path(),
-            &[change(WorktreeChangeKind::Created, "docs/other.md")],
-        );
-        let served = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            cache.resolve(dir.path(), "note"),
-        )
-        .await
-        .expect("a warm root answers without waiting for its rebuild");
-        assert_eq!(served, Some("docs/note.md".to_string()));
-
-        // And the rebuild lands.
-        let mut generation = cache.built.subscribe();
-        generation.borrow_and_update();
-        while cache.resolve(dir.path(), "other").await.is_none() {
-            generation.changed().await.unwrap();
-        }
-    }
-
-    fn secs(n: u64) -> std::time::Duration {
-        std::time::Duration::from_secs(n)
-    }
-
-    #[test]
-    fn deferred_history_waits_for_a_quiet_period() {
-        let start = tokio::time::Instant::now();
-        let repo = PathBuf::from("/repo");
-        let mut deferred = HistoryDebounce::default();
-
-        deferred.note(repo.clone(), start);
-        deferred.note(repo.clone(), start + secs(4));
-        assert_eq!(
-            deferred.next_due(),
-            Some(start + secs(4) + HISTORY_QUIET_PERIOD)
-        );
-        assert!(deferred.take_due(start + secs(13)).is_empty());
-        assert_eq!(deferred.take_due(start + secs(14)), vec![repo]);
-        assert_eq!(deferred.next_due(), None, "a taken request is served");
-    }
-
-    #[test]
-    fn deferred_history_is_capped_while_requests_keep_arriving() {
-        let start = tokio::time::Instant::now();
-        let repo = PathBuf::from("/repo");
-        let mut deferred = HistoryDebounce::default();
-
-        for second in (0..=55).step_by(5) {
-            deferred.note(repo.clone(), start + secs(second));
-        }
-        assert_eq!(
-            deferred.next_due(),
-            Some(start + HISTORY_MAX_DELAY),
-            "never later than the cap after the first request"
-        );
-    }
-
-    #[test]
-    fn deferred_history_tracks_repos_independently_and_can_be_cancelled() {
-        let start = tokio::time::Instant::now();
-        let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
-        let mut deferred = HistoryDebounce::default();
-
-        deferred.note(a.clone(), start);
-        deferred.note(b.clone(), start + secs(5));
-        assert_eq!(deferred.take_due(start + HISTORY_QUIET_PERIOD), vec![a]);
-        deferred.cancel(&b);
-        assert_eq!(deferred.next_due(), None);
-    }
-
-    /// Build an index for a fresh root and return the build generation.
-    async fn warmed(cache: &FileSearchCache, dir: &TempDir) -> u64 {
-        assert_eq!(
-            cache.resolve(dir.path(), "note").await,
-            Some("note.md".to_string())
-        );
-        *cache.subscribe_updates().borrow()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn history_invalidations_coalesce_until_head_settles() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "note.md", "x");
-        let cache = FileSearchCache::new();
-        let generation = warmed(&cache, &dir).await;
-        let mut updates = cache.subscribe_updates();
-        updates.borrow_and_update();
-
-        for _ in 0..5 {
-            cache.invalidate_history(dir.path());
-            tokio::time::sleep(secs(2)).await;
-        }
-        let last_request = tokio::time::Instant::now() - secs(2);
-        assert_eq!(*updates.borrow(), generation, "no build during the burst");
-
-        updates.changed().await.unwrap();
-        assert_eq!(*updates.borrow_and_update(), generation + 1, "one build");
-        let waited = tokio::time::Instant::now() - last_request;
-        assert!(
-            waited >= HISTORY_QUIET_PERIOD && waited < HISTORY_QUIET_PERIOD + secs(1),
-            "built {waited:?} after the last request"
-        );
-
-        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
-        assert_eq!(*updates.borrow(), generation + 1, "nothing left queued");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn steady_history_invalidations_build_at_most_once_per_cap() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "note.md", "x");
-        let cache = Arc::new(FileSearchCache::new());
-        let generation = warmed(&cache, &dir).await;
-        let mut updates = cache.subscribe_updates();
-        updates.borrow_and_update();
-
-        let started = tokio::time::Instant::now();
-        let requester = tokio::spawn({
-            let cache = cache.clone();
-            let repo = dir.path().to_path_buf();
-            async move {
-                loop {
-                    cache.invalidate_history(&repo);
-                    tokio::time::sleep(secs(5)).await;
-                }
-            }
-        });
-
-        updates.changed().await.unwrap();
-        let first = tokio::time::Instant::now() - started;
-        assert!(
-            first >= HISTORY_MAX_DELAY && first < HISTORY_MAX_DELAY + secs(1),
-            "first build after {first:?}"
-        );
-        assert_eq!(*updates.borrow_and_update(), generation + 1);
-
-        tokio::time::sleep(HISTORY_MAX_DELAY - secs(6)).await;
-        assert_eq!(
-            *updates.borrow(),
-            generation + 1,
-            "no second build within the cap"
-        );
-        requester.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_full_rebuild_serves_a_deferred_history_request() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "note.md", "x");
-        let cache = FileSearchCache::new();
-        let generation = warmed(&cache, &dir).await;
-        let mut updates = cache.subscribe_updates();
-        updates.borrow_and_update();
-
-        cache.invalidate_history(dir.path());
-        tokio::time::sleep(secs(1)).await;
-        cache.invalidate(dir.path());
-        updates.changed().await.unwrap();
-        assert_eq!(*updates.borrow_and_update(), generation + 1);
-
-        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
-        assert_eq!(
-            *updates.borrow(),
-            generation + 1,
-            "the history request was absorbed"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn names_rebuilds_run_immediately_while_history_is_deferred() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "note.md", "x");
-        let cache = FileSearchCache::new();
-        let generation = warmed(&cache, &dir).await;
-        let mut updates = cache.subscribe_updates();
-        updates.borrow_and_update();
-
-        cache.invalidate_history(dir.path());
-        let requested = tokio::time::Instant::now();
-        write(&dir, "other.md", "x");
-        cache.note_worktree_changes(
-            dir.path(),
-            &[change(WorktreeChangeKind::Created, "other.md")],
-        );
-        updates.changed().await.unwrap();
-        assert!(tokio::time::Instant::now() - requested < secs(1));
-        assert_eq!(
-            cache.resolve(dir.path(), "other").await,
-            Some("other.md".to_string())
-        );
-
-        updates.borrow_and_update();
-        updates.changed().await.unwrap();
-        assert_eq!(
-            *updates.borrow(),
-            generation + 2,
-            "the deferred history build still runs after its quiet period"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn history_invalidation_of_an_unsearched_repo_builds_nothing() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, "note.md", "x");
-        let cache = FileSearchCache::new();
-        let updates = cache.subscribe_updates();
-
-        cache.invalidate_history(dir.path());
-        tokio::time::sleep(HISTORY_MAX_DELAY * 2).await;
-
-        assert_eq!(*updates.borrow(), 0);
-        assert!(cache.cached(dir.path()).is_none());
-    }
-
-    #[test]
-    fn rebuild_scopes_merge_to_a_full_build() {
-        assert_eq!(Rebuild::Names.merge(Rebuild::Names), Rebuild::Names);
-        assert_eq!(Rebuild::History.merge(Rebuild::History), Rebuild::History);
-        assert_eq!(Rebuild::Names.merge(Rebuild::History), Rebuild::Full);
-        assert_eq!(Rebuild::Full.merge(Rebuild::Names), Rebuild::Full);
-    }
-
-    fn change(kind: WorktreeChangeKind, path: &str) -> WorktreeChange {
-        WorktreeChange {
-            kind,
-            relative_path: path.to_string(),
-        }
-    }
-
-    #[test]
-    fn creates_and_deletes_require_rebuild() {
-        let dir = TempDir::new().unwrap();
-        let cached = cached_repo(&[("src/main.rs", false)]);
-        assert!(changes_require_rebuild(
-            &cached,
-            dir.path(),
-            &[change(WorktreeChangeKind::Created, "src/new.rs")],
-        ));
-        assert!(changes_require_rebuild(
-            &cached,
-            dir.path(),
-            &[change(WorktreeChangeKind::Deleted, "src/main.rs")],
-        ));
-    }
-
     #[test]
     fn content_modification_of_indexed_file_does_not_rebuild() {
         let dir = TempDir::new().unwrap();
@@ -2304,7 +1688,7 @@ mod tests {
         assert!(!changes_require_rebuild(
             &cached,
             dir.path(),
-            &[change(WorktreeChangeKind::Modified, "src/main.rs")],
+            &["src/main.rs".to_string()],
         ));
     }
 
@@ -2318,41 +1702,13 @@ mod tests {
         assert!(changes_require_rebuild(
             &cached,
             dir.path(),
-            &[change(WorktreeChangeKind::Modified, "src/original.rs")],
+            &["src/original.rs".to_string()],
         ));
         // New side: on disk but not indexed.
         assert!(changes_require_rebuild(
             &cached,
             dir.path(),
-            &[change(WorktreeChangeKind::Modified, "src/renamed.rs")],
-        ));
-    }
-
-    #[test]
-    fn gitignore_edit_and_overflow_marker_require_rebuild() {
-        let dir = TempDir::new().unwrap();
-        write(&dir, ".gitignore", "dist\n");
-        write(&dir, "pkg/.gitignore", "out\n");
-        let cached = cached_repo(&[
-            (".gitignore", false),
-            ("pkg/.gitignore", false),
-            ("src/main.rs", false),
-        ]);
-
-        assert!(changes_require_rebuild(
-            &cached,
-            dir.path(),
-            &[change(WorktreeChangeKind::Modified, ".gitignore")],
-        ));
-        assert!(changes_require_rebuild(
-            &cached,
-            dir.path(),
-            &[change(WorktreeChangeKind::Modified, "pkg/.gitignore")],
-        ));
-        assert!(changes_require_rebuild(
-            &cached,
-            dir.path(),
-            &[change(WorktreeChangeKind::Modified, "")],
+            &["src/renamed.rs".to_string()],
         ));
     }
 
@@ -2575,14 +1931,14 @@ mod tests {
         assert!(!changes_require_rebuild(
             &cached,
             dir.path(),
-            &[change(WorktreeChangeKind::Modified, "note.md")],
+            &["note.md".to_string()],
         ));
 
         write(&dir, "note.md", "---\naliases:\n  - Alpha\n  - Beta\n---\n");
         assert!(changes_require_rebuild(
             &cached,
             dir.path(),
-            &[change(WorktreeChangeKind::Modified, "note.md")],
+            &["note.md".to_string()],
         ));
     }
 

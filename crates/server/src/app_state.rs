@@ -3,13 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use local_runtime::LocalRuntime;
-use runtime::Runtime;
 use serde_json::json;
 use sqlx::{Pool, Sqlite};
 use tokio::sync::Semaphore;
 
 use crate::agent_sign_in::AgentSignIns;
-use crate::browser_session::BrowserService;
 use crate::mobile::MobileHub;
 use crate::operator::IdempotencyLedger;
 use crate::perf;
@@ -37,7 +35,6 @@ impl PrewarmRegistry {
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) runtime: LocalRuntime,
-    pub(crate) browser: Arc<BrowserService>,
     pub(crate) latest_release_cache: Arc<LatestReleaseCache>,
     pub(crate) model_catalog_refresh: Arc<tokio::sync::Mutex<()>>,
     /// Signing this machine's agent CLIs in from the desktop (cloud machines only).
@@ -84,13 +81,13 @@ pub(crate) enum MobileStatus {
 
 impl AppState {
     pub(crate) fn new(runtime: LocalRuntime, identity: RuntimeIdentity) -> Self {
+        let cbase_index = cbase::CbaseIndexCache::new(runtime.worktree_events());
         Self {
             runtime,
-            browser: Arc::new(BrowserService::new()),
             latest_release_cache: Arc::new(LatestReleaseCache::new()),
             model_catalog_refresh: Arc::new(tokio::sync::Mutex::new(())),
             agent_sign_ins: Arc::new(AgentSignIns::from_env()),
-            cbase_index: cbase::CbaseIndexCache::new(),
+            cbase_index,
             cbase_query_semaphore: Arc::new(Semaphore::new(2)),
             prewarm: Arc::new(PrewarmRegistry::default()),
             identity: Arc::new(identity),
@@ -156,9 +153,9 @@ impl AppState {
 
     /// Warm the lazy indexes for a project the user just opened, in the
     /// background: the cbase frontmatter index (any later `.cbase` query hits
-    /// warm per-file entries) and, for git repos, the name-search FST plus its
-    /// HeadMoved invalidation wiring. Best-effort and once per process per
-    /// path; never blocks the calling request.
+    /// warm per-file entries) and, for git repos, the name-search index (which
+    /// subscribes to the root's file and HEAD changes itself). Best-effort and
+    /// once per process per path; never blocks the calling request.
     pub(crate) fn spawn_index_prewarm(&self, repo_path: PathBuf) {
         if !repo_path.is_dir() || !self.prewarm.first_visit(&repo_path) {
             return;
@@ -170,7 +167,6 @@ impl AppState {
         tokio::spawn(async move {
             let is_git_repo = repo_path.join(".git").exists();
             if is_git_repo {
-                runtime.ensure_search_cache_watch(&repo_path);
                 runtime.file_search_cache().warm(&repo_path);
             }
 
@@ -229,10 +225,6 @@ impl AppState {
 
     pub(crate) fn runtime(&self) -> &LocalRuntime {
         &self.runtime
-    }
-
-    pub(crate) fn browser(&self) -> &Arc<BrowserService> {
-        &self.browser
     }
 }
 

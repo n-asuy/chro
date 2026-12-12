@@ -186,7 +186,7 @@ impl ChroShell {
         if !self
             .automations
             .store
-            .runs_changed(&self.session_state.backend_tasks)
+            .runs_changed(self.sessions.read(cx).backend_tasks())
             && !first
         {
             return;

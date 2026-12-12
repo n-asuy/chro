@@ -1,13 +1,14 @@
-//! What every right-dock service shares (SwiftUI app: ChroServices
-//! `PanelLiveCalls`, `CheckoutScope`): which checkout a session's dock reads,
+//! What every right-dock service shares: which checkout a session's dock reads,
 //! the `/rpc` request conventions, the run diff stream and the repo-events
 //! invalidations.
-use super::Client;
+use super::{stream_frame, Client};
 use crate::api::{ApiCode, ApiError};
-use mobile_link::client::{HttpMethod, LinkError, RawRequest, RawResponse, StreamEvent};
+use backend_protocol::{PatchDocument, StreamFrame};
+use mobile_link::client::{LinkError, RawRequest, RawResponse, StreamEvent};
+use mobile_link::routes::{self, Scoped};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use server_contract::operator::ErrorCode;
 use server_contract::Diff;
 use std::collections::HashMap;
@@ -124,12 +125,7 @@ impl PanelCalls {
             runs: Vec<Run>,
         }
         let mut runs: Runs = self
-            .json(
-                HttpMethod::Get,
-                &["rpc", "tasks", session_id, "runs"],
-                &[],
-                None,
-            )
+            .json(RawRequest::route(&routes::TASK_RUNS, &[session_id]))
             .await?;
         // RFC 3339 stamps of one server sort as text.
         runs.runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -166,35 +162,28 @@ impl PanelCalls {
         }
     }
 
-    /// `/rpc/projects/:project_id` or `/rpc/task-runs/:id` as path segments.
-    pub async fn base(&self, scope: &CheckoutScope) -> Result<Vec<String>, ApiError> {
+    /// A call to `route` on the checkout `scope` reads: the project's main
+    /// checkout, or the worktree of the run the session's dock reads. `params`
+    /// fill the template after the project or run id.
+    pub async fn scoped(
+        &self,
+        route: &Scoped,
+        scope: &CheckoutScope,
+        params: &[&str],
+    ) -> Result<RawRequest, ApiError> {
         Ok(match scope {
-            CheckoutScope::Project(id) => vec!["rpc".into(), "projects".into(), id.clone()],
+            CheckoutScope::Project(id) => {
+                RawRequest::route(&route.project, &[&[id.as_str()], params].concat())
+            }
             CheckoutScope::Run(session) => {
-                vec![
-                    "rpc".into(),
-                    "task-runs".into(),
-                    self.run(session).await?.id,
-                ]
+                let run = self.run(session).await?;
+                RawRequest::route(&route.run, &[&[run.id.as_str()], params].concat())
             }
         })
     }
 
     /// One router call; a non-2xx answer is an error with the server's text.
-    pub async fn send(
-        &self,
-        method: HttpMethod,
-        segments: &[impl AsRef<str>],
-        query: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> Result<RawResponse, ApiError> {
-        let mut request = RawRequest::new(method, RawRequest::path(segments));
-        for (key, value) in query {
-            request = request.query(*key, *value);
-        }
-        if let Some(body) = body {
-            request = request.body(body);
-        }
+    pub async fn send(&self, request: RawRequest) -> Result<RawResponse, ApiError> {
         let response = self.client.send(request).await?;
         if response.is_success() {
             Ok(response)
@@ -204,14 +193,8 @@ impl PanelCalls {
     }
 
     /// The JSON body of a 2xx answer, decoded.
-    pub async fn json<T: DeserializeOwned>(
-        &self,
-        method: HttpMethod,
-        segments: &[impl AsRef<str>],
-        query: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> Result<T, ApiError> {
-        let value = match self.send(method, segments, query, body).await? {
+    pub async fn json<T: DeserializeOwned>(&self, request: RawRequest) -> Result<T, ApiError> {
+        let value = match self.send(request).await? {
             RawResponse::Json { body, .. } => body,
             RawResponse::Text { text, .. } => serde_json::from_str(&text).map_err(unexpected)?,
             RawResponse::Binary { data, .. } => {
@@ -222,24 +205,18 @@ impl PanelCalls {
     }
 
     /// A file's bytes (`binary-file`) and content type, whichever shape the host answered in.
-    pub async fn bytes(
-        &self,
-        segments: &[impl AsRef<str>],
-        query: &[(&str, &str)],
-    ) -> Result<(Vec<u8>, String), ApiError> {
-        Ok(
-            match self.send(HttpMethod::Get, segments, query, None).await? {
-                RawResponse::Binary {
-                    data, content_type, ..
-                } => (data, content_type),
-                RawResponse::Text {
-                    text, content_type, ..
-                } => (text.into_bytes(), content_type),
-                RawResponse::Json { body, .. } => {
-                    (body.to_string().into_bytes(), "application/json".into())
-                }
-            },
-        )
+    pub async fn bytes(&self, request: RawRequest) -> Result<(Vec<u8>, String), ApiError> {
+        Ok(match self.send(request).await? {
+            RawResponse::Binary {
+                data, content_type, ..
+            } => (data, content_type),
+            RawResponse::Text {
+                text, content_type, ..
+            } => (text.into_bytes(), content_type),
+            RawResponse::Json { body, .. } => {
+                (body.to_string().into_bytes(), "application/json".into())
+            }
+        })
     }
 
     /// The run's diff (use-diff-stream.ts): `/rpc/task-runs/:id/diff` up to
@@ -253,20 +230,24 @@ impl PanelCalls {
         let mut subscription = self
             .client
             .subscribe("/rpc/task-runs/:id/diff", move || params.clone());
-        let empty = json!({"diffs": {}, "approvals": {}});
-        let mut document = empty.clone();
+        let empty = || PatchDocument::with_root(json!({"diffs": {}, "approvals": {}}));
+        let mut document = empty();
         while let Some(event) = subscription.next().await {
             match event.map_err(ApiError::from)? {
-                StreamEvent::Started => document = empty.clone(),
-                StreamEvent::Message(message) => match StreamMessage::parse(message)? {
-                    StreamMessage::Patch(operations) if operations.is_empty() => {
-                        return Ok(changes_in(&document));
+                StreamEvent::Started => document = empty(),
+                StreamEvent::Message(message) => match stream_frame(message) {
+                    StreamFrame::JsonPatch(patch)
+                        if patch.as_array().is_some_and(Vec::is_empty) =>
+                    {
+                        return Ok(changes_in(document.root()));
                     }
-                    StreamMessage::Patch(operations) => apply_patch(&mut document, &operations)?,
-                    StreamMessage::Failure(message) => {
+                    StreamFrame::JsonPatch(patch) => document.apply(&patch).map_err(|error| {
+                        ApiError::new(ErrorCode::Internal, format!("Bad patch: {error}."))
+                    })?,
+                    StreamFrame::Error(message) => {
                         return Err(ApiError::new(ErrorCode::Internal, message))
                     }
-                    StreamMessage::Other { .. } | StreamMessage::Finished => {}
+                    _ => {}
                 },
             }
         }
@@ -413,128 +394,12 @@ pub fn refusal(response: &RawResponse) -> ApiError {
     }
 }
 
-/// One message of a `/streams/*` or `/rpc/*` stream (log-types `LogEntry`,
-/// tagged `{type, payload}`), or the `{"error"}` a failing stream sends.
-#[derive(Debug, PartialEq)]
-pub enum StreamMessage {
-    Patch(Vec<Value>),
-    Finished,
-    Failure(String),
-    Other { kind: String, payload: Value },
-}
-
-impl StreamMessage {
-    pub fn parse(message: Value) -> Result<Self, ApiError> {
-        let malformed = || ApiError::new(ErrorCode::Internal, "Unexpected stream message.");
-        let Value::Object(mut object) = message else {
-            return Err(malformed());
-        };
-        if let Some(Value::String(error)) = object.get("error") {
-            return Ok(Self::Failure(error.clone()));
-        }
-        let kind = object
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(malformed)?
-            .to_owned();
-        let payload = object.remove("payload").unwrap_or(Value::Null);
-        Ok(match kind.as_str() {
-            "json_patch" => match payload {
-                Value::Array(operations) => Self::Patch(operations),
-                _ => return Err(malformed()),
-            },
-            "finished" => Self::Finished,
-            _ => Self::Other { kind, payload },
-        })
-    }
-}
-
 /// `repoEventMatches`: a `repo_event` on a wanted channel, or a resync.
 pub fn is_relevant(message: &Value, channels: &[&str]) -> bool {
-    match StreamMessage::parse(message.clone()) {
-        Ok(StreamMessage::Other { kind, payload }) if kind == "repo_event" => payload
-            .get("channel")
-            .and_then(Value::as_str)
-            .is_some_and(|c| c == "resync" || channels.contains(&c)),
-        _ => false,
-    }
-}
-
-/// RFC 6902 `add`, `replace` and `remove` (the operations the desktop's
-/// streams emit) with RFC 6901 pointers. A `replace` of a missing object
-/// member sets it: every stream opens with `replace /<collection>`.
-pub fn apply_patch(document: &mut Value, operations: &[Value]) -> Result<(), ApiError> {
-    let malformed = |what: &str| ApiError::new(ErrorCode::Internal, format!("Bad patch: {what}."));
-    for operation in operations {
-        let op = operation["op"].as_str().ok_or_else(|| malformed("op"))?;
-        let path = operation["path"]
+    message["type"] == "repo_event"
+        && message["payload"]["channel"]
             .as_str()
-            .ok_or_else(|| malformed("path"))?;
-        let mut tokens: Vec<String> = if path.is_empty() {
-            Vec::new()
-        } else if let Some(rest) = path.strip_prefix('/') {
-            rest.split('/')
-                .map(|t| t.replace("~1", "/").replace("~0", "~"))
-                .collect()
-        } else {
-            return Err(malformed("pointer"));
-        };
-        let Some(last) = tokens.pop() else {
-            match op {
-                "add" | "replace" => *document = operation["value"].clone(),
-                _ => return Err(malformed("remove of the root")),
-            }
-            continue;
-        };
-        let mut node = &mut *document;
-        for token in &tokens {
-            node = match node {
-                Value::Object(map) => map
-                    .entry(token.clone())
-                    .or_insert_with(|| Value::Object(Map::new())),
-                Value::Array(items) => token
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| items.get_mut(i))
-                    .ok_or_else(|| malformed("index"))?,
-                _ => return Err(malformed("parent")),
-            };
-        }
-        match (node, op) {
-            (Value::Object(map), "add" | "replace") => {
-                map.insert(last, operation["value"].clone());
-            }
-            (Value::Object(map), "remove") => {
-                map.remove(&last);
-            }
-            (Value::Array(items), "add") => {
-                let value = operation["value"].clone();
-                if last == "-" {
-                    items.push(value);
-                } else {
-                    let index = last.parse::<usize>().map_err(|_| malformed("index"))?;
-                    if index > items.len() {
-                        return Err(malformed("index"));
-                    }
-                    items.insert(index, value);
-                }
-            }
-            (Value::Array(items), "replace") => {
-                let index = last.parse::<usize>().map_err(|_| malformed("index"))?;
-                *items.get_mut(index).ok_or_else(|| malformed("index"))? =
-                    operation["value"].clone();
-            }
-            (Value::Array(items), "remove") => {
-                let index = last.parse::<usize>().map_err(|_| malformed("index"))?;
-                if index >= items.len() {
-                    return Err(malformed("index"));
-                }
-                items.remove(index);
-            }
-            _ => return Err(malformed(op)),
-        }
-    }
-    Ok(())
+            .is_some_and(|c| c == "resync" || channels.contains(&c))
 }
 
 /// `{diffs: {path: {type: "DIFF", content}}}` as changes, by path.
@@ -715,10 +580,11 @@ mod tests {
             calls.scope("p", None).await,
             CheckoutScope::Project("p".into())
         );
-        assert_eq!(
-            calls.base(&CheckoutScope::Run("s1".into())).await.unwrap(),
-            vec!["rpc", "task-runs", "live"]
-        );
+        let request = calls
+            .scoped(&routes::FILE, &CheckoutScope::Run("s1".into()), &[])
+            .await
+            .unwrap();
+        assert_eq!(request.path(), "/rpc/task-runs/live/file");
         // The second resolution of s1 came from the cache.
         assert_eq!(desk.received("request").len(), 2);
         calls.client().link().stop();
@@ -748,6 +614,35 @@ mod tests {
         calls.client().link().stop();
     }
 
+    /// The desktop drops a diff operation it cannot apply and applies the rest of the frame.
+    #[tokio::test(start_paused = true)]
+    async fn an_unapplicable_diff_operation_does_not_hold_back_the_rest_of_its_frame() {
+        let desk = desk(
+            |_, _, _, _| None,
+            |_, _| {
+                let [snapshot, end] =
+                    diff_snapshot(&[("a.md", diff_json("added", "a.md", None, Some("x")))])
+                        .try_into()
+                        .unwrap();
+                vec![
+                    snapshot,
+                    json!({"type": "json_patch", "payload": [
+                        {"op": "replace", "path": "/diffs/a.md/type/kind", "value": "x"},
+                        {"op": "add", "path": "/diffs/b.md", "value": {
+                            "type": "DIFF", "content": diff_json("added", "b.md", None, Some("y"))
+                        }}
+                    ]}),
+                    end,
+                ]
+            },
+        );
+        let calls = PanelCalls::new(client(&desk));
+        let changes = calls.diff_snapshot("r1", false).await.unwrap();
+        let paths: Vec<&str> = changes.iter().map(FileChange::path).collect();
+        assert_eq!(paths, ["a.md", "b.md"]);
+        calls.client().link().stop();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn repo_events_signal_once_per_burst_of_relevant_events() {
         let desk = desk(
@@ -770,23 +665,6 @@ mod tests {
         let more = tokio::time::timeout(Duration::from_secs(1), signals.recv()).await;
         assert!(more.is_err(), "the irrelevant event signals nothing");
         calls.client().link().stop();
-    }
-
-    #[test]
-    fn patches_set_missing_members_and_edit_arrays() {
-        let mut document = json!({});
-        apply_patch(
-            &mut document,
-            &[
-                json!({"op": "replace", "path": "/diffs", "value": {}}),
-                json!({"op": "add", "path": "/diffs/a~1b", "value": 1}),
-                json!({"op": "add", "path": "/list", "value": [1]}),
-                json!({"op": "add", "path": "/list/-", "value": 2}),
-                json!({"op": "remove", "path": "/list/0"}),
-            ],
-        )
-        .unwrap();
-        assert_eq!(document, json!({"diffs": {"a/b": 1}, "list": [2]}));
     }
 
     #[test]

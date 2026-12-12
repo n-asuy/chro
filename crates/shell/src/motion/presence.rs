@@ -306,45 +306,6 @@ pub trait SurfaceMotionExt: Styled + InteractiveElement + IntoElement + Sized + 
         self.surface_motion(DIALOG_DURATION, point(px(0.0), px(-8.0 * (1.0 - opacity))))
     }
 
-    fn question_button_motion(mut self, padding: f32) -> AnyElement {
-        if let Some(frame) = CURRENT_PRESENCE.get() {
-            let progress = (frame.elapsed.as_secs_f32() / 0.08).min(1.0);
-            let spring = super::framer_spring_no_bounce_progress(progress);
-            let scale = if frame.closing {
-                1.0 - 0.15 * spring
-            } else {
-                0.85 + 0.15 * spring
-            };
-            let opacity = super::framer_ease_out((frame.elapsed.as_secs_f32() / 0.1).min(1.0));
-            let opacity = if frame.closing {
-                1.0 - opacity
-            } else {
-                opacity
-            };
-            let base_opacity = self.style().opacity.unwrap_or(1.0);
-            self = self
-                .text_size(px(11.5 * scale))
-                .px(px(padding * scale))
-                .py(px(5.0 * scale))
-                .rounded(px(5.0 * scale))
-                .opacity(base_opacity * opacity);
-        }
-        SurfaceElement {
-            element: self
-                .state_transition(gpui::StateTransition::none())
-                .into_any_element(),
-            inert: CURRENT_PRESENCE
-                .get()
-                .is_some_and(|frame| !frame.interactive()),
-            offset: Point::default(),
-            animating: false,
-            focus_id: None,
-            frame: None,
-            prune_store: None,
-        }
-        .into_any_element()
-    }
-
     fn toast_motion(self) -> AnyElement {
         let opacity = CURRENT_PRESENCE
             .get()

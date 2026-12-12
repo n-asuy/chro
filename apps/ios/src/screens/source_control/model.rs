@@ -1,7 +1,6 @@
-//! The state of the Source Control panel for one checkout (SwiftUI app:
-//! SourceControl/SourceControlModel.swift). Git failures are reported as
-//! toasts with the desktop's sentence; a change whose answer was lost reads
-//! the checkout again, since it may have taken effect.
+//! The state of the Source Control panel for one checkout. Git failures are
+//! reported as toasts with the desktop's sentence; a change whose answer was
+//! lost reads the checkout again, since it may have taken effect.
 use crate::api::ApiError;
 use crate::screens::dock::Panels;
 use crate::services::checkout::{is_outcome_unknown, CheckoutScope, FileChange};
@@ -45,6 +44,41 @@ pub struct GitView {
 }
 
 impl GitView {
+    /// A checkout's view before anything is loaded: a session's worktree
+    /// opens on all its changes, a project on what is uncommitted, and the
+    /// message starts empty.
+    fn new(checkout: CheckoutScope, view_mode: Mode) -> Self {
+        Self {
+            scope: if checkout.is_run() {
+                ChangeScope::All
+            } else {
+                ChangeScope::Uncommitted
+            },
+            checkout,
+            status: None,
+            branch: None,
+            changes: Vec::new(),
+            view_mode,
+            commit_message: String::new(),
+            collapsed_sections: HashSet::new(),
+            collapsed_folders: HashSet::new(),
+            is_loading: false,
+            is_committing: false,
+            is_rebasing: false,
+            is_merging: false,
+            did_merge: false,
+        }
+    }
+
+    /// A landed commit empties the message; a refused one (a failing hook,
+    /// say) keeps the draft to be fixed and committed again.
+    fn finish_commit(&mut self, landed: bool) {
+        self.is_committing = false;
+        if landed {
+            self.commit_message.clear();
+        }
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.checkout.session_id()
     }
@@ -119,11 +153,6 @@ impl GitView {
     }
 }
 
-/// `backup: yyyy-MM-dd HH:mm:ss` in local time.
-pub fn default_commit_message(now: chrono::DateTime<chrono::Local>) -> String {
-    format!("backup: {}", now.format("%Y-%m-%d %H:%M:%S"))
-}
-
 pub struct SourceControlModel {
     view: GitView,
     panels: Rc<Panels>,
@@ -159,26 +188,7 @@ impl SourceControlModel {
             }
         });
         Self {
-            view: GitView {
-                scope: if checkout.is_run() {
-                    ChangeScope::All
-                } else {
-                    ChangeScope::Uncommitted
-                },
-                checkout,
-                status: None,
-                branch: None,
-                changes: Vec::new(),
-                view_mode,
-                commit_message: default_commit_message(chrono::Local::now()),
-                collapsed_sections: HashSet::new(),
-                collapsed_folders: HashSet::new(),
-                is_loading: false,
-                is_committing: false,
-                is_rebasing: false,
-                is_merging: false,
-                did_merge: false,
-            },
+            view: GitView::new(checkout, view_mode),
             panels,
             _follow: follow,
         }
@@ -201,16 +211,6 @@ impl SourceControlModel {
             .defaults
             .set_string(VIEW_MODE_KEY, Some(self.view_mode.key()));
         cx.notify();
-    }
-
-    /// Focusing a still-default message refreshes its timestamp; returns the new text.
-    pub fn refresh_default_message(&mut self) -> Option<String> {
-        if self.commit_message.starts_with("backup:") {
-            self.view.commit_message = default_commit_message(chrono::Local::now());
-            Some(self.commit_message.clone())
-        } else {
-            None
-        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -312,10 +312,7 @@ impl SourceControlModel {
             let ok = result.is_ok();
             if this
                 .update(cx, |this, cx| {
-                    this.view.is_committing = false;
-                    if ok {
-                        this.view.commit_message = default_commit_message(chrono::Local::now());
-                    }
+                    this.view.finish_commit(ok);
                     cx.notify();
                 })
                 .is_err()
@@ -512,13 +509,28 @@ async fn failed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
+    fn project_view() -> GitView {
+        GitView::new(CheckoutScope::Project("project".into()), Mode::List)
+    }
 
     #[test]
-    fn the_default_message_is_a_local_backup_stamp() {
-        let at = chrono::Local
-            .with_ymd_and_hms(2026, 12, 4, 9, 5, 7)
-            .unwrap();
-        assert_eq!(default_commit_message(at), "backup: 2026-12-04 09:05:07");
+    fn the_message_starts_empty() {
+        assert_eq!(project_view().commit_message, "");
+    }
+
+    #[test]
+    fn only_a_landed_commit_empties_the_message() {
+        let mut view = project_view();
+        view.commit_message = "Fix the greeting".into();
+        view.is_committing = true;
+        view.finish_commit(false);
+        assert_eq!(view.commit_message, "Fix the greeting");
+        assert!(!view.is_committing);
+
+        view.is_committing = true;
+        view.finish_commit(true);
+        assert_eq!(view.commit_message, "");
+        assert!(!view.is_committing);
     }
 }

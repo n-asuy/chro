@@ -21,11 +21,11 @@ use std::{
     time::Duration,
 };
 
+use crate::TaskService;
 use db::{
     models::{ProjectRecord, TaskMerge, TaskRecord, TaskRun},
     types::{ArchiveReason, MergeStatus, TaskStatus},
 };
-use runtime::{Runtime, TaskService};
 use serde::Deserialize;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
@@ -342,6 +342,7 @@ impl MergeAutoArchive {
         }
         let merge =
             TaskMerge::create_pr(pool, task.id, newest.base, newest.number, newest.url).await?;
+        runtime.events().task_changed(task.id).await;
         info!(%run_id, task_id = %task.id, url = ?merge.pr_url, "tracking a pull request opened from the session's branch");
         match newest.state {
             PullRequestState::Open => self.wake_poller(),
@@ -472,7 +473,7 @@ async fn remove_worktrees(
     if !removed.is_empty() {
         // Flags every session that used a removed worktree, so the next send
         // rebuilds it from the branch.
-        housekeeping::reconcile_db_flags(runtime.db()).await?;
+        housekeeping::reconcile_db_flags(runtime.db(), runtime.events()).await?;
     }
     Ok((removed, kept))
 }

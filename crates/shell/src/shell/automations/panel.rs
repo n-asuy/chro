@@ -69,10 +69,15 @@ impl ChroShell {
     }
 
     /// The project's name; scratch chats read as the Chats section.
-    pub(in crate::shell) fn automation_project_label(&self, automation: &Automation) -> String {
+    pub(in crate::shell) fn automation_project_label(
+        &self,
+        automation: &Automation,
+        cx: &App,
+    ) -> String {
         let general = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .any(|project| project.id == automation.project_id && project.is_general);
         if general {
@@ -144,7 +149,7 @@ impl ChroShell {
                 .into_any_element();
         }
         let (entries, state) = self.automations_tab_list();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         div()
             .id("automations-panel")
             .relative()
@@ -153,30 +158,32 @@ impl ChroShell {
             .bg(p::canvas())
             .child(
                 list(state.clone(), move |index, _window, cx| {
-                    shell.update(cx, |shell, cx| {
-                        let item = match index.checked_sub(1) {
-                            None => shell
-                                .automations_panel_header(cx)
-                                .pt(px(PANEL_PADDING_Y))
-                                .into_any_element(),
-                            Some(entry) => match entries.get(entry) {
-                                Some(entry) => shell.automations_panel_entry(*entry, cx),
-                                None => div().into_any_element(),
-                            },
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(PANEL_MAX_WIDTH))
-                                    .px(px(16.0))
-                                    .child(item),
-                            )
-                            .into_any_element()
-                    })
+                    shell
+                        .update(cx, |shell, cx| {
+                            let item = match index.checked_sub(1) {
+                                None => shell
+                                    .automations_panel_header(cx)
+                                    .pt(px(PANEL_PADDING_Y))
+                                    .into_any_element(),
+                                Some(entry) => match entries.get(entry) {
+                                    Some(entry) => shell.automations_panel_entry(*entry, cx),
+                                    None => div().into_any_element(),
+                                },
+                            };
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(PANEL_MAX_WIDTH))
+                                        .px(px(16.0))
+                                        .child(item),
+                                )
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|_| div().into_any_element())
                 })
                 .size_full()
                 .pb(px(PANEL_PADDING_Y)),
@@ -304,7 +311,7 @@ impl ChroShell {
         let subtitle = automation_subtitle(
             automation,
             &context,
-            &self.automation_project_label(automation),
+            &self.automation_project_label(automation, cx),
             &self.automation_agent_label(automation.executor_profile.as_ref()),
         );
         let result = match automation_last_result(automation, now, &context) {
@@ -414,7 +421,8 @@ impl ChroShell {
             return;
         };
         let session = automation_session_id(&automation).and_then(|session| {
-            self.session_state
+            self.sessions
+                .read(cx)
                 .backend_task(session)
                 .map(|task| (task.id, task.title.clone()))
         });

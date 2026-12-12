@@ -257,9 +257,9 @@ impl ChroShell {
                     )),
             );
         }
-        let dots = self.edge_dots();
+        let dots = self.edge_dots(cx);
         for (index, id) in slots.iter().enumerate() {
-            let Some(task) = self.edge_backend_task(id).cloned() else {
+            let Some(task) = self.edge_backend_task(id, cx).cloned() else {
                 continue;
             };
             let status = dots

@@ -4,9 +4,24 @@
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, App, SharedString, Window};
 
+use crate::terminal_element::{TerminalMetrics, DEFAULT_FONT_SIZE};
 use fluid_ui::{Badge, BadgeColor};
 
 pub(crate) const GRID_PADDING: f32 = 12.0;
+
+/// Compute the visible grid using the same metrics as terminal painting.
+pub(crate) fn grid_size(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    metrics: TerminalMetrics,
+) -> (u16, u16) {
+    let columns = ((f32::from(bounds.size.width) - GRID_PADDING * 2.0) / metrics.cell_width)
+        .floor()
+        .max(1.0) as u16;
+    let rows = ((f32::from(bounds.size.height) - GRID_PADDING * 2.0) / metrics.line_height)
+        .floor()
+        .max(1.0) as u16;
+    (columns, rows)
+}
 
 /// Compatibility snapshot pane used by callers that already own decoded
 /// lines. New interactive terminals should use `TerminalSession`.
@@ -46,7 +61,7 @@ impl RenderOnce for TerminalPane {
                     .px(px(GRID_PADDING))
                     .pb(px(GRID_PADDING))
                     .font_family(crate::terminal_element::TERMINAL_FONT)
-                    .text_size(px(12.5))
+                    .text_size(px(DEFAULT_FONT_SIZE))
                     .text_color(rgb(0xC8CCD4))
                     .children(self.lines.into_iter().map(|line| div().child(line))),
             )
@@ -89,4 +104,21 @@ pub(crate) fn header(
                 }))
                 .children(action),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{size, Bounds};
+
+    #[test]
+    fn grid_size_uses_scaled_cells_and_keeps_at_least_one_cell() {
+        let bounds = Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(824.0), px(564.0)));
+        assert_eq!(grid_size(bounds, TerminalMetrics::default()), (100, 30));
+        assert_eq!(grid_size(bounds, TerminalMetrics::new(14.0)), (89, 26));
+        assert_eq!(
+            grid_size(Bounds::default(), TerminalMetrics::new(24.0)),
+            (1, 1)
+        );
+    }
 }

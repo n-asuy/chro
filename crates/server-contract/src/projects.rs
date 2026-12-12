@@ -133,6 +133,10 @@ pub struct MediaEnvelope {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct AssetQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_bridge: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub editor_shell: bool,
     #[serde(default)]
     pub link_bridge: Option<String>,
 }
@@ -296,4 +300,10 @@ pub struct ResolveFileResponse {
     pub root: Option<String>,
     #[serde(default)]
     pub relative_path: Option<String>,
+}
+
+impl AssetQuery {
+    pub fn wants_preview_bridge(&self) -> bool {
+        matches!(self.preview_bridge.as_deref(), Some("1") | Some("true"))
+    }
 }

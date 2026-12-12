@@ -113,18 +113,14 @@ impl World {
     }
 
     async fn runs(&self, runs: Value) {
-        self.push(
-            RUNS_STREAM,
-            json!({"task_id": SESSION_ID}),
-            patch("/task_runs", runs),
-        )
-        .await;
+        self.push(RUNS_STREAM, window_params(), patch("/task_runs", runs))
+            .await;
     }
 
     async fn sessions(&self, sessions: Value) {
         self.push(
             SESSIONS_STREAM,
-            json!({"task_id": SESSION_ID}),
+            window_params(),
             patch("/task_sessions", sessions),
         )
         .await;
@@ -133,6 +129,11 @@ impl World {
     async fn log(&self, run: &str, message: Value) {
         self.push(LOG_STREAM, json!({"id": run}), message).await;
     }
+}
+
+/// What the feed subscribes to the session's run and session streams with.
+fn window_params() -> Value {
+    json!({"task_id": SESSION_ID, "window": TURN_PAGE_SIZE})
 }
 
 fn patch(path: &str, value: Value) -> Value {
@@ -375,7 +376,7 @@ async fn a_document_stream_that_never_answers_says_so() {
         failed.history,
         History::Failed("Stream stalled: no data received".into())
     );
-    world.end(RUNS_STREAM, json!({"task_id": SESSION_ID})).await;
+    world.end(RUNS_STREAM, window_params()).await;
     world.client.link().stop();
 }
 
@@ -509,13 +510,50 @@ async fn send_stop_and_answers_use_the_operator_routes() {
     world.client.link().stop();
 }
 
+/// The desktop drops a queue operation it cannot apply and applies the rest of the frame.
+#[tokio::test(start_paused = true)]
+async fn an_unapplicable_queue_operation_does_not_hold_back_the_rest_of_its_frame() {
+    let world = World::new().await;
+    let mut feed = world.service.open(SESSION_ID);
+    let queue = json!({"task_id": SESSION_ID});
+    world
+        .push(
+            QUEUE_STREAM,
+            queue.clone(),
+            patch(
+                "/session_queue",
+                json!({"q1": {"id": "q1", "prompt": "first", "seq": 1}}),
+            ),
+        )
+        .await;
+    until(&mut feed, "the queue snapshot", |c| c.queue.len() == 1).await;
+    world
+        .push(
+            QUEUE_STREAM,
+            queue,
+            json!({"type": "json_patch", "payload": [
+                {"op": "replace", "path": "/session_queue/gone/prompt", "value": "edited"},
+                {"op": "add", "path": "/session_queue/q2", "value": {"id": "q2", "prompt": "second", "seq": 2}}
+            ]}),
+        )
+        .await;
+    let queued = until(&mut feed, "the second message", |c| c.queue.len() == 2).await;
+    assert_eq!(
+        queued
+            .queue
+            .iter()
+            .map(|q| q.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    world.client.link().stop();
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropping_the_feed_unsubscribes_its_streams() {
     let world = World::new().await;
     let feed = world.service.open(SESSION_ID);
-    world
-        .subscription(RUNS_STREAM, json!({"task_id": SESSION_ID}))
-        .await;
+    world.subscription(RUNS_STREAM, window_params()).await;
     world
         .subscription(QUEUE_STREAM, json!({"task_id": SESSION_ID}))
         .await;
@@ -534,6 +572,73 @@ const SOURCE_ID: &str = "33333333-3333-3333-3333-333333333333";
 
 fn ok_body(body: Value) -> Value {
     json!({"status": 200, "body": body})
+}
+
+/// The run stream opens on a window of the newest runs; once those are all
+/// shown, earlier history reads the page of runs just older than the window.
+#[tokio::test(start_paused = true)]
+async fn earlier_history_reads_runs_older_than_the_window() {
+    let world = World::new().await;
+    world.routes.set(
+        &format!("GET /rpc/tasks/{SESSION_ID}/turns"),
+        ok_body(json!({
+            "runs": (1..=3).map(|n| run(&format!("r{n}"), "completed", &format!("2026-12-04T10:00:0{n}Z"))).collect::<Vec<_>>(),
+            "sessions": [{"id": "s1", "task_run_id": "r1", "prompt": "First turn"}],
+            "has_older": false
+        })),
+    );
+    let mut feed = world.service.open(SESSION_ID);
+    world
+        .push(
+            RUNS_STREAM,
+            window_params(),
+            json!({"type": "json_patch", "payload": [
+                {"op": "replace", "path": "/task_runs", "value": {
+                    "r4": run("r4", "completed", "2026-12-04T10:00:04Z"),
+                    "r5": run("r5", "completed", "2026-12-04T10:00:05Z")
+                }},
+                {"op": "add", "path": "/run_window", "value": {"has_older": true}}
+            ]}),
+        )
+        .await;
+    world.sessions(json!({})).await;
+    for n in 4..=5 {
+        let run = format!("r{n}");
+        world
+            .log(&run, entries(vec![assistant(&format!("reply {n}"))]))
+            .await;
+        world.log(&run, json!({"finished": true})).await;
+    }
+    let first = until(&mut feed, "the window", |c| c.history == History::Loaded).await;
+    assert_eq!(kinds(&first), ["assistant:reply 4", "assistant:reply 5"]);
+    assert!(
+        first.has_earlier_history,
+        "older runs exist past the window"
+    );
+
+    let earlier = feed.load_earlier_history();
+    let answer = async {
+        for n in 1..=3 {
+            let run = format!("r{n}");
+            world
+                .log(&run, entries(vec![assistant(&format!("reply {n}"))]))
+                .await;
+            world.log(&run, json!({"finished": true})).await;
+        }
+    };
+    futures::join!(earlier, answer);
+    let all = feed.current();
+    assert_eq!(kinds(&all)[0], "user:First turn");
+    assert_eq!(all.entries.len(), 6);
+    assert!(!all.has_earlier_history);
+    let page = world
+        .desk
+        .received("request")
+        .into_iter()
+        .find(|r| r.params["path"] == format!("/rpc/tasks/{SESSION_ID}/turns"))
+        .expect("a page was read");
+    assert_eq!(page.params["query"]["before"], "r4");
+    world.client.link().stop();
 }
 
 #[tokio::test(start_paused = true)]
@@ -564,8 +669,9 @@ async fn queue_edits_rename_continue_and_abort_use_the_desktops_routes() {
         .await
         .unwrap();
     let order = ["q1".to_owned(), "q2".to_owned(), "q3".to_owned()];
+    let moved = domain_rules::queue::move_queue_item(&order, "q3".to_owned(), "q1".to_owned());
     service
-        .move_queued(SESSION_ID, &order, "q3", 0)
+        .reorder_queue(SESSION_ID, moved.unwrap())
         .await
         .unwrap();
     service.send_queued_now(SESSION_ID, "q2").await.unwrap();
@@ -646,12 +752,13 @@ async fn a_continued_session_inlines_its_sources_turns_up_to_the_anchor() {
         &format!("GET /rpc/tasks/{SESSION_ID}/context-refs"),
         ok_body(fork_edge("native", "s1")),
     );
+    // A page reading back through the anchor holds the anchor and the runs
+    // before it.
     world.routes.set(
-        &format!("GET /rpc/tasks/{SOURCE_ID}/runs"),
+        &format!("GET /rpc/tasks/{SOURCE_ID}/turns"),
         ok_body(json!({"runs": [
-            run("s2", "completed", "2026-12-04T09:00:00Z"),
             run("s1", "completed", "2026-12-04T08:00:00Z")
-        ]})),
+        ], "sessions": [], "has_older": false})),
     );
     let mut feed = world.service.open(SESSION_ID);
     world

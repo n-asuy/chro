@@ -16,8 +16,8 @@ use super::*;
 const UI_FEED_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
 
 impl ChroShell {
-    pub(super) fn composer_destination_available(&self, tab_id: TabId) -> bool {
-        let (project_id, path) = self.composer_project_context(tab_id);
+    pub(super) fn composer_destination_available(&self, tab_id: TabId, cx: &App) -> bool {
+        let (project_id, path) = self.composer_project_context(tab_id, cx);
         composer_has_destination(
             project_id.is_some(),
             path.is_some_and(|path| !path.trim().is_empty()),
@@ -264,7 +264,7 @@ impl ChroShell {
     pub(super) fn attach_annotations_to_composer(
         &mut self,
         tab_id: TabId,
-        page: crate::drafts::PageAnnotations,
+        page: domain_rules::prompt_markup::PageAnnotations,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -368,7 +368,7 @@ impl ChroShell {
 
     pub(super) fn choose_composer_images(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         self.composer_tools_menu = None;
-        if self.tab_on_remote_host(tab_id) {
+        if self.tab_on_remote_host(tab_id, cx) {
             return;
         }
         let picked = self.host.pick(ui_core::host::PickRequest {
@@ -424,8 +424,8 @@ impl ChroShell {
         files: Vec<ui_core::host::PickedFile>,
         cx: &mut Context<Self>,
     ) {
-        if !self.composer_destination_available(tab_id) {
-            self.session_state
+        if !self.composer_destination_available(tab_id, cx) {
+            self.session_ui
                 .prompt_errors
                 .insert(tab_id, self.text(T::WorkspaceNotSetError).to_string());
             cx.notify();
@@ -467,7 +467,7 @@ impl ChroShell {
                                 .text(T::ImageUploadFailed)
                                 .replace("{name}", &name)
                                 .replace("{error}", &error);
-                            shell.session_state.prompt_errors.insert(tab_id, message);
+                            shell.session_ui.prompt_errors.insert(tab_id, message);
                             continue;
                         }
                     };
@@ -479,6 +479,7 @@ impl ChroShell {
                         mime_type.to_owned(),
                         bytes,
                         ImageUploadPreview(Arc::new(preview)),
+                        cx,
                     );
                 }
                 cx.notify();
@@ -525,6 +526,7 @@ impl ChroShell {
                 mime_type.to_owned(),
                 file.bytes,
                 ImageUploadPreview(Arc::new(preview)),
+                cx,
             );
             attached = true;
         }
@@ -541,10 +543,11 @@ impl ChroShell {
         mime_type: String,
         bytes: Vec<u8>,
         preview: ImageUploadPreview,
+        cx: &App,
     ) {
         // A remote host refuses image attachments: dropped or pasted images
         // are not queued for a session there.
-        if self.tab_on_remote_host(tab_id) {
+        if self.tab_on_remote_host(tab_id, cx) {
             return;
         }
         let client_id = uuid::Uuid::new_v4();
@@ -553,7 +556,7 @@ impl ChroShell {
             mime_type: Some(mime_type),
             bytes,
         };
-        let waiting = self.task_runs_loading_for_tab(tab_id);
+        let waiting = self.task_runs_loading_for_tab(tab_id, cx);
         self.image_uploads
             .entry(tab_id)
             .or_default()
@@ -574,29 +577,30 @@ impl ChroShell {
         self.api.request_image_upload(PendingImageUpload {
             tab_id: tab_id.as_uuid(),
             client_id,
-            target: self.image_upload_target(tab_id),
+            target: self.image_upload_target(tab_id, cx),
             upload,
         });
     }
 
-    pub(super) fn task_runs_loading_for_tab(&self, tab_id: TabId) -> bool {
+    pub(super) fn task_runs_loading_for_tab(&self, tab_id: TabId, cx: &App) -> bool {
         self.task_id_for_tab(tab_id).is_some_and(|task_id| {
-            self.session_state
-                .task_runs
+            self.sessions
+                .read(cx)
+                .task_runs()
                 .get(&task_id)
                 .is_none_or(|state| state.loading)
         })
     }
 
-    pub(super) fn resume_image_uploads(&mut self) {
+    pub(super) fn resume_image_uploads(&mut self, cx: &App) {
         let ready = self
             .image_uploads
             .keys()
             .copied()
-            .filter(|tab| !self.task_runs_loading_for_tab(*tab))
+            .filter(|tab| !self.task_runs_loading_for_tab(*tab, cx))
             .collect::<Vec<_>>();
         for tab_id in ready {
-            let target = self.image_upload_target(tab_id);
+            let target = self.image_upload_target(tab_id, cx);
             if let Some(items) = self.image_uploads.get_mut(&tab_id) {
                 for item in items
                     .iter_mut()
@@ -614,8 +618,8 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn image_upload_target(&self, tab_id: TabId) -> ImageUploadTarget {
-        self.selected_run_id_for_tab(tab_id)
+    pub(super) fn image_upload_target(&self, tab_id: TabId, cx: &App) -> ImageUploadTarget {
+        self.selected_run_id_for_tab(tab_id, cx)
             .map(ImageUploadTarget::Run)
             .unwrap_or(ImageUploadTarget::Global)
     }
@@ -637,7 +641,7 @@ impl ChroShell {
                     .original_text(T::ImageUploadFailed)
                     .replace("{name}", &item.name)
                     .replace("{error}", &error);
-                self.session_state
+                self.session_ui
                     .prompt_errors
                     .insert(tab_id, message.clone());
                 ImageUploadStatus::Error(message)
@@ -651,8 +655,8 @@ impl ChroShell {
         client_id: uuid::Uuid,
         cx: &mut Context<Self>,
     ) {
-        let waiting = self.task_runs_loading_for_tab(tab_id);
-        let target = self.image_upload_target(tab_id);
+        let waiting = self.task_runs_loading_for_tab(tab_id, cx);
+        let target = self.image_upload_target(tab_id, cx);
         let Some(item) = self
             .image_uploads
             .get_mut(&tab_id)
@@ -705,13 +709,13 @@ impl ChroShell {
             return;
         }
         let input = PromptInput::build(cx, self.text(T::ComposerSearchPlaceholder));
-        let target = cx.entity();
+        let target = cx.weak_entity();
         let submit_target = target.clone();
         input.update(cx, |input, _cx| {
             input.set_single_line(true);
             input.set_submit_on_plain_enter(true);
             input.set_on_change(move |query, _, cx| {
-                target.update(cx, |shell, cx| {
+                let _ = target.update(cx, |shell, cx| {
                     if let Some(state) = shell.composer_popovers.get_mut(&tab_id) {
                         state.setting_filter = query.to_string();
                         state.active_index = 0;
@@ -720,9 +724,11 @@ impl ChroShell {
                 });
             });
             input.set_on_popup_key(move |key, _, window, cx| {
-                submit_target.update(cx, |shell, cx| {
-                    shell.handle_composer_popover_key(tab_id, key, None, window, cx)
-                })
+                submit_target
+                    .update(cx, |shell, cx| {
+                        shell.handle_composer_popover_key(tab_id, key, None, window, cx)
+                    })
+                    .unwrap_or(false)
             });
         });
         self.composer_setting_search_inputs.insert(tab_id, input);
@@ -752,12 +758,16 @@ impl ChroShell {
         });
     }
 
-    pub(super) fn composer_setting_items(&self, tab_id: TabId) -> Vec<ComposerPopoverItem> {
-        let Some(profile) = self.profile_for_tab(tab_id) else {
+    pub(super) fn composer_setting_items(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> Vec<ComposerPopoverItem> {
+        let Some(profile) = self.profile_for_tab(tab_id, cx) else {
             return Vec::new();
         };
-        let models = self.runtime_models();
-        let locks = self.executor_locks(tab_id);
+        let models = self.agents.read(cx).runtime_models();
+        let locks = self.executor_locks(tab_id, cx);
         let mut items = Vec::new();
         if !locks.runtime_locked {
             items.push(ComposerPopoverItem::SettingCategory {
@@ -787,7 +797,11 @@ impl ChroShell {
         items
     }
 
-    pub(super) fn composer_popover_items(&self, tab_id: TabId) -> Vec<ComposerPopoverItem> {
+    pub(super) fn composer_popover_items(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> Vec<ComposerPopoverItem> {
         let Some(state) = self.composer_popovers.get(&tab_id) else {
             return Vec::new();
         };
@@ -795,7 +809,7 @@ impl ChroShell {
             && state.view == ComposerPopoverView::Categories
             && state.query.is_empty()
         {
-            let mut items = self.composer_setting_items(tab_id);
+            let mut items = self.composer_setting_items(tab_id, cx);
             items.extend([
                 ComposerPopoverItem::Category(ComposerPopoverView::Skills),
                 ComposerPopoverItem::Category(ComposerPopoverView::Files),
@@ -817,13 +831,15 @@ impl ChroShell {
         .trim()
         .to_lowercase();
         if state.kind == ComposerSuggestionKind::At {
-            let Some(profile) = self.profile_for_tab(tab_id) else {
+            let Some(profile) = self.profile_for_tab(tab_id, cx) else {
                 return Vec::new();
             };
             match state.view {
                 ComposerPopoverView::Runtime => {
-                    let cloud_chosen = self.cloud_chosen(tab_id);
+                    let cloud_chosen = self.cloud_chosen(tab_id, cx);
                     return self
+                        .agents
+                        .read(cx)
                         .available_executors()
                         .into_iter()
                         .filter(|executor| runtime_options::offered(*executor, cloud_chosen))
@@ -838,6 +854,8 @@ impl ChroShell {
                 }
                 ComposerPopoverView::Model => {
                     return self
+                        .agents
+                        .read(cx)
                         .runtime_models()
                         .into_iter()
                         .filter(|model| model.executor == profile.executor)
@@ -853,16 +871,19 @@ impl ChroShell {
                         .collect();
                 }
                 ComposerPopoverView::Reasoning => {
-                    return runtime_options::reasoning_options(profile, &self.runtime_models())
-                        .into_iter()
-                        .filter(|effort| {
-                            query.is_empty()
-                                || runtime_options::reasoning_label(Some(effort))
-                                    .to_lowercase()
-                                    .contains(&query)
-                        })
-                        .map(ComposerPopoverItem::ReasoningOption)
-                        .collect();
+                    return runtime_options::reasoning_options(
+                        profile,
+                        &self.agents.read(cx).runtime_models(),
+                    )
+                    .into_iter()
+                    .filter(|effort| {
+                        query.is_empty()
+                            || runtime_options::reasoning_label(Some(effort))
+                                .to_lowercase()
+                                .contains(&query)
+                    })
+                    .map(ComposerPopoverItem::ReasoningOption)
+                    .collect();
                 }
                 _ => {}
             }
@@ -885,7 +906,7 @@ impl ChroShell {
         let mut items = Vec::new();
         if state.kind == ComposerSuggestionKind::At && state.view == ComposerPopoverView::Categories
         {
-            items.extend(self.composer_setting_items(tab_id).into_iter().filter(|item| {
+            items.extend(self.composer_setting_items(tab_id, cx).into_iter().filter(|item| {
                 matches!(item, ComposerPopoverItem::SettingCategory { label, .. } if label.to_lowercase().contains(&query))
             }));
         }
@@ -900,9 +921,9 @@ impl ChroShell {
             );
         }
         if include_sessions {
-            let project_id = self.composer_project_context(tab_id).0;
+            let project_id = self.composer_project_context(tab_id, cx).0;
             let matches = self.composer_session_matcher.borrow_mut().matches(
-                &self.session_state.display_tasks(),
+                &self.sessions.read(cx).display_tasks(),
                 project_id,
                 &query,
             );
@@ -1044,9 +1065,9 @@ impl ChroShell {
             }
             ComposerPopoverItem::RuntimeOption(executor) => {
                 setting_selection = true;
-                if !self.executor_locks(tab_id).runtime_locked {
-                    let current = self.profile_for_tab(tab_id).cloned();
-                    let global = self.global_executor_profile().cloned();
+                if !self.executor_locks(tab_id, cx).runtime_locked {
+                    let current = self.profile_for_tab(tab_id, cx).cloned();
+                    let global = self.agents.read(cx).global_executor_profile().cloned();
                     if let Some(current) = current {
                         let next = if current.executor == executor {
                             current
@@ -1068,9 +1089,11 @@ impl ChroShell {
             }
             ComposerPopoverItem::ModelOption(model) => {
                 setting_selection = true;
-                let locks = self.executor_locks(tab_id);
-                if let Some(current) = self.profile_for_tab(tab_id).cloned() {
+                let locks = self.executor_locks(tab_id, cx);
+                if let Some(current) = self.profile_for_tab(tab_id, cx).cloned() {
                     let global = self
+                        .agents
+                        .read(cx)
                         .global_executor_profile()
                         .cloned()
                         .unwrap_or_else(|| current.clone());
@@ -1082,8 +1105,8 @@ impl ChroShell {
             }
             ComposerPopoverItem::ReasoningOption(effort) => {
                 setting_selection = true;
-                if !self.executor_locks(tab_id).runtime_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id) {
+                if !self.executor_locks(tab_id, cx).runtime_locked {
+                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
                         profile.reasoning_effort = Some(effort);
                     }
                 }
@@ -1122,7 +1145,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(state) = self.composer_popovers.get(&tab_id) {
-            let items = self.composer_popover_items(tab_id);
+            let items = self.composer_popover_items(tab_id, cx);
             if !items.is_empty() {
                 let active_index = state.active_index.min(items.len() - 1);
                 self.activate_composer_popover_item_with_text(
@@ -1149,7 +1172,7 @@ impl ChroShell {
         if !self.composer_popovers.contains_key(&tab_id) {
             return false;
         }
-        let items = self.composer_popover_items(tab_id);
+        let items = self.composer_popover_items(tab_id, cx);
         match key {
             "up" | "arrowup" if !items.is_empty() => {
                 let state = self.composer_popovers.get_mut(&tab_id).unwrap();
@@ -1234,14 +1257,16 @@ impl ChroShell {
         {
             self.api.select_task(task_id);
         }
-        self.sync_active_task_from_tab();
+        self.sync_active_task_from_tab(cx);
         self.start_update_check(false, cx);
         cx.notify();
 
         // Low-frequency housekeeping remains timer-driven because these
         // platform bridges do not yet expose a shared wakeup primitive. The
         // backend UI feed is handled by the event-driven task below so live
-        // conversation and lifecycle updates are no longer capped at 10 Hz.
+        // conversation and lifecycle updates are no longer capped at 10 Hz,
+        // and what child surfaces report reaches the shell when it arrives
+        // (`ChroShell::surface_slot`).
         let housekeeping_api = self.api.clone();
         cx.spawn(async move |shell, cx| {
             loop {
@@ -1254,55 +1279,55 @@ impl ChroShell {
                         if shell.window_closed {
                             return false;
                         }
-                        shell.apply_excalidraw_ipc_messages(cx);
-                        shell.apply_codemirror_ipc_messages(cx);
+                        shell.apply_pending_file_reveals(cx);
                         shell.sync_file_change_bases(cx);
                         shell.api.sync_workspace_tree_subscription(
                             if shell.workspace.chrome.right_dock.active_panel
                                 == Some(RightDockPanel::FileTree)
                                 && !shell.workspace.chrome.right_dock.collapsed
                             {
-                                shell.active_workspace_scope()
+                                shell.active_workspace_scope(cx)
                             } else {
                                 None
                             },
                         );
-                        shell.apply_html_preview_ipc_messages(cx);
-                        shell.apply_native_pane_focus(cx);
                         shell.apply_deep_links(cx);
-                        shell.refresh_tray();
+                        shell.refresh_tray(cx);
                         true
                     })
                     .is_ok_and(|registered| registered)
                 {
                     break;
                 }
-                let (review_scope, run_diff) = match shell.read_with(cx, |shell, _| {
-                    (
-                        shell.active_review_scope(),
-                        match shell.workspace.layout.active_tab().map(|tab| &tab.kind) {
-                            Some(TabKind::Diff { run_id }) => Some(*run_id),
-                            // An open worktree file marks its changes against this diff.
-                            Some(TabKind::File {
-                                task_run_id: Some(run_id),
-                                ..
-                            }) => Some(*run_id),
-                            _ => match shell.active_workspace_scope() {
-                                Some(backend_protocol::WorkspaceScope::Run(run_id))
-                                    if shell.workspace.chrome.right_dock.active_panel
-                                        == Some(RightDockPanel::FileTree) =>
-                                {
-                                    Some(run_id)
-                                }
-                                _ => None,
+                let (review_scope, review_diffs_visible, run_diff) =
+                    match shell.read_with(cx, |shell, cx| {
+                        (
+                            shell.active_review_scope(cx),
+                            shell.review_diffs_visible(),
+                            match shell.workspace.layout.active_tab().map(|tab| &tab.kind) {
+                                Some(TabKind::Diff { run_id }) => Some(*run_id),
+                                // An open worktree file marks its changes against this diff.
+                                Some(TabKind::File {
+                                    task_run_id: Some(run_id),
+                                    ..
+                                }) => Some(*run_id),
+                                _ => match shell.active_workspace_scope(cx) {
+                                    Some(backend_protocol::WorkspaceScope::Run(run_id))
+                                        if shell.workspace.chrome.right_dock.active_panel
+                                            == Some(RightDockPanel::FileTree) =>
+                                    {
+                                        Some(run_id)
+                                    }
+                                    _ => None,
+                                },
                             },
-                        },
-                    )
-                }) {
-                    Ok(state) => state,
-                    Err(_) => break,
-                };
+                        )
+                    }) {
+                        Ok(state) => state,
+                        Err(_) => break,
+                    };
                 housekeeping_api.set_review_subscription(review_scope);
+                housekeeping_api.set_review_diffs_visible(review_diffs_visible);
                 housekeeping_api.set_run_diff_subscription(run_diff);
             }
         })
@@ -1310,7 +1335,7 @@ impl ChroShell {
 
         let feed_api = self.api.clone();
         cx.spawn(async move |shell, cx| loop {
-            let last_revision = match shell.read_with(cx, |shell, _| shell.feed_revision) {
+            let last_revision = match shell.read_with(cx, |shell, _| shell.feed.revision()) {
                 Ok(revision) => revision,
                 Err(_) => break,
             };
@@ -1319,18 +1344,17 @@ impl ChroShell {
                 .timer(UI_FEED_COALESCE_WINDOW)
                 .await;
             let _profile = crate::metrics::idle::scope("ui-feed");
-            let Some(feed) = feed_api.ui_feed_if_newer(last_revision) else {
-                // A stale/coalesced notification can wake the waiter after the
-                // current revision was already drained. Re-arm without
-                // scheduling an unnecessary shell render.
-                continue;
-            };
             if !shell
                 .update(cx, |shell, cx| {
                     if shell.window_closed {
                         return false;
                     }
-                    shell.apply_ui_feed(feed, cx);
+                    // A stale/coalesced notification can wake the waiter
+                    // after the current revision was already drained; then
+                    // there is nothing to apply and no render to schedule.
+                    if let Some(feed) = shell.feed.take() {
+                        shell.apply_ui_feed(feed, cx);
+                    }
                     true
                 })
                 .is_ok_and(|registered| registered)
@@ -1347,12 +1371,6 @@ impl ChroShell {
     /// The window's service bridge, which the host's drivers attach to.
     pub fn api(&self) -> SharedApiState {
         self.api.clone()
-    }
-
-    /// Installs the agent tools the host detected on this machine.
-    pub fn set_tool_status(&mut self, tools: ::settings::ToolStatusCache, cx: &mut Context<Self>) {
-        self.settings_state.app_settings.tools = tools;
-        cx.notify();
     }
 }
 
@@ -1466,12 +1484,13 @@ mod submission_tests {
                             format!("Session {index:05}"),
                             chrono::Utc::now(),
                         );
-                        task.active_session_id = None;
                         task.sort_order = index as i32;
                         task
                     })
                     .collect();
-                shell.session_state.set_backend_tasks(tasks);
+                shell
+                    .sessions
+                    .update(cx, |sessions, cx| sessions.list_tasks(tasks, cx));
                 // The popover offers nothing until the tab has an agent.
                 shell.session_profile_overrides.insert(
                     tab,
@@ -1508,7 +1527,7 @@ mod submission_tests {
             cx.update(|_, cx| {
                 let shell = shell.read(cx);
                 let tab = shell.active_surface_tab().expect("the Home tab").id;
-                shell.composer_popover_items(tab).len()
+                shell.composer_popover_items(tab, cx).len()
             }),
             SESSIONS,
             "every session is suggested"

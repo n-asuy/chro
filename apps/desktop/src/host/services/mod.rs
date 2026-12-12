@@ -1,12 +1,13 @@
 //! Desktop-owned service hosting: the managed backend process and each
-//! window's attachment to it, the agent hook listener, the local operator API
-//! bridge, scoped task supervision and native media helpers.
+//! window's attachment to it, and the local operator API with the registry
+//! of windows it reaches.
 //!
 //! The service drivers themselves are shared UI (`::shell::services`); this
 //! tree only hosts them.
 
-mod hooks;
 mod operator_api;
 mod supervisor;
 
-pub use supervisor::{BackendBroker, RuntimeServices};
+pub use operator_api::OperatorWindows;
+pub(crate) use supervisor::serve_operator_api;
+pub use supervisor::BackendBroker;

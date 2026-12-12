@@ -6,7 +6,7 @@ use super::*;
 /// pairs the comment with the element it targets, which is what the agent acts
 /// on and what the user needs to recognise the request later.
 pub(super) fn page_annotations_card(
-    page: &crate::drafts::PageAnnotations,
+    page: &domain_rules::prompt_markup::PageAnnotations,
     heading: String,
 ) -> AnyElement {
     div()

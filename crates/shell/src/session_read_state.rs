@@ -6,21 +6,35 @@
 
 use std::collections::BTreeMap;
 
-use backend_protocol::{Task, TaskStatus};
+use backend_protocol::Task;
+
+use crate::session_run_state::{SessionActivity, SessionOutcome};
 use serde_json::{Map, Value};
 
 pub const STORAGE_KEY: &str = "session:read-state:v1";
 
 pub type ViewedMap = BTreeMap<String, String>;
 
-static SHARED_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub fn shared_revision() -> u64 {
-    SHARED_REVISION.load(std::sync::atomic::Ordering::Acquire)
-}
-
 fn shared() -> &'static std::sync::Mutex<ViewedMap> {
     static SHARED: std::sync::OnceLock<std::sync::Mutex<ViewedMap>> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(ViewedMap::new()))
+}
+
+type Watchers = std::sync::Mutex<Vec<futures::channel::mpsc::UnboundedSender<()>>>;
+
+fn watchers() -> &'static Watchers {
+    static WATCHERS: std::sync::OnceLock<Watchers> = std::sync::OnceLock::new();
+    WATCHERS.get_or_init(Default::default)
+}
+
+/// Yields each time a window publishes newer watermarks, until dropped.
+pub fn watch() -> futures::channel::mpsc::UnboundedReceiver<()> {
+    let (watcher, published) = futures::channel::mpsc::unbounded();
+    watchers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(watcher);
+    published
 }
 
 /// Native windows share watermarks immediately; the backend write remains
@@ -38,8 +52,12 @@ pub fn publish_shared(value: &Value) {
             }
         }
     }
+    drop(shared);
     if changed {
-        SHARED_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        watchers()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|watcher| watcher.unbounded_send(()).is_ok());
     }
 }
 
@@ -90,11 +108,15 @@ pub fn last_viewed_at<'a>(ui_state: &'a Map<String, Value>, task_id: &str) -> Op
 
 /// A `quiet` task reads as viewed: an automation's run whose result is not
 /// delivered to the inbox (nothing to report, skipped) leaves no unread dot.
-pub fn marker(task: &Task, last_viewed_at: Option<&str>, quiet: bool) -> TaskStatusMarker {
+pub fn marker(
+    task: &Task,
+    activity: SessionActivity,
+    last_viewed_at: Option<&str>,
+    quiet: bool,
+) -> TaskStatusMarker {
     marker_for_fields(
-        task.active_session_id.is_some(),
+        activity,
         task.worktree_deleted,
-        &task.status,
         task.updated_at,
         last_viewed_at,
         quiet,
@@ -128,26 +150,25 @@ pub fn mark_viewed(ui_state: &Map<String, Value>, task_id: &str, now: &str) -> O
 }
 
 fn marker_for_fields(
-    running: bool,
+    activity: SessionActivity,
     worktree_deleted: bool,
-    status: &TaskStatus,
     updated_at: chrono::DateTime<chrono::Utc>,
     last_viewed_at: Option<&str>,
     quiet: bool,
 ) -> TaskStatusMarker {
-    if running {
+    let SessionActivity::Idle(outcome) = activity else {
         return TaskStatusMarker::Default;
-    }
+    };
     if worktree_deleted {
         return TaskStatusMarker::Cleaned;
     }
-    if !matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    if !matches!(outcome, SessionOutcome::Completed | SessionOutcome::Failed)
         || quiet
         || has_viewed_since(last_viewed_at, updated_at)
     {
         return TaskStatusMarker::Default;
     }
-    if matches!(status, TaskStatus::Failed) {
+    if outcome == SessionOutcome::Failed {
         TaskStatusMarker::FailedUnread
     } else {
         TaskStatusMarker::CompletedUnread
@@ -166,14 +187,20 @@ mod tests {
 
     #[test]
     fn a_quiet_session_reads_as_viewed_but_still_shows_a_reclaimed_worktree() {
-        for status in [TaskStatus::Completed, TaskStatus::Failed] {
+        for outcome in [SessionOutcome::Completed, SessionOutcome::Failed] {
             assert_eq!(
-                marker_for_fields(false, false, &status, updated(), None, true),
+                marker_for_fields(SessionActivity::Idle(outcome), false, updated(), None, true),
                 TaskStatusMarker::Default
             );
         }
         assert_eq!(
-            marker_for_fields(false, true, &TaskStatus::Completed, updated(), None, true),
+            marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Completed),
+                true,
+                updated(),
+                None,
+                true
+            ),
             TaskStatusMarker::Cleaned
         );
     }
@@ -181,11 +208,17 @@ mod tests {
     #[test]
     fn running_and_nonterminal_tasks_are_never_unread() {
         assert_eq!(
-            marker_for_fields(true, false, &TaskStatus::Failed, updated(), None, false),
+            marker_for_fields(SessionActivity::Running, false, updated(), None, false),
             TaskStatusMarker::Default
         );
         assert_eq!(
-            marker_for_fields(false, false, &TaskStatus::Pending, updated(), None, false),
+            marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::New),
+                false,
+                updated(),
+                None,
+                false
+            ),
             TaskStatusMarker::Default
         );
     }
@@ -193,18 +226,29 @@ mod tests {
     #[test]
     fn terminal_markers_clear_at_the_updated_watermark_and_resurface_after_it() {
         assert_eq!(
-            marker_for_fields(false, false, &TaskStatus::Completed, updated(), None, false),
+            marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Completed),
+                false,
+                updated(),
+                None,
+                false
+            ),
             TaskStatusMarker::CompletedUnread
         );
         assert_eq!(
-            marker_for_fields(false, false, &TaskStatus::Failed, updated(), None, false),
+            marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Failed),
+                false,
+                updated(),
+                None,
+                false
+            ),
             TaskStatusMarker::FailedUnread
         );
         assert_eq!(
             marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Completed),
                 false,
-                false,
-                &TaskStatus::Completed,
                 updated(),
                 Some("2026-08-01T12:00:00Z"),
                 false
@@ -213,9 +257,8 @@ mod tests {
         );
         assert_eq!(
             marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Failed),
                 false,
-                false,
-                &TaskStatus::Failed,
                 updated(),
                 Some("2026-08-01T11:59:59Z"),
                 false
@@ -227,7 +270,13 @@ mod tests {
     #[test]
     fn cleaned_is_structural_and_outranks_terminal_notifications() {
         assert_eq!(
-            marker_for_fields(false, true, &TaskStatus::Failed, updated(), None, false),
+            marker_for_fields(
+                SessionActivity::Idle(SessionOutcome::Failed),
+                true,
+                updated(),
+                None,
+                false
+            ),
             TaskStatusMarker::Cleaned
         );
     }
@@ -245,5 +294,17 @@ mod tests {
             mark_viewed(&state, "task", "2026-08-01T13:00:00Z").unwrap()["task"],
             "2026-08-01T13:00:00Z"
         );
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn newer_watermarks_wake_their_watchers() {
+        let mut published = watch();
+        publish_shared(&serde_json::json!({ "watched-session": "2999-01-01T00:00:00Z" }));
+        assert_eq!(published.try_recv().ok(), Some(()));
     }
 }

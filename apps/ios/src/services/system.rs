@@ -5,6 +5,7 @@
 use super::Client;
 use crate::api::ApiError;
 use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde::Deserialize;
 use server_contract::BaseCodingAgent;
 
@@ -138,7 +139,9 @@ impl SystemService {
 
     /// GET /rpc/cli-status.
     pub async fn cli_status(&self) -> Result<CliStatus, ApiError> {
-        self.client.json(RawRequest::get("/rpc/cli-status")).await
+        self.client
+            .json(RawRequest::route(&routes::CLI_STATUS, &[]))
+            .await
     }
 }
 
@@ -244,7 +247,7 @@ impl FeedbackSender {
     }
 }
 
-/// One HTTPS POST over the system's URL session, as the SwiftUI app sends it.
+/// One HTTPS POST over the system's URL session.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod platform_http {
     use block2::RcBlock;
@@ -339,9 +342,10 @@ pub struct InlineSegment {
     pub text: String,
 }
 
-/// The chro release this build carries, without a leading `v`.
+/// The chro release this build carries, without a leading `v`: the desktop
+/// package's version, which build.rs reads from `apps/desktop/Cargo.toml`.
 pub fn current_version() -> &'static str {
-    server_contract::SERVER_VERSION
+    env!("CHRO_RELEASE_VERSION")
 }
 
 /// The repository's CHANGELOG.md, built into the app as the desktop builds it in.
@@ -542,6 +546,17 @@ mod tests {
         assert!(is_current("v0.1.2", " 0.1.2"));
         assert!(!is_current("0.1.2", ""));
         assert!(!bundled_releases().is_empty());
+    }
+
+    /// The phone ships with the desktop release, so it names that release.
+    #[test]
+    fn the_build_carries_the_desktop_release() {
+        let metadata: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/release-metadata.json"
+        )))
+        .unwrap();
+        assert_eq!(metadata["version"], current_version());
     }
 
     /// A one-request HTTP server that answers `status` with `body`.

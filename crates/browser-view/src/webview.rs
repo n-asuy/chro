@@ -19,7 +19,7 @@ use self::protocol::{bearer_binary_response, editor_binary_request_url};
 use crate::documents::{
     code_editor_html, drawing_html, editor_document_script, editor_document_url,
     html_preview_script, isolated_html_document, media_document_script, media_html,
-    media_navigation_url, AssetSource, WORKSPACE_FOCUS_SCRIPT,
+    media_navigation_url, AssetSource, MediaKind, WORKSPACE_FOCUS_SCRIPT,
 };
 use crate::{NativeContentKind, NativeSurfaceRequest, SurfaceInbox};
 
@@ -27,6 +27,16 @@ use crate::{NativeContentKind, NativeSurfaceRequest, SurfaceInbox};
 const PLATFORM_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15";
 #[cfg(target_os = "windows")]
 const PLATFORM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0";
+
+/// Native pinch belongs only to document-like visual surfaces. Excalidraw
+/// owns its canvas zoom, and editors/media controls must keep their geometry.
+#[cfg(any(target_os = "macos", test))]
+fn allows_magnification(kind: NativeContentKind) -> bool {
+    matches!(
+        kind,
+        NativeContentKind::Browser | NativeContentKind::HtmlPreview | NativeContentKind::Pdf
+    )
+}
 
 /// A lazily created native web view shown as part of the GPUI element tree.
 ///
@@ -248,6 +258,26 @@ impl BrowserNativeView {
             || self.authenticated != authenticated
         {
             self.detach();
+            // An external file's bytes come through the authorized protocol
+            // into an inline player; a workspace file opens on its own origin
+            // and its player replaces the document.
+            let media_builder = |media| {
+                if binary_base.is_some() {
+                    wry::WebViewBuilder::new().with_html(media_html(
+                        AssetSource::Inline,
+                        media,
+                        content_url,
+                    ))
+                } else {
+                    wry::WebViewBuilder::new()
+                        .with_url(media_navigation_url(media, url))
+                        .with_initialization_script(media_document_script(
+                            AssetSource::Inline,
+                            media,
+                            url,
+                        ))
+                }
+            };
             let builder = match kind {
                 NativeContentKind::Browser => wry::WebViewBuilder::new()
                     .with_url(url)
@@ -264,23 +294,9 @@ impl BrowserNativeView {
                             .with_user_agent(PLATFORM_USER_AGENT)
                     }
                 }
-                NativeContentKind::Pdf | NativeContentKind::Video | NativeContentKind::Audio => {
-                    if binary_base.is_some() {
-                        wry::WebViewBuilder::new().with_html(media_html(
-                            AssetSource::Inline,
-                            kind,
-                            content_url,
-                        ))
-                    } else {
-                        wry::WebViewBuilder::new()
-                            .with_url(media_navigation_url(kind, url))
-                            .with_initialization_script(media_document_script(
-                                AssetSource::Inline,
-                                kind,
-                                url,
-                            ))
-                    }
-                }
+                NativeContentKind::Pdf => media_builder(MediaKind::Pdf),
+                NativeContentKind::Video => media_builder(MediaKind::Video),
+                NativeContentKind::Audio => media_builder(MediaKind::Audio),
                 NativeContentKind::Editor => {
                     if let Some(document_url) = editor_document_url(content_url) {
                         wry::WebViewBuilder::new()
@@ -350,6 +366,10 @@ impl BrowserNativeView {
             {
                 use wry::WebViewExtMacOS as _;
                 let native_view = webview.webview();
+                // SAFETY: wry created this WKWebView on the window's main thread.
+                unsafe {
+                    native_view.setAllowsMagnification(allows_magnification(kind));
+                }
                 // GPUI takes the view into a container of its own, which
                 // decides its frame, order and visibility.
                 native_view.removeFromSuperview();
@@ -387,21 +407,29 @@ impl BrowserNativeView {
             .webview
             .as_ref()
             .ok_or_else(|| "native webview was not created".to_string())?;
-        let transform = (
-            (request.scale() * 1000.0).round() as u32,
-            request.rotation_degrees(),
-        );
-        if matches!(kind, NativeContentKind::Pdf | NativeContentKind::Video)
-            && self.last_transform != Some(transform)
-        {
-            webview
-                .evaluate_script(&format!(
-                    "window.chroSetTransform && window.chroSetTransform({}, {});",
-                    request.scale().clamp(0.25, 5.0),
-                    request.rotation_degrees() % 360
-                ))
-                .map_err(|error| format!("update native media transform: {error}"))?;
-            self.last_transform = Some(transform);
+        let transform = (request.scale().to_bits(), request.rotation_degrees());
+        if self.last_transform != Some(transform) {
+            match kind {
+                NativeContentKind::Pdf | NativeContentKind::Video => {
+                    webview
+                        .evaluate_script(&format!(
+                            "window.chroSetTransform && window.chroSetTransform({}, {});",
+                            request.scale().clamp(0.25, 5.0),
+                            request.rotation_degrees() % 360
+                        ))
+                        .map_err(|error| format!("update native media transform: {error}"))?;
+                    self.last_transform = Some(transform);
+                }
+                NativeContentKind::Browser | NativeContentKind::HtmlPreview => {
+                    webview
+                        .zoom(f64::from(request.scale().clamp(0.5, 3.0)))
+                        .map_err(|error| format!("update native browser zoom: {error}"))?;
+                    self.last_transform = Some(transform);
+                }
+                NativeContentKind::Excalidraw
+                | NativeContentKind::Editor
+                | NativeContentKind::Audio => {}
+            }
         }
         if let Some(script) = request.script_source() {
             if self.last_script.as_deref() != Some(script) {
@@ -649,6 +677,25 @@ fn native_background_color(kind: NativeContentKind, content: &str) -> (u8, u8, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pinch_is_limited_to_browser_html_and_pdf() {
+        for kind in [
+            NativeContentKind::Browser,
+            NativeContentKind::HtmlPreview,
+            NativeContentKind::Pdf,
+        ] {
+            assert!(allows_magnification(kind), "{kind:?}");
+        }
+        for kind in [
+            NativeContentKind::Excalidraw,
+            NativeContentKind::Editor,
+            NativeContentKind::Video,
+            NativeContentKind::Audio,
+        ] {
+            assert!(!allows_magnification(kind), "{kind:?}");
+        }
+    }
 
     /// The pane behind a modal surface keeps painting, so the view has to stay
     /// hidden on its own account until the frame that owns it says otherwise.

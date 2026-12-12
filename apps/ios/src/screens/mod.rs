@@ -1,4 +1,4 @@
-//! The app's screens, one module per area of the SwiftUI app.
+//! The app's screens, one module per area of the app.
 pub mod diff;
 pub mod dock;
 pub mod editor;

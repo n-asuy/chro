@@ -182,9 +182,15 @@ fn state_rank(state: SessionState) -> u8 {
 
 /// Reorder `tasks` for `order`. The sort is stable, so the incoming order
 /// (the sidebar's sort) breaks ties.
-pub fn apply_chat_order(tasks: &mut [Task], order: ChatOrder) {
+pub fn apply_chat_order(
+    tasks: &mut [Task],
+    order: ChatOrder,
+    activity: impl Fn(&Task) -> crate::session_run_state::SessionActivity,
+) {
     if order == ChatOrder::Status {
-        tasks.sort_by_key(|task| state_rank(crate::session_grouping::derive_session_state(task)));
+        tasks.sort_by_key(|task| {
+            state_rank(crate::session_grouping::session_state_of(activity(task)))
+        });
     }
 }
 
@@ -396,6 +402,7 @@ mod tests {
     fn task(title: &str, index: u128) -> Task {
         let at = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 6, 1, 0, 0, 0).unwrap();
         Task {
+            title_pinned: false,
             id: backend_protocol::TaskId::from_uuid(uuid::Uuid::from_u128(index)),
             slug: None,
             project_id: backend_protocol::ProjectId::from_uuid(uuid::Uuid::from_u128(1)),
@@ -487,9 +494,17 @@ mod tests {
             session(5, "failed", false, false, Failed),
         ];
         let mut updated = tasks.clone();
-        apply_chat_order(&mut updated, ChatOrder::Updated);
+        apply_chat_order(
+            &mut updated,
+            ChatOrder::Updated,
+            crate::session_run_state::task_activity,
+        );
         assert_eq!(updated, tasks);
-        apply_chat_order(&mut tasks, ChatOrder::Status);
+        apply_chat_order(
+            &mut tasks,
+            ChatOrder::Status,
+            crate::session_run_state::task_activity,
+        );
         assert_eq!(
             tasks
                 .iter()

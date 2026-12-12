@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Pool, Sqlite};
+use serde_json::Value;
+use server_contract::{BaseCodingAgent, ExecutorProfileId};
+use sqlx::{sqlite::SqliteRow, FromRow, Pool, Row, Sqlite};
 use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::slug::generate_slug;
-use crate::types::{ArchiveReason, ExecutionMode, MergeStatus, RunStatus, TaskStatus};
+use crate::types::{ArchiveReason, ExecutionMode, MergeStatus, RunPhase, RunStatus, TaskStatus};
 
 /// A session's liveness as seen by whoever cleans up after its agents.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,6 +111,150 @@ pub struct TaskRecord {
     /// `cancelled`.
     #[sqlx(default)]
     pub archive_reason: Option<ArchiveReason>,
+}
+
+/// A durable identity survives checkout deletion, including legacy records
+/// whose path was cleared while their branch and session still exist.
+#[derive(Debug, Clone, FromRow)]
+pub struct Worktree {
+    pub id: i64,
+    pub path: Option<String>,
+    pub git_repo_path: String,
+    pub branch: Option<String>,
+    pub creator_task_id: Option<Uuid>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WorktreeDeletePolicy {
+    Finished,
+    Archived,
+    Expired,
+    Session(Uuid),
+}
+
+impl Worktree {
+    pub async fn get(pool: &Pool<Sqlite>, path: &str) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM worktrees WHERE path = ?")
+            .bind(path)
+            .fetch_optional(pool)
+            .await
+    }
+    pub async fn list(pool: &Pool<Sqlite>) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM worktrees")
+            .fetch_all(pool)
+            .await
+    }
+    pub async fn for_branch(
+        pool: &Pool<Sqlite>,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM worktrees WHERE git_repo_path = ? AND branch = ?")
+            .bind(repo)
+            .bind(branch)
+            .fetch_optional(pool)
+            .await
+    }
+
+    /// Claim a new identity, or register use by one of its recorded owners.
+    pub async fn register_use(
+        pool: &Pool<Sqlite>,
+        path: &str,
+        repo: &str,
+        branch: &str,
+        owner: Uuid,
+        allow_create: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if allow_create {
+            sqlx::query("INSERT OR IGNORE INTO worktrees(path, git_repo_path, branch, creator_task_id) VALUES(?, ?, ?, ?)")
+                .bind(path).bind(repo).bind(branch).bind(owner).execute(&mut *tx).await?;
+        }
+        let matching: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM worktrees w WHERE git_repo_path = ? AND (path = ? OR (path IS NULL AND branch = ?))
+             AND (branch = ? OR branch IS NULL) AND state IN ('ready', 'deleted')
+             AND (creator_task_id = ? OR EXISTS(SELECT 1 FROM worktree_sessions u WHERE u.worktree_id = w.id AND u.task_id = ?))")
+            .bind(repo).bind(path).bind(branch).bind(branch).bind(owner).bind(owner).fetch_optional(&mut *tx).await?;
+        if let Some(id) = matching {
+            sqlx::query(
+                "UPDATE worktrees SET path = ?, branch = ?, state = 'creating' WHERE id = ?",
+            )
+            .bind(path)
+            .bind(branch)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO worktree_sessions(worktree_id, task_id) VALUES(?, ?)",
+            )
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(matching.is_some())
+    }
+
+    pub async fn finish_create(pool: &Pool<Sqlite>, path: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE worktrees SET state = 'ready' WHERE path = ? AND state = 'creating'")
+            .bind(path)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    }
+
+    /// Reservation and liveness checks share a SQLite write transaction.
+    pub async fn reserve_for_delete(
+        pool: &Pool<Sqlite>,
+        path: &str,
+        policy: WorktreeDeletePolicy,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session_owner = match policy {
+            WorktreeDeletePolicy::Session(owner) => Some(owner),
+            _ => None,
+        };
+        let disqualifying = match policy {
+            WorktreeDeletePolicy::Session(_) => "u.task_id != ?2",
+            WorktreeDeletePolicy::Finished => "t.status NOT IN ('completed', 'failed', 'cancelled')",
+            WorktreeDeletePolicy::Archived => "t.archived_at IS NULL",
+            WorktreeDeletePolicy::Expired => "t.archived_at IS NOT NULL OR t.status = 'cancelled' OR COALESCE((SELECT MAX(datetime(r.completed_at)) FROM task_runs r WHERE r.task_id = t.id), datetime(t.updated_at)) >= datetime('now', '-72 hours')",
+        };
+        let reserved = sqlx::query(&format!(
+            "UPDATE worktrees SET state = 'deleting' WHERE path = ?1 AND state = 'ready'
+             AND EXISTS(SELECT 1 FROM worktree_sessions u WHERE u.worktree_id = worktrees.id)
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM worktree_sessions u WHERE u.worktree_id = worktrees.id AND u.task_id = ?2))
+             AND NOT EXISTS(SELECT 1 FROM worktree_sessions u JOIN task_records t ON t.id = u.task_id
+                            WHERE u.worktree_id = worktrees.id AND ({disqualifying}))
+             AND NOT EXISTS(SELECT 1 FROM worktree_sessions u JOIN task_runs r ON r.task_id = u.task_id
+                            WHERE u.worktree_id = worktrees.id AND r.status IN ('pending', 'running'))"))
+            .bind(path).bind(session_owner).execute(&mut *tx).await?.rows_affected() == 1;
+        tx.commit().await?;
+        Ok(reserved)
+    }
+
+    pub async fn finish_delete(
+        pool: &Pool<Sqlite>,
+        path: &str,
+        removed: bool,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if removed {
+            sqlx::query("UPDATE task_runs SET worktree_deleted = 1, workspace_path = NULL WHERE workspace_path = ? OR container_ref = ?")
+                .bind(path).bind(path).execute(&mut *tx).await?;
+            sqlx::query("UPDATE task_records SET worktree_deleted = 1, worktree_path = NULL WHERE worktree_path = ?")
+                .bind(path).execute(&mut *tx).await?;
+        }
+        // Keep the owners: the surviving branch still belongs to them.
+        sqlx::query("UPDATE worktrees SET state = ? WHERE path = ? AND state = 'deleting'")
+            .bind(if removed { "deleted" } else { "ready" })
+            .bind(path)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
 }
 
 /// A worktree only archived sessions use, as the archive limit sees it.
@@ -239,17 +385,6 @@ impl TaskRecord {
         .execute(executor)
         .await?;
         Ok(())
-    }
-
-    /// Fetch a task by SQLite rowid.
-    pub async fn find_by_rowid(
-        pool: &Pool<Sqlite>,
-        rowid: i64,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>(&format!("{SELECT_TASKS_WITH_FORK} WHERE t.rowid = ?"))
-            .bind(rowid)
-            .fetch_optional(pool)
-            .await
     }
 
     /// Fetch a task by UUID.
@@ -501,169 +636,65 @@ impl TaskRecord {
         Ok(())
     }
 
-    /// Worktrees idle for 72+ hours, as `(worktree_path, git_repo_path)`.
-    ///
-    /// A worktree is shared by every session that works in it (forks that keep
-    /// the source's worktree, sessions started in the same checkout), so
-    /// activity is judged per path, not per task: a worktree expires only when
-    /// none of the sessions that recorded it or ran in it is running or has
-    /// been active within the window. A session's activity is its latest run
-    /// completion, or its `updated_at` when it has never completed a run.
-    ///
-    /// A worktree any archived session uses never expires: archiving promises
-    /// the session comes back as it was, and uncommitted files in the worktree
-    /// exist nowhere else. Deleting the session is how that space is reclaimed.
+    /// Worktrees whose owners have all been inactive for at least 72 hours.
     pub async fn find_expired_worktrees(
         pool: &Pool<Sqlite>,
     ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        sqlx::query_as::<_, (String, String)>(
-            r#"
-            WITH sharers AS (
-                SELECT worktree_path AS path, id AS task_id, project_id
-                FROM task_records
-                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
-                UNION
-                SELECT run.container_ref, run.task_id, t.project_id
-                FROM task_runs run
-                JOIN task_records t ON t.id = run.task_id
-                WHERE run.container_ref IS NOT NULL
-            ),
-            task_activity AS (
-                SELECT t.id AS task_id,
-                    COALESCE(MAX(datetime(run.completed_at)), datetime(t.updated_at)) AS last_active,
-                    MAX(run.completed_at IS NULL AND run.started_at IS NOT NULL) AS running,
-                    MAX(t.status = 'cancelled') AS archived
-                FROM task_records t
-                LEFT JOIN task_runs run ON run.task_id = t.id
-                GROUP BY t.id
-            )
-            SELECT s.path, MAX(pr.git_repo_path)
-            FROM sharers s
-            JOIN task_activity a ON a.task_id = s.task_id
-            JOIN project_records pr ON pr.id = s.project_id
-            WHERE s.path IN (
-                SELECT worktree_path FROM task_records
-                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
-            )
-            GROUP BY s.path
-            HAVING COALESCE(MAX(a.running), 0) = 0
-                AND MAX(a.archived) = 0
-                AND datetime('now', '-72 hours') > MAX(a.last_active)
-            ORDER BY MAX(a.last_active) ASC
-            "#,
-        )
-        .fetch_all(pool)
-        .await
+        sqlx::query_as(
+            "SELECT w.path, w.git_repo_path FROM worktrees w
+             JOIN worktree_sessions u ON u.worktree_id = w.id
+             JOIN task_records t ON t.id = u.task_id WHERE w.state = 'ready' AND w.path IS NOT NULL
+             GROUP BY w.path
+             HAVING MAX(t.archived_at IS NOT NULL OR t.status = 'cancelled') = 0
+             AND NOT EXISTS(SELECT 1 FROM worktree_sessions owners JOIN task_runs r ON r.task_id = owners.task_id
+                            WHERE owners.worktree_id = w.id AND r.status IN ('pending', 'running'))
+             AND MAX(COALESCE((SELECT MAX(datetime(r.completed_at)) FROM task_runs r WHERE r.task_id = t.id), datetime(t.updated_at))) < datetime('now', '-72 hours')
+             ORDER BY MAX(t.updated_at)")
+            .fetch_all(pool).await
     }
 
-    /// Worktrees this session works in that no other session uses: the path on
-    /// its record and every path its runs executed in, minus any path another
-    /// session recorded or ran in. Deleting the session removes exactly these;
-    /// a shared worktree stays for the sessions still working there.
+    /// Recorded worktrees owned exclusively by this session.
     pub async fn exclusive_worktree_paths(
         pool: &Pool<Sqlite>,
         task_id: Uuid,
     ) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
-            r#"
-            WITH uses AS (
-                SELECT worktree_path AS path, id AS task_id
-                FROM task_records
-                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
-                UNION
-                SELECT container_ref, task_id FROM task_runs WHERE container_ref IS NOT NULL
-                UNION
-                SELECT workspace_path, task_id FROM task_runs WHERE workspace_path IS NOT NULL
-            )
-            SELECT path FROM uses
-            GROUP BY path
-            HAVING MAX(task_id = ?1) = 1 AND MIN(task_id = ?1) = 1
-            ORDER BY path
-            "#,
+        sqlx::query_scalar(
+            "SELECT w.path FROM worktree_sessions u JOIN worktrees w ON w.id = u.worktree_id
+             WHERE w.state = 'ready' AND w.path IS NOT NULL GROUP BY w.id
+             HAVING MAX(u.task_id = ?1) = 1 AND MIN(u.task_id = ?1) = 1 ORDER BY 1",
         )
         .bind(task_id)
         .fetch_all(pool)
         .await
     }
 
-    /// Every path the session uses as a worktree: the one on its record and
-    /// every path its runs executed in, judged as in `exclusive_worktree_paths`
-    /// but without excluding paths other sessions share.
+    /// Every worktree this session has registered use of.
     pub async fn worktree_paths_used_by(
         pool: &Pool<Sqlite>,
         task_id: Uuid,
     ) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
-            r#"
-            SELECT worktree_path FROM task_records
-            WHERE id = ?1 AND worktree_path IS NOT NULL AND worktree_deleted = 0
-            UNION
-            SELECT container_ref FROM task_runs WHERE task_id = ?1 AND container_ref IS NOT NULL
-            UNION
-            SELECT workspace_path FROM task_runs WHERE task_id = ?1 AND workspace_path IS NOT NULL
-            ORDER BY 1
-            "#,
+        sqlx::query_scalar(
+            "SELECT w.path FROM worktree_sessions u JOIN worktrees w ON w.id = u.worktree_id
+             WHERE u.task_id = ? AND w.state = 'ready' AND w.path IS NOT NULL ORDER BY 1",
         )
         .bind(task_id)
         .fetch_all(pool)
         .await
     }
 
-    /// Worktrees that only archived sessions use, oldest archive first: the
-    /// order the archive limit reclaims them in.
-    ///
-    /// Users are judged per path as in `exclusive_worktree_paths` (the path on
-    /// a session's record and every path its runs executed in), and a
-    /// worktree is listed only while a session still records it live. One
-    /// unarchived user, or an archived user with a queued or running run,
-    /// keeps the worktree off the list. A shared worktree is dated by the
-    /// latest archive among its users.
+    /// Only archived owners, with no queued or running run. Oldest first.
     pub async fn archived_worktrees(
         pool: &Pool<Sqlite>,
     ) -> Result<Vec<ArchivedWorktree>, sqlx::Error> {
         sqlx::query_as::<_, (String, String, DateTime<Utc>)>(
-            r#"
-            WITH uses AS (
-                SELECT worktree_path AS path, id AS task_id
-                FROM task_records
-                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
-                UNION
-                SELECT container_ref, task_id FROM task_runs WHERE container_ref IS NOT NULL
-                UNION
-                SELECT workspace_path, task_id FROM task_runs WHERE workspace_path IS NOT NULL
-            ),
-            sessions AS (
-                SELECT t.id AS task_id, t.project_id, datetime(t.archived_at) AS archived_at,
-                    EXISTS (
-                        SELECT 1 FROM task_runs run
-                        WHERE run.task_id = t.id AND run.status IN ('pending', 'running')
-                    ) AS busy
-                FROM task_records t
-            )
-            SELECT u.path, MAX(pr.git_repo_path), MAX(s.archived_at)
-            FROM uses u
-            JOIN sessions s ON s.task_id = u.task_id
-            JOIN project_records pr ON pr.id = s.project_id
-            WHERE u.path IN (
-                SELECT worktree_path FROM task_records
-                WHERE worktree_path IS NOT NULL AND worktree_deleted = 0
-            )
-            GROUP BY u.path
-            HAVING MIN(s.archived_at IS NOT NULL) = 1 AND MAX(s.busy) = 0
-            ORDER BY MAX(s.archived_at) ASC, u.path ASC
-            "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(path, git_repo_path, archived_at)| ArchivedWorktree {
-                    path,
-                    git_repo_path,
-                    archived_at,
-                })
-                .collect()
-        })
+            "SELECT w.path, w.git_repo_path, MAX(datetime(t.archived_at))
+             FROM worktrees w JOIN worktree_sessions u ON u.worktree_id = w.id
+             JOIN task_records t ON t.id = u.task_id WHERE w.state = 'ready' AND w.path IS NOT NULL
+             GROUP BY w.path HAVING MIN(t.archived_at IS NOT NULL) = 1
+             AND NOT EXISTS(SELECT 1 FROM worktree_sessions owners JOIN task_runs r ON r.task_id = owners.task_id
+                            WHERE owners.worktree_id = w.id AND r.status IN ('pending', 'running'))
+             ORDER BY MAX(datetime(t.archived_at)), w.path")
+            .fetch_all(pool).await.map(|rows| rows.into_iter().map(|(path, git_repo_path, archived_at)| ArchivedWorktree { path, git_repo_path, archived_at }).collect())
     }
 
     /// What the session named `key` (its slug, or its id when it has none; the
@@ -966,7 +997,10 @@ fn legacy_prompt_from_parts(title: &str, description: Option<&str>) -> Option<St
 
     if let Some(trimmed_description) = description.map(str::trim).filter(|value| !value.is_empty())
     {
-        if let Some((context_block, trailing)) = split_leading_context_block(trimmed_description) {
+        if let Some((context_block, trailing)) =
+            domain_rules::prompt_markup::leading_context_block(trimmed_description)
+        {
+            let trailing = trailing.trim_start();
             if trailing.is_empty() {
                 if is_generated_session_title(trimmed_title) {
                     return Some(context_block.to_string());
@@ -997,14 +1031,6 @@ fn legacy_prompt_from_parts(title: &str, description: Option<&str>) -> Option<St
     } else {
         Some(trimmed_title.to_string())
     }
-}
-
-fn split_leading_context_block(content: &str) -> Option<(&str, &str)> {
-    let rest = content.strip_prefix("<context>")?;
-    let end = rest.find("</context>")?;
-    let context_end = "<context>".len() + end + "</context>".len();
-    let (context_block, trailing) = content.split_at(context_end);
-    Some((context_block, trailing.trim_start()))
 }
 
 fn is_generated_session_title(title: &str) -> bool {
@@ -1041,7 +1067,7 @@ const HELD_RUN_IDS_KEY: &str = "held_run_ids";
 ///
 /// Represents a single execution of a task. Multiple runs can exist per task.
 /// Supports both local (worktree) and remote (Northflank Job) execution modes.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "task-run.ts")]
 pub struct TaskRun {
     pub id: Uuid,
@@ -1052,32 +1078,172 @@ pub struct TaskRun {
     pub run_reason: Option<String>,
     pub executor_action: Option<String>,
     pub executor_action_type: Option<String>,
+    /// The exit code of the agent's process, when it exited with one.
     pub exit_code: Option<i32>,
-    pub dropped: bool,
     pub before_head_commit: Option<String>,
     pub after_head_commit: Option<String>,
     pub branch_name: Option<String>,
     pub target_branch: Option<String>,
     pub container_ref: Option<String>,
     pub workspace_path: Option<String>,
-    pub executor_label: Option<String>,
+    /// The agent and settings the run executes with. `None` when no agent
+    /// chro knows is recorded; such a run cannot be continued. Sent as the
+    /// JSON string `executor_label` shipped clients read.
+    #[serde(rename = "executor_label", serialize_with = "serialize_executor_label")]
+    #[ts(rename = "executor_label", type = "string | null")]
+    pub executor: Option<ExecutorProfileId>,
     pub resume_session_id: Option<String>,
     pub worktree_deleted: bool,
     // Remote execution fields (nullable)
     pub executor_job_id: Option<String>,
     pub s3_prefix: Option<String>,
-    pub logs_uri: Option<String>,
-    pub summary_uri: Option<String>,
-    pub diffs_prefix: Option<String>,
-    pub logs_retrieval_failed: bool,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Why chro failed the run itself (it never started the agent, or lost
     /// it), shown as the conversation's last entry.
-    #[serde(default)]
     pub failure: Option<String>,
+    /// When a stop was requested. A running run with a stop request is
+    /// stopping: it stays busy until its process is gone.
+    pub stop_requested_at: Option<DateTime<Utc>>,
+    /// Fields shipped clients still require (see [`RetiredRunFields`]).
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub retired: RetiredRunFields,
+}
+
+/// Fields of the upstream run record that no column backs any more, which
+/// shipped clients still read on the wire: the flags are always `false`,
+/// the storage locations always `null`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RetiredRunFields {
+    dropped: bool,
+    logs_retrieval_failed: bool,
+    logs_uri: Option<()>,
+    summary_uri: Option<()>,
+    diffs_prefix: Option<()>,
+}
+
+fn serialize_executor_label<S: serde::Serializer>(
+    executor: &Option<ExecutorProfileId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match executor {
+        Some(profile) => {
+            let label = serde_json::to_string(profile).map_err(serde::ser::Error::custom)?;
+            serializer.serialize_some(&label)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Columns holding a run's agent; see [`TaskRun::executor`].
+fn executor_from_row(row: &SqliteRow) -> Result<Option<ExecutorProfileId>, sqlx::Error> {
+    let Some(agent) = row.try_get::<Option<String>, _>("executor")? else {
+        return Ok(None);
+    };
+    let Ok(executor) = agent.parse::<BaseCodingAgent>() else {
+        tracing::warn!(%agent, "a run names an agent this build does not know");
+        return Ok(None);
+    };
+    let text = |column: &str| row.try_get::<Option<String>, _>(column);
+    let parsed = |column: &str| -> Result<Option<Value>, sqlx::Error> {
+        Ok(text(column)?.map(Value::String))
+    };
+    Ok(Some(ExecutorProfileId {
+        executor,
+        variant: text("executor_variant")?,
+        model: text("executor_model")?,
+        reasoning_effort: parsed("executor_reasoning_effort")?
+            .and_then(|value| serde_json::from_value(value).ok()),
+        speed: parsed("executor_speed")?.and_then(|value| serde_json::from_value(value).ok()),
+    }))
+}
+
+impl<'r> FromRow<'r, SqliteRow> for TaskRun {
+    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            slug: row.try_get("slug")?,
+            task_id: row.try_get("task_id")?,
+            execution_mode: row.try_get("execution_mode")?,
+            status: row.try_get("status")?,
+            run_reason: row.try_get("run_reason")?,
+            executor_action: row.try_get("executor_action")?,
+            executor_action_type: row.try_get("executor_action_type")?,
+            exit_code: row.try_get("exit_code")?,
+            before_head_commit: row.try_get("before_head_commit")?,
+            after_head_commit: row.try_get("after_head_commit")?,
+            branch_name: row.try_get("branch_name")?,
+            target_branch: row.try_get("target_branch")?,
+            container_ref: row.try_get("container_ref")?,
+            workspace_path: row.try_get("workspace_path")?,
+            executor: executor_from_row(row)?,
+            resume_session_id: row.try_get("resume_session_id")?,
+            worktree_deleted: row.try_get("worktree_deleted")?,
+            executor_job_id: row.try_get("executor_job_id")?,
+            s3_prefix: row.try_get("s3_prefix")?,
+            started_at: row.try_get("started_at")?,
+            completed_at: row.try_get("completed_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            failure: row.try_get("failure")?,
+            stop_requested_at: row.try_get("stop_requested_at")?,
+            retired: RetiredRunFields::default(),
+        })
+    }
+}
+
+/// A run's agent as its typed columns store it.
+struct ExecutorColumns {
+    executor: Option<String>,
+    variant: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    speed: Option<String>,
+}
+
+impl ExecutorColumns {
+    fn of(profile: Option<&ExecutorProfileId>) -> Self {
+        let text = |value: Option<Value>| match value {
+            Some(Value::String(text)) => Some(text),
+            _ => None,
+        };
+        Self {
+            executor: profile.map(|profile| profile.executor.to_string()),
+            variant: profile.and_then(|profile| profile.variant.clone()),
+            model: profile.and_then(|profile| profile.model.clone()),
+            reasoning_effort: text(
+                profile
+                    .and_then(|profile| profile.reasoning_effort.as_ref())
+                    .and_then(|effort| serde_json::to_value(effort).ok()),
+            ),
+            speed: text(
+                profile
+                    .and_then(|profile| profile.speed)
+                    .and_then(|speed| serde_json::to_value(speed).ok()),
+            ),
+        }
+    }
+}
+
+/// Where a page of a task's runs begins, reading newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPageStart {
+    /// At the newest run.
+    Newest,
+    /// At the run just older than this one.
+    Before(Uuid),
+    /// At this run itself.
+    Through(Uuid),
+}
+
+/// Runs of one task, newest first, and whether older ones exist.
+#[derive(Debug, Clone)]
+pub struct RunPage {
+    pub runs: Vec<TaskRun>,
+    pub has_older: bool,
 }
 
 impl TaskRun {
@@ -1094,27 +1260,24 @@ impl TaskRun {
             executor_action: None,
             executor_action_type: None,
             exit_code: None,
-            dropped: false,
             before_head_commit: None,
             after_head_commit: None,
             branch_name: None,
             target_branch: None,
             container_ref: None,
             workspace_path: None,
-            executor_label: None,
+            executor: None,
             resume_session_id: None,
             worktree_deleted: false,
             executor_job_id: None,
             s3_prefix: None,
-            logs_uri: None,
-            summary_uri: None,
-            diffs_prefix: None,
-            logs_retrieval_failed: false,
             started_at: None,
             completed_at: None,
             created_at: now,
             updated_at: now,
             failure: None,
+            stop_requested_at: None,
+            retired: RetiredRunFields::default(),
         }
     }
 
@@ -1194,15 +1357,17 @@ impl TaskRun {
     where
         E: sqlx::Executor<'e, Database = Sqlite>,
     {
+        let agent = ExecutorColumns::of(self.executor.as_ref());
         sqlx::query(
             "INSERT INTO task_runs (
                 id, slug, task_id, execution_mode, status, run_reason, executor_action, executor_action_type,
-                exit_code, dropped, before_head_commit, after_head_commit, executor_job_id, s3_prefix,
-                logs_uri, summary_uri, diffs_prefix, logs_retrieval_failed, started_at, completed_at,
-                created_at, updated_at, branch_name, target_branch, container_ref, workspace_path,
-                executor_label, resume_session_id, worktree_deleted
+                exit_code, before_head_commit, after_head_commit, executor_job_id, s3_prefix,
+                started_at, completed_at, created_at, updated_at, branch_name, target_branch,
+                container_ref, workspace_path, executor, executor_variant, executor_model,
+                executor_reasoning_effort, executor_speed, resume_session_id, worktree_deleted,
+                failure, stop_requested_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )",
         )
         .bind(self.id)
@@ -1214,15 +1379,10 @@ impl TaskRun {
         .bind(self.executor_action.clone())
         .bind(self.executor_action_type.clone())
         .bind(self.exit_code)
-        .bind(self.dropped as i32)
         .bind(self.before_head_commit.clone())
         .bind(self.after_head_commit.clone())
         .bind(self.executor_job_id.clone())
         .bind(self.s3_prefix.clone())
-        .bind(self.logs_uri.clone())
-        .bind(self.summary_uri.clone())
-        .bind(self.diffs_prefix.clone())
-        .bind(self.logs_retrieval_failed as i32)
         .bind(self.started_at)
         .bind(self.completed_at)
         .bind(self.created_at)
@@ -1231,50 +1391,24 @@ impl TaskRun {
         .bind(self.target_branch.clone())
         .bind(self.container_ref.clone())
         .bind(self.workspace_path.clone())
-        .bind(self.executor_label.clone())
+        .bind(agent.executor)
+        .bind(agent.variant)
+        .bind(agent.model)
+        .bind(agent.reasoning_effort)
+        .bind(agent.speed)
         .bind(self.resume_session_id.clone())
         .bind(self.worktree_deleted as i32)
+        .bind(self.failure.clone())
+        .bind(self.stop_requested_at)
         .execute(executor)
         .await?;
 
         Ok(())
     }
 
-    /// Mark run as started
-    pub fn start(&mut self) {
-        self.status = RunStatus::Running;
-        self.started_at = Some(Utc::now());
-        self.updated_at = Utc::now();
-    }
-
-    /// Mark run as completed
-    pub fn complete(&mut self, exit_code: i32) {
-        self.status = if exit_code == 0 {
-            RunStatus::Completed
-        } else {
-            RunStatus::Failed
-        };
-        self.exit_code = Some(exit_code);
-        self.completed_at = Some(Utc::now());
-        self.updated_at = Utc::now();
-    }
-
-    /// Mark run as cancelled
-    pub fn cancel(&mut self) {
-        self.status = RunStatus::Cancelled;
-        self.completed_at = Some(Utc::now());
-        self.updated_at = Utc::now();
-    }
-
-    /// Fetch a run by SQLite rowid.
-    pub async fn find_by_rowid(
-        pool: &Pool<Sqlite>,
-        rowid: i64,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>("SELECT * FROM task_runs WHERE rowid = ?")
-            .bind(rowid)
-            .fetch_optional(pool)
-            .await
+    /// The lifecycle phase the row records.
+    pub fn phase(&self) -> RunPhase {
+        RunPhase::of(self.status, self.stop_requested_at.is_some())
     }
 
     /// Fetch a run by UUID.
@@ -1330,6 +1464,52 @@ impl TaskRun {
         .bind(task_id)
         .fetch_all(pool)
         .await
+    }
+
+    /// One page of a task's runs, newest first (`created_at`, then id).
+    ///
+    /// `start` names where the page begins; a cursor run that is not one of
+    /// the task's runs is `RowNotFound`. `has_older` says whether runs older
+    /// than the page's last one exist.
+    pub async fn list_page(
+        pool: &Pool<Sqlite>,
+        task_id: Uuid,
+        start: RunPageStart,
+        limit: usize,
+    ) -> Result<RunPage, sqlx::Error> {
+        let (cursor, comparison) = match start {
+            RunPageStart::Newest => (None, ""),
+            RunPageStart::Before(run_id) => (Some(run_id), "<"),
+            RunPageStart::Through(run_id) => (Some(run_id), "<="),
+        };
+        if let Some(run_id) = cursor {
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM task_runs WHERE id = ? AND task_id = ?")
+                .bind(run_id)
+                .bind(task_id)
+                .fetch_one(pool)
+                .await?;
+        }
+        // Row values compare the stored text and id bytes, so the cursor
+        // orders exactly as ORDER BY does whatever the timestamp format.
+        let sql = match cursor {
+            None => "SELECT * FROM task_runs WHERE task_id = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT ?"
+                .to_string(),
+            Some(_) => format!(
+                "SELECT * FROM task_runs WHERE task_id = ? \
+                 AND (created_at, id) {comparison} (SELECT created_at, id FROM task_runs WHERE id = ?) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?"
+            ),
+        };
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut query = sqlx::query_as::<_, Self>(&sql).bind(task_id);
+        if let Some(run_id) = cursor {
+            query = query.bind(run_id);
+        }
+        let mut runs = query.bind(fetch).fetch_all(pool).await?;
+        let has_older = runs.len() > limit;
+        runs.truncate(limit);
+        Ok(RunPage { runs, has_older })
     }
 
     /// Fetch the latest run for a project, if any.
@@ -1454,6 +1634,116 @@ mod tests {
 
     fn at(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value).unwrap().into()
+    }
+
+    /// A task with `count` completed runs one minute apart (run `i` has id
+    /// `100 + i`), and two runs sharing the newest timestamp.
+    async fn task_with_runs(
+        count: u128,
+    ) -> (tempfile::TempDir, crate::DBService, Uuid, Vec<TaskRun>) {
+        use crate::models::ProjectRecord;
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::DBService::new_with_path(temp.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        let project = ProjectRecord::new("Runs", "/profile/runs");
+        project.insert(db.pool()).await.unwrap();
+        let task = TaskRecord::new_with_prompt(project.id, "Runs", None, None);
+        task.insert(db.pool()).await.unwrap();
+        let mut runs = Vec::new();
+        for index in 0..count {
+            let mut run = TaskRun::new_local(task.id, None);
+            run.id = Uuid::from_u128(100 + index);
+            run.status = RunStatus::Completed;
+            let minute = u32::try_from(index.min(count - 2)).unwrap();
+            run.created_at = at(&format!("2026-12-01T10:{minute:02}:00Z"));
+            run.insert(db.pool()).await.unwrap();
+            runs.push(run);
+        }
+        (temp, db, task.id, runs)
+    }
+
+    fn ids(page: &RunPage) -> Vec<u128> {
+        page.runs.iter().map(|run| run.id.as_u128() - 100).collect()
+    }
+
+    #[tokio::test]
+    async fn run_pages_read_newest_first_and_continue_from_a_cursor() {
+        let (_temp, db, task_id, _) = task_with_runs(7).await;
+        let pool = db.pool();
+
+        let newest = TaskRun::list_page(pool, task_id, RunPageStart::Newest, 3)
+            .await
+            .unwrap();
+        // Runs 5 and 6 share a timestamp; the larger id reads first.
+        assert_eq!(ids(&newest), [6, 5, 4]);
+        assert!(newest.has_older);
+
+        let older = TaskRun::list_page(pool, task_id, RunPageStart::Before(newest.runs[2].id), 3)
+            .await
+            .unwrap();
+        assert_eq!(ids(&older), [3, 2, 1]);
+        assert!(older.has_older);
+
+        let tie = TaskRun::list_page(pool, task_id, RunPageStart::Before(newest.runs[0].id), 1)
+            .await
+            .unwrap();
+        assert_eq!(ids(&tie), [5]);
+
+        let last = TaskRun::list_page(pool, task_id, RunPageStart::Before(older.runs[2].id), 3)
+            .await
+            .unwrap();
+        assert_eq!(ids(&last), [0]);
+        assert!(!last.has_older);
+
+        let through = TaskRun::list_page(pool, task_id, RunPageStart::Through(older.runs[0].id), 2)
+            .await
+            .unwrap();
+        assert_eq!(ids(&through), [3, 2]);
+
+        let exact = TaskRun::list_page(pool, task_id, RunPageStart::Newest, 7)
+            .await
+            .unwrap();
+        assert_eq!(exact.runs.len(), 7);
+        assert!(!exact.has_older);
+    }
+
+    #[tokio::test]
+    async fn a_cursor_outside_the_task_is_not_found() {
+        let (_temp, db, task_id, _) = task_with_runs(2).await;
+        let error = TaskRun::list_page(db.pool(), task_id, RunPageStart::Before(Uuid::new_v4()), 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, sqlx::Error::RowNotFound));
+    }
+
+    #[tokio::test]
+    async fn sessions_are_read_for_the_runs_of_a_page_only() {
+        use crate::models::{AgentProfile, TaskSession};
+        let (_temp, db, task_id, runs) = task_with_runs(3).await;
+        let pool = db.pool();
+        let profile = AgentProfile::default_desktop(at("2026-12-01T09:00:00Z"));
+        profile.insert(pool).await.unwrap();
+        for run in &runs {
+            let mut session =
+                TaskSession::new(task_id, profile.id, Some(format!("prompt {}", run.id)));
+            session.task_run_id = Some(run.id);
+            session.insert(pool).await.unwrap();
+        }
+
+        let sessions = TaskSession::list_by_run_ids(pool, task_id, &[runs[0].id, runs[2].id])
+            .await
+            .unwrap();
+        let mut run_ids = sessions
+            .iter()
+            .filter_map(|session| session.task_run_id)
+            .collect::<Vec<_>>();
+        run_ids.sort();
+        assert_eq!(run_ids, [runs[0].id, runs[2].id]);
+        assert!(TaskSession::list_by_run_ids(pool, task_id, &[])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// Every insert writes each column it is given, verbatim, and all of
@@ -2003,19 +2293,160 @@ mod tests {
         assert_eq!(run.executor_job_id, Some("job-123".to_string()));
     }
 
-    #[test]
-    fn test_run_lifecycle() {
-        let task_id = Uuid::new_v4();
+    fn codex_profile() -> ExecutorProfileId {
+        ExecutorProfileId {
+            executor: BaseCodingAgent::Codex,
+            variant: None,
+            model: Some("gpt-6-astra".to_string()),
+            reasoning_effort: Some(server_contract::ReasoningEffort::High),
+            speed: Some(server_contract::SpeedMode::Fast),
+        }
+    }
+
+    async fn pool_with_task() -> (crate::DBService, Uuid, tempfile::TempDir) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let service = crate::DBService::new_with_path(temp_dir.path().join("runs.db"))
+            .await
+            .unwrap();
+        let task = inserted_task(service.pool(), "agent", None).await;
+        (service, task.id, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn a_runs_agent_round_trips_through_its_typed_columns() {
+        let (db, task_id, _dir) = pool_with_task().await;
         let mut run = TaskRun::new_local(task_id, None);
+        run.executor = Some(codex_profile());
+        run.insert(db.pool()).await.unwrap();
 
-        run.start();
-        assert_eq!(run.status, RunStatus::Running);
-        assert!(run.started_at.is_some());
+        let stored = TaskRun::get(db.pool(), run.id).await.unwrap();
+        assert_eq!(stored.executor, Some(codex_profile()));
+        let columns: (String, String, String, String) = sqlx::query_as(
+            "SELECT executor, executor_model, executor_reasoning_effort, executor_speed FROM task_runs WHERE id = ?",
+        )
+        .bind(run.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            columns,
+            (
+                "CODEX".to_string(),
+                "gpt-6-astra".to_string(),
+                "high".to_string(),
+                "fast".to_string()
+            )
+        );
+    }
 
-        run.complete(0);
-        assert_eq!(run.status, RunStatus::Completed);
-        assert_eq!(run.exit_code, Some(0));
-        assert!(run.completed_at.is_some());
+    /// Shipped clients read the agent from `executor_label` (a JSON string)
+    /// and the retired fields.
+    #[test]
+    fn a_run_is_sent_with_the_fields_shipped_clients_read() {
+        let mut run = TaskRun::new_local(Uuid::new_v4(), None);
+        run.executor = Some(codex_profile());
+        let wire = serde_json::to_value(&run).unwrap();
+
+        let label = wire["executor_label"].as_str().expect("a JSON string");
+        let profile: ExecutorProfileId = serde_json::from_str(label).unwrap();
+        assert_eq!(profile, codex_profile());
+        assert_eq!(wire["dropped"], false);
+        assert_eq!(wire["logs_retrieval_failed"], false);
+        for location in ["logs_uri", "summary_uri", "diffs_prefix"] {
+            assert_eq!(wire.get(location), Some(&Value::Null), "{location}");
+        }
+        assert!(wire.get("executor").is_none());
+        assert_eq!(wire["stop_requested_at"], Value::Null);
+
+        run.executor = None;
+        assert_eq!(
+            serde_json::to_value(&run).unwrap()["executor_label"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_running_run_with_a_stop_request_is_stopping() {
+        let mut run = TaskRun::new_local(Uuid::new_v4(), None);
+        run.status = RunStatus::Running;
+        assert_eq!(run.phase(), RunPhase::Running);
+        run.stop_requested_at = Some(Utc::now());
+        assert_eq!(run.phase(), RunPhase::Stopping);
+        assert_eq!(run.phase().status(), RunStatus::Running);
+        run.status = RunStatus::Cancelled;
+        assert_eq!(run.phase(), RunPhase::Cancelled);
+    }
+
+    /// The one-time migration reads every label form older builds wrote.
+    #[tokio::test]
+    async fn the_executor_label_migration_reads_every_label_form() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        const LIFECYCLE: i64 = 20261211230001;
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("legacy.db"))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        for migration in migrator.iter().filter(|m| m.version < LIFECYCLE) {
+            sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+        }
+        let task = inserted_task(&pool, "legacy", None).await;
+        let labels = [
+            r#"{"executor":"CODEX","model":"gpt-6","reasoning_effort":"high"}"#,
+            r#"{"profile":"claude-code","variant":"PLAN"}"#,
+            "codex",
+            r#""GEMINI""#,
+            "claude:plan",
+            "agy",
+            "something-else",
+            "{not json",
+        ];
+        let mut ids = Vec::new();
+        for label in labels {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO task_runs (id, task_id, executor_label) VALUES (?, ?, ?)")
+                .bind(id)
+                .bind(task.id)
+                .bind(label)
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let lifecycle = migrator.iter().find(|m| m.version == LIFECYCLE).unwrap();
+        sqlx::raw_sql(&lifecycle.sql).execute(&pool).await.unwrap();
+
+        let mut agents = Vec::new();
+        for id in &ids {
+            let row: (Option<String>, Option<String>, Option<String>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT executor, executor_variant, executor_model, executor_reasoning_effort FROM task_runs WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            agents.push(row);
+        }
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            agents,
+            vec![
+                (some("CODEX"), None, some("gpt-6"), some("high")),
+                (some("CLAUDE_CODE"), some("PLAN"), None, None),
+                (some("CODEX"), None, None, None),
+                (some("GEMINI"), None, None, None),
+                (some("CLAUDE_CODE"), None, None, None),
+                (some("ANTIGRAVITY"), None, None, None),
+                (None, None, None, None),
+                (None, None, None, None),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2170,6 +2601,263 @@ mod tests {
         assert_eq!(first_order, 0, "the first update must be rolled back");
     }
 
+    #[tokio::test]
+    async fn worktrees_have_durable_owners_even_after_a_session_record_moves() {
+        let pool = migrated_pool().await;
+        let task = inserted_task(&pool, "owner", None).await;
+        TaskRecord::update_worktree_state(&pool, task.id, Some("/tmp/owned".into()), false, false)
+            .await
+            .unwrap();
+        TaskRecord::update_worktree_state(&pool, task.id, None, false, false)
+            .await
+            .unwrap();
+        let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM worktree_sessions u JOIN worktrees w ON w.id = u.worktree_id WHERE w.path = '/tmp/owned' AND task_id = ?")
+            .bind(task.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(owners, 1);
+    }
+
+    #[tokio::test]
+    async fn deletion_reservation_excludes_new_use_and_rechecks_busy_owners() {
+        let pool = migrated_pool().await;
+        let owner = task_in_worktree(&pool, "/tmp/reserved", Some(80)).await;
+        assert!(!Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/unknown",
+            WorktreeDeletePolicy::Finished
+        )
+        .await
+        .unwrap());
+        assert!(!Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/reserved",
+            WorktreeDeletePolicy::Finished
+        )
+        .await
+        .unwrap());
+        archive(&pool, owner).await;
+        assert!(Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/reserved",
+            WorktreeDeletePolicy::Archived
+        )
+        .await
+        .unwrap());
+        assert!(!Worktree::register_use(
+            &pool,
+            "/tmp/reserved",
+            "/tmp/repo",
+            "ch/old",
+            owner,
+            false
+        )
+        .await
+        .unwrap());
+        assert!(TaskRecord::update_status(&pool, owner, TaskStatus::Pending)
+            .await
+            .is_err());
+        let visitor = inserted_task(&pool, "visitor", None).await;
+        let mut run = TaskRun::new_local(visitor.id, None);
+        run.workspace_path = Some("/tmp/reserved".into());
+        assert!(run.insert(&pool).await.is_err());
+        Worktree::finish_delete(&pool, "/tmp/reserved", false)
+            .await
+            .unwrap();
+        TaskRecord::update_status(&pool, owner, TaskStatus::Pending)
+            .await
+            .unwrap();
+        assert!(!Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/reserved",
+            WorktreeDeletePolicy::Archived
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn finishing_deletion_clears_metadata_and_keeps_the_branch_owner() {
+        let pool = migrated_pool().await;
+        let owner = task_in_worktree(&pool, "/tmp/finished", Some(80)).await;
+        TaskRecord::update_branch(&pool, owner, Some("ch/finished".into()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE task_runs SET branch_name = 'ch/finished' WHERE task_id = ?")
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        archive(&pool, owner).await;
+        assert!(Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/finished",
+            WorktreeDeletePolicy::Archived
+        )
+        .await
+        .unwrap());
+        Worktree::finish_delete(&pool, "/tmp/finished", true)
+            .await
+            .unwrap();
+        assert!(
+            TaskRecord::get(&pool, owner)
+                .await
+                .unwrap()
+                .worktree_deleted
+        );
+        assert!(Worktree::register_use(
+            &pool,
+            "/tmp/finished",
+            "/tmp/repo",
+            "ch/finished",
+            owner,
+            false
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_ownerless_reserved_worktree_still_rejects_new_users() {
+        let pool = migrated_pool().await;
+        let owner = task_in_worktree(&pool, "/tmp/orphan", Some(80)).await;
+        TaskRecord::update_status(&pool, owner, TaskStatus::Completed)
+            .await
+            .unwrap();
+        assert!(
+            Worktree::reserve_for_delete(&pool, "/tmp/orphan", WorktreeDeletePolicy::Finished)
+                .await
+                .unwrap()
+        );
+        TaskRecord::delete(&pool, owner).await.unwrap();
+        let visitor = inserted_task(&pool, "visitor", None).await;
+        let mut run = TaskRun::new_local(visitor.id, None);
+        run.workspace_path = Some("/tmp/orphan".into());
+        assert!(run.insert(&pool).await.is_err());
+        assert!(TaskRecord::update_worktree_state(
+            &pool,
+            visitor.id,
+            Some("/tmp/orphan".into()),
+            false,
+            false
+        )
+        .await
+        .is_err());
+        Worktree::finish_delete(&pool, "/tmp/orphan", false)
+            .await
+            .unwrap();
+        assert!(!Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/orphan",
+            WorktreeDeletePolicy::Finished
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_different_owner_cannot_adopt_a_recorded_branch() {
+        let pool = migrated_pool().await;
+        let owner = inserted_task(&pool, "owner", None).await;
+        let visitor = inserted_task(&pool, "visitor", None).await;
+        assert!(Worktree::register_use(
+            &pool,
+            "/tmp/identity",
+            "/tmp/repo",
+            "ch/legacy",
+            owner.id,
+            true
+        )
+        .await
+        .unwrap());
+        assert!(!Worktree::reserve_for_delete(
+            &pool,
+            "/tmp/identity",
+            WorktreeDeletePolicy::Finished
+        )
+        .await
+        .unwrap());
+        Worktree::finish_create(&pool, "/tmp/identity")
+            .await
+            .unwrap();
+        assert!(!Worktree::register_use(
+            &pool,
+            "/tmp/identity",
+            "/tmp/repo",
+            "ch/legacy",
+            visitor.id,
+            true
+        )
+        .await
+        .unwrap());
+        assert!(Worktree::register_use(
+            &pool,
+            "/tmp/identity",
+            "/tmp/repo",
+            "ch/legacy",
+            owner.id,
+            false
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn migration_backfills_legacy_paths_and_run_only_owners() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.migrations = std::borrow::Cow::Owned(
+            migrator
+                .migrations
+                .into_owned()
+                .into_iter()
+                .filter(|migration| migration.version != 20261211230002)
+                .collect(),
+        );
+        migrator.run(&pool).await.unwrap();
+        let owner = inserted_task(&pool, "legacy", None).await;
+        TaskRecord::update_worktree_state(
+            &pool,
+            owner.id,
+            Some("/tmp/ch/1234-task".into()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        TaskRecord::update_branch(&pool, owner.id, Some("ch/1234-task".into()))
+            .await
+            .unwrap();
+        let visitor = inserted_task(&pool, "visitor", None).await;
+        let mut run = TaskRun::new_local(visitor.id, None);
+        run.workspace_path = Some("/tmp/ch/1234-task".into());
+        run.container_ref = Some("/tmp/ch/1234-task".into());
+        run.insert(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261211230002_worktrees.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let record = Worktree::get(&pool, "/tmp/ch/1234-task")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.branch.as_deref(), Some("ch/1234-task"));
+        assert_eq!(
+            TaskRecord::worktree_paths_used_by(&pool, visitor.id)
+                .await
+                .unwrap(),
+            ["/tmp/ch/1234-task"]
+        );
+        assert!(TaskRecord::exclusive_worktree_paths(&pool, owner.id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     const SHARED_WORKTREE: &str = "/tmp/worktrees/ch/shared";
 
     /// A task working in `path` whose only run ended `hours_ago` hours ago, or
@@ -2182,7 +2870,8 @@ mod tests {
         let mut run = TaskRun::new_local(task.id, None);
         run.container_ref = Some(path.to_string());
         run.workspace_path = Some(path.to_string());
-        run.start();
+        run.status = RunStatus::Running;
+        run.started_at = Some(Utc::now());
         if let Some(hours) = hours_ago {
             let ended = Utc::now() - chrono::Duration::hours(hours);
             run.status = RunStatus::Completed;
@@ -2267,8 +2956,8 @@ mod tests {
         );
     }
     /// Every single-row read carries the delegate edge, not only the list
-    /// queries: the event stream re-reads a task by rowid on each update and
-    /// ships the whole row, so a lookup without the join would erase the
+    /// queries: a published task change re-reads the task by id and ships
+    /// the whole row, so a lookup without the join would erase the
     /// provenance from the live session list on the task's first update.
     #[tokio::test]
     async fn single_row_reads_carry_the_delegating_task() {
@@ -2302,19 +2991,10 @@ mod tests {
         .await
         .unwrap();
 
-        let rowid: i64 = sqlx::query_scalar("SELECT rowid FROM task_records WHERE id = ?")
-            .bind(child.id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
         let slug = child.slug.clone().unwrap();
         let reads = [
             TaskRecord::get(pool, child.id).await.unwrap(),
             TaskRecord::find_by_id(pool, child.id)
-                .await
-                .unwrap()
-                .unwrap(),
-            TaskRecord::find_by_rowid(pool, rowid)
                 .await
                 .unwrap()
                 .unwrap(),

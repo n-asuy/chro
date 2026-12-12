@@ -1,7 +1,6 @@
-//! Settings › General › Dictation (dictation-settings-section.tsx; the
-//! SwiftUI app's DictationSettingsSection.swift). This phone's own setting:
-//! the desktop's dictation runs on the desktop. Absent where the phone
-//! cannot dictate.
+//! Settings › General › Dictation (dictation-settings-section.tsx). This
+//! phone's own setting: the desktop's dictation runs on the desktop. Absent
+//! where the phone cannot dictate.
 use super::components::{select_button, Row, Section};
 use super::SettingsSheet;
 use crate::bridge::dictation::{self, language, text as words, Dictation, SpeechLanguageStatus};

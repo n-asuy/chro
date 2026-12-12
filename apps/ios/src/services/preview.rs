@@ -1,9 +1,8 @@
-//! The HTML preview of the files editor (SwiftUI app: ChroDomain
-//! HtmlPreview.swift; files-editor.tsx, files/lib/preview-link.ts,
-//! files/lib/embed-path.ts). The desktop frames the document from the
-//! server's asset endpoint over http; the phone cannot reach that server, so
-//! its web view loads the same endpoint through an app-answered scheme
-//! ([`PreviewAddress`]) and the editor service's `read_asset`.
+//! The HTML preview of the files editor (files-editor.tsx,
+//! files/lib/preview-link.ts, files/lib/embed-path.ts). The desktop frames the
+//! document from the server's asset endpoint over http; the phone cannot reach
+//! that server, so its web view loads the same endpoint through an app-answered
+//! scheme ([`PreviewAddress`]) and the editor service's `read_asset`.
 use serde_json::Value;
 
 /// files-editor.tsx `HtmlViewMode`.

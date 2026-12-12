@@ -41,6 +41,7 @@ pub(crate) use parity_fixture::hold_fixture_runs;
 mod path_link;
 mod path_resolve;
 mod projects;
+mod quiesce;
 pub(crate) mod remote_hosts;
 pub(crate) use remote_hosts::named_location;
 mod reply_images;
@@ -49,6 +50,7 @@ mod sessions;
 mod skills;
 mod task_runs;
 mod tasks;
+mod wire;
 mod workspace;
 
 use axum::Router;
@@ -71,6 +73,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(approvals::router())
         .merge(config::router())
         .merge(cloud::router())
+        .merge(quiesce::router())
         .merge(remote_hosts::router())
         .merge(agent_sign_in::router())
         .merge(events::router())

@@ -18,6 +18,7 @@
 //!   waits for Hermes to settle it before the process is terminated: killing
 //!   the client alone leaves the turn running in the gateway.
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod tools;
 
 use std::{
@@ -38,7 +39,7 @@ use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder, apply_overrides},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
         AppendPrompt, AvailabilityInfo, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
         acp::{
@@ -46,7 +47,7 @@ use crate::{
             client::AcpClient, protocol::PermissionRequest, protocol::RpcError,
         },
     },
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
 };
 
 /// Hermes' edit mode when tools run unattended: file edits are allowed
@@ -61,9 +62,12 @@ const NO_PROVIDER_NOTICE: &str = "Hermes is not connected to any AI provider yet
 
 /// How chro reads Hermes' side of ACP.
 pub static PROFILE: AcpProfile = AcpProfile {
-    name: "Hermes",
+    name: crate::BaseCodingAgent::Hermes.label(),
     session_id_key: "chro_hermes_session_id",
-    error_key: "chro_hermes_error",
+    error_key: crate::agent_spec::AgentSpec::for_agent(crate::BaseCodingAgent::Hermes)
+        .error_dialect
+        .marker()
+        .expect("ACP error marker"),
     launch_hint: "Check that `hermes acp --check` passes.",
     update_hint: "Update it with `hermes update`.",
     asks_person,
@@ -97,12 +101,12 @@ fn is_no_provider_notice(text: &str) -> bool {
 
 /// The marker line for an error chro raised around a Hermes run.
 pub fn error_line(message: &str) -> String {
-    AcpError::other(message).line(&PROFILE)
+    crate::BaseCodingAgent::Hermes.spec().error_line(message)
 }
 
 /// Returns the Hermes home directory (`HERMES_HOME`, else `~/.hermes`).
 pub fn hermes_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::HERMES)
+    crate::BaseCodingAgent::Hermes.spec().config_home()
 }
 
 /// Hermes Agent configuration.
@@ -159,30 +163,18 @@ impl Hermes {
         target: SessionTarget,
     ) -> Result<SpawnedChild, ExecutorError> {
         let env = env.clone().with_profile(&self.cmd);
-        let Invocation { program, args } = self
-            .build_command_builder()?
-            .build_initial()?
-            .into_resolved()
-            .await?;
-
-        let mut process = process::tokio_command(&program);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args)
-            .env("NO_COLOR", "1")
-            // Hermes prints some failures with `print()`; buffered, they would
-            // reach the pipe only at exit, after the turn was already settled.
-            .env("PYTHONUNBUFFERED", "1");
-        env.apply_to_shared_process_command(&mut process);
+        let child = spawn_agent(
+            self.build_command_builder()?.build_initial()?,
+            Some(current_dir),
+            EnvPolicy::shared(&env).defaults(&[("NO_COLOR", "1"), ("PYTHONUNBUFFERED", "1")]),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         let mode = self.mode();
         acp::start(
             &PROFILE,
-            process::group(&mut process).spawn()?,
+            child,
             Approvals {
                 service: self.approvals_service.clone(),
                 auto_approve: self.auto_approve(),
@@ -255,8 +247,7 @@ impl StandardCodingAgentExecutor for Hermes {
     }
 
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        // Hermes keeps its MCP servers in its own `config.yaml`.
-        None
+        crate::BaseCodingAgent::Hermes.spec().mcp_config_path()
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {

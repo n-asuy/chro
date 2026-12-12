@@ -20,6 +20,7 @@ path = "src/lib.rs"
 gpui.workspace = true
 gpui_platform.workspace = true
 mobile-link = { path = "../../crates/mobile-link", features = ["client"] }
+backend-protocol.workspace = true
 server-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,10 @@ tracing-subscriber.workspace = true
 log-types = { path = "../../crates/log-types", default-features = false }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 regex = "1"
+# The rules the desktop shares (prompt markup, queue, palette, flags, voice
+# level, line diff) and its frontmatter reader.
+domain-rules.workspace = true
+document = { path = "../../crates/document" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

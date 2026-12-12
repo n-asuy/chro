@@ -11,9 +11,13 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::cli_manifest::{self, CliManifest};
+use crate::cli_manifest::CliManifest;
 use crate::cli_resolver::{ResolutionSource, resolve_cli};
-use crate::spawn::prepare_invocation;
+use crate::{
+    command::CommandParts,
+    env::EnvPolicy,
+    spawn::{StdioPlan, spawn_agent},
+};
 
 /// Max time to wait for a `--version` probe before giving up.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,19 +73,25 @@ pub async fn probe_cli(manifest: &'static CliManifest) -> CliStatus {
 }
 
 async fn probe_version(path: &std::path::Path) -> Option<String> {
-    // Route through the same platform normalization as execution so a resolved
-    // Windows `.cmd` shim is probed via the command interpreter rather than
-    // spawned directly (which `CreateProcessW` cannot do).
-    let invocation = prepare_invocation(path.to_path_buf(), vec!["--version".to_string()]).ok()?;
-    let output = tokio::time::timeout(
-        VERSION_PROBE_TIMEOUT,
-        process::tokio_command(&invocation.program)
-            .args(&invocation.args)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let query = async {
+        spawn_agent(
+            CommandParts::new(
+                path.to_string_lossy().into_owned(),
+                vec!["--version".into()],
+            ),
+            None,
+            EnvPolicy::helper(),
+            StdioPlan::output(),
+        )
+        .await
+        .ok()?
+        .wait_with_output()
+        .await
+        .ok()
+    };
+    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, query)
+        .await
+        .ok()??;
 
     let text = if output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stderr)
@@ -98,16 +108,12 @@ async fn probe_version(path: &std::path::Path) -> Option<String> {
 
 /// Probe every known agent CLI concurrently.
 pub async fn probe_all_agent_clis() -> Vec<CliStatus> {
-    let (codex, claude, pi, gemini, grok, antigravity, hermes) = tokio::join!(
-        probe_cli(&cli_manifest::CODEX),
-        probe_cli(&cli_manifest::CLAUDE),
-        probe_cli(&cli_manifest::PI),
-        probe_cli(&cli_manifest::GEMINI),
-        probe_cli(&cli_manifest::GROK),
-        probe_cli(&cli_manifest::ANTIGRAVITY),
-        probe_cli(&cli_manifest::HERMES),
-    );
-    vec![claude, codex, pi, gemini, grok, antigravity, hermes]
+    futures::future::join_all(
+        crate::agent_spec::AGENT_SPECS
+            .iter()
+            .map(|spec| probe_cli(spec.manifest)),
+    )
+    .await
 }
 
 #[cfg(test)]

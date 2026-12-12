@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use backend_protocol::{
@@ -85,6 +85,8 @@ pub struct ReviewSnapshot {
     /// folders opened as projects). Tracked separately from `warnings` so the
     /// panel can explain the state instead of printing a transport error.
     pub repository_missing: bool,
+    /// This refresh skipped both diffs; the store keeps the ones it holds.
+    pub diffs_omitted: bool,
 }
 
 impl ReviewSnapshot {
@@ -154,16 +156,25 @@ impl Default for RepositoryReviewState {
 
 /// Every repository's review state, keyed by scope.
 ///
-/// The UI feed copies the whole store on each revision and the shell compares
-/// it with the copy it holds, both on the UI thread. Each repository's state
-/// (file contents of every diff included) is therefore shared, not owned: a
-/// copy costs one reference count per repository, comparing two copies skips
-/// every repository whose state is the same allocation, and an update copies
-/// only the repository it changes, and only when it changes something.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The services write it and the window holds a copy that the feed keeps up
+/// to date with the repositories that changed. Each repository's state (file
+/// contents of every diff included) is shared, not owned: sending one costs a
+/// reference count, and an update copies only the repository it changes, and
+/// only when it changes something.
+#[derive(Clone, Debug, Default)]
 pub struct ReviewStore {
     states: HashMap<GitScope, Arc<RepositoryReviewState>>,
+    /// Scopes written since the feed last took them.
+    changed: HashSet<GitScope>,
 }
+
+impl PartialEq for ReviewStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.states == other.states
+    }
+}
+
+impl Eq for ReviewStore {}
 
 impl ReviewStore {
     pub fn scopes(&self) -> impl Iterator<Item = GitScope> + '_ {
@@ -180,19 +191,33 @@ impl ReviewStore {
         self.states.get(&scope).cloned().unwrap_or_default()
     }
 
-    /// Whether `scope` is the same allocation in both stores, which proves
-    /// its state equal without comparing it.
-    pub fn shares_state(&self, other: &Self, scope: GitScope) -> bool {
-        match (self.states.get(&scope), other.states.get(&scope)) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            (None, None) => true,
-            _ => false,
-        }
+    /// The repositories written since the last call, with their state.
+    pub fn take_changes(&mut self) -> HashMap<GitScope, Arc<RepositoryReviewState>> {
+        self.changed
+            .drain()
+            .filter_map(|scope| Some((scope, self.states.get(&scope)?.clone())))
+            .collect()
+    }
+
+    /// Takes the repositories another store reported changed. Returns each
+    /// with the state it replaced (the default for a new one).
+    pub fn apply_changes(
+        &mut self,
+        changes: HashMap<GitScope, Arc<RepositoryReviewState>>,
+    ) -> Vec<(GitScope, Arc<RepositoryReviewState>)> {
+        changes
+            .into_iter()
+            .map(|(scope, state)| {
+                let previous = self.states.insert(scope, state).unwrap_or_default();
+                (scope, previous)
+            })
+            .collect()
     }
 
     /// The scope's state for writing, detached from any copy still holding
     /// it. Call only once the update is known to change something.
     fn state_mut(&mut self, scope: GitScope) -> &mut RepositoryReviewState {
+        self.changed.insert(scope);
         Arc::make_mut(self.states.entry(scope).or_default())
     }
 
@@ -222,7 +247,12 @@ impl ReviewStore {
         }
         let state = self.state_mut(scope);
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                if std::mem::take(&mut snapshot.diffs_omitted) {
+                    let previous = std::mem::take(&mut state.snapshot);
+                    snapshot.working_diffs = previous.working_diffs;
+                    snapshot.all_diffs = previous.all_diffs;
+                }
                 state.load_state = if !snapshot.has_any_data() && !snapshot.warnings.is_empty() {
                     ReviewLoadState::Failed
                 } else {
@@ -438,6 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_takes_only_the_repositories_that_changed() {
+        let mut store = ReviewStore::default();
+        let generation = store.begin_refresh(scope(), RefreshTrigger::User);
+        store.begin_refresh(other_scope(), RefreshTrigger::User);
+        let mut copy = ReviewStore::default();
+        let replaced = copy.apply_changes(store.take_changes());
+        assert_eq!(replaced.len(), 2);
+        assert!(replaced
+            .iter()
+            .all(|(_, previous)| previous.load_state == ReviewLoadState::Idle));
+        assert_eq!(copy, store);
+        assert!(store.take_changes().is_empty());
+
+        assert!(!store.apply_refresh(scope(), generation + 1, Ok(ReviewSnapshot::default())));
+        assert!(
+            store.take_changes().is_empty(),
+            "a stale refresh changes nothing"
+        );
+        store.apply_refresh(scope(), generation, Ok(ReviewSnapshot::default()));
+        let changes = store.take_changes();
+        assert_eq!(changes.keys().copied().collect::<Vec<_>>(), [scope()]);
+        let replaced = copy.apply_changes(changes);
+        assert_eq!(replaced[0].1.load_state, ReviewLoadState::Loading);
+        assert_eq!(
+            copy.state(scope()).unwrap().load_state,
+            ReviewLoadState::Ready
+        );
+        assert_eq!(copy, store);
+    }
+
+    #[test]
     fn background_refresh_after_a_failure_shows_the_retry() {
         let mut store = ReviewStore::default();
         let first = store.begin_refresh(scope(), RefreshTrigger::User);
@@ -469,6 +530,32 @@ mod tests {
             ReviewLoadState::Ready
         );
         assert!(store.state(scope()).unwrap().snapshot.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_without_diffs_keeps_the_previous_diffs_and_takes_the_rest() {
+        let mut store = ReviewStore::default();
+        let generation = store.begin_refresh(scope(), RefreshTrigger::User);
+        let full = ReviewSnapshot {
+            working_diffs: vec![modified("a.rs", "a")],
+            all_diffs: vec![modified("a.rs", "a"), modified("b.rs", "b")],
+            base_branch: Some("main".into()),
+            ..ReviewSnapshot::default()
+        };
+        store.apply_refresh(scope(), generation, Ok(full));
+
+        let generation = store.begin_refresh(scope(), RefreshTrigger::Background);
+        let light = ReviewSnapshot {
+            base_branch: Some("release".into()),
+            diffs_omitted: true,
+            ..ReviewSnapshot::default()
+        };
+        store.apply_refresh(scope(), generation, Ok(light));
+        let snapshot = &store.state(scope()).unwrap().snapshot;
+        assert_eq!(snapshot.working_diffs, [modified("a.rs", "a")]);
+        assert_eq!(snapshot.all_diffs.len(), 2);
+        assert_eq!(snapshot.base_branch.as_deref(), Some("release"));
+        assert!(!snapshot.diffs_omitted);
     }
 
     #[test]

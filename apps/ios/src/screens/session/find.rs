@@ -1,7 +1,6 @@
-//! "Find in conversation" (SwiftUI app: ChroDomain/ConversationFind.swift;
-//! desktop: use-conversation-find.ts): case-insensitive matches in the text
-//! the reader sees (prompt text, assistant messages, error cards), counted
-//! text node by text node in display order.
+//! "Find in conversation" (desktop: use-conversation-find.ts): case-insensitive
+//! matches in the text the reader sees (prompt text, assistant messages, error
+//! cards), counted text node by text node in display order.
 use super::markdown;
 use super::prompt_content::PromptContent;
 use crate::services::conversation::{Entry, EntryKind};

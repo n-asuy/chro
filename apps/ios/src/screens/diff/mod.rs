@@ -1,7 +1,6 @@
-//! The diff tab of a session's run as a pushed screen (SwiftUI app: Diff/;
-//! diff-viewer-panel.tsx): totals, Unified / Split, Collapse All, and a card
-//! per file. Cards start collapsed; the file the dock asked for opens and
-//! scrolls into view.
+//! The diff tab of a session's run as a pushed screen (diff-viewer-panel.tsx):
+//! totals, Unified / Split, Collapse All, and a card per file. Cards start
+//! collapsed; the file the dock asked for opens and scrolls into view.
 mod bodies;
 
 pub use bodies::{code_diff, prose_diff, DiffLayout};
@@ -24,8 +23,6 @@ use std::sync::Arc;
 
 /// Opening more than this many cards at once is left to the user (DIFF_EXPAND_BATCH_SIZE).
 const EXPAND_BATCH: usize = 20;
-/// MAX_RENDERED_DIFF_BYTES.
-const MAX_RENDERED_BYTES: usize = 512 * 1024;
 
 /// What an image card shows.
 #[derive(Clone)]
@@ -283,7 +280,7 @@ impl DiffScreen {
         let image = diff::is_image(&path);
         let (old, new) = (change.old_content(), change.new_content());
         let builds = should_build(change);
-        let stats = builds.then(|| diff::stats(old, new));
+        let stats = builds.then(|| diff::stats(old, new)).flatten();
         let additions = stats.map_or(change.diff.additions.unwrap_or(0), |s| s.additions);
         let deletions = stats.map_or(change.diff.deletions.unwrap_or(0), |s| s.deletions);
         let expanded = self.expanded.contains(&path);
@@ -510,7 +507,7 @@ fn should_build(change: &FileChange) -> bool {
     !diff::is_image(change.path())
         && old != new
         && !change.diff.content_omitted
-        && old.len() + new.len() <= MAX_RENDERED_BYTES
+        && diff::is_inline(old, new)
         && !(old.is_empty() && new.is_empty())
 }
 
@@ -519,7 +516,7 @@ fn fallback_text(change: &FileChange) -> String {
     if change.diff.is_binary {
         return "Binary file changed.".into();
     }
-    if change.diff.content_omitted || old.len() + new.len() > MAX_RENDERED_BYTES {
+    if change.diff.content_omitted || !diff::is_inline(old, new) {
         return "Content omitted due to file size. Open in editor to view.".into();
     }
     if old == new {

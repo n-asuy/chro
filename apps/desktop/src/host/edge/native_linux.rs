@@ -63,9 +63,15 @@ struct X {
     /// applied to.
     pointer_taken: HashMap<u32, (bool, Vec<u32>)>,
     engaged: HashMap<u32, bool>,
-    /// Device pixels per logical pixel of the edge window, last seen by
-    /// [`dock`]; global samples carry no window of their own.
-    scale: f32,
+}
+
+/// Device pixels per logical pixel of the edge window, last seen by
+/// [`dock`]. Global samples carry no window of their own and are taken on
+/// the input thread, over a connection of its own.
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+fn scale() -> f32 {
+    f32::from_bits(SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {
@@ -129,7 +135,6 @@ impl X {
             key_downs: 0,
             pointer_taken: HashMap::new(),
             engaged: HashMap::new(),
-            scale: 1.0,
         })
     }
 
@@ -490,7 +495,7 @@ pub fn dock(window: &Window, side: Side, capture: bool, panel_open: bool) -> Opt
     let id = x_window(window)?;
     let scale = window.scale_factor();
     with_x(|x| -> Option<(f32, f32)> {
-        x.scale = scale;
+        SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
         x.refresh_pointer(id);
         let monitors = x.monitors();
         let screen = if capture {
@@ -536,6 +541,13 @@ pub fn dock(window: &Window, side: Side, capture: bool, panel_open: bool) -> Opt
             width: device_width,
             height: area.height,
         };
+        // In the samples' space: logical pixels, y up from the root's bottom.
+        set_region(Region {
+            x: next.x / scale,
+            y: (f32::from(x.root_height) - next.y - next.height) / scale,
+            width: next.width / scale,
+            height: next.height / scale,
+        });
         if x.frame(id) != Some(next) {
             x.conn
                 .configure_window(
@@ -648,8 +660,8 @@ pub fn sample() -> Option<Sample> {
         let mask = pointer.mask;
         Some(Sample {
             cursor: (
-                pointer.root_x as f32 / x.scale,
-                (x.root_height as f32 - pointer.root_y as f32) / x.scale,
+                pointer.root_x as f32 / scale(),
+                (x.root_height as f32 - pointer.root_y as f32) / scale(),
             ),
             keys: KeyState {
                 option: mask.contains(KeyButMask::MOD1),

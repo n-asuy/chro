@@ -37,7 +37,7 @@ pub use persistence::{
     migrate_original_ui_state, OriginalUiStateMigration, PersistedWorkspaceUi,
     WorkspacePersistenceError, WorkspaceUiState, WORKSPACE_UI_SCHEMA_VERSION,
 };
-pub use project::{FileIndexSelection, ProjectState, Worktree};
+pub use project::{ProjectState, Worktree};
 
 pub struct WorkspaceState {
     pub workspace_id: WorkspaceId,
@@ -91,11 +91,6 @@ impl WorkspaceState {
     pub fn active_project(&self) -> Option<&ProjectState> {
         let id = self.active_project?;
         self.projects.iter().find(|p| p.project_id == id)
-    }
-
-    /// The file-index selection the watchers should attach to.
-    pub fn selection(&self) -> Option<FileIndexSelection> {
-        self.active_project().map(ProjectState::selection)
     }
 }
 

@@ -16,6 +16,8 @@
 //! revoked with the session (`web_session`). Those responses opt out of the
 //! app's `require-corp` isolation for the frame itself.
 
+pub(crate) use server_contract::AssetQuery;
+use server_contract::{PreviewGrant, PreviewGrantRequest};
 use std::path::PathBuf;
 
 use axum::{
@@ -28,8 +30,8 @@ use axum::{
 };
 use filesystem::WorkspaceBinaryFile;
 use futures::{stream, StreamExt};
-use runtime::ProjectFileService;
-use serde::{Deserialize, Serialize};
+use local_runtime::ProjectFileService;
+
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
@@ -51,24 +53,6 @@ const PREVIEW_BRIDGE_SUFFIX: &str = concat!(
     include_str!("preview_annotation_overlay.js"),
     "</script>\n"
 );
-
-/// Query parameters accepted by the asset endpoints. Unknown parameters (the
-/// cache-busting `_v` / `_r` the client appends) are ignored.
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct AssetQuery {
-    /// Set by the preview frame for the top-level document only. Sub-resource
-    /// requests omit it and are served verbatim.
-    #[serde(default)]
-    preview_bridge: Option<String>,
-    #[serde(default)]
-    editor_shell: bool,
-}
-
-impl AssetQuery {
-    fn wants_preview_bridge(&self) -> bool {
-        matches!(self.preview_bridge.as_deref(), Some("1") | Some("true"))
-    }
-}
 
 /// Whether a MIME type names an HTML document, ignoring parameters and case
 /// (`text/html; charset=utf-8`).
@@ -106,19 +90,6 @@ pub(super) async fn read_asset(
         .read_binary_file(relative_path)
         .await?;
     stream_asset_response(binary_file, query, request_headers).await
-}
-
-#[derive(Debug, Deserialize)]
-struct PreviewGrantRequest {
-    /// Any asset URL path of the root to preview, such as
-    /// `/rpc/projects/<id>/asset/`.
-    asset_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct PreviewGrant {
-    /// `/rpc/preview/<capability>/`; append a root-relative path.
-    prefix: String,
 }
 
 /// Grant the calling browser session a capability prefix for one asset root
@@ -247,6 +218,7 @@ mod tests {
 
     fn query(preview_bridge: Option<&str>) -> AssetQuery {
         AssetQuery {
+            link_bridge: None,
             preview_bridge: preview_bridge.map(str::to_string),
             editor_shell: false,
         }

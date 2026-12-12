@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, StartExecutionSessionParams, TaskService};
+use local_runtime::{StartExecutionSessionParams, TaskService};
 
 use super::support::{self, git};
 

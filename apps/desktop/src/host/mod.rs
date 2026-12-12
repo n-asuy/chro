@@ -73,6 +73,7 @@ impl DesktopServices {
     /// Makes `services` the process's; the entry point calls this before it
     /// opens a window.
     pub(crate) fn install(services: Rc<DesktopServices>, cx: &mut gpui::App) {
+        terminals::TranscriptWorker::install(cx);
         cx.set_global(DesktopServicesGlobal(services));
     }
 

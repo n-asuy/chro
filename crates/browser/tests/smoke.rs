@@ -60,7 +60,7 @@ async fn navigate(browser: &Browser, url: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a local Chrome install and launches a browser process"]
-async fn launches_navigates_and_streams() {
+async fn launches_navigates_and_captures() {
     let fixture = Fixture::launch().await;
     let browser = &fixture.browser;
     navigate(
@@ -76,22 +76,6 @@ async fn launches_navigates_and_streams() {
     );
     let shot = browser.capture_screenshot().await.expect("screenshot");
     assert!(!shot.is_empty(), "screenshot was empty");
-
-    let mut events = browser.events();
-    browser
-        .start_screencast(800, 600, 60)
-        .await
-        .expect("start screencast");
-    let frame = next_event(browser, &mut events, "Page.screencastFrame").await;
-    let data = frame
-        .params
-        .get("data")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    assert!(!data.is_empty(), "screencast frame had no data");
-    if let Some(session_id) = frame.params.get("sessionId").and_then(|v| v.as_i64()) {
-        browser.ack_screencast(session_id).await.expect("ack");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

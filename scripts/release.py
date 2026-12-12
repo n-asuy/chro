@@ -37,7 +37,7 @@ def asset_name(target, kind):
     raise ValueError(f'unsupported release asset {target}/{kind}')
 
 # Kinds and schema of the application's signed native pack inventory.
-NATIVE_PACK_KINDS = ('syntax', 'speech-engine', 'speech-model')
+NATIVE_PACK_KINDS = ('speech-engine',)
 
 def native_pack_manifest(version, target, artifacts):
     """Inventory for `native-packs-<target>.json`; artifacts are (id, kind, path)."""
@@ -73,9 +73,9 @@ def stage_native_packs(manifest_path, cache):
         _private_copy(manifest_path, root / 'manifest.json')
         _private_copy(manifest_path.with_name(manifest_path.name + '.minisig'), root / 'manifest.minisig')
         for artifact in manifest['artifacts']:
-            directory = root / artifact['sha256']
-            directory.mkdir(mode=0o700)
-            _private_copy(manifest_path.parent / artifact['file'], directory / artifact['file'])
+            directory = Path(cache) / 'engines' / f"abi-{manifest['abi']}" / artifact['sha256']
+            directory.mkdir(mode=0o700, parents=True)
+            _private_copy(manifest_path.parent / artifact['file'], directory / 'engine')
     finally:
         os.umask(previous)
 

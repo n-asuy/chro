@@ -7,9 +7,10 @@
 
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, SystemMenuType};
 
+use ::shell::pane_zoom::ZoomCommand;
 use ::shell::workspace_actions::{
-    CloseActiveTab, CloseWindow, MinimizeWindow, NextTab, PreviousTab, ToggleFullscreen,
-    TogglePaneMaximize, ZoomWindow,
+    CloseActiveTab, CloseWindow, MinimizeWindow, NextTab, PreviousTab, ResetZoom, ToggleFullscreen,
+    TogglePaneMaximize, ZoomIn, ZoomOut, ZoomWindow,
 };
 
 thread_local! { static UI_LOCALE: std::cell::Cell<ui_core::i18n::Locale> = const { std::cell::Cell::new(ui_core::i18n::Locale::En) }; }
@@ -68,6 +69,24 @@ pub fn init(cx: &mut App) {
             None,
         ),
     ]);
+    // The first binding of each action is the one its menu item shows.
+    // Shift-= types "+" on a US layout and Shift-- types "=" on a JIS
+    // layout; GPUI reports the typed character, so both spellings are bound.
+    let zoom_keys = if cfg!(target_os = "macos") {
+        ["cmd-=", "cmd-+", "cmd--", "cmd-_", "cmd-0"]
+    } else {
+        ["ctrl-=", "ctrl-+", "ctrl--", "ctrl-_", "ctrl-0"]
+    };
+    cx.bind_keys([
+        KeyBinding::new(zoom_keys[0], ZoomIn, None),
+        KeyBinding::new(zoom_keys[1], ZoomIn, None),
+        KeyBinding::new(zoom_keys[2], ZoomOut, None),
+        KeyBinding::new(zoom_keys[3], ZoomOut, None),
+        KeyBinding::new(zoom_keys[4], ResetZoom, None),
+    ]);
+    cx.on_action(|_: &ZoomIn, cx| zoom_active_window(ZoomCommand::In, cx));
+    cx.on_action(|_: &ZoomOut, cx| zoom_active_window(ZoomCommand::Out, cx));
+    cx.on_action(|_: &ResetZoom, cx| zoom_active_window(ZoomCommand::Reset, cx));
     cx.on_action(|_: &QuitApplication, cx| cx.quit());
     cx.on_action(|_: &AboutChro, _cx| native_application_command(NativeApplicationCommand::About));
     cx.on_action(|_: &HideApplication, _cx| {
@@ -147,6 +166,17 @@ pub fn init(cx: &mut App) {
     });
 }
 
+/// Zooms the focused content of the active Chro window, for a menu click or
+/// shortcut no rendered element consumed.
+fn zoom_active_window(command: ZoomCommand, cx: &mut App) {
+    if let Some(handle) = cx
+        .active_window()
+        .and_then(|handle| handle.downcast::<::shell::shell::ChroShell>())
+    {
+        let _ = handle.update(cx, |shell, _window, cx| shell.apply_pane_zoom(command, cx));
+    }
+}
+
 fn select_tab(selection: ::shell::tab_shortcuts::TabSelection, cx: &mut App) {
     if let Some(handle) = cx
         .active_window()
@@ -184,10 +214,14 @@ pub fn sync_window_menu(window: &gpui::Window, cx: &mut App) {
 }
 
 fn menus_for(fullscreen: bool, locale: ui_core::i18n::Locale) -> Vec<Menu> {
-    let mut view_items = vec![MenuItem::action(
-        locale.original_text(ui_core::i18n::TranslationKey::PaneMaximize),
-        TogglePaneMaximize,
-    )];
+    use ui_core::i18n::TranslationKey as T;
+    let mut view_items = vec![
+        MenuItem::action(locale.original_text(T::ViewZoomIn), ZoomIn),
+        MenuItem::action(locale.original_text(T::ViewZoomOut), ZoomOut),
+        MenuItem::action(locale.original_text(T::ViewActualSize), ResetZoom),
+        MenuItem::separator(),
+        MenuItem::action(locale.original_text(T::PaneMaximize), TogglePaneMaximize),
+    ];
     if crate::host::edge::exists() {
         view_items.push(MenuItem::action(
             locale.original_text(ui_core::i18n::TranslationKey::SwitchToEdge),
@@ -367,7 +401,16 @@ fn install_native_key_monitor(cx: &mut gpui::App) {
                 },
                 true,
             );
-            if selection.is_none() && !voice {
+            // WKWebView answers Command-chords itself while it is first
+            // responder, and the menu's key equivalent only matches unshifted
+            // "=", so every zoom chord is claimed here before either sees it.
+            let zoom = ::shell::pane_zoom::zoom_shortcut(
+                &key,
+                flags & (1 << 20) != 0,
+                flags & (1 << 18) != 0,
+                flags & (1 << 19) != 0,
+            );
+            if selection.is_none() && !voice && zoom.is_none() {
                 return event;
             }
             let event_window: *mut AnyObject = msg_send![event, window];
@@ -401,6 +444,8 @@ fn install_native_key_monitor(cx: &mut gpui::App) {
                         }
                         if voice {
                             shell.toggle_dictation_from_native(window, cx)
+                        } else if let Some(command) = zoom {
+                            shell.apply_pane_zoom(command, cx)
                         } else {
                             selection.is_some_and(|selection| {
                                 shell.select_tab_from_shortcut(selection, cx)
@@ -444,15 +489,36 @@ mod tests {
         use ui_core::i18n::Locale;
         assert_eq!(
             labels(&menus_for(false, Locale::En)[2].items),
-            [Some("Maximize pane"), Some("Enter Full Screen")]
+            [
+                Some("Zoom In"),
+                Some("Zoom Out"),
+                Some("Actual Size"),
+                None,
+                Some("Maximize pane"),
+                Some("Enter Full Screen")
+            ]
         );
         assert_eq!(
             labels(&menus_for(true, Locale::En)[2].items),
-            [Some("Maximize pane"), Some("Exit Full Screen")]
+            [
+                Some("Zoom In"),
+                Some("Zoom Out"),
+                Some("Actual Size"),
+                None,
+                Some("Maximize pane"),
+                Some("Exit Full Screen")
+            ]
         );
         assert_eq!(
             labels(&menus_for(true, Locale::Ja)[2].items),
-            [Some("ペインを最大化"), Some("フルスクリーンを解除")]
+            [
+                Some("拡大"),
+                Some("縮小"),
+                Some("実際のサイズ"),
+                None,
+                Some("ペインを最大化"),
+                Some("フルスクリーンを解除")
+            ]
         );
     }
 
@@ -481,7 +547,7 @@ mod tests {
         );
         assert_eq!(menus[0].items.len(), 9);
         assert_eq!(menus[1].items.len(), 7);
-        assert_eq!(menus[2].items.len(), 2);
+        assert_eq!(menus[2].items.len(), 6);
         assert_eq!(menus[3].items.len(), 10);
         assert_eq!(
             labels(&menus[0].items),
@@ -511,7 +577,14 @@ mod tests {
         );
         assert_eq!(
             labels(&menus[2].items),
-            [Some("Maximize pane"), Some("Enter Full Screen")]
+            [
+                Some("Zoom In"),
+                Some("Zoom Out"),
+                Some("Actual Size"),
+                None,
+                Some("Maximize pane"),
+                Some("Enter Full Screen")
+            ]
         );
         assert_eq!(
             labels(&menus[3].items),

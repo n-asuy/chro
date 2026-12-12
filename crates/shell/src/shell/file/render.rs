@@ -107,7 +107,7 @@ impl ChroShell {
             let Some(source) = self.file_binary_path(&resource) else {
                 continue;
             };
-            let signature = self.file_tree_signature(&resource);
+            let signature = self.file_tree_signature(&resource, cx);
             if self
                 .file_image_states
                 .get(&resource)
@@ -155,7 +155,14 @@ impl ChroShell {
                                 error,
                             },
                         };
-                        shell.file_image_states.insert(resource, state);
+                        let failed = match &state {
+                            FileImageState::Failed { error, .. } => Some(error.clone()),
+                            _ => None,
+                        };
+                        shell.file_image_states.insert(resource.clone(), state);
+                        if let Some(error) = failed.filter(|_| shell.is_edge()) {
+                            shell.edge_panel_file_failed(&resource, &error, cx);
+                        }
                         cx.notify();
                     })
                     .ok();
@@ -180,9 +187,10 @@ impl ChroShell {
     /// What identifies the current content of a workspace file: its size and
     /// modification time in the loaded file tree, or 0 when the tree does
     /// not show it.
-    fn file_tree_signature(&self, resource: &FileResourceKey) -> u64 {
+    fn file_tree_signature(&self, resource: &FileResourceKey, cx: &App) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
-        let Some(WorkspaceTreeState::Ready(tree)) = self.workspace_trees.get(&resource.scope)
+        let Some(WorkspaceTreeState::Ready(tree)) =
+            self.workspace_store.read(cx).trees().get(&resource.scope)
         else {
             return 0;
         };
@@ -269,6 +277,7 @@ impl ChroShell {
         path: &str,
         kind: editor_view::DocumentKind,
         file_size_bytes: Option<u64>,
+        cx: &App,
     ) -> Option<AnyElement> {
         if self.e2e_native_editor_fallback {
             return None;
@@ -278,8 +287,9 @@ impl ChroShell {
         }
         let session = self.file_codemirror_sessions.get(resource)?;
         let editor_config = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -477,7 +487,7 @@ impl ChroShell {
                 .is_none()
                 .then_some(url)
                 .flatten()
-                .map(|url| format!("{url}&_r={}", self.file_tree_signature(&resource)));
+                .map(|url| format!("{url}&_r={}", self.file_tree_signature(&resource, cx)));
             let missing_image = decoded_image.is_none() && fallback_url.is_none();
             let zoom_out_resource = resource.clone();
             let zoom_in_resource = resource.clone();
@@ -573,11 +583,23 @@ impl ChroShell {
                         .horizontal_scroll()
                         .overflow_y_scroll()
                         .bg(p::hover())
-                        .child(image_zoom_gesture(
-                            cx.entity(),
-                            resource.clone(),
-                            image_scroll.clone(),
-                        ))
+                        .child({
+                            let shell = cx.weak_entity();
+                            let resource = resource.clone();
+                            super::super::zoom::zoom_gesture(
+                                image_scroll.clone(),
+                                move |factor, position, cx| {
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        shell.zoom_file_image_at(
+                                            resource.clone(),
+                                            factor,
+                                            position,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )
+                        })
                         .when_some(decoded_image, |body, image| {
                             if let Some(dimensions) = dimensions {
                                 body.child(FittedImage {
@@ -653,13 +675,8 @@ impl ChroShell {
         }
 
         if is_audio_path(path) {
-            let target = self.served_asset_target(&resource);
-            let native_view = self
-                .file_native_views
-                .borrow_mut()
-                .entry(resource.clone())
-                .or_default()
-                .clone();
+            let target = self.served_asset_target(&resource, cx);
+            let native_view = self.file_view_slot(&resource);
             let body = if let Some(url) = target {
                 div()
                     .relative()
@@ -733,13 +750,8 @@ impl ChroShell {
                 .get(&resource)
                 .copied()
                 .unwrap_or_default();
-            let target = self.served_asset_target(&resource);
-            let native_view = self
-                .file_native_views
-                .borrow_mut()
-                .entry(resource.clone())
-                .or_default()
-                .clone();
+            let target = self.served_asset_target(&resource, cx);
+            let native_view = self.file_view_slot(&resource);
             let zoom_out_resource = resource.clone();
             let zoom_in_resource = resource.clone();
             let rotate_resource = resource.clone();
@@ -883,7 +895,8 @@ impl ChroShell {
         }
 
         let state = self
-            .file_documents
+            .documents
+            .read(cx)
             .get(&resource)
             .cloned()
             .unwrap_or(FileDocumentState::Loading);
@@ -905,7 +918,7 @@ impl ChroShell {
                 let reveal = resource.clone();
                 let external = resource.clone();
                 let copy_path = self
-                    .local_file_resource_path(&resource)
+                    .local_file_resource_path(&resource, cx)
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_else(|| resource.relative_path.clone());
                 let unsupported = file_error_is_unsupported_binary(&error);
@@ -1080,11 +1093,15 @@ impl ChroShell {
                 let editor_session = self.file_editor_sessions.get(&resource);
                 if editor_view::renders_editor_surface(document_kind, editor_session.is_some()) {
                     let input = editor_session.map(|session| session.input.clone());
-                    let dirty = editor_session.is_some_and(|session| session.buffer.is_dirty());
-                    let saving =
-                        editor_session.is_some_and(|session| session.active_save.is_some());
-                    let save_error = editor_session
-                        .and_then(|session| session.autosave.last_error().map(str::to_string));
+                    let (dirty, saving, save_error) =
+                        editor_session.map_or((false, false, None), |session| {
+                            let document = session.doc();
+                            (
+                                document.buffer.is_dirty(),
+                                document.is_writing(),
+                                document.last_error().map(str::to_string),
+                            )
+                        });
                     let can_preview = document_kind == editor_view::DocumentKind::Html;
                     let preview_requested =
                         can_preview && self.file_editor_preview.contains(&resource);
@@ -1137,8 +1154,12 @@ impl ChroShell {
                     // accepting input).
                     let html_preview = html_previewing
                         .then(|| {
-                            let url = self.served_asset_target(&resource)?;
-                            Some((self.html_preview_native_view(&resource), url))
+                            let url = self.served_asset_target(&resource, cx)?;
+                            let scale = self
+                                .file_media_viewers
+                                .get(&resource)
+                                .map_or(1.0, |transform| transform.scale);
+                            Some((self.file_view_slot(&resource), url, scale))
                         })
                         .flatten();
                     // Beside the frame rather than over it, so it never hides the
@@ -1153,6 +1174,7 @@ impl ChroShell {
                                 path,
                                 document_kind,
                                 Some(file.size),
+                                cx,
                             )
                         })
                         .flatten();
@@ -1475,7 +1497,7 @@ impl ChroShell {
                                     .child(format!("Save failed: {error}. {SAVE_FAILURE_ADVICE}")),
                             )
                         })
-                        .when_some(html_preview, |view, (native_view, url)| {
+                        .when_some(html_preview, |view, (native_view, url, scale)| {
                             view.child(
                                 div()
                                     .flex_1()
@@ -1489,7 +1511,7 @@ impl ChroShell {
                                     .h_full()
                                     .bg(gpui::rgb(0xffffff))
                                     .child(
-                                        div().absolute().inset_0().child(native_view.clone().with_role("file-surface").element(ui_core::host::SurfaceSpec { kind: ui_core::host::SurfaceKind::Html, resource: (offline_html.as_deref().unwrap_or(&url)).to_string(), init_script: None, scale: 1.0, rotation_degrees: 0 }, self.host.clone(), self.surface_mount.clone())),
+                                        div().absolute().inset_0().child(native_view.clone().with_role("file-surface").element(ui_core::host::SurfaceSpec { kind: ui_core::host::SurfaceKind::Html, resource: (offline_html.as_deref().unwrap_or(&url)).to_string(), init_script: None, scale, rotation_degrees: 0 }, self.host.clone(), self.surface_mount.clone())),
                                     ),
                                     )
                                     .children(annotation_tray),
@@ -1539,9 +1561,13 @@ impl ChroShell {
                         )
                         .into_any_element();
                 }
-                if let Some(editor) =
-                    self.file_codemirror_content(&resource, path, document_kind, Some(file.size))
-                {
+                if let Some(editor) = self.file_codemirror_content(
+                    &resource,
+                    path,
+                    document_kind,
+                    Some(file.size),
+                    cx,
+                ) {
                     return div()
                         .size_full()
                         .flex()
@@ -1597,45 +1623,6 @@ impl ChroShell {
             }
         }
     }
-}
-
-/// Trackpads and mice zoom with Control or Command held. The scroll container
-/// takes wheel events before an element's own listeners, so this catches them
-/// in the capture phase.
-fn image_zoom_gesture(
-    shell: Entity<ChroShell>,
-    resource: FileResourceKey,
-    scroll: ScrollHandle,
-) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
-            let shell = shell.clone();
-            let resource = resource.clone();
-            let scroll = scroll.clone();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
-                if phase != gpui::DispatchPhase::Capture
-                    || !(event.modifiers.control || event.modifiers.platform)
-                    || !scroll.bounds().contains(&event.position)
-                {
-                    return;
-                }
-                cx.stop_propagation();
-                let delta_y = -f32::from(event.delta.pixel_delta(px(16.0)).y);
-                let resource = resource.clone();
-                shell.update(cx, |shell, cx| {
-                    shell.zoom_file_image_at(
-                        resource,
-                        editor_view::pinch_zoom_factor(delta_y),
-                        event.position,
-                        cx,
-                    );
-                });
-            });
-        },
-    )
-    .absolute()
-    .size(px(0.0))
 }
 
 #[derive(IntoElement)]

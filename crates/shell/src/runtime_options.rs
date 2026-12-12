@@ -39,6 +39,16 @@ const ULTRA_EFFORT_LEVELS: &[ReasoningEffort] = &[
     ReasoningEffort::Max,
     ReasoningEffort::Ultra,
 ];
+#[cfg(test)]
+const PERSISTENT_EFFORT_LEVELS: &[ReasoningEffort] = &[
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Xhigh,
+    ReasoningEffort::Max,
+    ReasoningEffort::Ultra,
+    ReasoningEffort::Persistent,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOption {
@@ -295,6 +305,7 @@ pub fn reasoning_label(value: Option<&ReasoningEffort>) -> &'static str {
         Some(ReasoningEffort::Xhigh) => "Extra High",
         Some(ReasoningEffort::Max) => "Max",
         Some(ReasoningEffort::Ultra) => "Ultra",
+        Some(ReasoningEffort::Persistent) => "Persistent",
     }
 }
 
@@ -473,6 +484,7 @@ mod tests {
         catalog[0].value = "future-sol".into();
         catalog[0].label = "Future Sol".into();
         catalog[0].effort_levels = vec!["low".into(), "future-effort".into()];
+        catalog[0].default_effort = Some("low".into());
         let models = with_catalog(&[], &catalog);
         assert_eq!(
             models
@@ -530,11 +542,11 @@ mod tests {
         let models = static_models();
         let mut codex = profile(BaseCodingAgent::Codex, None);
         assert_eq!(reasoning_options(&codex, &models), MAX_EFFORT_LEVELS);
-        codex.model = Some("gpt-5.6-terra".into());
+        codex.model = Some("gpt-6.1-terra".into());
         codex.reasoning_effort = Some(ReasoningEffort::Xhigh);
         assert_eq!(
             pill_labels(&codex, &models),
-            ("GPT-5.6-Terra".into(), Some("Extra High".into()))
+            ("GPT-6.1 Terra".into(), Some("Extra High".into()))
         );
 
         let opus = profile(BaseCodingAgent::ClaudeCode, Some("opus"));
@@ -553,27 +565,32 @@ mod tests {
                 .map(|model| model.value.as_str())
                 .collect::<Vec<_>>(),
             [
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
                 "gpt-6.1-sol",
                 "gpt-6-astra",
-                "gpt-6.1-terra",
                 "gpt-6-sol",
                 "gpt-6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
                 "gpt-5.6-luna"
             ]
         );
 
-        let mut profile = profile(BaseCodingAgent::Codex, Some("gpt-6.1-sol"));
         let models = static_models();
-        assert_eq!(model_label(&profile, &models), "GPT-6.1-Sol");
+        let astra = profile(BaseCodingAgent::Codex, Some("gpt-6.3-astra"));
+        assert_eq!(model_label(&astra, &models), "GPT-6.3-Astra");
+        assert_eq!(reasoning_options(&astra, &models), PERSISTENT_EFFORT_LEVELS);
+
+        let mut profile = profile(BaseCodingAgent::Codex, Some("gpt-6.2-sol"));
+        assert_eq!(model_label(&profile, &models), "GPT-6.2-Sol");
         assert_eq!(reasoning_options(&profile, &models), ULTRA_EFFORT_LEVELS);
         assert!(speed_options(&profile, &models).is_empty());
 
         profile.reasoning_effort = Some(ReasoningEffort::Xhigh);
         assert_eq!(
             pill_labels(&profile, &models),
-            ("GPT-6.1-Sol".into(), Some("Extra High".into()))
+            ("GPT-6.2-Sol".into(), Some("Extra High".into()))
         );
     }
 
@@ -641,12 +658,14 @@ mod tests {
     #[test]
     fn ultra_is_offered_only_on_the_codex_models_whose_catalog_lists_it() {
         let models = static_models();
-        let sol = profile(BaseCodingAgent::Codex, Some("gpt-6.1-sol"));
+        let astra = profile(BaseCodingAgent::Codex, Some("gpt-6.3-astra"));
+        assert_eq!(reasoning_options(&astra, &models), PERSISTENT_EFFORT_LEVELS);
+        let sol = profile(BaseCodingAgent::Codex, Some("gpt-6.2-sol"));
         assert_eq!(reasoning_options(&sol, &models), ULTRA_EFFORT_LEVELS);
         let luna = profile(BaseCodingAgent::Codex, Some("gpt-6-luna"));
         assert_eq!(reasoning_options(&luna, &models), MAX_EFFORT_LEVELS);
         // Grok's own scale stops at xhigh.
-        let grok = profile(BaseCodingAgent::Grok, Some("grok-4.6"));
+        let grok = profile(BaseCodingAgent::Grok, Some("grok-4.7"));
         assert_eq!(reasoning_options(&grok, &models), EFFORT_LEVELS);
     }
 
@@ -654,6 +673,10 @@ mod tests {
     fn the_new_effort_levels_have_labels() {
         assert_eq!(reasoning_label(Some(&ReasoningEffort::Max)), "Max");
         assert_eq!(reasoning_label(Some(&ReasoningEffort::Ultra)), "Ultra");
+        assert_eq!(
+            reasoning_label(Some(&ReasoningEffort::Persistent)),
+            "Persistent"
+        );
     }
 
     #[test]
@@ -662,7 +685,17 @@ mod tests {
         let find = |value: &str| models.iter().find(|model| model.value == value).unwrap();
         let default = profile(BaseCodingAgent::ClaudeCode, None);
 
-        let mut codex = profile(BaseCodingAgent::Codex, Some("gpt-6.1-sol"));
+        let mut astra = profile(BaseCodingAgent::Codex, Some("gpt-6.3-astra"));
+        astra.reasoning_effort = Some(ReasoningEffort::Persistent);
+        let sol = select_model(
+            &astra,
+            &default,
+            find("gpt-6.2-sol"),
+            resolve_locks(false, false),
+        );
+        assert_eq!(sol.reasoning_effort, None);
+
+        let mut codex = profile(BaseCodingAgent::Codex, Some("gpt-6.2-sol"));
         codex.reasoning_effort = Some(ReasoningEffort::Ultra);
         let luna = select_model(
             &codex,

@@ -461,6 +461,7 @@ pub(crate) mod tests {
             task_run_id: None,
             detail: None,
             read_at: None,
+            created_at: None,
         }
     }
 

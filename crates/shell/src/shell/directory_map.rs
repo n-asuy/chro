@@ -104,12 +104,12 @@ impl ChroShell {
         self.directories.dragging.borrow_mut().take();
         self.directories.scrolled.borrow_mut().remove(&project);
         self.collapsed_projects.remove(&project);
-        self.sync_directory_ui();
+        self.sync_directory_ui(cx);
         cx.notify();
     }
     /// Projects whose section is on screen in the Projects band, whether it
     /// lists sessions or files.
-    fn listed_map_projects(&self) -> HashSet<backend_protocol::ProjectId> {
+    fn listed_map_projects(&self, cx: &App) -> HashSet<backend_protocol::ProjectId> {
         let show_projects = !self.workspace.chrome.left_dock.collapsed
             && crate::session_grouping::read_group_mode(&self.draft_ui_state)
                 == crate::session_grouping::SessionGroupMode::Project
@@ -118,13 +118,13 @@ impl ChroShell {
         if !show_projects {
             return HashSet::new();
         }
-        self.sidebar_project_groups()
+        self.sidebar_project_groups(cx)
             .into_iter()
             .map(|group| group.id)
             .collect()
     }
-    fn visible_map_projects(&self) -> HashSet<backend_protocol::ProjectId> {
-        let listed = self.listed_map_projects();
+    fn visible_map_projects(&self, cx: &App) -> HashSet<backend_protocol::ProjectId> {
+        let listed = self.listed_map_projects(cx);
         self.directories
             .projects
             .iter()
@@ -136,30 +136,31 @@ impl ChroShell {
             .map(|(id, _)| *id)
             .collect()
     }
-    pub(super) fn sync_directory_requests(&self) {
+    pub(super) fn sync_directory_requests(&self, cx: &App) {
         let inputs = (
-            self.sidebar_rows_fingerprint(),
+            self.sidebar_rows_fingerprint(cx),
             self.workspace.chrome.left_dock.collapsed,
         );
         self.directories.subscriptions.sync(inputs, || {
-            self.api.sync_directories(self.visible_map_projects());
+            self.api.sync_directories(self.visible_map_projects(cx));
         });
     }
-    pub(super) fn sync_directory_ui(&mut self) {
+    pub(super) fn sync_directory_ui(&mut self, cx: &App) {
         self.directories.snapshot = self.api.directory_snapshot();
         for project in self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .filter(|project| !project.is_general)
         {
             self.directories.projects.entry(project.id).or_default();
         }
-        let listed = self.listed_map_projects();
-        let visible = self.visible_map_projects();
+        let listed = self.listed_map_projects(cx);
+        let visible = self.visible_map_projects(cx);
         // Every visible session, pinned ones included: the tree files
         // addresses and marks activity for all of them, archived ones for none.
-        let tasks = self.sidebar_visible_tasks();
+        let tasks = self.sidebar_visible_tasks(cx);
         let focused = self
             .workspace
             .layout
@@ -192,25 +193,30 @@ impl ChroShell {
                 &mut state.tree,
             );
         }
-        self.sync_directory_requests();
+        self.sync_directory_requests(cx);
     }
-    pub(super) fn project_map_rows(&self, project: backend_protocol::ProjectId) -> Vec<MapRow> {
+    pub(super) fn project_map_rows(
+        &self,
+        project: backend_protocol::ProjectId,
+        cx: &App,
+    ) -> Vec<MapRow> {
         let Some(listing) = self.directories.snapshot.trees.get(&project) else {
             return vec![MapRow::Loading];
         };
         let Some(state) = self.directories.projects.get(&project) else {
             return Vec::new();
         };
-        let tasks = self.sidebar_visible_tasks();
+        let tasks = self.sidebar_visible_tasks(cx);
         let tasks = tasks.iter().filter(|task| task.project_id == project);
         let addresses = tasks
             .clone()
             .filter_map(|task| {
+                let activity = self.session_activity(task, cx);
                 task.home_dir.as_ref().map(|path| Address {
                     path: path.clone(),
                     updated_at: task.updated_at.timestamp_millis(),
-                    running: task.active_session_id.is_some(),
-                    awaiting: task.awaiting_input,
+                    running: activity.is_busy(),
+                    awaiting: activity.needs_input(),
                 })
             })
             .collect::<Vec<_>>();
@@ -280,7 +286,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         if !self
-            .session_state
+            .session_ui
             .open_project_tabs
             .iter()
             .any(|p| p.id == project.to_string())

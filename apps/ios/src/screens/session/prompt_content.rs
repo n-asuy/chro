@@ -1,15 +1,9 @@
-//! A prompt split into its pills and its text (SwiftUI app:
-//! ChroDomain/PromptContent.swift; desktop: parseContextFromContent).
-use regex::Regex;
-use std::sync::LazyLock;
-
-/// One comment pinned on an element of a rendered page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageAnnotation {
-    pub selector: String,
-    pub element: String,
-    pub comment: String,
-}
+//! A prompt as the phone shows it: pills above its text and a card per
+//! annotation pass. The markup's grammar is the shared
+//! `domain_rules::prompt_markup`.
+use domain_rules::prompt_markup::{
+    basename, parse_context_from_content, ContextEntry, PageAnnotation,
+};
 
 /// A pill above a prompt's text: what the composer attached to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,93 +44,41 @@ impl Attachment {
     }
 }
 
-fn basename(path: &str) -> &str {
-    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptContent {
+    /// Context entries in order, then skills, then images.
     pub attachments: Vec<Attachment>,
     pub text: String,
 }
 
-fn regex(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("a valid pattern")
-}
-
-static CONTEXT_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"^<context>\n([\s\S]*?)\n</context>"));
-static SKILLS_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"^<skills_context>\n([\s\S]*?)\n</skills_context>"));
-/// A context block that ends the prompt after a blank line: the server puts a
-/// scheduled run's instruction there when the prompt is a slash command.
-static TRAILING_CONTEXT_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\n\n<context>\n([\s\S]*?)\n</context>\s*$"));
-static FILE_TAG: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"<(file|directory)\s+path="([^"]*?)"(?:\s+branch="([^"]*?)")?\s*/>"#));
-static SESSION_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"<past_session\s+task_id="([^"]*?)"(?:\s+branch="([^"]*?)")?\s*>([\s\S]*?)</past_session>"#,
-    )
-});
-static ANNOTATIONS_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"<page_annotations\s+path="([^"]*?)"(?:\s+viewport="(\d+)x(\d+)")?\s*>([\s\S]*?)</page_annotations>"#,
-    )
-});
-static ANNOTATION_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"<annotation\s+n="\d+"\s+selector="([^"]*?)"\s+rect="(-?\d+),(-?\d+),(\d+),(\d+)"\s*>([\s\S]*?)</annotation>"#,
-    )
-});
-static ELEMENT_TAG: LazyLock<Regex> = LazyLock::new(|| regex(r"<element>([\s\S]*?)</element>"));
-static COMMENT_TAG: LazyLock<Regex> = LazyLock::new(|| regex(r"<comment>([\s\S]*?)</comment>"));
-static SKILL_TAG: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"<skill\s+id="([^"]*?)"\s+name="([^"]*?)"\s*/>"#));
-static IMAGE_MARKDOWN: LazyLock<Regex> = LazyLock::new(|| regex(r"!\[([^\]]*)\]\(([^)]+)\)"));
-
 impl PromptContent {
     pub fn parse(content: &str) -> Self {
-        let mut context = Vec::new();
-        let mut skills = Vec::new();
-        let mut remaining = content.to_owned();
-        loop {
-            if let Some((inner, rest)) = leading_block(&CONTEXT_BLOCK, &remaining) {
-                context.extend(context_entries(&inner));
-                remaining = rest;
-            } else if let Some((inner, rest)) = leading_block(&SKILLS_BLOCK, &remaining) {
-                skills.extend(SKILL_TAG.captures_iter(&inner).map(|c| Attachment::Skill {
-                    name: unescape(&c[2]),
-                }));
-                remaining = rest;
-            } else {
-                break;
-            }
-        }
-        if let Some(trailing) = TRAILING_CONTEXT_BLOCK.captures(&remaining) {
-            let whole = trailing.get(0).expect("the match").start();
-            context.extend(context_entries(&trailing[1]));
-            remaining.truncate(whole);
-        }
-        let mut images = Vec::new();
-        let mut text = String::new();
-        let mut cursor = 0;
-        for image in IMAGE_MARKDOWN.captures_iter(&remaining) {
-            let whole = image.get(0).expect("the match");
-            text.push_str(&remaining[cursor..whole.start()]);
-            images.push(Attachment::Image {
-                name: image[1].to_owned(),
-                path: image[2].to_owned(),
+        let parsed = parse_context_from_content(content);
+        let context = parsed.context_entries.into_iter().map(|entry| match entry {
+            ContextEntry::File { path, is_file, .. } => Attachment::File {
+                path,
+                is_directory: !is_file,
+            },
+            ContextEntry::Session { task_id, .. } => Attachment::Session { task_id },
+            ContextEntry::Annotations(page) => Attachment::Annotations {
+                path: page.path,
+                notes: page.notes,
+            },
+        });
+        let skills = parsed
+            .skill_entries
+            .into_iter()
+            .map(|skill| Attachment::Skill { name: skill.name });
+        let images = parsed
+            .image_entries
+            .into_iter()
+            .map(|image| Attachment::Image {
+                name: image.name,
+                path: image.path,
             });
-            cursor = whole.end();
-        }
-        text.push_str(&remaining[cursor..]);
-        let text = text.trim_matches('\n').to_owned();
-        context.extend(skills);
-        context.extend(images);
         Self {
-            attachments: context,
-            text,
+            attachments: context.chain(skills).chain(images).collect(),
+            text: parsed.text,
         }
     }
 
@@ -153,82 +95,6 @@ impl PromptContent {
             _ => None,
         })
     }
-
-    /// What copying a prompt puts on the clipboard: its text without the markup.
-    pub fn copy_text(content: &str) -> String {
-        let text = Self::parse(content).text.trim().to_owned();
-        if text.is_empty() {
-            content.to_owned()
-        } else {
-            text
-        }
-    }
-}
-
-fn leading_block(pattern: &Regex, text: &str) -> Option<(String, String)> {
-    let captures = pattern.captures(text)?;
-    let end = captures.get(0)?.end();
-    Some((
-        captures[1].to_owned(),
-        text[end..].trim_start_matches('\n').to_owned(),
-    ))
-}
-
-fn context_entries(inner: &str) -> Vec<Attachment> {
-    let mut indexed: Vec<(usize, Attachment)> = Vec::new();
-    for c in FILE_TAG.captures_iter(inner) {
-        indexed.push((
-            c.get(0).expect("the match").start(),
-            Attachment::File {
-                path: unescape(&c[2]),
-                is_directory: &c[1] == "directory",
-            },
-        ));
-    }
-    for c in SESSION_TAG.captures_iter(inner) {
-        indexed.push((
-            c.get(0).expect("the match").start(),
-            Attachment::Session {
-                task_id: unescape(&c[1]),
-            },
-        ));
-    }
-    for c in ANNOTATIONS_TAG.captures_iter(inner) {
-        let notes = ANNOTATION_TAG
-            .captures_iter(&c[4])
-            .filter_map(|note| {
-                let comment = COMMENT_TAG.captures(&note[6])?[1].to_owned();
-                Some(PageAnnotation {
-                    selector: unescape(&note[1]),
-                    element: unescape(
-                        ELEMENT_TAG
-                            .captures(&note[6])
-                            .map(|e| e[1].to_owned())
-                            .as_deref()
-                            .unwrap_or_default(),
-                    ),
-                    comment: unescape(&comment),
-                })
-            })
-            .collect();
-        indexed.push((
-            c.get(0).expect("the match").start(),
-            Attachment::Annotations {
-                path: unescape(&c[1]),
-                notes,
-            },
-        ));
-    }
-    indexed.sort_by_key(|(offset, _)| *offset);
-    indexed.into_iter().map(|(_, a)| a).collect()
-}
-
-fn unescape(value: &str) -> String {
-    value
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -245,7 +111,6 @@ mod tests {
             labels,
             ["a&b.rs", "abcdef12", "docs", "#review", "shot.png"]
         );
-        assert_eq!(PromptContent::copy_text(prompt), "Fix the bug");
     }
 
     #[test]
@@ -258,12 +123,5 @@ mod tests {
         assert_eq!(cards[0].0, "a/page.html");
         assert_eq!(cards[0].1[0].comment, "Bigger");
         assert_eq!(content.attachments[0].label(), "1 notes on page.html");
-    }
-
-    #[test]
-    fn a_prompt_of_only_markup_copies_as_sent() {
-        let prompt = "<context>\n<file path=\"a.rs\" />\n</context>";
-        assert_eq!(PromptContent::parse(prompt).text, "");
-        assert_eq!(PromptContent::copy_text(prompt), prompt);
     }
 }

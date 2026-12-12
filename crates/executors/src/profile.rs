@@ -5,63 +5,33 @@
 //! - `ExecutorProfileId`: Identifier for a specific executor + variant combination
 //! - `ExecutorConfig`: Per-executor configuration with multiple variants
 
+use crate::agent_spec::AgentExecutionExt;
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    str::FromStr,
     sync::RwLock,
 };
 
 use convert_case::{Case, Casing};
 use futures::FutureExt;
 use lazy_static::lazy_static;
-use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
 use crate::cli_manifest::CliManifest;
-use crate::executors::claude::SpeedMode;
-use crate::executors::codex::ReasoningEffort;
 use crate::executors::{
     AvailabilityInfo, BaseCodingAgent, CodingAgent, StandardCodingAgentExecutor,
 };
 
-const PROJECT_ROOT: &str = env!("CARGO_MANIFEST_DIR");
-
-/// Names a debug build's asset directory. A debug build otherwise keeps its
-/// assets in the source tree it was compiled from, a path that exists only
-/// on the machine (or in the container) that built it. Release builds
-/// ignore it.
-pub const ASSET_DIR_ENV: &str = "CHRO_ASSET_DIR";
-
-/// The asset directory of a debug build: [`ASSET_DIR_ENV`] when set,
-/// otherwise `dev_assets` at the root of the source tree. The one place
-/// this rule lives; the app config resolves its debug directory here too.
-pub fn debug_asset_dir() -> PathBuf {
-    debug_asset_dir_from(std::env::var_os(ASSET_DIR_ENV))
-}
-
-fn debug_asset_dir_from(override_dir: Option<std::ffi::OsString>) -> PathBuf {
-    override_dir
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(PROJECT_ROOT).join("../../dev_assets"))
-}
+pub use settings::{ASSET_DIR_ENV, debug_asset_dir};
 
 fn asset_dir() -> PathBuf {
-    let path = if cfg!(debug_assertions) {
-        debug_asset_dir()
-    } else {
-        dirs::data_dir()
-            .expect("OS didn't give us a home directory")
-            .join("com.chro-ai.chro")
-    };
-
+    let path = settings::agent_config_dir();
     if !path.exists() {
         let _ = fs::create_dir_all(&path);
     }
-
     path
 }
 
@@ -112,48 +82,13 @@ lazy_static! {
 
 const DEFAULT_PROFILES_JSON: &str = include_str!("../default_profiles.json");
 
-/// Executor-centric profile identifier
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, Hash, Eq)]
-pub struct ExecutorProfileId {
-    /// The executor type (e.g., "CLAUDE_CODE", "CODEX")
-    #[serde(alias = "profile", deserialize_with = "de_base_coding_agent_kebab")]
-    pub executor: BaseCodingAgent,
-    /// Optional variant name (e.g., "PLAN", "APPROVALS")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub variant: Option<String>,
-    /// Optional per-request model override applied on top of the resolved variant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Optional reasoning effort override (Codex, Claude Code and Grok).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Optional output-speed override (Claude Code fast mode only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speed: Option<SpeedMode>,
+pub use agent_identity::ExecutorProfileId;
+
+trait ProfileOverrides {
+    fn apply_overrides(&self, agent: &mut CodingAgent);
 }
 
-fn de_base_coding_agent_kebab<'de, D>(de: D) -> Result<BaseCodingAgent, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = String::deserialize(de)?;
-    let norm = raw.replace('-', "_").to_ascii_uppercase();
-    BaseCodingAgent::from_str(&norm)
-        .map_err(|_| D::Error::custom(format!("unknown executor '{raw}' (normalized to '{norm}')")))
-}
-
-impl ExecutorProfileId {
-    /// Create a new executor profile ID with default variant
-    pub fn new(executor: BaseCodingAgent) -> Self {
-        Self {
-            executor,
-            variant: None,
-            model: None,
-            reasoning_effort: None,
-            speed: None,
-        }
-    }
-
+impl ProfileOverrides for ExecutorProfileId {
     /// Apply the optional model / reasoning / speed overrides onto a resolved
     /// agent. Reasoning effort applies to Claude Code, Codex and Grok; pi takes
     /// only the model, its thinking level being its own setting.
@@ -207,22 +142,6 @@ impl ExecutorProfileId {
         }
     }
 }
-
-impl std::fmt::Display for ExecutorProfileId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.variant {
-            Some(variant) => write!(f, "{}:{}", self.executor, variant),
-            None => write!(f, "{}", self.executor),
-        }
-    }
-}
-
-impl Default for ExecutorProfileId {
-    fn default() -> Self {
-        Self::new(BaseCodingAgent::ClaudeCode)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
 pub struct ExecutorConfig {
     #[serde(flatten)]
@@ -439,173 +358,91 @@ pub struct McpStatusResult {
     pub message: Option<String>,
 }
 
-fn add_parent_dir_to_path_env(command: &mut tokio::process::Command, executable: &Path) {
-    let Some(parent) = executable.parent() else {
-        return;
-    };
-
-    let mut path_entries = vec![parent.to_path_buf()];
-    if let Some(existing_path) = std::env::var_os("PATH") {
-        path_entries.extend(std::env::split_paths(&existing_path));
-    }
-
-    if let Ok(updated_path) = std::env::join_paths(path_entries) {
-        command.env("PATH", updated_path);
-    }
-}
-
-/// Check MCP server status for the requested executor's CLI.
+/// Check MCP status using the CLI contract recorded in the agent table.
 pub async fn check_mcp_status(executor: BaseCodingAgent) -> McpStatusResult {
-    match executor {
-        BaseCodingAgent::ClaudeCode => check_claude_mcp_status().await,
-        BaseCodingAgent::Codex => check_codex_mcp_status().await,
-        // pi and Hermes do not expose a chro-managed MCP server list.
-        BaseCodingAgent::Pi | BaseCodingAgent::Hermes => McpStatusResult {
+    use crate::agent_spec::McpListFormat;
+    let spec = executor.spec();
+    let Some(probe) = spec.mcp_probe else {
+        return McpStatusResult {
             ok: true,
             servers: Vec::new(),
             error: None,
             message: None,
-        },
-        BaseCodingAgent::Gemini => check_gemini_mcp_status().await,
-        BaseCodingAgent::Grok => check_grok_mcp_status().await,
-        BaseCodingAgent::Antigravity => check_antigravity_mcp_status().await,
-    }
-}
-
-/// Resolve a manifest CLI and build a command for it, prepending the binary's
-/// directory to `PATH` so co-located runtimes (e.g. a Node shim's `node`) are
-/// reachable. Falls back to the bare command name when discovery fails.
-async fn mcp_command(
-    manifest: &'static crate::cli_manifest::CliManifest,
-) -> tokio::process::Command {
-    match crate::cli_resolver::resolve_cli(manifest).await {
-        Some(resolved) => {
-            // Normalize for the host platform so a Windows `.cmd` shim runs
-            // through the command interpreter. Subcommand args the caller
-            // appends flow through as trailing argv, which is exactly right for
-            // `%ComSpec% /d /c <shim> <subcommand...>`.
-            let invocation = crate::spawn::prepare_invocation(resolved.path.clone(), Vec::new());
-            let mut command = match invocation {
-                Ok(invocation) => {
-                    let mut command = process::tokio_command(&invocation.program);
-                    command.args(&invocation.args);
-                    command
-                }
-                Err(_) => process::tokio_command(&resolved.path),
+        };
+    };
+    let output = match mcp_output(spec.manifest, probe.args, probe.trust_workspace).await {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            return McpStatusResult {
+                ok: false,
+                servers: Vec::new(),
+                error: Some("COMMAND_FAILED".into()),
+                message: Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
             };
-            // PATH gets the shim's own directory so a co-located `node` runtime
-            // resolves; use the original resolved path, not the interpreter.
-            add_parent_dir_to_path_env(&mut command, &resolved.path);
-            command
         }
-        None => process::tokio_command(manifest.command),
-    }
-}
-
-async fn check_claude_mcp_status() -> McpStatusResult {
-    let mut command = mcp_command(&crate::cli_manifest::CLAUDE).await;
-    let result = command.args(["mcp", "list"]).output().await;
-
-    match result {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let servers = parse_mcp_list_output(&stdout);
-                McpStatusResult {
-                    ok: true,
-                    servers,
-                    error: None,
-                    message: None,
-                }
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                McpStatusResult {
-                    ok: false,
-                    servers: Vec::new(),
-                    error: Some("COMMAND_FAILED".to_string()),
-                    message: Some(stderr),
+        Err(error) => {
+            return McpStatusResult {
+                ok: false,
+                servers: Vec::new(),
+                error: Some("NOT_FOUND".into()),
+                message: Some(error.to_string()),
+            };
+        }
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut message = None;
+    let servers = match probe.format {
+        McpListFormat::StatusLines => parse_mcp_list_output(&text),
+        McpListFormat::GrokDoctor => parse_grok_mcp_doctor_output(&text),
+        McpListFormat::AntigravityTable => parse_antigravity_mcp_list(&text),
+        McpListFormat::CodexJson => {
+            match serde_json::from_slice::<Vec<CodexMcpServer>>(&output.stdout) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|entry| McpServerStatus {
+                        name: entry.name,
+                        command: entry.transport.display_command(),
+                        connected: entry.enabled,
+                    })
+                    .collect(),
+                Err(error) => {
+                    message = Some(format!("failed to parse Codex JSON: {error}"));
+                    parse_mcp_list_output(&text)
                 }
             }
         }
-        Err(err) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("NOT_FOUND".to_string()),
-            message: Some(err.to_string()),
-        },
+    };
+    McpStatusResult {
+        ok: true,
+        servers,
+        error: None,
+        message,
     }
 }
 
-/// `gemini mcp list` prints one `<glyph> name: command (transport) - Status`
-/// line per server after a header, the same shape as Claude's list.
-async fn check_gemini_mcp_status() -> McpStatusResult {
-    let mut command = mcp_command(&crate::cli_manifest::GEMINI).await;
-    // Bypass the folder-trust gate that would otherwise abort a headless run.
-    command.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
-    let result = command.args(["mcp", "list"]).output().await;
-
-    match result {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            McpStatusResult {
-                ok: true,
-                servers: parse_mcp_list_output(&stdout),
-                error: None,
-                message: None,
-            }
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            McpStatusResult {
-                ok: false,
-                servers: Vec::new(),
-                error: Some("COMMAND_FAILED".to_string()),
-                message: Some(stderr),
-            }
-        }
-        Err(err) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("NOT_FOUND".to_string()),
-            message: Some(err.to_string()),
-        },
+/// Probe helpers have no session identity or owner credentials, including the
+/// MCP servers `grok mcp doctor` starts while checking handshakes.
+async fn mcp_output(
+    manifest: &'static CliManifest,
+    args: &[&str],
+    trust_workspace: bool,
+) -> Result<std::process::Output, crate::executors::ExecutorError> {
+    let mut policy = crate::env::EnvPolicy::helper();
+    if trust_workspace {
+        policy = policy.set("GEMINI_CLI_TRUST_WORKSPACE", "true");
     }
-}
-
-/// `grok mcp doctor` is the CLI's live probe: it starts every configured
-/// server (including the ones Grok imports from Claude's config) and reports
-/// the handshake per server, which is the same depth `claude mcp list`
-/// reports. `grok mcp list` only echoes the configuration.
-async fn check_grok_mcp_status() -> McpStatusResult {
-    let mut command = mcp_command(&crate::cli_manifest::GROK).await;
-    let result = command.args(["mcp", "doctor"]).output().await;
-
-    match result {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            McpStatusResult {
-                ok: true,
-                servers: parse_grok_mcp_doctor_output(&stdout),
-                error: None,
-                message: None,
-            }
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            McpStatusResult {
-                ok: false,
-                servers: Vec::new(),
-                error: Some("COMMAND_FAILED".to_string()),
-                message: Some(stderr),
-            }
-        }
-        Err(err) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("NOT_FOUND".to_string()),
-            message: Some(err.to_string()),
-        },
-    }
+    crate::spawn::spawn_agent(
+        crate::command::CommandBuilder::for_manifest(manifest)
+            .extend_params(args.iter().copied())
+            .build_initial()?,
+        None,
+        policy,
+        crate::spawn::StdioPlan::output(),
+    )
+    .await?
+    .wait_with_output()
+    .await
+    .map_err(Into::into)
 }
 
 /// Parse `grok mcp doctor` output. Each server opens a two-space-indented
@@ -654,84 +491,6 @@ fn parse_grok_mcp_doctor_output(output: &str) -> Vec<McpServerStatus> {
     }
 
     servers
-}
-
-async fn check_codex_mcp_status() -> McpStatusResult {
-    let mut command = mcp_command(&crate::cli_manifest::CODEX).await;
-    let result = command.args(["mcp", "list", "--json"]).output().await;
-
-    match result {
-        Ok(output) => {
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return McpStatusResult {
-                    ok: false,
-                    servers: Vec::new(),
-                    error: Some("COMMAND_FAILED".to_string()),
-                    message: Some(stderr),
-                };
-            }
-
-            match serde_json::from_slice::<Vec<CodexMcpServer>>(&output.stdout) {
-                Ok(entries) => {
-                    let servers = entries
-                        .into_iter()
-                        .map(|entry| McpServerStatus {
-                            name: entry.name,
-                            command: entry.transport.display_command(),
-                            connected: entry.enabled,
-                        })
-                        .collect();
-                    McpStatusResult {
-                        ok: true,
-                        servers,
-                        error: None,
-                        message: None,
-                    }
-                }
-                Err(err) => {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let servers = parse_mcp_list_output(&stdout);
-                    McpStatusResult {
-                        ok: true,
-                        servers,
-                        error: None,
-                        message: Some(format!("failed to parse Codex JSON: {err}")),
-                    }
-                }
-            }
-        }
-        Err(err) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("NOT_FOUND".to_string()),
-            message: Some(err.to_string()),
-        },
-    }
-}
-
-async fn check_antigravity_mcp_status() -> McpStatusResult {
-    let mut command = mcp_command(&crate::cli_manifest::ANTIGRAVITY).await;
-    match command.args(["mcp", "list"]).output().await {
-        Ok(output) if output.status.success() => McpStatusResult {
-            ok: true,
-            servers: parse_antigravity_mcp_list(&String::from_utf8_lossy(&output.stdout)),
-            error: None,
-            message: None,
-        },
-        Ok(output) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("COMMAND_FAILED".to_string()),
-            message: Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        },
-        Err(err) => McpStatusResult {
-            ok: false,
-            servers: Vec::new(),
-            error: Some("NOT_FOUND".to_string()),
-            message: Some(err.to_string()),
-        },
-    }
 }
 
 /// Parse `agy mcp list`: a header row then one row per server,
@@ -896,14 +655,20 @@ async fn detect_install_info(
 }
 
 async fn detect_installed_version(resolved_path: &Path) -> Option<String> {
-    let output = process::tokio_command(resolved_path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .ok()?;
+    let output = crate::spawn::spawn_agent(
+        crate::command::CommandParts::new(
+            resolved_path.to_string_lossy().into_owned(),
+            vec!["--version".into()],
+        ),
+        None,
+        crate::env::EnvPolicy::helper(),
+        crate::spawn::StdioPlan::output(),
+    )
+    .await
+    .ok()?
+    .wait_with_output()
+    .await
+    .ok()?;
 
     if !output.status.success() {
         return None;
@@ -950,18 +715,13 @@ fn version_number(word: &str) -> Option<String> {
 /// This checks whether the CLI command required by the renderer auth flow can
 /// actually be resolved from the current environment.
 pub async fn get_install_status_all() -> ExecutorInstallStatusResult {
-    use crate::cli_manifest::{ANTIGRAVITY, CLAUDE, CODEX, GEMINI, GROK, HERMES, PI};
+    let targets: Vec<_> = crate::agent_spec::AGENT_SPECS
+        .iter()
+        .map(|spec| (spec.manifest.command, Some(spec.manifest)))
+        .chain(std::iter::once(("git", None)))
+        .collect();
     detect_install_status_all(
-        [
-            (CLAUDE.command, Some(&CLAUDE)),
-            (CODEX.command, Some(&CODEX)),
-            (PI.command, Some(&PI)),
-            (GEMINI.command, Some(&GEMINI)),
-            (GROK.command, Some(&GROK)),
-            (ANTIGRAVITY.command, Some(&ANTIGRAVITY)),
-            (HERMES.command, Some(&HERMES)),
-            ("git", None),
-        ],
+        targets.try_into().expect("all agents and git"),
         crate::shell::refresh_login_shell_path,
     )
     .await
@@ -1017,21 +777,57 @@ async fn collect_install_status(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_antigravity_mcp_list;
-
-    #[test]
-    fn without_an_override_a_debug_build_uses_the_source_tree() {
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dev_assets");
-        assert_eq!(super::debug_asset_dir_from(None), source);
-        assert_eq!(
-            super::debug_asset_dir_from(Some(std::ffi::OsString::new())),
-            source
-        );
-        assert_eq!(
-            super::debug_asset_dir_from(Some("/profile".into())),
-            std::path::Path::new("/profile")
-        );
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn mcp_helper_cannot_inherit_server_or_session_credentials() {
+        const CHILD: &str = "CHRO_EXECUTOR_HELPER_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let manifest = &crate::cli_manifest::GROK;
+            let output = super::mcp_output(manifest, &["-c", "env"], false)
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            for key in [
+                "CHRO_API_TOKEN",
+                "CHRO_OWNER_TOKEN",
+                "CHRO_SESSION",
+                "CHRO_SESSION_TOKEN",
+                "CHRO_RUNTIME_FILE",
+                "CHRO_SERVER_INSTANCE",
+            ] {
+                assert!(
+                    !text
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{key}="))),
+                    "helper inherited {key}"
+                );
+            }
+            return;
+        }
+        let mut child = process::tokio_command(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "profile::tests::mcp_helper_cannot_inherit_server_or_session_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GROK_BIN", "/bin/sh");
+        for key in [
+            "CHRO_API_TOKEN",
+            "CHRO_OWNER_TOKEN",
+            "CHRO_SESSION",
+            "CHRO_SESSION_TOKEN",
+            "CHRO_RUNTIME_FILE",
+            "CHRO_SERVER_INSTANCE",
+        ] {
+            child.env(key, "test-credential");
+        }
+        assert!(child.status().await.unwrap().success());
     }
+
+    use super::{ProfileOverrides, parse_antigravity_mcp_list};
 
     /// The only test in this crate that sets `CHRO_ASSET_DIR`.
     #[cfg(debug_assertions)]
@@ -1074,10 +870,11 @@ mod tests {
     }
 
     use super::{
-        ExecutorProfileId, SpeedMode, extract_detected_version, parse_grok_mcp_doctor_output,
+        ExecutorProfileId, extract_detected_version, parse_grok_mcp_doctor_output,
         parse_mcp_list_output,
     };
     use crate::executors::{BaseCodingAgent, CodingAgent, codex::ReasoningEffort};
+    use agent_identity::SpeedMode;
 
     #[tokio::test]
     async fn onboarding_detection_missing_clis_share_one_refresh_per_pass() {
@@ -1087,6 +884,7 @@ mod tests {
             command: "chro-missing-onboarding-test",
             env_override: None,
             home_env: None,
+            parent_home_env: None,
             default_home: None,
             candidates: &[],
             install_hint: "n/a",

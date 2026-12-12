@@ -1,7 +1,6 @@
-//! The composer's sheets (SwiftUI app: Home/ComposerPickers.swift and
-//! ComposerSheets.swift): "From" and the checkout as search-and-pick lists,
-//! the model pill's Model / Effort / Speed levels, the + button's context
-//! sources, and the `@` / `/` picker.
+//! The composer's sheets: "From" and the checkout as search-and-pick lists, the
+//! model pill's Model / Effort / Speed levels, the + button's context sources,
+//! and the `@` / `/` picker.
 use super::composer::{checkout_icon, ComposerModel};
 use crate::bridge::photos::{pick_photos, PHOTO_LIMIT};
 use crate::screens::sessions::store::Workspace;
@@ -467,8 +466,8 @@ impl ContextSheet {
 }
 
 impl ContextSheet {
-    /// The system picker over the app; the sheet closes first, as the
-    /// SwiftUI composer's does. Photos become pills or uploads by the composer.
+    /// The system picker over the app; the sheet closes first. Photos become
+    /// pills or uploads by the composer.
     fn add_photos(&self, window: &mut Window, cx: &mut Context<Self>) {
         dismiss(&self.workspace, cx);
         let picked = pick_photos(PHOTO_LIMIT, window, cx);

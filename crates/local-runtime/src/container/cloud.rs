@@ -1,4 +1,12 @@
-use super::*;
+use anyhow::anyhow;
+use serde_json::Value;
+use tracing::warn;
+
+use super::{
+    run_log::RunLog,
+    supervisor::{RunContext, RunDriver, RunEnd},
+    *,
+};
 use crate::cloud::{
     self,
     checkout::{self, RepoState},
@@ -13,6 +21,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
+use executors::RunOutcome;
+use tokio_util::sync::CancellationToken;
+
 #[derive(Deserialize)]
 struct Snapshot {
     logs: Vec<LogEntry>,
@@ -22,88 +33,76 @@ struct Snapshot {
     approvals: Vec<approvals::ApprovalPendingInfo>,
 }
 
-impl LocalContainerService {
-    pub(super) async fn run_cloud_execution(
-        &self,
-        params: ExecutionStartParams,
-        events_tx: broadcast::Sender<ExecutionEvent>,
-        mut cancel: oneshot::Receiver<()>,
-        store: Arc<MsgStore>,
-    ) -> Result<(), ContainerError> {
-        let run_id = params.task_run_id;
-        let (agent, agent_kind) = self.create_agent_for_run(run_id).await?;
-        agent.normalize_logs(store.clone(), &params.workspace_path);
-        let persist = spawn_log_persistence_task(
-            self.logs_dir.clone(),
-            run_id,
-            store.clone(),
-            self.db.pool().clone(),
-            params.executor_session_id,
-        );
-        let result = self.cloud_turn(&params, &store, &mut cancel).await;
+/// A turn run by the agent on the session's Cloud machine. The checkout's
+/// state goes to the machine, the machine's log comes back into the run's
+/// log, its approvals are mirrored here, and its result comes back into the
+/// checkout.
+pub(crate) struct CloudDriver {
+    container: LocalContainerService,
+}
+
+impl CloudDriver {
+    pub(crate) fn new(container: LocalContainerService) -> Self {
+        Self { container }
+    }
+}
+
+impl RunDriver for CloudDriver {
+    fn drive<'a>(&'a self, run: &'a RunContext) -> futures::future::BoxFuture<'a, RunEnd> {
+        Box::pin(self.drive_turn(run))
+    }
+}
+
+impl CloudDriver {
+    async fn drive_turn(&self, run: &RunContext) -> RunEnd {
+        let container = &self.container;
+        let run_id = run.run_id();
+        let agent_kind = match container.agent_for_run(run_id).await {
+            Ok((_, agent_kind)) => agent_kind,
+            Err(err) => return RunEnd::failed(err.to_string()),
+        };
+        let result = container.cloud_turn(&run.params, &run.log, &run.stop).await;
         // A turn that ended without its result coming back has none.
-        if let Ok(Some(turn)) = CloudTurn::find(self.db.pool(), run_id).await {
+        if let Ok(Some(turn)) = CloudTurn::find(container.db.pool(), run_id).await {
             if turn.outcome == CloudTurnOutcome::Running {
                 let _ =
-                    CloudTurn::finish(self.db.pool(), run_id, None, CloudTurnOutcome::Failed).await;
+                    CloudTurn::finish(container.db.pool(), run_id, None, CloudTurnOutcome::Failed)
+                        .await;
             }
         }
-        let code = match &result {
-            Ok(code) => *code,
+        match result {
+            Ok(outcome) => RunEnd::reported(outcome),
             Err(error) => {
+                // Written in the agent's own dialect, so the conversation
+                // shows it live and on replay.
                 let message = format!("Cloud execution: {error}");
-                store.push(LogEntry::Stderr(message.clone()));
-                store.push(cloud_error_entry(agent_kind, &message));
-                Some(1)
+                run.log.record(LogEntry::Stderr(message.clone())).await;
+                run.log
+                    .record(cloud_error_entry(agent_kind, &message))
+                    .await;
+                RunEnd::reported(RunOutcome::Failed { reason: message })
             }
-        };
-        for pending in self
-            .approvals
-            .pending()
-            .await
-            .into_iter()
-            .filter(|approval| approval.task_run_id == run_id)
-        {
-            let _ = self
-                .approvals
-                .respond(
-                    &pending.approval_id,
-                    approvals::ApprovalResponse {
-                        status: approvals::ApprovalStatus::TimedOut,
-                        answers: None,
-                        responded_by: approvals::ApprovalActor::User,
-                    },
-                )
-                .await;
         }
-        store.push(LogEntry::Finished);
-        let _ = persist.await;
-        let _ = events_tx.send(ExecutionEvent::Exit {
-            id: run_id,
-            code,
-            signal: None,
-        });
-        self.mark_run_completion(run_id, code).await?;
-        self.drop_execution_registry(run_id).await;
-        self.notify_run_finished(run_id).await;
-        result.map(|_| ()).map_err(ContainerError::from)
     }
+}
 
+impl LocalContainerService {
     async fn cloud_turn(
         &self,
         params: &ExecutionStartParams,
-        store: &Arc<MsgStore>,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> anyhow::Result<Option<i32>> {
+        log: &RunLog,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<RunOutcome> {
         let client = CloudClient::connect().await?;
         let run = TaskRun::get(self.db.pool(), params.task_run_id).await?;
         self.record_run_start_commit(run.id, &params.workspace_path)
             .await;
-        store.push(LogEntry::Stderr("Preparing cloud environment…".into()));
+        log.record(LogEntry::Stderr("Preparing cloud environment…".into()))
+            .await;
         let session_id = run.task_id.to_string();
         let instance = tokio::select! {
             value = client.instance(&session_id) => value?,
-            _ = &mut *cancel => return Ok(None),
+            () = stop.cancelled() => return Ok(RunOutcome::Cancelled),
         };
         sqlx::query("UPDATE session_execution_locations SET instance_id = ?, endpoint = ? WHERE task_id = ?")
             .bind(&instance.id).bind(&instance.endpoint).bind(run.task_id).execute(self.db.pool()).await?;
@@ -142,7 +141,7 @@ impl LocalContainerService {
             .collect();
         remote.push_all(workspace, &outgoing).await?;
         send_lfs_objects(&remote, workspace, &start_states).await?;
-        let profile = self.resolve_executor_profile_for_run(run.id).await?;
+        let profile = run_profile(&run)?;
         if let Some(resume) = params.resume_session_id.as_deref() {
             if self.previous_turn_in_cloud(&run).await? == Some(false) {
                 let (agent, id, cwd) = (
@@ -164,9 +163,10 @@ impl LocalContainerService {
                                 Some(json!(file)),
                             )
                             .await?;
-                        store.push(LogEntry::Stderr(
+                        log.record(LogEntry::Stderr(
                             "This conversation continues in Cloud.".into(),
-                        ));
+                        ))
+                        .await;
                     }
                     // Nothing to carry: the agent starts its record there.
                     Err(SessionFileError::NotFound) => {}
@@ -187,21 +187,31 @@ impl LocalContainerService {
             .bind(run.id)
             .execute(self.db.pool())
             .await?;
-        store.push(LogEntry::Stderr("Agent is running in Cloud.".into()));
+        self.events.run_changed(run.id).await;
+        log.record(LogEntry::Stderr("Agent is running in Cloud.".into()))
+            .await;
         let mut cursor = 0;
         let mut pending = HashSet::new();
+        // A stop is asked of the machine once; the turn then ends when the
+        // machine reports its run settled, with what it did fetched back.
+        let mut stop_sent = false;
         loop {
+            if stop.is_cancelled() && !stop_sent {
+                stop_sent = true;
+                client
+                    .request(
+                        base,
+                        Method::POST,
+                        &format!("/rpc/task-runs/{remote_id}/cancel"),
+                        Some(json!({})),
+                    )
+                    .await?;
+            }
             let snapshot_path = format!("/rpc/cloud/runs/{remote_id}/snapshot?cursor={cursor}");
-            let snapshot: Snapshot = tokio::select! {
-                _ = &mut *cancel => {
-                    client.request(base, Method::POST, &format!("/rpc/task-runs/{remote_id}/cancel"), Some(json!({}))).await?;
-                    return Ok(None);
-                }
-                result = client.json(base, Method::GET, &snapshot_path, None) => result?,
-            };
+            let snapshot: Snapshot = client.json(base, Method::GET, &snapshot_path, None).await?;
             for entry in &snapshot.logs {
                 if !matches!(entry, LogEntry::Finished) {
-                    store.push(entry.clone());
+                    log.record(entry.clone()).await;
                 }
             }
             cursor = snapshot.log_cursor;
@@ -224,19 +234,23 @@ impl LocalContainerService {
                 let (local_request, waiter) = self.approvals.forward_with_waiter(request).await?;
                 if is_question {
                     TaskRecord::set_awaiting_input(self.db.pool(), run.task_id, true).await?;
+                    self.events.task_changed(run.task_id).await;
                 }
-                if let Some(hook) = self.approval_pending_hook.read().await.clone() {
-                    hook(run.id, local_request.id, approval.tool_name.clone());
-                }
+                let _ = local_request;
                 let client = client.clone();
                 let base = base.clone();
                 let task_id = run.task_id;
                 let db = self.db.clone();
-                let logs = store.clone();
+                let events = self.events.clone();
+                let logs = log.clone();
                 tokio::spawn(async move {
                     if let Ok(answer) = waiter.await {
-                        if is_question {
-                            let _ = TaskRecord::set_awaiting_input(db.pool(), task_id, false).await;
+                        if is_question
+                            && TaskRecord::set_awaiting_input(db.pool(), task_id, false)
+                                .await
+                                .is_ok()
+                        {
+                            events.task_changed(task_id).await;
                         }
                         let body = json!({"status": answer.status, "answers": answer.answers, "responded_by": {"kind": "user"}});
                         if let Err(error) = client
@@ -248,7 +262,7 @@ impl LocalContainerService {
                             )
                             .await
                         {
-                            logs.push(LogEntry::Stderr(format!("Could not deliver cloud approval: {error}. Sign in again and retry the turn.")));
+                            logs.record(LogEntry::Stderr(format!("Could not deliver cloud approval: {error}. Sign in again and retry the turn."))).await;
                             warn!(%error, "Could not deliver cloud approval");
                         }
                     }
@@ -302,14 +316,16 @@ impl LocalContainerService {
                 bring_lfs_objects(&remote, workspace, &end_states).await?;
                 let outcome = if checkout::matches(workspace, &start_states).await? {
                     checkout::restore(workspace, &end_states, &result_nested).await?;
-                    store.push(LogEntry::Stderr(
+                    log.record(LogEntry::Stderr(
                         "Cloud result imported into this session’s branch.".into(),
-                    ));
+                    ))
+                    .await;
                     CloudTurnOutcome::Applied
                 } else {
-                    store.push(LogEntry::Stderr(
+                    log.record(LogEntry::Stderr(
                         "This session’s files changed while the turn ran in Cloud. The result is kept aside until you choose what to do with it.".into(),
-                    ));
+                    ))
+                    .await;
                     CloudTurnOutcome::Diverged
                 };
                 CloudTurn::finish(
@@ -325,17 +341,20 @@ impl LocalContainerService {
                     .bind(run.id)
                     .execute(self.db.pool())
                     .await?;
+                self.events.run_changed(run.id).await;
                 self.settle_home_dir(run.task_id, workspace, &head).await;
                 return Ok(match snapshot.status {
-                    RunStatus::Completed => Some(0),
-                    RunStatus::Cancelled => None,
-                    _ => Some(1),
+                    RunStatus::Completed => RunOutcome::Succeeded,
+                    RunStatus::Cancelled => RunOutcome::Cancelled,
+                    _ => RunOutcome::Failed {
+                        reason: "The turn failed in Cloud.".to_string(),
+                    },
                 });
             }
-            tokio::select! { _ = tokio::time::sleep(Duration::from_millis(300)) => {}, _ = &mut *cancel => {
-                client.request(base, Method::POST, &format!("/rpc/task-runs/{remote_id}/cancel"), Some(json!({}))).await?;
-                return Ok(None);
-            } }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(300)) => {}
+                () = stop.cancelled(), if !stop_sent => {}
+            }
         }
     }
 }

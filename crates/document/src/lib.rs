@@ -1,11 +1,15 @@
-//! What chro knows about a document without opening it: the name it is shown
-//! under, and the metadata declared in its frontmatter.
+//! Document names, frontmatter, editable text and reconciliation without a UI.
 //!
-//! Both are answers every layer needs and every layer used to answer for
-//! itself — the file tree, the view engine, and the name index each had their
-//! own idea of what a document is called, so the same file appeared under
-//! different names depending on which surface listed it. This crate is the one
-//! place those rules live.
+//! These models are shared by editors, file indexes and metadata consumers.
+//! Native rendering and interaction belong to `editor-view`.
 
 pub mod frontmatter;
 pub mod name;
+
+mod buffer;
+mod text_merge;
+pub use buffer::{
+    AutosaveCoordinator, BufferError, ExternalChange, SaveRequest, TextBuffer, TextSelection,
+    AUTOSAVE_DELAY_MS,
+};
+pub use text_merge::merge_text_changes;

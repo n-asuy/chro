@@ -1,9 +1,9 @@
-//! The Skills screen (SwiftUI app: ChroServices `SkillsService`, ChroDomain
-//! `SkillCatalog`; skills/skills-panel.tsx).
+//! The Skills screen (skills/skills-panel.tsx).
 use super::checkout::PanelCalls;
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::HttpMethod;
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde_json::Value;
 use server_contract::{SkillSource, SkillSummary};
 
@@ -179,7 +179,7 @@ impl SkillsService {
     pub async fn workspace_path(&self, project_id: &str) -> Result<Option<String>, ApiError> {
         let project: Value = self
             .calls
-            .json(HttpMethod::Get, &["rpc", "projects", project_id], &[], None)
+            .json(RawRequest::route(&routes::PROJECT, &[project_id]))
             .await?;
         Ok(project["project"]["git_repo_path"]
             .as_str()
@@ -192,12 +192,12 @@ impl SkillsService {
         workspace_path: Option<&str>,
     ) -> Result<Vec<SkillSummary>, ApiError> {
         let path = workspace_path.map(str::trim).filter(|p| !p.is_empty());
-        let query: Vec<(&str, &str)> = path.map(|p| ("workspace_path", p)).into_iter().collect();
+        let mut request = RawRequest::route(&routes::SKILLS, &[]);
+        if let Some(path) = path {
+            request = request.query("workspace_path", path);
+        }
         // Entries with a source this build does not know are left out rather than mislabelled.
-        let envelope: Value = self
-            .calls
-            .json(HttpMethod::Get, &["rpc", "skills"], &query, None)
-            .await?;
+        let envelope: Value = self.calls.json(request).await?;
         Ok(envelope["skills"]
             .as_array()
             .into_iter()
@@ -210,7 +210,7 @@ impl SkillsService {
     pub async fn shows_hidden_entries(&self) -> Result<bool, ApiError> {
         let preferences: Value = self
             .calls
-            .json(HttpMethod::Get, &["rpc", "preferences"], &[], None)
+            .json(RawRequest::route(&routes::PREFERENCES, &[]))
             .await?;
         Ok(preferences["preferences"]["show_hidden_entries"]
             .as_bool()

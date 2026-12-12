@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use backend_client::stream::StreamEvent;
 use backend_client::supervisor::{start_with_progress, BackendConfig, BackendStartupStage};
-use backend_client::{identity::IdentityPolicy, BackendClient, BackendHandle};
+use backend_client::{identity::IdentityPolicy, BackendHandle};
 use serde_json::{json, Value};
 
 /// Ordered segments reported in the summary: (name, from point, to point).
@@ -274,7 +274,10 @@ fn run_once(server: &Path, profile: &Path, events: &Path, seed: bool) -> Result<
         .worker_threads(4)
         .enable_all()
         .build()?;
-    runtime.block_on(launch(server, profile, events, seed))
+    tokio::task::LocalSet::new().block_on(&runtime, async {
+        let _drivers = backend_api::test_support::install_tokio();
+        launch(server, profile, events, seed).await
+    })
 }
 
 async fn launch(server: &Path, profile: &Path, events: &Path, seed: bool) -> Result<Value> {
@@ -294,7 +297,7 @@ async fn launch(server: &Path, profile: &Path, events: &Path, seed: bool) -> Res
         })
     })
     .await?;
-    let client = BackendClient::new(process.base_url());
+    let client = backend_client::native_client(process.base_url());
 
     // The desktop session driver's first reads, in its order.
     clock.mark("first_reads_started");

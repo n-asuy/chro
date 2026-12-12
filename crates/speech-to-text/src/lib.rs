@@ -11,7 +11,6 @@ mod capture;
 mod controller;
 mod events;
 pub mod languages;
-pub mod level;
 pub mod model;
 mod observation;
 pub mod privacy;

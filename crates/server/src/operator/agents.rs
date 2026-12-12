@@ -30,17 +30,6 @@ pub(crate) fn parse(name: &str) -> Result<BaseCodingAgent, V1Error> {
     })
 }
 
-/// The executor crate's agent with the same name.
-pub(crate) fn executor(agent: BaseCodingAgent) -> executors::BaseCodingAgent {
-    serde_json::from_value(serde_json::to_value(agent).expect("agent serializes"))
-        .expect("the executor and wire agent enums name the same agents")
-}
-
-fn wire(agent: executors::BaseCodingAgent) -> BaseCodingAgent {
-    serde_json::from_value(serde_json::to_value(agent).expect("agent serializes"))
-        .expect("the executor and wire agent enums name the same agents")
-}
-
 fn install_info(
     status: &ExecutorInstallStatusResult,
     agent: BaseCodingAgent,
@@ -90,14 +79,12 @@ pub(crate) async fn list(
         })
         .collect();
     let models = picker_models(&pi, &fetched);
-    let default_agent = wire(
-        state
-            .runtime()
-            .current_config()
-            .await
-            .executor_profile
-            .executor,
-    );
+    let default_agent = state
+        .runtime()
+        .current_config()
+        .await
+        .executor_profile
+        .executor;
     Ok(V1(AgentList {
         default_agent: default_agent.cli_name().to_string(),
         agents: BaseCodingAgent::ALL
@@ -124,7 +111,7 @@ pub(crate) async fn list(
 /// The MCP servers an agent is configured with, asked of the agent itself.
 pub(crate) async fn mcp(Path(name): Path<String>) -> V1Result<McpStatus> {
     let agent = parse(&name)?;
-    let status = executors::check_mcp_status(executor(agent)).await;
+    let status = executors::check_mcp_status(agent).await;
     Ok(V1(McpStatus {
         agent: agent.cli_name().to_string(),
         ok: status.ok,
@@ -155,7 +142,6 @@ mod tests {
         assert_eq!(parse("agy").unwrap(), BaseCodingAgent::Antigravity);
         for agent in BaseCodingAgent::ALL {
             assert_eq!(parse(agent.cli_name()).unwrap(), agent);
-            assert_eq!(wire(executor(agent)), agent);
         }
         let unknown = parse("gpt").unwrap_err();
         assert_eq!(unknown.0.code, ErrorCode::InvalidRequest);
@@ -186,5 +172,21 @@ mod tests {
         assert!(!codex.models.is_empty());
         let hermes = list.agents.iter().find(|a| a.name == "hermes").unwrap();
         assert!(hermes.models.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod identity_contract_tests {
+    #[test]
+    fn persisted_and_wire_agent_identity_are_the_same_types() {
+        use std::any::TypeId;
+        assert_eq!(
+            TypeId::of::<executors::BaseCodingAgent>(),
+            TypeId::of::<server_contract::BaseCodingAgent>()
+        );
+        assert_eq!(
+            TypeId::of::<executors::ExecutorProfileId>(),
+            TypeId::of::<server_contract::ExecutorProfileId>()
+        );
     }
 }

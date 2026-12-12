@@ -1,9 +1,8 @@
-//! The Skills screen (SwiftUI app: Skills/SkillsScreen.swift;
-//! skills/skills-panel.tsx): the project's workspace skills and the user's
-//! global ones, searchable and filtered by scope and provider. A workspace
-//! skill the file tree can show opens the dock's Files there; the desktop's
-//! "open the folder on disk" has no phone counterpart, so other cards are
-//! not tappable.
+//! The Skills screen (skills/skills-panel.tsx): the project's workspace skills
+//! and the user's global ones, searchable and filtered by scope and provider. A
+//! workspace skill the file tree can show opens the dock's Files there; the
+//! desktop's "open the folder on disk" has no phone counterpart, so other cards
+//! are not tappable.
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::services::skills::{self, Counts, SkillFilter, SkillProvider, SkillScope};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};

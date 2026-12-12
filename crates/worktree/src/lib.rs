@@ -1,8 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
-    ffi::OsStr,
-    fs,
+    env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
@@ -12,10 +10,12 @@ use std::{
 mod checkout;
 mod clone;
 
+use db::models::task::{Worktree, WorktreeDeletePolicy};
 use git::GitService;
 use once_cell::sync::Lazy;
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use uuid::Uuid;
 
 type SharedLock = Arc<AsyncMutex<()>>;
 static WORKTREE_LOCKS: Lazy<AsyncMutex<HashMap<PathBuf, SharedLock>>> =
@@ -73,27 +73,16 @@ pub fn slugify_title(input: &str) -> String {
     }
 }
 
-fn short_id(value: &str) -> String {
-    let alnum: String = value.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    let trimmed = alnum.trim_start_matches('0');
-    let slice = trimmed.chars().take(4).collect::<String>();
-    if slice.is_empty() {
-        "0000".to_string()
-    } else {
-        slice
-    }
-}
-
 /// Directory name used for storing a particular attempt's worktree.
 pub fn worktree_dir_name(task_title: &str, attempt_id: &str) -> String {
-    format!("{}-{}", short_id(attempt_id), slugify_title(task_title))
+    format!("{}-{}", attempt_id, slugify_title(task_title))
 }
 
-/// Generates a deterministic attempt branch name (e.g. `ch/1a2b-fix-bug`).
+/// Generates an attempt branch name using its complete identity.
 pub fn generate_attempt_branch_name(task_title: &str, attempt_id: &str) -> String {
     format!(
         "ch/{short}-{slug}",
-        short = short_id(attempt_id),
+        short = attempt_id,
         slug = slugify_title(task_title)
     )
 }
@@ -113,6 +102,7 @@ pub fn resolve_worktree_path(
 #[derive(Debug, Clone)]
 pub struct EnsureOptions {
     pub branch_name: String,
+    pub owner_session: Option<Uuid>,
     pub base_branch: Option<String>,
     pub worktree_path: Option<PathBuf>,
     pub create_branch: bool,
@@ -122,10 +112,16 @@ impl EnsureOptions {
     pub fn new(branch: impl Into<String>) -> Self {
         Self {
             branch_name: branch.into(),
+            owner_session: None,
             base_branch: None,
             worktree_path: None,
             create_branch: false,
         }
+    }
+
+    pub fn with_owner(mut self, session: Uuid) -> Self {
+        self.owner_session = Some(session);
+        self
     }
 
     pub fn with_base_branch(mut self, branch: impl Into<String>) -> Self {
@@ -151,26 +147,28 @@ pub struct WorktreeHandle {
     pub freshly_created: bool,
 }
 
+/// Explicit session deletion follows a reviewed delete plan. Automatic
+/// cleanup never removes unique files, regardless of the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteAuthority {
+    Automatic,
+    UserConfirmed,
+}
+
 /// Manager responsible for creating, reusing, and cleaning Chro worktrees.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
     git: GitService,
     base_dir: Arc<PathBuf>,
-}
-
-impl Default for WorktreeManager {
-    fn default() -> Self {
-        Self::new(None)
-    }
+    pool: sqlx::SqlitePool,
 }
 
 impl WorktreeManager {
-    pub fn new(base_dir: Option<PathBuf>) -> Self {
-        let dir = base_dir.unwrap_or_else(default_base_dir);
-        fs::create_dir_all(&dir).expect("failed to initialize worktree directory");
+    pub fn new(base_dir: Option<PathBuf>, pool: sqlx::SqlitePool) -> Self {
         Self {
             git: GitService::new(),
-            base_dir: Arc::new(dir),
+            base_dir: Arc::new(base_dir.unwrap_or_else(default_base_dir)),
+            pool,
         }
     }
 
@@ -181,80 +179,171 @@ impl WorktreeManager {
     pub async fn ensure_worktree(
         &self,
         repo_path: impl AsRef<Path>,
-        mut options: EnsureOptions,
+        options: EnsureOptions,
     ) -> Result<WorktreeHandle, WorktreeError> {
-        let repo_path = repo_path.as_ref().to_path_buf();
+        let repo = repo_path.as_ref().to_path_buf();
         if options.branch_name.trim().is_empty() {
             return Err(WorktreeError::InvalidArgument(
                 "branch name is required".into(),
             ));
         }
-
-        let requested_path = options.worktree_path.take();
-        let mut worktree_path = requested_path
+        let mut path = options
+            .worktree_path
             .clone()
             .unwrap_or_else(|| self.base_dir.join(&options.branch_name));
-        // Git resolves a relative path against the repository, every other
-        // step against this process's working directory: the checkout would
-        // land inside the repository and the next step fail to find it.
-        if !worktree_path.is_absolute() {
+        if !path.is_absolute() {
             return Err(WorktreeError::InvalidArgument(format!(
-                "worktree path `{}` is not absolute; set TMPDIR or CHRO_WORKTREE_DIR to an absolute directory",
-                worktree_path.display()
+                "worktree path `{}` is not absolute",
+                path.display()
             )));
         }
-        let use_default_path = requested_path.is_none();
-
-        if let Some(existing_path) = self
-            .find_worktree_for_branch(&repo_path, &options.branch_name)
-            .await?
-        {
-            let existing_normalized =
-                canonicalize_if_exists(&existing_path).unwrap_or(existing_path.clone());
-            let desired_normalized =
-                canonicalize_if_exists(&worktree_path).unwrap_or_else(|| worktree_path.clone());
-            if existing_normalized != desired_normalized {
-                if use_default_path {
-                    tracing::info!(
-                        branch = %options.branch_name,
-                        existing = %existing_path.display(),
-                        desired = %worktree_path.display(),
-                        "branch already checked out at different path; reusing existing worktree"
-                    );
-                    worktree_path = existing_path;
-                } else {
-                    return Err(WorktreeError::InvalidArgument(format!(
-                        "branch `{}` already checked out at {}",
-                        options.branch_name,
-                        existing_path.display()
-                    )));
+        let pool = &self.pool;
+        let owner = options
+            .owner_session
+            .ok_or(WorktreeError::OwnershipMismatch)?;
+        if options.worktree_path.is_none() {
+            if let Some(record) =
+                Worktree::for_branch(pool, &repo.to_string_lossy(), &options.branch_name).await?
+            {
+                if let Some(recorded) = record.path {
+                    path = PathBuf::from(recorded);
                 }
+            } else if let Some(existing) = blocking({
+                let repo = repo.clone();
+                let branch = options.branch_name.clone();
+                let git = self.git.clone();
+                move || Ok(git.worktree_for_branch(&repo, &branch))
+            })
+            .await?
+            {
+                path = existing;
             }
         }
-        let lock = acquire_lock(&worktree_path).await;
+        let owned = self.record_for_path(&path).await?;
+        if let Some(recorded) = owned.as_ref().and_then(|record| record.path.as_ref()) {
+            path = PathBuf::from(recorded);
+        }
+        let _lock = acquire_lock(&path).await;
+        // A legacy short name is reusable only by its recorded owner. The
+        // branch lookup above is never itself evidence of ownership.
+        let recorded_repo = owned.as_ref().map(|record| record.git_repo_path.clone());
+        if let Some(recorded) = &recorded_repo {
+            let expected = PathBuf::from(recorded);
+            let actual = repo.clone();
+            if !blocking(move || Ok(normalized(&expected) == normalized(&actual))).await? {
+                return Err(WorktreeError::OwnershipMismatch);
+            }
+        }
+        let registry_repo = recorded_repo.unwrap_or_else(|| repo.to_string_lossy().into_owned());
+        let exists = blocking({
+            let path = path.clone();
+            let repo = repo.clone();
+            let branch = options.branch_name.clone();
+            move || {
+                Ok(path.exists()
+                    || git_output(
+                        &repo,
+                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                        None,
+                    )
+                    .is_ok())
+            }
+        })
+        .await?;
+        if !Worktree::register_use(
+            pool,
+            &path.to_string_lossy(),
+            &registry_repo,
+            &options.branch_name,
+            owner,
+            !exists && owned.is_none(),
+        )
+        .await?
+        {
+            return Err(WorktreeError::OwnershipMismatch);
+        }
+        let manager = self.clone();
+        let claimed = path.to_string_lossy().into_owned();
+        let result = blocking(move || manager.ensure_blocking(&repo, path, options)).await;
+        Worktree::finish_create(&self.pool, &claimed).await?;
+        result
+    }
 
+    async fn record_for_path(&self, path: &Path) -> Result<Option<Worktree>, WorktreeError> {
+        if let Some(record) = Worktree::get(&self.pool, &path.to_string_lossy()).await? {
+            return Ok(Some(record));
+        }
+        let records = Worktree::list(&self.pool).await?;
+        let path = path.to_path_buf();
+        blocking(move || {
+            let path = normalized(&path);
+            Ok(records.into_iter().find(|record| {
+                record
+                    .path
+                    .as_ref()
+                    .is_some_and(|recorded| normalized(Path::new(recorded)) == path)
+            }))
+        })
+        .await
+    }
+
+    fn ensure_blocking(
+        &self,
+        repo: &Path,
+        path: PathBuf,
+        options: EnsureOptions,
+    ) -> Result<WorktreeHandle, WorktreeError> {
+        if let Some(existing) = self.git.worktree_for_branch(repo, &options.branch_name) {
+            if normalized(&existing) != normalized(&path) {
+                // A configured database has already resolved the recorded
+                // path. Never adopt a different checkout by branch alone.
+                return Err(WorktreeError::OwnershipMismatch);
+            }
+        }
         if options.create_branch {
             self.git.ensure_branch_exists(
-                &repo_path,
+                repo,
                 &options.branch_name,
                 options.base_branch.as_deref(),
             )?;
         }
-
-        let ready = self.is_worktree_ready(&repo_path, &worktree_path).await?;
-        let freshly_created = if ready {
-            false
+        let ready = path.exists()
+            && self.git.is_repository(&path)
+            && self
+                .git
+                .live_worktree_paths(repo)?
+                .iter()
+                .any(|registered| normalized(registered) == normalized(&path));
+        if ready {
+            if self.git.get_current_branch(&path)? != options.branch_name {
+                return Err(WorktreeError::OwnershipMismatch);
+            }
         } else {
-            self.recreate_worktree(&repo_path, &worktree_path, &options.branch_name)
-                .await?;
-            true
-        };
-
-        drop(lock);
+            // A broken registration can contain the user's only copy. It
+            // needs repair by its owner, never removal during provisioning.
+            if path.exists() {
+                return Err(WorktreeError::ProtectedFiles);
+            }
+            self.git.prune_worktrees(repo)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Err(error) = checkout::add_worktree_blocking(repo, &path, &options.branch_name) {
+                // Only this invocation created these partial files, and the
+                // path lock has not been released to any caller or hook.
+                let _ = git_output(
+                    repo,
+                    &["worktree", "remove", "--force", path_to_arg(&path)],
+                    None,
+                );
+                return Err(error);
+            }
+            checkout::run_post_checkout_hook_blocking(&path)?;
+        }
         Ok(WorktreeHandle {
-            path: worktree_path,
+            path,
             branch: options.branch_name,
-            freshly_created,
+            freshly_created: !ready,
         })
     }
 
@@ -263,17 +352,38 @@ impl WorktreeManager {
         worktree_path: impl AsRef<Path>,
         repo_path: Option<impl AsRef<Path>>,
     ) -> Result<(), WorktreeError> {
-        self.cleanup_worktree_if(worktree_path, repo_path, || async { true })
-            .await
-            .map(|_| ())
+        if self
+            .delete(
+                worktree_path.as_ref(),
+                repo_path.map(|p| p.as_ref().to_path_buf()),
+                WorktreeDeletePolicy::Finished,
+                DeleteAuthority::Automatic,
+                None::<fn() -> std::future::Ready<bool>>,
+            )
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(WorktreeError::InUse)
+        }
     }
 
-    /// Remove the worktree only if `removable` still says so once the path
-    /// lock is held, and report whether it was removed.
-    ///
-    /// Provisioning takes the same lock, so a decision made earlier (this
-    /// worktree is unused) can be confirmed against anything that claimed the
-    /// path in the meantime before the files go.
+    pub async fn cleanup_confirmed_worktree(
+        &self,
+        path: &Path,
+        repo: &Path,
+        owner: Uuid,
+    ) -> Result<bool, WorktreeError> {
+        self.delete(
+            path,
+            Some(repo.to_path_buf()),
+            WorktreeDeletePolicy::Session(owner),
+            DeleteAuthority::UserConfirmed,
+            None::<fn() -> std::future::Ready<bool>>,
+        )
+        .await
+    }
+
     pub async fn cleanup_worktree_if<F, Fut>(
         &self,
         worktree_path: impl AsRef<Path>,
@@ -284,79 +394,133 @@ impl WorktreeManager {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let worktree_path = worktree_path.as_ref().to_path_buf();
-        let repo_path = repo_path.map(|path| path.as_ref().to_path_buf());
-        let lock = acquire_lock(&worktree_path).await;
-        if !removable().await {
+        self.delete(
+            worktree_path.as_ref(),
+            repo_path.map(|p| p.as_ref().to_path_buf()),
+            WorktreeDeletePolicy::Archived,
+            DeleteAuthority::Automatic,
+            Some(removable),
+        )
+        .await
+    }
+
+    pub async fn cleanup_expired_worktree(
+        &self,
+        path: &Path,
+        repo: &Path,
+    ) -> Result<bool, WorktreeError> {
+        self.delete(
+            path,
+            Some(repo.to_path_buf()),
+            WorktreeDeletePolicy::Expired,
+            DeleteAuthority::Automatic,
+            None::<fn() -> std::future::Ready<bool>>,
+        )
+        .await
+    }
+
+    /// All removal policies share the same reservation, file protection and
+    /// final metadata update. A failed check releases the reservation.
+    async fn delete<F, Fut>(
+        &self,
+        path: &Path,
+        repo: Option<PathBuf>,
+        policy: WorktreeDeletePolicy,
+        authority: DeleteAuthority,
+        guard: Option<F>,
+    ) -> Result<bool, WorktreeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let _lock = acquire_lock(path).await;
+        if let Some(guard) = guard {
+            if !guard().await {
+                return Ok(false);
+            }
+        }
+        let record = self
+            .record_for_path(path)
+            .await?
+            .ok_or(WorktreeError::UnknownWorktree)?;
+        if let Some(repo) = repo {
+            let recorded = PathBuf::from(&record.git_repo_path);
+            if !blocking(move || Ok(normalized(&repo) == normalized(&recorded))).await? {
+                return Err(WorktreeError::OwnershipMismatch);
+            }
+        }
+        let recorded_path = record.path.ok_or(WorktreeError::UnknownWorktree)?;
+        if !Worktree::reserve_for_delete(&self.pool, &recorded_path, policy).await? {
             return Ok(false);
         }
-        let result = self.remove_worktree(&worktree_path, repo_path).await;
-        drop(lock);
+        let repo = Some(PathBuf::from(record.git_repo_path));
+        let manager = self.clone();
+        let target = path.to_path_buf();
+        let result = blocking(move || manager.remove_blocking(&target, repo, authority)).await;
+        Worktree::finish_delete(&self.pool, &recorded_path, result.is_ok()).await?;
         result.map(|()| true)
     }
 
-    /// Cleanup without taking the path lock, for callers that already hold it.
-    async fn remove_worktree(
+    fn remove_blocking(
         &self,
-        worktree_path: &Path,
-        repo_path: Option<PathBuf>,
+        path: &Path,
+        repo: Option<PathBuf>,
+        authority: DeleteAuthority,
     ) -> Result<(), WorktreeError> {
-        if !self.is_within_base_dir(worktree_path) {
+        if !self.is_within_base_dir(path) {
             return Err(WorktreeError::InvalidArgument(format!(
                 "worktree path outside base dir: {}",
-                worktree_path.display()
+                path.display()
             )));
         }
-
-        let repo = match repo_path {
-            Some(path) => path,
-            None => match infer_repo_from_worktree(worktree_path).await? {
-                Some(path) => path,
-                None => {
-                    if worktree_path.exists() {
-                        remove_dir_recursive(worktree_path).await?;
-                    }
-                    return Ok(());
+        if !path.exists() {
+            return Ok(());
+        }
+        match authority {
+            DeleteAuthority::Automatic => check_removal_safety_blocking(path)?,
+            DeleteAuthority::UserConfirmed => check_process_safety_blocking(path)?,
+        }
+        if authority == DeleteAuthority::Automatic {
+            for entry in self.git.status(path)?.untracked {
+                let entry = path.join(entry);
+                if git::is_finder_metadata(&entry) {
+                    discard_finder_metadata(&entry)?;
                 }
-            },
-        };
-
-        let _ = run_git_command(
-            &repo,
-            &["worktree", "remove", "--force", path_to_arg(worktree_path)],
-        )
-        .await;
-        force_remove_metadata(&repo, worktree_path)?;
-        remove_dir_recursive(worktree_path).await?;
-        self.prune_registrations(&repo).await?;
+            }
+        }
+        let repo = repo.ok_or(WorktreeError::UnknownWorktree)?;
+        // Git owns registration metadata, including names with numeric
+        // suffixes. Do not guess its metadata path from the directory name.
+        let mut args = vec!["worktree", "remove"];
+        if authority == DeleteAuthority::UserConfirmed {
+            args.push("--force");
+        }
+        args.push(path_to_arg(path));
+        git_output(&repo, &args, None)?;
         Ok(())
+    }
+
+    pub async fn check_removal_safety(&self, path: &Path) -> Result<(), WorktreeError> {
+        let path = path.to_path_buf();
+        blocking(move || check_removal_safety_blocking(&path)).await
     }
 
     pub async fn list_registered_worktrees(
         &self,
         repo_path: impl AsRef<Path>,
     ) -> Result<Vec<PathBuf>, WorktreeError> {
-        let repo_path = repo_path.as_ref().to_path_buf();
+        let repo = repo_path.as_ref().to_path_buf();
         let git = self.git.clone();
-        let paths = tokio::task::spawn_blocking(move || git.live_worktree_paths(&repo_path))
-            .await
-            .map_err(|err| WorktreeError::Join(err.to_string()))??;
-        Ok(paths
-            .iter()
-            .filter_map(|path| canonicalize_if_exists(path))
-            .collect())
+        blocking(move || {
+            Ok(git
+                .live_worktree_paths(&repo)?
+                .into_iter()
+                .map(|p| normalized(&p))
+                .collect())
+        })
+        .await
     }
 
-    async fn prune_registrations(&self, repo_path: &Path) -> Result<(), WorktreeError> {
-        let repo_path = repo_path.to_path_buf();
-        let git = self.git.clone();
-        tokio::task::spawn_blocking(move || git.prune_worktrees(&repo_path))
-            .await
-            .map_err(|err| WorktreeError::Join(err.to_string()))??;
-        Ok(())
-    }
-
-    /// Removes every registered worktree that is not part of `keep_paths`.
     pub async fn cleanup_stale_worktrees<I, P>(
         &self,
         repo_path: impl AsRef<Path>,
@@ -366,124 +530,160 @@ impl WorktreeManager {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let repo_path = repo_path.as_ref().to_path_buf();
-        let keep: HashSet<PathBuf> = keep_paths
+        let repo = repo_path.as_ref().to_path_buf();
+        let paths: Vec<PathBuf> = keep_paths
             .into_iter()
-            .filter_map(|p| canonicalize_if_exists(p.as_ref()))
+            .map(|p| p.as_ref().to_path_buf())
             .collect();
-        let registered = self.list_registered_worktrees(&repo_path).await?;
+        let keep: HashSet<PathBuf> =
+            blocking(move || Ok(paths.iter().map(|p| normalized(p)).collect())).await?;
         let mut cleaned = Vec::new();
-        for path in registered {
-            if keep.contains(&path) {
-                continue;
+        for path in self.list_registered_worktrees(&repo).await? {
+            if !keep.contains(&path) && self.cleanup_worktree(&path, Some(&repo)).await.is_ok() {
+                cleaned.push(path);
             }
-            self.cleanup_worktree(&path, Some(&repo_path)).await?;
-            cleaned.push(path);
         }
         Ok(cleaned)
     }
 
-    async fn recreate_worktree(
-        &self,
-        repo_path: &Path,
-        worktree_path: &Path,
-        branch: &str,
-    ) -> Result<(), WorktreeError> {
-        if worktree_path.exists() {
-            self.remove_worktree(worktree_path, Some(repo_path.to_path_buf()))
-                .await?;
-        } else {
-            self.prune_registrations(repo_path).await?;
-        }
-
-        if let Some(existing_path) = self.find_worktree_for_branch(repo_path, branch).await? {
-            if existing_path != worktree_path {
-                tracing::warn!(
-                    branch = %branch,
-                    existing = %existing_path.display(),
-                    desired = %worktree_path.display(),
-                    "branch already checked out at different path; refusing to delete existing worktree"
-                );
-                return Err(WorktreeError::InvalidArgument(format!(
-                    "branch already checked out at {}",
-                    existing_path.display()
-                )));
-            }
-        }
-
-        if let Some(parent) = worktree_path.parent() {
-            let parent = parent.to_path_buf();
-            tokio::task::spawn_blocking(move || fs::create_dir_all(parent))
-                .await
-                .map_err(|err| WorktreeError::Join(err.to_string()))??;
-        }
-
-        if let Err(error) = checkout::add_worktree(repo_path, worktree_path, branch).await {
-            // As `git worktree add` does, a checkout that did not finish is
-            // removed, so the next provision cannot take it for a ready one.
-            if let Err(cleanup) = self
-                .remove_worktree(worktree_path, Some(repo_path.to_path_buf()))
-                .await
-            {
-                tracing::warn!(
-                    worktree = %worktree_path.display(),
-                    error = %cleanup,
-                    "could not remove a worktree whose checkout failed"
-                );
-            }
-            return Err(error);
-        }
-        // A failing hook fails provisioning but, as with git, keeps the
-        // complete checkout.
-        checkout::run_post_checkout_hook(worktree_path).await
+    pub fn is_within_base_dir(&self, path: &Path) -> bool {
+        let base = normalized(&self.base_dir);
+        let candidate = normalized(path);
+        candidate != base
+            && candidate.starts_with(base)
+            && !path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            && fs::symlink_metadata(path)
+                .map(|meta| !meta.file_type().is_symlink())
+                .unwrap_or_else(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
-    /// Find the path of an existing worktree that has the given branch checked out.
+    #[cfg(test)]
     async fn find_worktree_for_branch(
         &self,
-        repo_path: &Path,
+        repo: &Path,
         branch: &str,
     ) -> Result<Option<PathBuf>, WorktreeError> {
-        let repo_path = repo_path.to_path_buf();
+        let repo = repo.to_path_buf();
         let branch = branch.to_string();
         let git = self.git.clone();
-        tokio::task::spawn_blocking(move || git.worktree_for_branch(&repo_path, &branch))
-            .await
-            .map_err(|err| WorktreeError::Join(err.to_string()))
+        blocking(move || Ok(git.worktree_for_branch(&repo, &branch))).await
     }
+}
 
-    async fn is_worktree_ready(
-        &self,
-        repo_path: &Path,
-        worktree_path: &Path,
-    ) -> Result<bool, WorktreeError> {
-        if !worktree_path.exists() {
-            return Ok(false);
-        }
-        let canonical = match canonicalize_if_exists(worktree_path) {
-            Some(path) => path,
-            None => return Ok(false),
-        };
-        if !self.git.is_repository(&canonical) {
-            return Ok(false);
-        }
-        let registered = self.list_registered_worktrees(repo_path).await?;
-        Ok(registered.iter().any(|entry| entry == &canonical))
+fn check_process_safety_blocking(path: &Path) -> Result<(), WorktreeError> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .with_cwd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
+    );
+    let root = normalized(path);
+    let processes: Vec<String> = system
+        .processes()
+        .iter()
+        .filter(|(pid, process)| {
+            **pid != Pid::from_u32(std::process::id())
+                && process.thread_kind().is_none()
+                && (process
+                    .cwd()
+                    .is_some_and(|p| p.starts_with(path) || p.starts_with(&root))
+                    || process
+                        .exe()
+                        .is_some_and(|p| p.starts_with(path) || p.starts_with(&root))
+                    || process.cmd().iter().any(|arg| {
+                        let arg = arg.to_string_lossy();
+                        [path, root.as_path()].iter().any(|p| {
+                            let text = p.to_string_lossy();
+                            arg.match_indices(text.as_ref()).any(|(at, _)| {
+                                arg[at + text.len()..].chars().next().is_none_or(|c| {
+                                    matches!(c, '/' | '\"' | '\'' | ' ' | ':' | ',' | ';')
+                                })
+                            })
+                        })
+                    }))
+        })
+        .map(|(pid, process)| format!("{} ({})", process.name().to_string_lossy(), pid))
+        .collect();
+    if !processes.is_empty() {
+        return Err(WorktreeError::ProcessesRunning { processes });
     }
+    Ok(())
+}
 
-    /// Whether `path` lives under the directory chro creates worktrees in.
-    /// Sessions that run in a project root or a chat folder record that
-    /// directory too, and only paths chro created are its to remove.
-    pub fn is_within_base_dir(&self, path: &Path) -> bool {
-        let base_dir = canonicalize_if_exists(self.base_dir.as_ref())
-            .unwrap_or_else(|| self.base_dir.as_ref().to_path_buf());
-        let candidate = canonicalize_if_exists(path).unwrap_or_else(|| path.to_path_buf());
-        candidate.starts_with(&base_dir)
+fn check_removal_safety_blocking(path: &Path) -> Result<(), WorktreeError> {
+    check_process_safety_blocking(path)?;
+    let git = GitService::new();
+    let uncommitted = git.count_uncommitted_files(&[path.to_string_lossy().into_owned()])?;
+    if uncommitted > 0 {
+        return Err(WorktreeError::UncommittedChanges { files: uncommitted });
     }
+    let ignored = git.ignored_files(path)?;
+    if !ignored.is_empty() {
+        return Err(WorktreeError::IgnoredFiles {
+            files: ignored.len(),
+            examples: ignored.into_iter().take(3).collect(),
+        });
+    }
+    Ok(())
+}
+
+/// Remove only the disposable names the classifier accepted. A new user
+/// file makes this fail; Git then also checks cleanliness without --force.
+fn discard_finder_metadata(path: &Path) -> Result<(), WorktreeError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            discard_finder_metadata(&entry?.path())?;
+        }
+        fs::remove_dir(path)?;
+    } else if path.file_name().is_some_and(|name| name == ".DS_Store") {
+        fs::remove_file(path)?;
+    } else {
+        return Err(WorktreeError::ProtectedFiles);
+    }
+    Ok(())
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, WorktreeError> + Send + 'static,
+) -> Result<T, WorktreeError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| WorktreeError::Join(err.to_string()))?
 }
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
+    #[error("worktree contains {files} uncommitted changes")]
+    UncommittedChanges { files: usize },
+    #[error("worktree contains {files} ignored files")]
+    IgnoredFiles { files: usize, examples: Vec<String> },
+    #[error("processes are still using the worktree: {processes:?}")]
+    ProcessesRunning { processes: Vec<String> },
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("worktree owner does not match the recorded identity")]
+    OwnershipMismatch,
+    #[error("worktree is unknown to this database")]
+    UnknownWorktree,
+    #[error("worktree is still in use")]
+    InUse,
+    #[error("worktree contains uncommitted or ignored files, or needs repair")]
+    ProtectedFiles,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -494,17 +694,6 @@ pub enum WorktreeError {
     Join(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-}
-
-async fn run_git_command(repo_path: &Path, args: &[&str]) -> Result<(), WorktreeError> {
-    let repo = repo_path.to_path_buf();
-    let argv = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    tokio::task::spawn_blocking(move || {
-        let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
-        git_output(&repo, &argv, None).map(|_| ())
-    })
-    .await
-    .map_err(|err| WorktreeError::Join(err.to_string()))?
 }
 
 /// Run git in `cwd`, feeding it `input`, and return its stdout.
@@ -540,104 +729,11 @@ fn git_output(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
     }
 }
 
-async fn infer_repo_from_worktree(worktree_path: &Path) -> Result<Option<PathBuf>, WorktreeError> {
-    if !worktree_path.exists() {
-        return Ok(None);
-    }
-
-    let worktree = worktree_path.to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        process::std_command("git")
-            .arg("rev-parse")
-            .arg("--git-common-dir")
-            .current_dir(worktree)
-            .output()
-    })
-    .await
-    .map_err(|err| WorktreeError::Join(err.to_string()))??;
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stdout.is_empty() {
-        return Ok(None);
-    }
-
-    let git_dir = PathBuf::from(stdout);
-    if git_dir.ends_with(".git") {
-        Ok(git_dir.parent().map(PathBuf::from))
-    } else {
-        Ok(Some(git_dir))
-    }
-}
-
-fn force_remove_metadata(repo_path: &Path, worktree_path: &Path) -> Result<(), WorktreeError> {
-    let name = worktree_path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(|| WorktreeError::InvalidArgument("worktree path missing file name".into()))?;
-    let git_dir = resolve_git_dir(repo_path);
-    let metadata_path = git_dir.join("worktrees").join(name);
-    if metadata_path.exists() {
-        fs::remove_dir_all(metadata_path)?;
-    }
-    Ok(())
-}
-
-fn resolve_git_dir(repo_path: &Path) -> PathBuf {
-    let git_dir = repo_path.join(".git");
-    if git_dir.is_dir() {
-        return git_dir;
-    }
-
-    if git_dir.is_file() {
-        if let Ok(contents) = fs::read_to_string(&git_dir) {
-            if let Some(rest) = contents.lines().find(|line| line.starts_with("gitdir:")) {
-                if let Some(path) = rest.split_once(':').map(|(_, value)| value.trim()) {
-                    let resolved = PathBuf::from(path);
-                    if resolved.is_absolute() {
-                        return resolved;
-                    }
-                    return git_dir
-                        .parent()
-                        .map(|parent| parent.join(&resolved))
-                        .unwrap_or(resolved);
-                }
-            }
-        }
-    }
-
-    git_dir
-}
-
-fn canonicalize_if_exists(path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        path.canonicalize().ok()
-    } else {
-        None
-    }
-}
-
-async fn remove_dir_recursive(path: &Path) -> Result<(), WorktreeError> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let target = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        if target.exists() {
-            fs::remove_dir_all(target)?;
-        }
-        Ok::<_, io::Error>(())
-    })
-    .await
-    .map_err(|err| WorktreeError::Join(err.to_string()))??;
-    Ok(())
-}
-
 async fn acquire_lock(path: &Path) -> OwnedMutexGuard<()> {
-    let key = path.to_path_buf();
+    let path = path.to_path_buf();
+    let key = tokio::task::spawn_blocking(move || normalized(&path))
+        .await
+        .expect("path worker panicked");
     let lock = {
         let mut map = WORKTREE_LOCKS.lock().await;
         map.entry(key)
@@ -694,6 +790,7 @@ fn path_to_arg(path: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const OWNER: Uuid = Uuid::from_u128(1);
 
     #[test]
     fn slugify_handles_symbols() {
@@ -702,12 +799,15 @@ mod tests {
     }
 
     #[test]
-    fn branch_name_uses_short_id() {
+    fn branch_name_uses_full_id() {
         let name = generate_attempt_branch_name(
             "Implement Feature",
             "123e4567-e89b-12d3-a456-426614174000",
         );
-        assert!(name.starts_with("ch/123e"));
+        assert_eq!(
+            name,
+            "ch/123e4567-e89b-12d3-a456-426614174000-implement-feature"
+        );
     }
 
     #[test]
@@ -715,6 +815,128 @@ mod tests {
         let base = PathBuf::from("/tmp/worktrees");
         let resolved = resolve_worktree_path(&base, "Fix bug", "abcd-1234");
         assert!(resolved.starts_with(&base));
+    }
+
+    #[test]
+    fn identities_include_every_id_character() {
+        let first = "00001234-0000-0000-0000-000000000001";
+        let second = "00001234-0000-0000-0000-000000000002";
+        assert_ne!(
+            worktree_dir_name("same title", first),
+            worktree_dir_name("same title", second)
+        );
+        assert_ne!(
+            generate_attempt_branch_name("same title", first),
+            generate_attempt_branch_name("same title", second)
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_uncommitted_and_ignored_files() {
+        for ignored in [false, true] {
+            let (_temp, repo, manager) = repo_and_base().await;
+            let handle = manager
+                .ensure_worktree(
+                    &repo,
+                    EnsureOptions::new("ch/protected")
+                        .with_owner(OWNER)
+                        .create_branch(),
+                )
+                .await
+                .unwrap();
+            if ignored {
+                fs::write(repo.join(".git/info/exclude"), "private.txt\n").unwrap();
+            }
+            fs::write(handle.path.join("private.txt"), "only copy\n").unwrap();
+            assert!(manager
+                .cleanup_worktree(&handle.path, Some(&repo))
+                .await
+                .is_err());
+            assert_eq!(
+                fs::read_to_string(handle.path.join("private.txt")).unwrap(),
+                "only copy\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_deletion_discards_dirty_files_only_for_its_exclusive_owner() {
+        let (_temp, repo, manager) = repo_and_base().await;
+        let tree = manager
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/confirmed")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
+            .await
+            .unwrap()
+            .path;
+        fs::write(tree.join("private.txt"), "only copy").unwrap();
+        assert!(manager.cleanup_worktree(&tree, Some(&repo)).await.is_err());
+        assert!(!manager
+            .cleanup_confirmed_worktree(&tree, &repo, Uuid::nil())
+            .await
+            .unwrap());
+        assert!(tree.join("private.txt").exists());
+        assert!(manager
+            .cleanup_confirmed_worktree(&tree, &repo, OWNER)
+            .await
+            .unwrap());
+        assert!(!tree.exists());
+        assert!(!git_stdout(&repo, &["rev-parse", "refs/heads/ch/confirmed"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_deletion_authorities_recheck_shared_live_owners() {
+        let (_temp, repo, manager) = repo_and_base().await;
+        let tree = manager
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/shared-owner")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
+            .await
+            .unwrap()
+            .path;
+        let original = db::models::TaskRecord::get(&manager.pool, OWNER)
+            .await
+            .unwrap();
+        let outsider = db::models::TaskRecord::new(original.project_id, "outsider", None);
+        outsider.insert(&manager.pool).await.unwrap();
+        assert!(matches!(
+            manager
+                .ensure_worktree(
+                    &repo,
+                    EnsureOptions::new("ch/shared-owner").with_owner(outsider.id)
+                )
+                .await,
+            Err(WorktreeError::OwnershipMismatch)
+        ));
+        let visitor = db::models::TaskRecord::new(original.project_id, "visitor", None);
+        visitor.insert(&manager.pool).await.unwrap();
+        db::models::TaskRecord::update_worktree_state(
+            &manager.pool,
+            visitor.id,
+            Some(tree.to_string_lossy().into_owned()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            manager
+                .ensure_worktree(&repo, EnsureOptions::new("ch/shared-owner"))
+                .await,
+            Err(WorktreeError::OwnershipMismatch)
+        ));
+        assert!(manager.cleanup_worktree(&tree, Some(&repo)).await.is_err());
+        assert!(!manager
+            .cleanup_confirmed_worktree(&tree, &repo, OWNER)
+            .await
+            .unwrap());
+        assert!(tree.join(".git").exists());
     }
 
     fn git(cwd: &Path, args: &[&str]) {
@@ -726,7 +948,7 @@ mod tests {
         assert!(status.success(), "git {args:?} failed in {cwd:?}");
     }
 
-    fn repo_and_base() -> (tempfile::TempDir, PathBuf, WorktreeManager) {
+    async fn repo_and_base() -> (tempfile::TempDir, PathBuf, WorktreeManager) {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         let base = temp.path().join("worktrees");
@@ -737,7 +959,21 @@ mod tests {
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-m", "init"]);
-        let manager = WorktreeManager::new(Some(base));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("../db/migrations").run(&pool).await.unwrap();
+        let project =
+            db::models::ProjectRecord::ensure_with_name_hint(&pool, &repo.to_string_lossy(), None)
+                .await
+                .unwrap();
+        let mut task = db::models::TaskRecord::new(project.id, "owner", None);
+        task.id = OWNER;
+        task.status = db::types::TaskStatus::Completed;
+        task.insert(&pool).await.unwrap();
+        let manager = WorktreeManager::new(Some(base), pool);
         (temp, repo, manager)
     }
 
@@ -748,14 +984,20 @@ mod tests {
     /// "No such file or directory". Refuse before touching the repository.
     #[tokio::test]
     async fn relative_base_is_refused_before_touching_the_repository() {
-        let (_temp, repo, _manager) = repo_and_base();
+        let (_temp, repo, _manager) = repo_and_base().await;
         let manager = WorktreeManager {
             git: GitService::new(),
             base_dir: Arc::new(PathBuf::from("chro/worktrees")),
+            pool: _manager.pool.clone(),
         };
 
         let error = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/rel").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/rel")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect_err("a relative worktree path must be refused");
 
@@ -778,39 +1020,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn residue_without_a_git_file_is_rebuilt() {
-        let (_temp, repo, manager) = repo_and_base();
+    async fn residue_without_a_git_file_is_preserved() {
+        let (_temp, repo, manager) = repo_and_base().await;
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/76fe-vela").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/residue")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
-            .expect("first provision");
+            .unwrap();
         fs::remove_file(handle.path.join(".git")).unwrap();
-
-        let rebuilt = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/76fe-vela"))
-            .await
-            .expect("broken worktree should be rebuilt");
-
-        assert_eq!(rebuilt.path, handle.path);
-        assert!(rebuilt.freshly_created);
-        assert!(manager.git.is_repository(&rebuilt.path));
+        fs::write(handle.path.join("private.txt"), "only copy").unwrap();
+        assert!(matches!(
+            manager
+                .ensure_worktree(&repo, EnsureOptions::new("ch/residue").with_owner(OWNER))
+                .await,
+            Err(WorktreeError::ProtectedFiles)
+        ));
         assert_eq!(
-            manager.git.get_current_branch(&rebuilt.path).unwrap(),
-            "ch/76fe-vela"
+            fs::read_to_string(handle.path.join("private.txt")).unwrap(),
+            "only copy"
         );
     }
 
     #[tokio::test]
     async fn deleted_checkout_does_not_keep_its_branch_reserved() {
-        let (_temp, repo, manager) = repo_and_base();
+        let (_temp, repo, manager) = repo_and_base().await;
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/gone").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/gone")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("first provision");
         fs::remove_dir_all(&handle.path).unwrap();
 
         let rebuilt = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/gone"))
+            .ensure_worktree(&repo, EnsureOptions::new("ch/gone").with_owner(OWNER))
             .await
             .expect("deleted worktree should be rebuilt");
 
@@ -823,9 +1073,14 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_leaves_no_registration_behind() {
-        let (_temp, repo, manager) = repo_and_base();
+        let (_temp, repo, manager) = repo_and_base().await;
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/cleanup").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/cleanup")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("first provision");
         manager
@@ -843,9 +1098,14 @@ mod tests {
     /// the worktree between choosing it and removing it keeps it.
     #[tokio::test]
     async fn guarded_cleanup_keeps_the_worktree_when_the_guard_refuses() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/guarded").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/guarded")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -855,6 +1115,12 @@ mod tests {
             .expect("guarded cleanup");
         assert!(!removed);
         assert!(manager.git.is_repository(&handle.path));
+
+        sqlx::query("UPDATE task_records SET archived_at = datetime('now') WHERE id = ?")
+            .bind(OWNER)
+            .execute(&manager.pool)
+            .await
+            .unwrap();
 
         let removed = manager
             .cleanup_worktree_if(&handle.path, Some(&repo), || async { true })
@@ -889,7 +1155,7 @@ mod tests {
     /// it: plain and executable files, nested directories, symlinks.
     #[tokio::test]
     async fn provisioned_worktree_matches_the_branch() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         fs::create_dir_all(repo.join("docs/deep")).unwrap();
         fs::write(repo.join("docs/deep/page.md"), "page\n").unwrap();
         fs::write(repo.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
@@ -903,7 +1169,12 @@ mod tests {
         git(&repo, &["commit", "-m", "tree"]);
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/shape").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/shape")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -933,7 +1204,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn unchanged_files_share_storage_with_the_source_checkout() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         let payload: Vec<u8> = (0..4 * 1024 * 1024u32)
             .map(|i| (i * 7 % 251) as u8)
             .collect();
@@ -942,7 +1213,12 @@ mod tests {
         git(&repo, &["commit", "-m", "capture"]);
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/shared").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/shared")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -963,7 +1239,7 @@ mod tests {
     /// branch's content and must not reach the new worktree.
     #[tokio::test]
     async fn uncommitted_source_edits_stay_out_of_the_worktree() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         fs::write(repo.join("staged.txt"), "committed\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-m", "files"]);
@@ -973,7 +1249,12 @@ mod tests {
         git(&repo, &["add", "staged.txt"]);
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/isolated").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/isolated")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -992,7 +1273,7 @@ mod tests {
     /// what changed, and files it removed do not appear.
     #[tokio::test]
     async fn branch_ahead_of_the_source_gets_its_own_content() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         fs::write(repo.join("removed.txt"), "old\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-m", "base"]);
@@ -1004,8 +1285,24 @@ mod tests {
         git(&repo, &["commit", "-m", "ahead"]);
         git(&repo, &["checkout", "-q", "main"]);
 
+        Worktree::register_use(
+            &manager.pool,
+            &manager.base_dir().join("ch/ahead").to_string_lossy(),
+            &repo.to_string_lossy(),
+            "ch/ahead",
+            OWNER,
+            true,
+        )
+        .await
+        .unwrap();
+        Worktree::finish_create(
+            &manager.pool,
+            &manager.base_dir().join("ch/ahead").to_string_lossy(),
+        )
+        .await
+        .unwrap();
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/ahead"))
+            .ensure_worktree(&repo, EnsureOptions::new("ch/ahead").with_owner(OWNER))
             .await
             .expect("provision");
 
@@ -1027,7 +1324,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn filtered_files_come_out_smudged() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         git(&repo, &["config", "filter.upper.clean", "tr A-Z a-z"]);
         git(&repo, &["config", "filter.upper.smudge", "tr a-z A-Z"]);
         fs::write(repo.join(".gitattributes"), "*.up filter=upper\n").unwrap();
@@ -1039,7 +1336,12 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("note.up")).unwrap(), "SHOUT\n");
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/filtered").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/filtered")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -1056,7 +1358,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_checkout_leaves_nothing_behind() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         git(&repo, &["config", "filter.strict.clean", "cat"]);
         git(&repo, &["config", "filter.strict.smudge", "false"]);
         git(&repo, &["config", "filter.strict.required", "true"]);
@@ -1068,8 +1370,24 @@ mod tests {
         // The source checkout does not hold the file, so it must be smudged.
         git(&repo, &["checkout", "-q", "main"]);
 
+        Worktree::register_use(
+            &manager.pool,
+            &manager.base_dir().join("ch/strict").to_string_lossy(),
+            &repo.to_string_lossy(),
+            "ch/strict",
+            OWNER,
+            true,
+        )
+        .await
+        .unwrap();
+        Worktree::finish_create(
+            &manager.pool,
+            &manager.base_dir().join("ch/strict").to_string_lossy(),
+        )
+        .await
+        .unwrap();
         let failed = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/strict"))
+            .ensure_worktree(&repo, EnsureOptions::new("ch/strict").with_owner(OWNER))
             .await;
 
         assert!(
@@ -1085,7 +1403,7 @@ mod tests {
 
         git(&repo, &["config", "filter.strict.smudge", "cat"]);
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/strict"))
+            .ensure_worktree(&repo, EnsureOptions::new("ch/strict").with_owner(OWNER))
             .await
             .expect("provisioning works once the filter does");
         assert_clean(&handle.path);
@@ -1099,7 +1417,7 @@ mod tests {
     /// as an empty directory. Its files in the source must not be copied in.
     #[tokio::test]
     async fn gitlinks_stay_empty() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         let nested = repo.join("vendor/lib");
         fs::create_dir_all(&nested).unwrap();
         git(&nested, &["init", "-q", "-b", "main"]);
@@ -1112,7 +1430,12 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "gitlink"]);
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/gitlink").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/gitlink")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 
@@ -1126,7 +1449,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn post_checkout_hook_runs_as_git_worktree_add_runs_it() {
-        let (_tmp, repo, manager) = repo_and_base();
+        let (_tmp, repo, manager) = repo_and_base().await;
         let hook = repo.join(".git/hooks/post-checkout");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         fs::write(&hook, "#!/bin/sh\necho \"$1 $2 $3\" > hook-args.txt\n").unwrap();
@@ -1137,7 +1460,12 @@ mod tests {
         let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
 
         let handle = manager
-            .ensure_worktree(&repo, EnsureOptions::new("ch/hooked").create_branch())
+            .ensure_worktree(
+                &repo,
+                EnsureOptions::new("ch/hooked")
+                    .with_owner(OWNER)
+                    .create_branch(),
+            )
             .await
             .expect("provision");
 

@@ -33,7 +33,9 @@ use self::{
 };
 use crate::{
     approvals::ExecutorApprovalService,
-    executors::{CancellationToken, ExecutorError, ExecutorExitResult, SpawnedChild},
+    executors::{
+        CancellationToken, ExecutorError, OutcomeSender, RunOutcome, SpawnedChild, TurnReport,
+    },
     stdout_dup::{LogWriter, create_stdout_pipe_writer},
 };
 
@@ -244,24 +246,26 @@ pub fn start(
     let client = AcpClient::new(profile, stdin, log_writer, approvals, &cancel);
     client.spawn_reader(stdout);
 
-    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+    let (outcome, outcome_rx) = OutcomeSender::channel();
     let stop = cancel.clone();
     // The driver holds the client only until the turn settles, so the
     // synthetic stdout closes once the process exits.
     tokio::spawn(async move {
-        let result = match turn.run(&client, &stop).await {
-            Ok(()) => ExecutorExitResult::Success,
+        let ended = match turn.run(&client, &stop).await {
+            Ok(ended) => ended,
             Err(error) => {
                 client.log_error(&error).await;
-                ExecutorExitResult::Failure
+                RunOutcome::Failed {
+                    reason: error.message,
+                }
             }
         };
-        let _ = exit_tx.send(result);
+        outcome.report(ended);
     });
 
     Ok(SpawnedChild {
         child: child.into(),
-        exit_signal: Some(exit_rx),
+        report: TurnReport::Protocol(outcome_rx),
         cancel: Some(cancel),
         stop_grace: Some(STOP_GRACE),
     })
@@ -275,12 +279,16 @@ fn io_error(profile: &AcpProfile, pipe: &str) -> ExecutorError {
 }
 
 impl Turn {
-    async fn run(self, client: &AcpClient, stop: &CancellationToken) -> Result<(), AcpError> {
+    async fn run(
+        self,
+        client: &AcpClient,
+        stop: &CancellationToken,
+    ) -> Result<RunOutcome, AcpError> {
         let prompt_text = self.prompt.clone();
         // Stopped before the prompt went out: there is no turn to cancel.
         let session_id = tokio::select! {
             opened = self.open(client) => opened?,
-            () = stop.cancelled() => return Ok(()),
+            () = stop.cancelled() => return Ok(RunOutcome::Cancelled),
         };
         let prompt = client.prompt(json!({
             "sessionId": session_id,
@@ -302,10 +310,10 @@ impl Turn {
         match outcome {
             // An agent can end a failed turn normally and print the failure
             // outside the protocol; a turn with nothing to show is that.
-            Ok(_) if stop.is_cancelled() => Ok(()),
+            Ok(_) if stop.is_cancelled() => Ok(RunOutcome::Cancelled),
             Ok(_) => match client.unreplied_report() {
                 Some(report) => Err(AcpError::other(report)),
-                None => Ok(()),
+                None => Ok(RunOutcome::Succeeded),
             },
             Err(error) => Err(client.failure("session/prompt", &error)),
         }

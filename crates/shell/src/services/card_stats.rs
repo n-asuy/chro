@@ -211,7 +211,7 @@ mod tests {
     }
     #[test]
     fn visible_card_scopes_deduplicate_runs_and_release_independently() {
-        let api = SharedApiState::default();
+        let (api, _feeds) = SharedApiState::new();
         let run = RunId::from_uuid(Uuid::from_u128(4));
         api.set_card_stats_scope("inbox", Some(run));
         api.set_card_stats_scope("edge", Some(run));

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.67
+## 0.1.68
 
 - The desktop app is now a native app. It replaces the previous web view based app and installs as an update over it. Installer download names stay the same, and release notes in the app come from this changelog
 - Run chro in your browser without the desktop app: `npx @chro-ai/cli` starts a local server and opens chro in your browser, and `chro web` opens a running chro there. The browser signs in with a one-time link, so the long-lived credential never appears in an address
@@ -22,6 +22,20 @@
 - A cloud session has a “Cloud machine” menu above the conversation. It shows whether Claude Code and Codex are signed in on the machine, and signs one in with that agent’s own sign-in page opened in your browser: for Claude Code you paste back the code the page shows, for Codex you enter the code chro shows on the page. One sign-in covers all of your cloud sessions. The menu also opens the machine’s screen, to watch the browser an agent drives
 - The first message of a cloud session no longer fails while its machine is still starting: chro waits until the machine answers before sending the repository
 - The iPhone app shows “Connecting to <desktop>…” with Retry and Desktops while the paired desktop cannot be reached, instead of a blank screen or “Open a workspace”. Switching to another desktop no longer shows the previous desktop's projects and sessions
+- The Source Control commit box starts empty instead of with a timestamp message. A button in the corner of the field writes a commit message from the staged changes with Claude Code or Codex, following the style of the repository's recent commits. Press it again to stop. It only fills an empty field, and a commit the repository refuses, for example because a hook failed, keeps your message so you can fix it and commit again
+- Added zoom to the content you are looking at: View › Zoom In, Zoom Out and Actual Size, with ⌘+, ⌘- and ⌘0, and pinch on Mermaid diagrams, images and web pages. The conversation, the terminal, files, expanded diagrams and the built-in browser each zoom on their own, and the sidebar, tab bars and toolbars stay the same size
+- An agent's question now takes the place of the composer in a compact panel instead of a large card. Long questions scroll inside it, several questions have back and forward arrows with your position, and a single button reads Skip until you answer, then Continue or Finish
+- Added GPT-6.3-Astra, GPT-6.2-Sol and GPT-6.2-Astra for Codex and Grok 4.7, with the new Persistent reasoning effort on models that offer it. The iPhone app's model picker uses the same list as the desktop. Newer Claude model ids such as Opus 5.5 now show by name
+- Fixed Codex replies sometimes appearing twice, or the run stopping partway, when the model worked with sub-agents. A newer Codex that sends values chro does not know yet no longer breaks the conversation
+- Opening a long session is faster: chro loads the latest turns first and older ones as you scroll up, and a session that delegated a lot of work no longer loads its whole handoff history to show its references
+- Fixed chro getting slower the longer it ran: sessions you close are released from memory, and chro stops fetching changes and diffs that nothing on screen shows
+- Made text sizes in Settings match the sidebar and conversations, which were larger than the rest of the app
+- Fixed audio and video files not playing in the file viewer
+- Fixed code views sometimes using a serif font instead of a monospace one
+- Fixed inline code drawn out of place when it wrapped onto a new line
+- Fixed forking an Antigravity or Gemini session. A fork on these agents now starts a new conversation with a summary of the original instead of failing or adding to the original session
+- Fixed a "General" project appearing in the project list after sending in a chat
+- Fixed tapping the prompt field in the iPhone app opening another session instead of the keyboard
 
 ## 0.1.63
 

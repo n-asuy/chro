@@ -104,17 +104,13 @@ fn documents() -> Vec<(&'static str, String)> {
         ),
         (
             "pdf-en.html",
-            media_html(
-                AssetSource::Inline,
-                NativeContentKind::Pdf,
-                "http://x/a.pdf?_r=1",
-            ),
+            media_html(AssetSource::Inline, MediaKind::Pdf, "http://x/a.pdf?_r=1"),
         ),
         (
             "pdf-ja.html",
             media_html(
                 AssetSource::Inline,
-                NativeContentKind::Pdf,
+                MediaKind::Pdf,
                 "http://x/a.pdf?_locale=ja",
             ),
         ),
@@ -122,38 +118,37 @@ fn documents() -> Vec<(&'static str, String)> {
             "video.html",
             media_html(
                 AssetSource::Inline,
-                NativeContentKind::Video,
+                MediaKind::Video,
                 "http://x/a?b=1&c=2\"",
             ),
         ),
-        ("audio.html", audio_html("http://x/a.mp3?b=1&c=2\"")),
+        (
+            "audio.html",
+            media_html(
+                AssetSource::Inline,
+                MediaKind::Audio,
+                "http://x/a.mp3?b=1&c=2\"",
+            ),
+        ),
         (
             "editor-document.js",
             editor_document_script(AssetSource::Inline, DOCUMENT_EDITOR_CONFIG),
         ),
         (
             "audio-document.js",
-            media_document_script(
-                AssetSource::Inline,
-                NativeContentKind::Audio,
-                "http://x/a.mp3",
-            ),
+            media_document_script(AssetSource::Inline, MediaKind::Audio, "http://x/a.mp3"),
         ),
         (
             "pdf-document.js",
             media_document_script(
                 AssetSource::Inline,
-                NativeContentKind::Pdf,
+                MediaKind::Pdf,
                 "http://x/a.pdf?_locale=ja",
             ),
         ),
         (
             "video-document.js",
-            media_document_script(
-                AssetSource::Inline,
-                NativeContentKind::Video,
-                "http://x/a.mp4",
-            ),
+            media_document_script(AssetSource::Inline, MediaKind::Video, "http://x/a.mp4"),
         ),
         (
             "offline-html.html",

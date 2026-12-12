@@ -1,14 +1,13 @@
-use backend_protocol::{NavProject, RunId, Task, TaskId};
+use backend_protocol::{RunId, Task, TaskId};
 
 use super::BackendState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use ui_core::host::Tick;
-use ui_core::host_events::HookEvent;
 
 use super::{
     ApiCommand, ApiInner, ApiSnapshot, PendingTaskFork, PendingTaskStatusChange, SharedApiState,
-    TaskForkResult, TaskTitleResult,
+    TaskForkResult, TaskTitleResult, UiFeedReceiver,
 };
 
 impl SharedApiState {
@@ -43,7 +42,7 @@ impl SharedApiState {
             .get(&task_id)
             .map(|state| {
                 state
-                    .runs
+                    .runs()
                     .iter()
                     .map(|run| (run.id, run))
                     .collect::<HashMap<_, _>>()
@@ -91,16 +90,24 @@ impl SharedApiState {
         true
     }
 
-    pub fn new() -> Self {
-        Self::default()
+    /// A window's bridge and the one receiver of its feed.
+    pub fn new() -> (Self, UiFeedReceiver) {
+        Self::with_launch_metrics(None)
     }
 
+    /// [`Self::new`], marking launch milestones in `metrics`.
     pub(crate) fn with_launch_metrics(
-        mut self,
         metrics: Option<crate::metrics::LaunchMetrics>,
-    ) -> Self {
-        self.launch_metrics = metrics;
-        self
+    ) -> (Self, UiFeedReceiver) {
+        let api = Self {
+            inner: Arc::default(),
+            launch_metrics: metrics,
+            ui_feed_notify: Arc::default(),
+            ui_flush_notify: Arc::default(),
+            command_flush_notify: Arc::default(),
+        };
+        let feed = UiFeedReceiver::new(api.clone());
+        (api, feed)
     }
 
     pub(super) fn mark_launch(&self, name: &'static str) {
@@ -219,26 +226,12 @@ impl SharedApiState {
 
     /// The backend project list, including projects with no tasks.
     pub fn projects(&self) -> Vec<backend_protocol::Project> {
-        self.inner.lock().unwrap().core.projects.clone()
-    }
-
-    /// The projected session list.
-    pub fn nav(&self) -> Vec<NavProject> {
-        self.inner.lock().unwrap().core.nav.clone()
-    }
-
-    /// Queue one agent hook event for the shell. Run-state tracking stays with
-    /// the desktop hook listener, which converts its events at that boundary.
-    pub fn publish_hook_event(&self, event: HookEvent) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.core.hook_events.push(event);
-        self.bump_ui_revision(&mut inner);
+        self.inner.lock().unwrap().core.projects.to_vec()
     }
 
     pub fn publish_backend(&self, phase: BackendState) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.core.backend_phase != phase {
-            inner.core.backend_phase = phase;
+        if inner.core.backend_phase.set(phase) {
             self.bump_ui_revision(&mut inner);
         }
     }
@@ -249,19 +242,16 @@ impl SharedApiState {
         self.bump_ui_revision(&mut inner);
     }
 
-    /// Publish the projected session list (services thread → shell).
-    pub fn publish_nav(&self, nav: Vec<NavProject>) {
+    /// A relative-time label of a listed session crossed a boundary.
+    pub(super) fn publish_relative_times_elapsed(&self) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.core.nav != nav {
-            inner.core.nav = nav;
-            self.bump_ui_revision(&mut inner);
-        }
+        inner.core.relative_times_elapsed = true;
+        self.bump_ui_revision(&mut inner);
     }
 
     pub fn publish_projects(&self, projects: Vec<backend_protocol::Project>) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.core.projects != projects {
-            inner.core.projects = projects;
+        if inner.core.projects.set(projects) {
             self.bump_ui_revision(&mut inner);
         }
         drop(inner);
@@ -270,20 +260,13 @@ impl SharedApiState {
 
     pub fn publish_project_record(&self, project: backend_protocol::Project) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner
+        if inner
             .core
             .projects
-            .iter_mut()
-            .find(|entry| entry.id == project.id)
+            .upsert(project, |held, project| held.id == project.id)
         {
-            if existing == &project {
-                return;
-            }
-            *existing = project;
-        } else {
-            inner.core.projects.push(project);
+            self.bump_ui_revision(&mut inner);
         }
-        self.bump_ui_revision(&mut inner);
     }
 
     pub fn request_project_badge_color(
@@ -373,8 +356,7 @@ impl SharedApiState {
     pub fn publish_tasks(&self, tasks: Vec<Task>) {
         self.publish_task_icons(&tasks);
         let mut inner = self.inner.lock().unwrap();
-        if inner.core.tasks != tasks {
-            inner.core.tasks = tasks;
+        if inner.core.tasks.set(tasks) {
             self.bump_ui_revision(&mut inner);
         }
         drop(inner);
@@ -389,20 +371,13 @@ impl SharedApiState {
 
     pub fn publish_task_record(&self, task: Task) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner
+        if inner
             .core
             .tasks
-            .iter_mut()
-            .find(|entry| entry.id == task.id)
+            .upsert(task, |held, task| held.id == task.id)
         {
-            if existing == &task {
-                return;
-            }
-            *existing = task;
-        } else {
-            inner.core.tasks.push(task);
+            self.bump_ui_revision(&mut inner);
         }
-        self.bump_ui_revision(&mut inner);
     }
 
     pub fn request_task_status_change(
@@ -458,16 +433,10 @@ impl SharedApiState {
     pub fn publish_task_title_result(&self, result: TaskTitleResult) {
         let mut inner = self.inner.lock().unwrap();
         if let Ok(task) = &result.result {
-            if let Some(existing) = inner
+            inner
                 .core
                 .tasks
-                .iter_mut()
-                .find(|entry| entry.id == task.id)
-            {
-                *existing = task.clone();
-            } else {
-                inner.core.tasks.push(task.clone());
-            }
+                .upsert(task.clone(), |held, task| held.id == task.id);
         }
         inner.conversation.task_title_results.push(result);
         self.bump_ui_revision(&mut inner);
@@ -515,16 +484,10 @@ impl SharedApiState {
     pub fn publish_task_fork_result(&self, result: TaskForkResult) {
         let mut inner = self.inner.lock().unwrap();
         if let Ok(response) = &result.result {
-            if let Some(existing) = inner
+            inner
                 .core
                 .tasks
-                .iter_mut()
-                .find(|task| task.id == response.task.id)
-            {
-                *existing = response.task.clone();
-            } else {
-                inner.core.tasks.push(response.task.clone());
-            }
+                .upsert(response.task.clone(), |held, task| held.id == task.id);
         }
         inner.conversation.task_fork_results.push(result);
         self.bump_ui_revision(&mut inner);

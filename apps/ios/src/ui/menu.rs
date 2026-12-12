@@ -1,7 +1,6 @@
-//! The parts sheets are made of beyond the header (SwiftUI app:
-//! DesignSystem/Sheets.swift): the 48pt row with any content, the common
-//! icon/title/value row, the search field, labels, separators, hints, and the
-//! second level's back header.
+//! The parts sheets are made of beyond the header: the 48pt row with any
+//! content, the common icon/title/value row, the search field, labels,
+//! separators, hints, and the second level's back header.
 use super::{icon, text};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use fluid_ui::text_input::TextInput;
@@ -10,8 +9,8 @@ use gpui::{
     Window,
 };
 
-/// Inter's own line height (ascender plus descender), which SwiftUI lays
-/// text out with; GPUI's default is taller.
+/// Inter's own line height (ascender plus descender); GPUI's default is
+/// taller.
 pub use crate::theme::NATURAL_LINE_HEIGHT;
 
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;

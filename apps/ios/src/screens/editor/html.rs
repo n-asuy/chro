@@ -1,11 +1,10 @@
-//! The rendered HTML of a file (SwiftUI app: Editor/HtmlFileView.swift and
-//! HtmlPreviewView.swift; files-editor.tsx's preview iframe). The desktop
+//! The rendered HTML of a file (files-editor.tsx's preview iframe). The desktop
 //! frames `…/asset/<path>?preview_bridge=1` from its local server; the phone
-//! answers every request of the page (the document, its stylesheets,
-//! scripts, images and fonts) from the same endpoint over the link through
-//! the web view's `chro-preview` scheme. The document is framed inside an
-//! app page that relays the server's link bridge to the app, with the
-//! desktop's sandbox flags and a data store that keeps nothing.
+//! answers every request of the page (the document, its stylesheets, scripts,
+//! images and fonts) from the same endpoint over the link through the web
+//! view's `chro-preview` scheme. The document is framed inside an app page that
+//! relays the server's link bridge to the app, with the desktop's sandbox flags
+//! and a data store that keeps nothing.
 use crate::bridge::web::{
     NavigationAction, WebContent, WebMessage, WebResponse, WebView, WebViewOptions,
 };

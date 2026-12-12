@@ -713,6 +713,7 @@
         "dev_script": "null",
         "git_repo_path": "string",
         "id": "string",
+        "is_general": "boolean",
         "name": "string",
         "setup_script": "null",
         "slug": "string",
@@ -907,6 +908,46 @@
         "updated_at": "string",
         "worktree_deleted": "boolean"
       }
+    },
+    "GET /rpc/tasks/:id/turns": {
+      "has_older": "boolean",
+      "runs": [
+        {
+          "after_head_commit": "null",
+          "before_head_commit": "null",
+          "branch_name": "string",
+          "completed_at": "null",
+          "container_ref": "string",
+          "created_at": "string",
+          "diffs_prefix": "null",
+          "dropped": "boolean",
+          "execution_mode": "string",
+          "executor_action": "null",
+          "executor_action_type": "null",
+          "executor_job_id": "null",
+          "executor_label": "null",
+          "exit_code": "null",
+          "failure": "null",
+          "id": "string",
+          "logs_retrieval_failed": "boolean",
+          "logs_uri": "null",
+          "resume_session_id": "null",
+          "run_reason": "null",
+          "s3_prefix": "null",
+          "slug": "string",
+          "started_at": "null",
+          "status": "string",
+          "summary_uri": "null",
+          "target_branch": "string",
+          "task_id": "string",
+          "updated_at": "string",
+          "workspace_path": "string",
+          "worktree_deleted": "boolean"
+        }
+      ],
+      "sessions": [
+        "unknown"
+      ]
     }
   }
 }

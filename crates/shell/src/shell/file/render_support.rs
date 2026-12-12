@@ -7,6 +7,7 @@ impl ChroShell {
         &self,
         resource: &FileResourceKey,
         content: &str,
+        cx: &App,
     ) -> serde_json::Value {
         let document = editor_view::FrontmatterDocument::parse(content);
         let properties = document
@@ -24,9 +25,9 @@ impl ChroShell {
             })
             .collect::<Vec<_>>();
         serde_json::json!({
-            "saveError": self.file_editor_sessions.get(resource).and_then(|session| session.autosave.last_error()),
+            "saveError": self.file_editor_sessions.get(resource).and_then(|session| session.doc().last_error().map(str::to_owned)),
             "editable": resource.is_writable(),
-            "changesAvailable": self.file_has_changes(resource),
+            "changesAvailable": self.file_has_changes(resource, cx),
             "title": markdown_document_title(&resource.relative_path),
             "titleEditable": resource.is_writable() && resource.workspace_root.is_none() && matches!(resource.scope, backend_protocol::WorkspaceScope::Project(_)),
             "titleError": self.file_views.frontmatter_editors.get(resource).and_then(|session| session.title_error.as_deref()),
@@ -51,7 +52,7 @@ impl ChroShell {
         resource: FileResourceKey,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.local_file_resource_path(&resource) else {
+        let Some(path) = self.local_file_resource_path(&resource, cx) else {
             self.show_toast("The local file path is unavailable".into(), true, cx);
             return;
         };
@@ -208,19 +209,25 @@ impl ChroShell {
         ));
     }
 
-    pub(super) fn local_file_resource_path(&self, resource: &FileResourceKey) -> Option<PathBuf> {
+    pub(super) fn local_file_resource_path(
+        &self,
+        resource: &FileResourceKey,
+        cx: &App,
+    ) -> Option<PathBuf> {
         let root = match resource.scope {
             backend_protocol::WorkspaceScope::Project(project_id) => self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| project.id == project_id)
                 .map(|project| PathBuf::from(&project.git_repo_path)),
             backend_protocol::WorkspaceScope::Run(run_id) => self
-                .session_state
-                .task_runs
+                .sessions
+                .read(cx)
+                .task_runs()
                 .values()
-                .flat_map(|state| state.runs.iter())
+                .flat_map(|state| state.runs().iter())
                 .find(|run| run.id == run_id)
                 .and_then(|run| run.workspace_path.as_deref())
                 .map(PathBuf::from),
@@ -229,11 +236,16 @@ impl ChroShell {
     }
 }
 
+/// The zoom range and step of the viewer `path` opens in. A file no media
+/// viewer takes is a rendered HTML page, which zooms as a web page does.
 pub(super) fn media_zoom_policy(path: &str) -> editor_view::ZoomPolicy {
     match editor_view::media_viewer_for(path) {
         Some(editor_view::MediaViewer::Image) => editor_view::IMAGE_ZOOM,
         Some(editor_view::MediaViewer::Pdf) => editor_view::PDF_ZOOM,
-        _ => editor_view::VIDEO_ZOOM,
+        Some(editor_view::MediaViewer::Video | editor_view::MediaViewer::Audio) => {
+            editor_view::VIDEO_ZOOM
+        }
+        None => crate::pane_zoom::PAGE_ZOOM,
     }
 }
 

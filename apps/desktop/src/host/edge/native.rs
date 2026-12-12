@@ -1,9 +1,43 @@
 //! Edge window policy and permission-free global input sampling: AppKit on
 //! macOS, X11 on Linux. Other platforms do not offer the edge.
 
+use ::shell::edge::input::{InputFilter, Region, RESTING_INTERVAL};
 use ::shell::edge::model::{Layer, Sample, Side};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ::shell::edge::option_tap::KeyState;
+
+/// Where the edge window sits on screen, in the samples' coordinates, as of
+/// its last docking. The input thread reads it.
+static REGION: std::sync::Mutex<Option<Region>> = std::sync::Mutex::new(None);
+
+fn region() -> Option<Region> {
+    *REGION.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_region(region: Region) {
+    *REGION.lock().unwrap_or_else(|error| error.into_inner()) = Some(region);
+}
+
+/// Samples global input on the calling thread until `samples` closes,
+/// sending the samples the edge reads (see [`InputFilter`]).
+pub fn sample_input(samples: futures::channel::mpsc::UnboundedSender<Sample>) {
+    let started = std::time::Instant::now();
+    let mut filter = InputFilter::default();
+    while !samples.is_closed() {
+        let next = match sample() {
+            Some(sample) => {
+                let step = filter.step(sample, region(), started.elapsed());
+                if step.deliver && samples.unbounded_send(sample).is_err() {
+                    return;
+                }
+                step.next
+            }
+            None => RESTING_INTERVAL,
+        };
+        std::thread::sleep(next);
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn pointer_policy_update(current_ignores: bool, take_pointer: bool) -> Option<bool> {
@@ -284,6 +318,13 @@ mod platform {
             CGPoint::new(x, area.origin.y),
             CGSize::new(width, area.size.height),
         );
+        // Screen frames and the sampled pointer share AppKit's global space.
+        set_region(Region {
+            x: x as f32,
+            y: area.origin.y as f32,
+            width: width as f32,
+            height: area.size.height as f32,
+        });
         if ns.frame() != next {
             // AppKit synchronously calls GPUI's resize callback. Run after
             // the current App borrow ends so it can update the viewport.

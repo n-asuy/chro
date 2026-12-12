@@ -11,8 +11,9 @@ serde_yaml = "0.9"
 indexmap = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["clock"] }
 regex = "1"
-ignore = "0.4"
 document = { path = "../document" }
+filesystem = { path = "../filesystem" }
+tokio = { version = "1", features = ["sync"] }
 thiserror = "1.0"
 
 [dev-dependencies]

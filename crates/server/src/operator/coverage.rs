@@ -26,6 +26,16 @@ use Destination::*;
 /// (source file under `crates/server/src/`, route as written there, where it lives)
 pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     (
+        "routes/rpc/quiesce.rs",
+        "/quiesce",
+        Excluded("instance lifecycle belongs to the instance operator"),
+    ),
+    (
+        "routes/rpc/quiesce.rs",
+        "/resume",
+        Excluded("instance lifecycle belongs to the instance operator"),
+    ),
+    (
         "routes/rpc/agent_sign_in.rs",
         "/agent-sign-in",
         Excluded("signing in to an agent is the person's own act"),
@@ -378,6 +388,16 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ("routes/rpc/git.rs", "/task-runs/:id/git/stage", Leaf),
     ("routes/rpc/git.rs", "/task-runs/:id/git/unstage", Leaf),
     ("routes/rpc/git.rs", "/task-runs/:id/git/commit", Leaf),
+    (
+        "routes/rpc/git.rs",
+        "/task-runs/:id/git/commit-message",
+        Leaf,
+    ),
+    (
+        "routes/rpc/git.rs",
+        "/projects/:project_id/git/commit-message",
+        Leaf,
+    ),
     ("routes/rpc/git.rs", "/task-runs/:id/git/diff", Leaf),
     ("routes/rpc/git.rs", "/task-runs/:id/git/push", Leaf),
     ("routes/rpc/git.rs", "/task-runs/:id/git/pull", Leaf),
@@ -395,9 +415,6 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ("routes/rpc/images.rs", "/images/metadata", Internal),
     ("routes/rpc/images.rs", "/images/:id/file", Internal),
     ("routes/rpc/images.rs", "/images/:id", Internal),
-    ("routes/rpc/merges.rs", "/merges", Internal),
-    ("routes/rpc/merges.rs", "/merges/:id/status", Internal),
-    ("routes/rpc/merges.rs", "/merges/:id/revert", Internal),
     (
         "routes/rpc/merges.rs",
         "/tasks/:task_id/merges",
@@ -512,12 +529,6 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         "/session-list",
         Operator(routes::SESSIONS.template),
     ),
-    ("routes/rpc/sessions.rs", "/task-sessions", Internal),
-    (
-        "routes/rpc/sessions.rs",
-        "/task-sessions/:id/external",
-        Internal,
-    ),
     (
         "routes/rpc/sessions.rs",
         "/projects/:project_id/sessions",
@@ -535,18 +546,7 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ),
     ("routes/rpc/skills.rs", "/skills", Leaf),
     ("routes/rpc/task_runs.rs", "/executions/claude", Internal),
-    (
-        "routes/rpc/task_runs.rs",
-        "/task-runs",
-        Operator(routes::SESSION.template),
-    ),
     ("routes/rpc/task_runs.rs", "/task-runs/:id/git", Leaf),
-    (
-        "routes/rpc/task_runs.rs",
-        "/task-runs/:id/executions",
-        Internal,
-    ),
-    ("routes/rpc/task_runs.rs", "/task-runs/:id/status", Internal),
     (
         "routes/rpc/task_runs.rs",
         "/task-runs/:id/cancel",
@@ -586,11 +586,6 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         "routes/rpc/task_runs.rs",
         "/tasks/:id/queue/:item_id/send",
         Operator(routes::SESSION_SEND.template),
-    ),
-    (
-        "routes/rpc/task_runs.rs",
-        "/task-runs/:id/logs",
-        Operator(routes::SESSION_ENTRIES.template),
     ),
     (
         "routes/rpc/task_runs.rs",
@@ -715,6 +710,7 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         "/tasks/:id/runs",
         Operator(routes::SESSION.template),
     ),
+    ("routes/rpc/task_runs.rs", "/tasks/:id/turns", Internal),
     ("routes/rpc/task_runs.rs", "/tasks/:id/images", Internal),
     (
         "routes/rpc/task_runs.rs",
@@ -805,7 +801,6 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         Internal,
     ),
     ("routes/streams.rs", "/task-drafts", Internal),
-    ("routes/streams_browser.rs", "/browser", Internal),
     ("routes/git_http.rs", "/:session/info/refs", Internal),
     ("routes/git_http.rs", "/:session/git-upload-pack", Internal),
     ("routes/git_http.rs", "/:session/git-receive-pack", Internal),
@@ -846,7 +841,6 @@ mod tests {
     const SOURCES: &[&str] = &[
         "routes/rpc",
         "routes/streams.rs",
-        "routes/streams_browser.rs",
         "routes/git_http.rs",
         "mobile/routes.rs",
     ];

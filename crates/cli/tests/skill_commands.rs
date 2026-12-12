@@ -38,13 +38,10 @@ fn skill_commands_work_without_a_running_desktop_and_emit_the_json_envelope() {
 
     let output = invoke(home.path(), &["skill", "show", "--human"]);
     assert!(output.status.success());
-    assert_eq!(output.stdout, include_bytes!("../../server/skill/guide.md"));
+    assert_eq!(output.stdout, include_bytes!("../skill/guide.md"));
     let output = invoke(home.path(), &["--json", "skill", "show"]);
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        doc["result"]["markdown"],
-        include_str!("../../server/skill/guide.md")
-    );
+    assert_eq!(doc["result"]["markdown"], include_str!("../skill/guide.md"));
 }
 
 #[test]

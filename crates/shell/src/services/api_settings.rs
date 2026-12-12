@@ -13,13 +13,16 @@ impl SharedApiState {
     pub fn request_appearance_config(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
-            inner.settings.appearance_config,
+            *inner.settings.appearance_config,
             AppearanceConfigState::Loading(_)
         ) {
             return false;
         }
         let previous = inner.settings.appearance_config.current().cloned();
-        inner.settings.appearance_config = AppearanceConfigState::Loading(previous);
+        inner
+            .settings
+            .appearance_config
+            .set(AppearanceConfigState::Loading(previous));
         inner.settings.pending_appearance_config_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -33,6 +36,7 @@ impl SharedApiState {
             .current()
             .cloned()
             .unwrap_or(AppearanceConfig {
+                retained: Default::default(),
                 theme: backend_protocol::AppTheme::System,
             });
         let mut optimistic = previous.clone();
@@ -42,11 +46,17 @@ impl SharedApiState {
         if inner.settings.appearance_config_rollback.is_none() {
             inner.settings.appearance_config_rollback = Some(previous);
         }
-        inner.settings.appearance_config = AppearanceConfigState::Loading(Some(optimistic));
+        inner
+            .settings
+            .appearance_config
+            .set(AppearanceConfigState::Loading(Some(optimistic)));
         let pending = inner
             .settings
             .pending_appearance_config_update
-            .get_or_insert(UpdateAppearanceConfigRequest { theme: None });
+            .get_or_insert(UpdateAppearanceConfigRequest {
+                accent: None,
+                theme: None,
+            });
         if request.theme.is_some() {
             pending.theme = request.theme;
         }
@@ -84,18 +94,25 @@ impl SharedApiState {
                     if let Some(theme) = request.theme {
                         config.theme = theme;
                     }
-                    inner.settings.appearance_config = AppearanceConfigState::Loading(Some(config));
+                    inner
+                        .settings
+                        .appearance_config
+                        .set(AppearanceConfigState::Loading(Some(config)));
                 } else {
                     inner.settings.appearance_config_rollback = None;
-                    inner.settings.appearance_config = AppearanceConfigState::Ready(config);
+                    inner
+                        .settings
+                        .appearance_config
+                        .set(AppearanceConfigState::Ready(config));
                 }
             }
             Err(error) => {
                 if inner.settings.pending_appearance_config_update.is_none() {
-                    inner.settings.appearance_config = AppearanceConfigState::Failed {
+                    let next_state = AppearanceConfigState::Failed {
                         last_good: inner.settings.appearance_config_rollback.take(),
                         error,
                     };
+                    inner.settings.appearance_config.set(next_state);
                 }
             }
         }
@@ -104,11 +121,14 @@ impl SharedApiState {
 
     pub fn request_editor_config(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if matches!(inner.settings.editor_config, EditorConfigState::Loading(_)) {
+        if matches!(*inner.settings.editor_config, EditorConfigState::Loading(_)) {
             return false;
         }
         let previous = inner.settings.editor_config.current().cloned();
-        inner.settings.editor_config = EditorConfigState::Loading(previous);
+        inner
+            .settings
+            .editor_config
+            .set(EditorConfigState::Loading(previous));
         inner.settings.pending_editor_config_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -130,7 +150,10 @@ impl SharedApiState {
         if inner.settings.editor_config_rollback.is_none() {
             inner.settings.editor_config_rollback = Some(previous);
         }
-        inner.settings.editor_config = EditorConfigState::Loading(Some(optimistic));
+        inner
+            .settings
+            .editor_config
+            .set(EditorConfigState::Loading(Some(optimistic)));
         inner.settings.pending_editor_config_update =
             Some(match inner.settings.pending_editor_config_update.take() {
                 None => request,
@@ -181,15 +204,21 @@ impl SharedApiState {
                 inner.settings.editor_config_rollback = Some(config.clone());
                 if let Some(request) = &inner.settings.pending_editor_config_update {
                     apply_editor_patch(&mut config, request);
-                    inner.settings.editor_config = EditorConfigState::Loading(Some(config));
+                    inner
+                        .settings
+                        .editor_config
+                        .set(EditorConfigState::Loading(Some(config)));
                 } else {
                     inner.settings.editor_config_rollback = None;
-                    inner.settings.editor_config = EditorConfigState::Ready(config);
+                    inner
+                        .settings
+                        .editor_config
+                        .set(EditorConfigState::Ready(config));
                 }
             }
             Err(error) => {
                 if inner.settings.pending_editor_config_update.is_none() {
-                    inner.settings.editor_config = EditorConfigState::Failed {
+                    let next_state = EditorConfigState::Failed {
                         last_good: inner
                             .settings
                             .editor_config_rollback
@@ -198,6 +227,7 @@ impl SharedApiState {
                         error,
                         saving,
                     };
+                    inner.settings.editor_config.set(next_state);
                 }
             }
         }
@@ -206,11 +236,14 @@ impl SharedApiState {
 
     pub fn request_preferences(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if matches!(inner.settings.preferences, PreferencesState::Loading(_)) {
+        if matches!(*inner.settings.preferences, PreferencesState::Loading(_)) {
             return false;
         }
         let previous = inner.settings.preferences.current().cloned();
-        inner.settings.preferences = PreferencesState::Loading(previous);
+        inner
+            .settings
+            .preferences
+            .set(PreferencesState::Loading(previous));
         inner.settings.pending_preferences_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -218,7 +251,7 @@ impl SharedApiState {
 
     pub fn request_preferences_update(&self, request: UpdatePreferencesRequest) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if matches!(inner.settings.preferences, PreferencesState::Loading(_))
+        if matches!(*inner.settings.preferences, PreferencesState::Loading(_))
             || inner.settings.pending_preferences_update.is_some()
         {
             return false;
@@ -231,7 +264,10 @@ impl SharedApiState {
         if let Some(show_hidden_entries) = request.show_hidden_entries {
             optimistic.show_hidden_entries = show_hidden_entries;
         }
-        inner.settings.preferences = PreferencesState::Loading(Some(optimistic));
+        inner
+            .settings
+            .preferences
+            .set(PreferencesState::Loading(Some(optimistic)));
         inner.settings.preferences_rollback = Some(previous);
         inner.settings.pending_preferences_update = Some(request);
         self.bump_ui_revision(&mut inner);
@@ -261,7 +297,7 @@ impl SharedApiState {
     pub fn publish_preferences(&self, result: Result<PreferencesPayload, String>) {
         let mut inner = self.inner.lock().unwrap();
         let saving = inner.settings.preferences_rollback.is_some();
-        inner.settings.preferences = match result {
+        let next_state = match result {
             Ok(preferences) => {
                 inner.settings.preferences_rollback = None;
                 PreferencesState::Ready(preferences)
@@ -272,19 +308,23 @@ impl SharedApiState {
                 saving,
             },
         };
+        inner.settings.preferences.set(next_state);
         self.bump_ui_revision(&mut inner);
     }
 
     pub fn request_notification_config(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
-            inner.settings.notification_config,
+            *inner.settings.notification_config,
             NotificationConfigState::Loading(_)
         ) {
             return false;
         }
         let previous = inner.settings.notification_config.current().cloned();
-        inner.settings.notification_config = NotificationConfigState::Loading(previous);
+        inner
+            .settings
+            .notification_config
+            .set(NotificationConfigState::Loading(previous));
         inner.settings.pending_notification_config_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -296,7 +336,7 @@ impl SharedApiState {
     ) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
-            inner.settings.notification_config,
+            *inner.settings.notification_config,
             NotificationConfigState::Loading(_)
         ) || inner.settings.pending_notification_config_update.is_some()
         {
@@ -318,7 +358,10 @@ impl SharedApiState {
         if let Some(on_input_needed) = request.on_input_needed {
             optimistic.on_input_needed = on_input_needed;
         }
-        inner.settings.notification_config = NotificationConfigState::Loading(Some(optimistic));
+        inner
+            .settings
+            .notification_config
+            .set(NotificationConfigState::Loading(Some(optimistic)));
         inner.settings.notification_config_rollback = Some(previous);
         inner.settings.pending_notification_config_update = Some(request);
         self.bump_ui_revision(&mut inner);
@@ -347,7 +390,7 @@ impl SharedApiState {
 
     pub fn publish_notification_config(&self, result: Result<NotificationConfig, String>) {
         let mut inner = self.inner.lock().unwrap();
-        inner.settings.notification_config = match result {
+        let next_state = match result {
             Ok(config) => {
                 inner.settings.notification_config_rollback = None;
                 NotificationConfigState::Ready(config)
@@ -357,6 +400,7 @@ impl SharedApiState {
                 error,
             },
         };
+        inner.settings.notification_config.set(next_state);
         self.bump_ui_revision(&mut inner);
     }
 }

@@ -1,5 +1,4 @@
-//! What the session screen shows of one session's conversation (SwiftUI app:
-//! ChroDomain/ConversationEntry.swift and ChroServices/ConversationService.swift).
+//! What the session screen shows of one session's conversation.
 use chrono::{DateTime, Utc};
 use log_types::{ActionType, ToolStatus};
 use serde_json::Value;

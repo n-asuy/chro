@@ -50,26 +50,23 @@ pub async fn verify_invite_code(db: &D1Database, code: &str) -> ApiResult<Invite
 pub async fn claim_invite_code(db: &D1Database, code: &str) -> ApiResult<InviteClaimResult> {
     let normalized_code = normalize_code(code)?;
 
-    let summary_stmt =
-        db.prepare("SELECT max_uses, use_count FROM invite_codes WHERE code = ?1 LIMIT 1");
-    let summary = summary_stmt
-        .bind(&[JsValue::from_str(&normalized_code)])?
-        .first::<InviteSummaryRow>(None)
-        .await?
-        .ok_or_else(|| ApiError::bad_request("Invite code not found"))?;
-
-    if summary.use_count >= summary.max_uses {
-        return Err(ApiError::bad_request("Invite code has already been used"));
-    }
-
-    let update_stmt = db.prepare(
-        "UPDATE invite_codes SET use_count = use_count + 1, updated_at = datetime('now') WHERE code = ?1",
-    );
-    update_stmt
+    // The predicate and increment share one SQLite write lock. A prior read
+    // cannot reserve a use, so admission is based only on affected rows.
+    let result = db.prepare(
+        "UPDATE invite_codes SET use_count = use_count + 1, updated_at = datetime('now') WHERE code = ?1 AND use_count < max_uses",
+    )
         .bind(&[JsValue::from_str(&normalized_code)])?
         .run()
-        .await
-        .map_err(ApiError::from)?;
+        .await?;
+    let changes = result
+        .meta()?
+        .and_then(|meta| meta.changes)
+        .ok_or_else(|| ApiError::internal("Invite claim returned no affected row count"))?;
+    if changes != 1 {
+        return Err(ApiError::bad_request(
+            "Invite code not found or already fully used",
+        ));
+    }
 
     let claim_stmt = db.prepare(
         "INSERT INTO invite_claims (id, code, created_at)
@@ -84,7 +81,13 @@ pub async fn claim_invite_code(db: &D1Database, code: &str) -> ApiResult<InviteC
         .await
         .map_err(ApiError::from)?;
 
-    let remaining = (summary.max_uses - summary.use_count - 1).max(0);
+    let summary = db
+        .prepare("SELECT max_uses, use_count FROM invite_codes WHERE code = ?1 LIMIT 1")
+        .bind(&[JsValue::from_str(&normalized_code)])?
+        .first::<InviteSummaryRow>(None)
+        .await?
+        .ok_or_else(|| ApiError::internal("Claimed invite code disappeared"))?;
+    let remaining = (summary.max_uses - summary.use_count).max(0);
     Ok(InviteClaimResult {
         code: normalized_code,
         remaining_uses: remaining,
@@ -98,4 +101,3 @@ fn normalize_code(input: &str) -> ApiResult<String> {
     }
     Ok(trimmed)
 }
-

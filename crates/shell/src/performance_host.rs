@@ -2,9 +2,9 @@
 //! high-resolution clock, CPU probes and where markers and reports go. A
 //! host that runs no performance scenarios provides none.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use ui_core::host::Tick;
+use ui_core::host::{traffic::RouteTraffic, Tick};
 
 pub trait PerformanceHost {
     /// A setting of the run (`CHRO_PERF_*`), `None` when unset.
@@ -35,6 +35,12 @@ pub trait PerformanceHost {
     fn write(&self, path: &Path, contents: &str) -> Result<(), String>;
 
     fn exists(&self, path: &Path) -> bool;
+
+    /// Feed connections per route since the process started. A host whose
+    /// transport does not meter its feeds reports none.
+    fn stream_traffic(&self) -> BTreeMap<String, RouteTraffic> {
+        BTreeMap::new()
+    }
 
     /// The app's other always-present window whose frames a scenario also
     /// counts (the edge), while it is open.

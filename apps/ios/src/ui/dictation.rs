@@ -1,8 +1,7 @@
-//! The composer's dictation controls (SwiftUI app:
-//! Dictation/DictationControls.swift; the desktop's dictation-button.tsx,
+//! The composer's dictation controls (the desktop's dictation-button.tsx,
 //! dictation-recorder.tsx and dictation-waveform.tsx): the microphone beside
-//! Send, the recorder in place of the composer's controls while dictating,
-//! the words heard so far, and what stands in the way.
+//! Send, the recorder in place of the composer's controls while dictating, the
+//! words heard so far, and what stands in the way.
 //!
 //! The view holding them observes [`Dictation::shared`] (every level and word
 //! notifies it) and names its composer with [`composer_target`]; it calls

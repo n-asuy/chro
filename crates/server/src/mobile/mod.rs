@@ -17,11 +17,9 @@
 //! [`Caller::Device`]: crate::operator::Caller
 
 pub(crate) mod allowlist;
-pub(crate) mod binary;
 pub(crate) mod connections;
 pub(crate) mod disk_link;
 pub(crate) mod dispatch;
-pub(crate) mod envelope;
 pub(crate) mod link;
 pub(crate) mod listener;
 pub(crate) mod mcp_redaction;
@@ -46,7 +44,7 @@ use uuid::Uuid;
 
 use self::{
     connections::{Caps, ConnectionTable},
-    disk_link::DiskLink,
+    disk_link::{DiskLink, KeyStore},
     dispatch::{Dispatcher, Limits},
     link::{DeviceLink, SourceClass},
     listener::{ListenerHandle, PortChoice, Timing},
@@ -131,7 +129,8 @@ impl MobileHub {
         let dir = data_dir(db_path);
         let link = {
             let dir = dir.clone();
-            tokio::task::spawn_blocking(move || DiskLink::open(&dir)).await??
+            tokio::task::spawn_blocking(move || DiskLink::open(&dir, KeyStore::platform()))
+                .await??
         };
         Ok(Self::start(state, Arc::new(link), &dir, port).await?)
     }

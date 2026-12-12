@@ -1,42 +1,102 @@
 //! Approval cards above the composer.
 use super::*;
 
+/// Window height the question card may not grow past: the title bar and a
+/// margin stay visible above it, and the question scrolls inside.
+const QUESTION_CHROME_HEIGHT: f32 = 156.0;
+const QUESTION_MIN_BODY_HEIGHT: f32 = 160.0;
+/// A session card has no window to measure; its question scrolls at this height.
+const CARD_QUESTION_BODY_HEIGHT: f32 = 200.0;
+
+pub(in crate::shell) fn question_body_max_height(viewport_height: Option<f32>) -> f32 {
+    viewport_height.map_or(CARD_QUESTION_BODY_HEIGHT, |height| {
+        (height - QUESTION_CHROME_HEIGHT).max(QUESTION_MIN_BODY_HEIGHT)
+    })
+}
+
+/// Where an approval renders. A pending question takes the composer's place,
+/// the way a reply box becomes the answer box; other approvals sit above it.
+#[derive(Clone, Copy)]
+enum ApprovalPlacement {
+    AboveComposer,
+    Composer {
+        tab_id: TabId,
+        card: bool,
+        body_max_height: f32,
+    },
+}
+
 impl ChroShell {
+    /// The question that replaces the composer: the tab's active approval,
+    /// when it is a question.
+    pub(in crate::shell) fn composer_question_id(&self, tab_id: TabId, cx: &App) -> Option<String> {
+        match self.active_approval_for_tab(tab_id, cx)? {
+            prompt @ ApprovalPrompt::Questions { .. } => Some(prompt.approval_id().to_owned()),
+            _ => None,
+        }
+    }
+
     pub(in crate::shell) fn approval_panel(
         &self,
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let in_composer = self.composer_question_id(tab_id, cx);
         let panels = self
-            .approvals_for_tab(tab_id)
+            .approvals_for_tab(tab_id, cx)
             .into_iter()
-            .filter_map(|prompt| self.approval_card(prompt, cx))
+            .filter(|prompt| in_composer.as_deref() != Some(prompt.approval_id()))
+            .filter_map(|prompt| self.approval_card(prompt, ApprovalPlacement::AboveComposer, cx))
             .map(|card| crate::shell::regions::probe_region("approval-card", card))
             .collect::<Vec<_>>();
         (!panels.is_empty()).then(|| div().children(panels).into_any_element())
     }
 
-    fn approval_card(&self, prompt: ApprovalPrompt, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::motion::LayoutMotionExt as _;
+    pub(in crate::shell) fn composer_question(
+        &self,
+        tab_id: TabId,
+        card: bool,
+        viewport_height: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = self.composer_question_id(tab_id, cx)?;
+        let prompt = self.approval_prompt_by_id(&id, cx)?.1;
+        let placement = ApprovalPlacement::Composer {
+            tab_id,
+            card,
+            body_max_height: question_body_max_height(viewport_height),
+        };
+        self.approval_card(prompt, placement, cx)
+            .map(|card| crate::shell::regions::probe_region("approval-card", card))
+    }
+
+    pub(in crate::shell) fn question_action_label(&self, action: QuestionAction) -> &'static str {
+        match action {
+            QuestionAction::Skip => self.locale().text(M::OnboardingSkip),
+            QuestionAction::Next => self.text(T::RecoveryContinue),
+            QuestionAction::Submit => self.text(T::QuestionFinish),
+        }
+    }
+
+    fn approval_card(
+        &self,
+        prompt: ApprovalPrompt,
+        placement: ApprovalPlacement,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let locale = self.locale();
         let approval_id = prompt.approval_id().to_string();
-        let submitting = self
-            .session_state
-            .approval_submitting
-            .contains(&approval_id);
-        let error = self
-            .session_state
-            .approval_errors
-            .get(&approval_id)
-            .cloned();
-        let shell = cx.entity();
+        let submitting = self.session_ui.approval_submitting.contains(&approval_id);
+        let error = self.session_ui.approval_errors.get(&approval_id).cloned();
+        let shell = cx.weak_entity();
 
         let content = match prompt {
             ApprovalPrompt::Questions { questions, .. } => {
-                let flow = self.session_state.approval_flows.get(&approval_id)?;
+                let flow = self.session_ui.approval_flows.get(&approval_id)?;
                 let index = flow.index.min(questions.len().saturating_sub(1));
                 let question = questions.get(index)?;
                 let answer = flow.answers.get(&index).cloned().unwrap_or_default();
+                let action = flow.action(questions.len());
                 let hovering_non_selected = flow.active_row.is_some_and(|row| {
                     if let Some(option) = question.options.get(row) {
                         !answer.selected.contains(&option.label)
@@ -45,7 +105,7 @@ impl ChroShell {
                     }
                 });
                 let selection_transition = self
-                    .session_state
+                    .session_ui
                     .approval_selection_transitions
                     .get(&(approval_id.clone(), index))
                     .copied();
@@ -76,7 +136,7 @@ impl ChroShell {
                             let approval_id = measure_id.clone();
                             let shell = measure_shell.clone();
                             cx.defer(move |cx| {
-                                shell.update(cx, |shell, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
                                     shell.record_approval_row_geometry(
                                         approval_id,
                                         index,
@@ -142,7 +202,7 @@ impl ChroShell {
                             .when(!submitting, |row| row.cursor_pointer())
                             .on_hover(move |hovered, _window, cx| {
                                 if *hovered && !submitting {
-                                    hover_shell.update(cx, |shell, cx| {
+                                    let _ = hover_shell.update(cx, |shell, cx| {
                                         shell.set_approval_active_row(
                                             &hover_id,
                                             index,
@@ -156,7 +216,7 @@ impl ChroShell {
                                 if event.standard_click() && !submitting {
                                     cx.stop_propagation();
                                     let option_id = option_id.clone();
-                                    click_shell.update(cx, |shell, cx| {
+                                    let _ = click_shell.update(cx, |shell, cx| {
                                         shell.header_focus_handle(format!("approval:{click_id}:row:{option_index}"), cx).focus(window, cx);
                                         shell.select_question_approval_option(&click_id, option_id, cx);
                                     });
@@ -217,7 +277,7 @@ impl ChroShell {
                     );
                 }
 
-                if let Some(input) = self.session_state.approval_other_inputs.get(&approval_id) {
+                if let Some(input) = self.session_ui.approval_other_inputs.get(&approval_id) {
                     let other_active = flow.active_row == Some(question.options.len());
                     let other_index = question.options.len();
                     let other_selected = !answer.other.trim().is_empty();
@@ -239,7 +299,7 @@ impl ChroShell {
                             let approval_id = other_measure_id.clone();
                             let shell = other_measure_shell.clone();
                             cx.defer(move |cx| {
-                                shell.update(cx, |shell, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
                                     shell.record_approval_row_geometry(
                                         approval_id,
                                         index,
@@ -291,7 +351,7 @@ impl ChroShell {
                             .when(!submitting, |row| row.cursor_text())
                             .on_hover(move |hovered, _window, cx| {
                                 if *hovered && !submitting {
-                                    other_hover_shell.update(cx, |shell, cx| {
+                                    let _ = other_hover_shell.update(cx, |shell, cx| {
                                         shell.set_approval_active_row(
                                             &other_hover_id,
                                             index,
@@ -304,7 +364,7 @@ impl ChroShell {
                             .on_click(move |event: &ClickEvent, window, cx| {
                                 if event.standard_click() && !submitting {
                                     cx.stop_propagation();
-                                    other_click_shell.update(cx, |shell, cx| {
+                                    let _ = other_click_shell.update(cx, |shell, cx| {
                                         shell.set_approval_active_row(
                                             &other_click_id,
                                             index,
@@ -336,78 +396,42 @@ impl ChroShell {
                                     .text_size(px(13.0))
                                     .child(AnyView::from(input.clone())),
                             )
-                            .when(
-                                !question.multi_select && !answer.other.trim().is_empty(),
-                                |row| {
-                                    let submit_shell = shell.clone();
-                                    let submit_id = approval_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "approval-other-submit-{approval_id}"
-                                            )))
-                                            .track_focus(&self.header_focus_handle(
-                                                format!("approval:{approval_id}:other-submit"),
-                                                cx,
-                                            ))
-                                            .relative()
-                                            .child(self.approval_control_measurement(
-                                                format!("approval:{approval_id}:other-submit"),
-                                                cx,
-                                            ))
-                                            .focus_visible(|style| {
-                                                p::focus_ring_style(style).bg(p::hover())
-                                            })
-                                            .size(px(24.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .when(!submitting, |button| {
-                                                button
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.bg(p::hover()))
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                if !submitting {
-                                                    submit_shell.update(cx, |shell, cx| {
-                                                        shell.submit_question_other(&submit_id, cx)
-                                                    });
-                                                }
-                                            })
-                                            .child(icon("arrow-up", 14.0, p::muted())),
-                                    )
-                                },
-                            )
+                            .child(self.question_action_bar(
+                                &approval_id,
+                                action,
+                                submitting,
+                                placement,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    );
+                } else {
+                    rows.push(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .child(self.question_action_bar(
+                                &approval_id,
+                                action,
+                                submitting,
+                                placement,
+                                cx,
+                            ))
                             .into_any_element(),
                     );
                 }
 
-                let back_id = approval_id.clone();
-                let back_shell = shell.clone();
-                let skip_id = approval_id.clone();
-                let skip_shell = shell.clone();
-                let continue_id = approval_id.clone();
-                let continue_shell = shell.clone();
                 let rows_hover_id = approval_id.clone();
                 let rows_hover_shell = shell.clone();
-                let has_answer = !answer.selected.is_empty() || !answer.other.trim().is_empty();
-                let header = if question.header.trim().is_empty() {
-                    format!("Question {} of {}", index + 1, questions.len())
-                } else if questions.len() > 1 {
-                    format!("{} · {} of {}", question.header, index + 1, questions.len())
-                } else {
-                    question.header.clone()
-                };
-                let origin = self.session_state.approval_row_geometries.get(&(
-                    approval_id.clone(),
-                    index,
-                    0,
-                ));
+                let origin =
+                    self.session_ui
+                        .approval_row_geometries
+                        .get(&(approval_id.clone(), index, 0));
                 let rect_for = |row: usize| {
                     let origin = origin?;
-                    let rect = self.session_state.approval_row_geometries.get(&(
+                    let rect = self.session_ui.approval_row_geometries.get(&(
                         approval_id.clone(),
                         index,
                         row,
@@ -442,7 +466,7 @@ impl ChroShell {
                         .map(|[left, top, width, height]| {
                             [left - 2.0, top - 2.0, width + 4.0, height + 4.0]
                         });
-                let other_input = self.session_state.approval_other_inputs.get(&approval_id);
+                let other_input = self.session_ui.approval_other_inputs.get(&approval_id);
                 let other_hint = answer
                     .other
                     .is_empty()
@@ -459,7 +483,7 @@ impl ChroShell {
                     .gap(px(2.0))
                     .on_hover(move |hovered, _window, cx| {
                         if !*hovered {
-                            rows_hover_shell.update(cx, |shell, cx| {
+                            let _ = rows_hover_shell.update(cx, |shell, cx| {
                                 shell.set_approval_active_row(&rows_hover_id, index, None, cx);
                             });
                         }
@@ -506,7 +530,7 @@ impl ChroShell {
                         let approval_id = measure_id.clone();
                         let shell = measure_shell.clone();
                         cx.defer(move |cx| {
-                            shell.update(cx, |shell, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
                                 shell.record_approval_question_height(
                                     approval_id,
                                     index,
@@ -538,7 +562,7 @@ impl ChroShell {
                     .child(rows_container)
                     .child(measurement);
                 let question_transition = self
-                    .session_state
+                    .session_ui
                     .approval_question_transitions
                     .get(&approval_id)
                     .copied()
@@ -576,187 +600,31 @@ impl ChroShell {
                         .child(question_content)
                         .into_any_element(),
                 };
+                let body_max_height = match placement {
+                    ApprovalPlacement::Composer {
+                        body_max_height, ..
+                    } => Some(body_max_height),
+                    ApprovalPlacement::AboveComposer => None,
+                };
                 div()
+                    .child(self.question_header(
+                        &approval_id,
+                        &question.header,
+                        index,
+                        questions.len(),
+                        action,
+                        submitting,
+                        cx,
+                    ))
                     .child(
                         div()
-                            .px(px(16.0))
-                            .pt(px(14.0))
-                            .pb(px(8.0))
-                            .text_size(px(11.5))
-                            .text_color(p::muted())
-                            .child(header),
-                    )
-                    .child(question_region)
-                    .child(
-                        div()
-                            .relative()
-                            .mt(px(5.0))
-                            .h(px(42.0))
-                            .border_t_1()
-                            .border_color(p::card_border())
-                            .flex()
-                            .items_center()
-                            .px(px(10.0))
-                            .gap(px(6.0))
-                            .children(self.surfaces.render(
-                                format!("approval-back-{approval_id}"),
-                                (index > 0).then_some(()),
-                                Duration::from_millis(100),
-                                |()| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "approval-back-{approval_id}"
-                                        )))
-                                        .track_focus(&self.header_focus_handle(
-                                            format!("approval:{approval_id}:back"),
-                                            cx,
-                                        ))
-                                        .relative()
-                                        .child(self.approval_control_measurement(
-                                            format!("approval:{approval_id}:back"),
-                                            cx,
-                                        ))
-                                        .focus_visible(|style| {
-                                            p::focus_ring_style(style).bg(p::hover())
-                                        })
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(5.0))
-                                        .text_size(px(11.5))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(p::hover()))
-                                        .on_click(move |_event, _window, cx| {
-                                            back_shell.update(cx, |shell, cx| {
-                                                shell.back_question_approval(&back_id, cx)
-                                            });
-                                        })
-                                        .child(self.text(T::FeedbackComposeBack))
-                                        .question_button_motion(9.0)
-                                        .animate_layout(
-                                            "approval-back-layout",
-                                            crate::motion::Motion::new(
-                                                80,
-                                                framer_spring_no_bounce_progress,
-                                            ),
-                                        )
-                                        .into_any_element()
-                                },
-                            ))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("approval-skip-{approval_id}")))
-                                    .track_focus(&self.header_focus_handle(
-                                        format!("approval:{approval_id}:skip"),
-                                        cx,
-                                    ))
-                                    .relative()
-                                    .child(self.approval_control_measurement(
-                                        format!("approval:{approval_id}:skip"),
-                                        cx,
-                                    ))
-                                    .focus_visible(|style| {
-                                        p::focus_ring_style(style).bg(p::hover())
-                                    })
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(p::muted())
-                                    .when(!submitting, |button| {
-                                        button.cursor_pointer().hover(|style| style.bg(p::hover()))
-                                    })
-                                    .on_click(move |_event, _window, cx| {
-                                        if !submitting {
-                                            skip_shell.update(cx, |shell, cx| {
-                                                shell.skip_question_approval(&skip_id, cx)
-                                            });
-                                        }
-                                    })
-                                    .child(locale.text(M::OnboardingSkip))
-                                    .animate_layout(
-                                        "approval-skip-layout",
-                                        crate::motion::Motion::new(
-                                            80,
-                                            framer_spring_no_bounce_progress,
-                                        ),
-                                    ),
-                            )
-                            .children(
-                                self.surfaces.render(
-                                    format!("approval-continue-{approval_id}"),
-                                    question
-                                        .multi_select
-                                        .then_some(index + 1 == questions.len()),
-                                    Duration::from_millis(100),
-                                    |last_question| {
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "approval-continue-{approval_id}"
-                                            )))
-                                            .track_focus(&self.header_focus_handle(
-                                                format!("approval:{approval_id}:continue"),
-                                                cx,
-                                            ))
-                                            .relative()
-                                            .child(self.approval_control_measurement(
-                                                format!("approval:{approval_id}:continue"),
-                                                cx,
-                                            ))
-                                            .focus_visible(|style| {
-                                                p::focus_ring_style(style).bg(p::hover())
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .bg(p::blue())
-                                            .text_size(px(11.5))
-                                            .text_color(p::primary_foreground())
-                                            .when(!has_answer || submitting, |button| {
-                                                button.opacity(0.45).cursor_not_allowed()
-                                            })
-                                            .when(has_answer && !submitting, |button| {
-                                                button
-                                                    .cursor_pointer()
-                                                    .hover(|style| style.opacity(0.9))
-                                            })
-                                            .on_click(move |_event, _window, cx| {
-                                                if has_answer && !submitting {
-                                                    continue_shell.update(cx, |shell, cx| {
-                                                        shell.continue_question_approval(
-                                                            &continue_id,
-                                                            cx,
-                                                        )
-                                                    });
-                                                }
-                                            })
-                                            .child(if last_question {
-                                                self.text(T::QuestionFinish)
-                                            } else {
-                                                self.text(T::RecoveryContinue)
-                                            })
-                                            .child(
-                                                div()
-                                                    .ml(px(8.0))
-                                                    .text_size(px(10.0))
-                                                    .opacity(0.7)
-                                                    .child(secondary_shortcut("Enter")),
-                                            )
-                                            .question_button_motion(10.0)
-                                            .animate_layout(
-                                                "approval-continue-layout",
-                                                crate::motion::Motion::new(
-                                                    80,
-                                                    framer_spring_no_bounce_progress,
-                                                ),
-                                            )
-                                            .into_any_element()
-                                    },
-                                ),
-                            ),
+                            .id(SharedString::from(format!(
+                                "approval-question-scroll-{approval_id}"
+                            )))
+                            .when_some(body_max_height, |body, max| {
+                                body.max_h(px(max)).overflow_y_scroll()
+                            })
+                            .child(question_region),
                     )
                     .into_any_element()
             }
@@ -831,7 +699,7 @@ impl ChroShell {
                             .when(submitting, |row| row.opacity(0.6).cursor_not_allowed())
                             .on_click(move |_event, _window, cx| {
                                 if !submitting {
-                                    click_shell.update(cx, |shell, cx| {
+                                    let _ = click_shell.update(cx, |shell, cx| {
                                         shell.decide_mcp_approval(&click_id, decision, cx)
                                     });
                                 }
@@ -1022,7 +890,7 @@ impl ChroShell {
                                     .hover(|style| style.bg(p::hover()))
                                     .on_click(move |_event, _window, cx| {
                                         if !submitting {
-                                            deny_shell.update(cx, |shell, cx| {
+                                            let _ = deny_shell.update(cx, |shell, cx| {
                                                 shell.decide_guarded_approval(&deny_id, false, cx)
                                             });
                                         }
@@ -1056,7 +924,7 @@ impl ChroShell {
                                     .hover(|style| style.opacity(0.9))
                                     .on_click(move |_event, _window, cx| {
                                         if !submitting {
-                                            approve_shell.update(cx, |shell, cx| {
+                                            let _ = approve_shell.update(cx, |shell, cx| {
                                                 shell.decide_guarded_approval(&approve_id, true, cx)
                                             });
                                         }
@@ -1069,20 +937,26 @@ impl ChroShell {
         };
 
         // The host (conversation composer area or session card) owns the
-        // horizontal inset so the card's edges line up with the composer.
+        // horizontal inset so the card's edges line up with the composer. In
+        // the composer's place the card takes the composer's frame.
+        let in_composer = match placement {
+            ApprovalPlacement::Composer { card, .. } => Some(card),
+            ApprovalPlacement::AboveComposer => None,
+        };
         Some(
             div()
                 .flex_none()
                 .w_full()
-                .pb(px(8.0))
+                .when(in_composer.is_none(), |slot| slot.pb(px(8.0)))
                 .child(
                     div()
                         .w_full()
                         .overflow_hidden()
-                        .rounded(px(12.0))
+                        .rounded(px(if in_composer.is_some() { 16.0 } else { 12.0 }))
                         .border_1()
                         .border_color(p::card_border())
                         .bg(p::card_bg())
+                        .when(in_composer == Some(false), |frame| frame.shadow_sm())
                         .when(submitting, |card| card.opacity(0.72))
                         .relative()
                         .child(
@@ -1107,5 +981,191 @@ impl ChroShell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The question's own header on the left; with several questions, a
+    /// back arrow, the position, and a forward arrow on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn question_header(
+        &self,
+        approval_id: &str,
+        header: &str,
+        index: usize,
+        count: usize,
+        action: QuestionAction,
+        submitting: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shell = cx.weak_entity();
+        let mut arrow =
+            |control: &'static str, glyph: &'static str, enabled: bool, tooltip: &'static str| {
+                let shell = shell.clone();
+                let id = approval_id.to_owned();
+                let key = format!("approval:{approval_id}:{control}");
+                div()
+                    .id(SharedString::from(format!(
+                        "approval-{control}-{approval_id}"
+                    )))
+                    .track_focus(&self.header_focus_handle(key.clone(), cx))
+                    .relative()
+                    .child(self.approval_control_measurement(key, cx))
+                    .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
+                    .size(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .when(!enabled, |button| button.opacity(0.35))
+                    .when(enabled, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p::hover()))
+                            .on_click(move |_event, _window, cx| {
+                                let _ = shell.update(cx, |shell, cx| match control {
+                                    "back" => shell.back_question_approval(&id, cx),
+                                    _ => shell.run_question_action(&id, cx),
+                                });
+                            })
+                    })
+                    .tooltip_text(cx, tooltip.to_owned(), ui_core::MOTION.tooltip_dense_delay)
+                    .child(icon(glyph, 12.0, p::muted()))
+            };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_h(px(36.0))
+            .pl(px(16.0))
+            .pr(px(10.0))
+            .pt(px(8.0))
+            .pb(px(2.0))
+            .text_size(px(11.5))
+            .text_color(p::muted())
+            .child(div().flex_1().min_w_0().truncate().child(header.to_owned()))
+            .when(count > 1, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(arrow(
+                            "back",
+                            "chevron-left",
+                            index > 0 && !submitting,
+                            self.text(T::FeedbackComposeBack),
+                        ))
+                        .child(div().px(px(4.0)).child(format!("{} / {count}", index + 1)))
+                        .child(arrow(
+                            "forward",
+                            "chevron-right",
+                            index + 1 < count && !submitting,
+                            self.question_action_label(action),
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The answer row's single button (Skip until answered, then Continue
+    /// or Finish), and in the composer's place the run's Stop button.
+    fn question_action_bar(
+        &self,
+        approval_id: &str,
+        action: QuestionAction,
+        submitting: bool,
+        placement: ApprovalPlacement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shell = cx.weak_entity();
+        let action_shell = shell.clone();
+        let action_id = approval_id.to_owned();
+        let key = format!("approval:{approval_id}:action");
+        let primary = action != QuestionAction::Skip;
+        let stop_tab = match placement {
+            ApprovalPlacement::Composer { tab_id, .. } if self.tab_is_sending(tab_id, cx) => {
+                Some(tab_id)
+            }
+            _ => None,
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id(SharedString::from(format!("approval-action-{approval_id}")))
+                    .track_focus(&self.header_focus_handle(key.clone(), cx))
+                    .relative()
+                    .child(self.approval_control_measurement(key, cx))
+                    .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
+                    .h(px(26.0))
+                    .px(px(11.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.0))
+                    .text_size(px(11.5))
+                    .when(primary, |button| {
+                        button.bg(p::blue()).text_color(p::primary_foreground())
+                    })
+                    .when(!primary, |button| {
+                        button
+                            .border_1()
+                            .border_color(p::card_border())
+                            .text_color(p::text())
+                    })
+                    .when(submitting, |button| {
+                        button.opacity(0.45).cursor_not_allowed()
+                    })
+                    .when(!submitting, |button| {
+                        button.cursor_pointer().hover(move |style| {
+                            if primary {
+                                style.opacity(0.9)
+                            } else {
+                                style.bg(p::hover())
+                            }
+                        })
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        if !submitting {
+                            let _ = action_shell
+                                .update(cx, |shell, cx| shell.run_question_action(&action_id, cx));
+                        }
+                    })
+                    .child(self.question_action_label(action)),
+            )
+            .when_some(stop_tab, |bar, tab_id| {
+                let stopping = self.tab_is_stopping(tab_id, cx);
+                bar.child(
+                    self.laid_out_for(
+                        vec![format!("composer.stop:{tab_id}")],
+                        crate::input_chrome::composer_action(
+                            SharedString::from(format!("approval-stop-{tab_id}")),
+                            !stopping,
+                        )
+                        .bg(p::primary_alpha(0.1))
+                        .on_click(move |_event, _window, cx| {
+                            cx.stop_propagation();
+                            if !stopping {
+                                let _ = shell
+                                    .update(cx, |shell, cx| shell.cancel_tab_prompt(tab_id, cx));
+                            }
+                        })
+                        .tooltip_text(
+                            cx,
+                            self.text(T::StopButtonLabel).to_owned(),
+                            ui_core::MOTION.tooltip_dense_delay,
+                        )
+                        .when(!stopping, |button| {
+                            button.child(icon("square", 15.0, p::blue()))
+                        })
+                        .when(stopping, |button| {
+                            button.child(crate::icons::spinner(14.0, p::blue()))
+                        }),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 }

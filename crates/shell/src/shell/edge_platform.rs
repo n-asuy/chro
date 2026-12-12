@@ -1,6 +1,6 @@
 //! What the edge toolbar needs from the window system it floats in: the
-//! window's stacking and docking, its pointer policy, a permission-free
-//! sample of global input, sounds, and the screen-region picker. A host
+//! window's stacking and docking, its pointer policy, permission-free
+//! samples of global input, sounds, and the screen-region picker. A host
 //! that opens an edge window gives every window its edge platform; main
 //! windows use it to reach the edge window.
 
@@ -30,16 +30,19 @@ pub trait EdgePlatform {
     /// Whether the window receives the pointer or lets it through to the
     /// windows below.
     fn take_pointer(&self, window: &Window, take: bool);
-    /// Reports, every tick, whether a text input has focus in the key edge
-    /// window (`typing`) and whether the edge is expanded or shows a panel
-    /// (`open`). The system input method composes only for the active app,
-    /// and the edge window does not activate the app by itself.
+    /// Reports, on every edge step, whether a text input has focus in the
+    /// key edge window (`typing`) and whether the edge is expanded or shows
+    /// a panel (`open`). The system input method composes only for the
+    /// active app, and the edge window does not activate the app by itself.
     fn text_entry(&self, window: &Window, typing: bool, open: bool);
     /// The screen side nearest the window, where a dragged toolbar lands.
     fn drop_side(&self, window: &Window) -> Side;
     /// `global` in the window's coordinates.
     fn local_cursor(&self, window: &Window, global: (f32, f32)) -> Option<(f32, f32)>;
-    fn sample(&self) -> Option<Sample>;
+    /// Global input from now on: each sample that differs from the last one
+    /// in something the edge reads (see [`crate::edge::input`]), until the
+    /// stream is dropped. `None` when the platform samples no global input.
+    fn input(&self) -> Option<futures::stream::BoxStream<'static, Sample>>;
     fn play_sound(&self, name: &str);
     /// Whether one of the app's main windows has focus.
     fn main_in_front(&self) -> bool;

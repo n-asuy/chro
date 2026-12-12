@@ -27,7 +27,7 @@ pub enum WorkspaceEntryType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceEntryDetail {
     /// Lightweight listing for fast tree hydration:
-    /// skips file metadata and defers child-presence checks.
+    /// omits metadata fields and defers child-presence checks.
     Basic,
     /// Full listing with metadata and has-children probes.
     Full,
@@ -113,6 +113,13 @@ pub struct WorkspaceFile {
     pub modified: Option<SystemTime>,
     /// True when `content` is only a bounded prefix of the file.
     pub truncated: bool,
+}
+
+impl WorkspaceFile {
+    /// A preview cannot be used as a revision of the complete document.
+    pub fn revision(&self) -> Option<String> {
+        (!self.truncated).then(|| crate::atomic_save::revision(self.content.as_bytes()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -259,96 +266,32 @@ impl FilesystemService {
         let root = workspace_root.as_ref();
         ensure_workspace_dir(root)?;
         let normalized_relative = normalize_relative_path(relative_path)?;
-        let target = if normalized_relative.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&normalized_relative)
-        };
+        let root = fs::canonicalize(root)?;
+        let target = resolve_within_root(&root, &normalized_relative)?;
         if !target.is_dir() {
             return Err(FilesystemError::NotDirectory);
         }
-
-        let base_relative = relative_path_string(&normalized_relative);
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&target)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let name_os = entry.file_name();
-            let name = name_os.to_string_lossy().to_string();
-            let entry_path = entry.path();
-            let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
-            let is_file = file_type.is_file() || (file_type.is_symlink() && entry_path.is_file());
-
-            if is_dir {
-                if !include_hidden && is_hidden(&name) {
-                    continue;
-                }
-                let absolute_child = entry_path;
-                let rel = join_relative_string(&base_relative, &name);
-                let metadata = match detail {
-                    WorkspaceEntryDetail::Basic => None,
-                    WorkspaceEntryDetail::Full => entry.metadata().ok(),
-                };
-                let display_name = get_display_name(&name, WorkspaceEntryType::Directory);
-
-                let children = if recursive {
-                    Some(self.list_workspace_entries_internal(
-                        root,
-                        Some(&rel),
-                        include_hidden,
-                        true,
-                        detail,
-                    )?)
-                } else {
-                    None
-                };
-
-                let has_children = if recursive {
-                    Some(children.as_ref().is_some_and(|c| !c.is_empty()))
-                } else {
-                    match detail {
-                        WorkspaceEntryDetail::Basic => None,
-                        WorkspaceEntryDetail::Full => Some(directory_has_visible_entries(
-                            &absolute_child,
-                            include_hidden,
-                        )?),
-                    }
-                };
-
-                entries.push(WorkspaceEntry {
-                    entry_type: WorkspaceEntryType::Directory,
-                    name,
-                    display_name,
-                    relative_path: rel,
-                    extension: None,
-                    has_children,
-                    size: None,
-                    modified: metadata.as_ref().and_then(|m| m.modified().ok()),
-                    created: metadata.and_then(|m| m.created().ok()),
-                    children,
-                });
-            } else if is_file {
-                let rel = join_relative_string(&base_relative, &name);
-                let metadata = match detail {
-                    WorkspaceEntryDetail::Basic => None,
-                    WorkspaceEntryDetail::Full => entry.metadata().ok(),
-                };
-                let display_name = get_display_name(&name, WorkspaceEntryType::File);
-                entries.push(WorkspaceEntry {
-                    entry_type: WorkspaceEntryType::File,
-                    name,
-                    display_name,
-                    relative_path: rel,
-                    extension: extract_extension(name_os.as_ref()),
-                    has_children: None,
-                    size: metadata.as_ref().map(|m| m.len()),
-                    modified: metadata.as_ref().and_then(|m| m.modified().ok()),
-                    created: metadata.and_then(|m| m.created().ok()),
-                    children: None,
-                });
-            }
-        }
-
+        let depth = if recursive {
+            usize::MAX
+        } else if detail == WorkspaceEntryDetail::Full {
+            2
+        } else {
+            1
+        };
+        let tree = walk_workspace(
+            &root,
+            &target,
+            normalized_relative,
+            depth,
+            include_hidden,
+            &mut Default::default(),
+        )?;
+        let mut entries = tree
+            .children
+            .unwrap_or_default()
+            .into_iter()
+            .map(|node| node.into_entry(recursive, detail))
+            .collect::<Vec<_>>();
         entries.sort_by(compare_entries);
         Ok(entries)
     }
@@ -495,6 +438,24 @@ impl FilesystemService {
             modified: metadata.modified().ok(),
             truncated: false,
         })
+    }
+
+    /// Perform a bounded read-modify-write using the caller's document revision.
+    /// The atomic save rechecks it after the transformation and before rename.
+    pub fn edit_workspace_file(
+        &self,
+        root: impl AsRef<Path>,
+        relative: &str,
+        expected_revision: &str,
+        edit: impl FnOnce(&str) -> Result<String, FilesystemError>,
+    ) -> Result<WorkspaceFile, FilesystemError> {
+        let root = root.as_ref();
+        let document = self.read_workspace_file(root, relative)?;
+        if document.revision().as_deref() != Some(expected_revision) {
+            return Err(FilesystemError::RevisionConflict);
+        }
+        let updated = edit(&document.content)?;
+        self.write_workspace_file_with_revision(root, relative, &updated, Some(expected_revision))
     }
 
     /// Write binary content to a file within the workspace.
@@ -664,21 +625,62 @@ impl FilesystemService {
             return Err(FilesystemError::AlreadyExists);
         }
 
-        if let Some(parent) = dest_target.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
+        if source_target.is_dir() && dest_target.starts_with(&source_target) {
+            return Err(FilesystemError::InvalidRelativePath);
+        }
+        // Preflight the entire source before publishing any destination.
+        let canonical_root = fs::canonicalize(root)?;
+        let tree = walk_workspace(
+            &canonical_root,
+            &source_target,
+            PathBuf::new(),
+            usize::MAX,
+            true,
+            &mut Default::default(),
+        )?;
+        let has_children = tree
+            .children
+            .as_ref()
+            .is_some_and(|children| !children.is_empty());
+        let mut pending = vec![tree];
+        while let Some(node) = pending.pop() {
+            let destination_relative = dest_normalized.join(&node.relative);
+            let destination = resolve_within_root(root, &destination_relative)?;
+            let parent = destination
+                .parent()
+                .ok_or(FilesystemError::InvalidRelativePath)?;
+            fs::create_dir_all(parent)?;
+            if node.metadata.is_dir() {
+                fs::create_dir(&destination)?;
+            } else {
+                let source = fs::canonicalize(&node.path)?;
+                if source != node.canonical || !source.starts_with(&canonical_root) {
+                    return Err(FilesystemError::RevisionConflict);
+                }
+                let staged = tempfile::Builder::new()
+                    .prefix(".chro-save-")
+                    .tempfile_in(parent)?;
+                fs::copy(source, staged.path())?;
+                staged.as_file().sync_all()?;
+                if resolve_within_root(root, &destination_relative)? != destination {
+                    return Err(FilesystemError::RevisionConflict);
+                }
+                staged
+                    .persist_noclobber(&destination)
+                    .map_err(|error| error.error)?;
+                #[cfg(unix)]
+                fs::File::open(parent)?.sync_all()?;
             }
+            pending.extend(node.children.unwrap_or_default());
         }
 
         if source_target.is_dir() {
-            copy_dir_recursive(&source_target, &dest_target)?;
             let name = dest_normalized
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let display_name = get_display_name(&name, WorkspaceEntryType::Directory);
             let metadata = fs::metadata(&dest_target).ok();
-            let has_children = directory_has_visible_entries(&dest_target, true)?;
             Ok(WorkspaceEntry {
                 entry_type: WorkspaceEntryType::Directory,
                 name,
@@ -692,7 +694,6 @@ impl FilesystemService {
                 children: None,
             })
         } else {
-            fs::copy(&source_target, &dest_target)?;
             let name = dest_normalized
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -814,20 +815,126 @@ fn resolve_within_root(
     Ok(resolved)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), FilesystemError> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let entry_path = entry.path();
-        let file_name = entry.file_name();
-        let dest_path = dst.join(&file_name);
-        if entry_path.is_dir() {
-            copy_dir_recursive(&entry_path, &dest_path)?;
+/// One traversal policy for listing and copying: follow only symlinks whose
+/// canonical targets stay inside the canonical root. Ancestor aliases are
+/// rejected as cycles; aliases to other contained subtrees remain valid.
+struct WalkNode {
+    path: PathBuf,
+    canonical: PathBuf,
+    relative: PathBuf,
+    metadata: fs::Metadata,
+    children: Option<Vec<WalkNode>>,
+}
+
+fn walk_workspace(
+    root: &Path,
+    path: &Path,
+    relative: PathBuf,
+    depth: usize,
+    include_hidden: bool,
+    ancestors: &mut std::collections::HashSet<PathBuf>,
+) -> Result<WalkNode, FilesystemError> {
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(root) {
+        return Err(FilesystemError::OutsideWorkspace);
+    }
+    let metadata = fs::metadata(&canonical)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(FilesystemError::NotFile);
+    }
+    let children = if metadata.is_dir() && depth > 0 {
+        if !ancestors.insert(canonical.clone()) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "workspace directory cycle").into(),
+            );
+        }
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&canonical)? {
+            let entry = entry?;
+            // Hidden files remain visible, matching the existing tree contract.
+            if !include_hidden
+                && is_hidden(&entry.file_name().to_string_lossy())
+                && entry.path().is_dir()
+            {
+                continue;
+            }
+            children.push(walk_workspace(
+                root,
+                &entry.path(),
+                relative.join(entry.file_name()),
+                depth - 1,
+                include_hidden,
+                ancestors,
+            )?);
+        }
+        ancestors.remove(&canonical);
+        Some(children)
+    } else {
+        None
+    };
+    Ok(WalkNode {
+        path: path.to_path_buf(),
+        canonical,
+        relative,
+        metadata,
+        children,
+    })
+}
+
+impl WalkNode {
+    fn into_entry(self, recursive: bool, detail: WorkspaceEntryDetail) -> WorkspaceEntry {
+        let is_dir = self.metadata.is_dir();
+        let entry_type = if is_dir {
+            WorkspaceEntryType::Directory
         } else {
-            fs::copy(&entry_path, &dest_path)?;
+            WorkspaceEntryType::File
+        };
+        let name = self
+            .relative
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let has_children = is_dir.then(|| {
+            self.children
+                .as_ref()
+                .is_some_and(|children| !children.is_empty())
+        });
+        let children = if recursive && is_dir {
+            let mut entries = self
+                .children
+                .unwrap_or_default()
+                .into_iter()
+                .map(|node| node.into_entry(true, detail))
+                .collect::<Vec<_>>();
+            entries.sort_by(compare_entries);
+            Some(entries)
+        } else {
+            None
+        };
+        WorkspaceEntry {
+            display_name: get_display_name(&name, entry_type),
+            extension: (!is_dir)
+                .then(|| extract_extension(OsStr::new(&name)))
+                .flatten(),
+            name,
+            entry_type,
+            relative_path: relative_path_string(&self.relative),
+            has_children: if recursive || detail == WorkspaceEntryDetail::Full {
+                has_children
+            } else {
+                None
+            },
+            size: (!is_dir && detail == WorkspaceEntryDetail::Full).then_some(self.metadata.len()),
+            modified: (detail == WorkspaceEntryDetail::Full)
+                .then(|| self.metadata.modified().ok())
+                .flatten(),
+            created: (detail == WorkspaceEntryDetail::Full)
+                .then(|| self.metadata.created().ok())
+                .flatten(),
+            children,
         }
     }
-    Ok(())
 }
 
 fn normalize_relative_path(relative: Option<&str>) -> Result<PathBuf, FilesystemError> {
@@ -859,45 +966,6 @@ fn relative_path_string(path: &Path) -> String {
             .collect::<Vec<_>>()
             .join("/")
     }
-}
-
-fn join_relative_string(base: &str, name: &str) -> String {
-    if base.is_empty() {
-        name.to_string()
-    } else {
-        format!("{}/{}", base, name)
-    }
-}
-
-fn directory_has_visible_entries(
-    path: &Path,
-    include_hidden: bool,
-) -> Result<bool, FilesystemError> {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(FilesystemError::Io(err)),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let entry_path = entry.path();
-        let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
-        let is_file = file_type.is_file() || (file_type.is_symlink() && entry_path.is_file());
-
-        if is_dir {
-            if !include_hidden && is_hidden(&name_str) {
-                continue;
-            }
-            return Ok(true);
-        }
-        if is_file {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn is_hidden(name: &str) -> bool {
@@ -985,6 +1053,81 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn checked_document_edits_reject_stale_reads_and_intervening_writers() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let service = FilesystemService::new();
+        let document = service.read_workspace_file(root.path(), "note.md").unwrap();
+        let revision = document.revision().unwrap();
+        let result = service.edit_workspace_file(root.path(), "note.md", &revision, |_| {
+            fs::write(&path, "external").unwrap();
+            Ok("editor".into())
+        });
+        assert!(matches!(result, Err(FilesystemError::RevisionConflict)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        assert!(matches!(
+            service.edit_workspace_file(root.path(), "note.md", &revision, |_| panic!(
+                "stale edit must not run"
+            )),
+            Err(FilesystemError::RevisionConflict)
+        ));
+        let fresh = service
+            .read_workspace_file(root.path(), "note.md")
+            .unwrap()
+            .revision()
+            .unwrap();
+        let saved = service
+            .edit_workspace_file(root.path(), "note.md", &fresh, |content| {
+                Ok(format!("{content} edited"))
+            })
+            .unwrap();
+        assert_eq!(saved.content, "external edited");
+        assert_ne!(saved.revision(), Some(fresh));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_walk_rejects_cycles_and_copying_into_descendants() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("source")).unwrap();
+        std::os::unix::fs::symlink(".", root.path().join("source/loop")).unwrap();
+        let service = FilesystemService::new();
+        assert!(service
+            .list_workspace_entries_recursive(root.path(), None, true)
+            .is_err());
+        assert!(service
+            .copy_workspace_entry(root.path(), "source", "copy")
+            .is_err());
+        assert!(!root.path().join("copy").exists());
+        assert!(matches!(
+            service.copy_workspace_entry(root.path(), "source", "source/child/copy"),
+            Err(FilesystemError::InvalidRelativePath)
+        ));
+        assert!(!root.path().join("source/child").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_operations_reject_escaping_symlinks_before_copying() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("source")).unwrap();
+        fs::write(outside.path().join("secret"), "private").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("source/escape")).unwrap();
+        let service = FilesystemService::new();
+        assert!(matches!(
+            service.list_workspace_entries_recursive(root.path(), Some("source"), true),
+            Err(FilesystemError::OutsideWorkspace)
+        ));
+        assert!(matches!(
+            service.copy_workspace_entry(root.path(), "source", "copy"),
+            Err(FilesystemError::OutsideWorkspace)
+        ));
+        assert!(!root.path().join("copy").exists());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

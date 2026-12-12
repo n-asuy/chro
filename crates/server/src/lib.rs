@@ -2,10 +2,9 @@ use std::fs::OpenOptions;
 
 use anyhow::{anyhow, Context};
 use axum::middleware;
-use db::DBService;
 use fd_lock::RwLock as FileRwLock;
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, RuntimeOptions};
+use local_runtime::RuntimeOptions;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
@@ -27,11 +26,6 @@ mod app_state;
 pub mod args;
 mod asset_roots;
 mod auth;
-mod browser_session;
-mod web_session;
-// `ErrorBody` is a wire body built once on the way out of a command.
-#[allow(clippy::result_large_err)]
-pub mod cli;
 mod constants;
 mod cors;
 mod errors;
@@ -48,6 +42,7 @@ mod shutdown;
 mod startup_gate;
 #[cfg(test)]
 mod test_support;
+mod web_session;
 
 pub(crate) use app_state::AppState;
 pub(crate) use constants::MAX_IMAGE_UPLOAD_BYTES;
@@ -260,7 +255,13 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     // the bootstrap and is awaited when the router is assembled.
     let web_bundle = tokio::task::spawn_blocking(routes::frontend::WebBundle::load);
 
-    let log_db_path = args.db_path.clone().unwrap_or_else(DBService::default_path);
+    if args.db_path.is_none() {
+        settings::migrate_legacy_server_data()?;
+    }
+    let log_db_path = args
+        .db_path
+        .clone()
+        .unwrap_or_else(settings::server_database_path);
     info!(path = %log_db_path.display(), "using sqlite");
 
     // Claim the network address and the database before bootstrapping the
@@ -303,7 +304,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
 
     analytics::dev::record_startup("runtime_bootstrap_started");
     let runtime = LocalRuntime::bootstrap(RuntimeOptions {
-        user_id: "desktop".to_string(),
         db_path: args.db_path.clone(),
     })
     .await
@@ -332,7 +332,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     analytics::dev::record_startup("legacy_general_adoption_finished");
     runtime.start_automations();
     let state = AppState::new(runtime.clone(), identity.clone());
-    let state_browser_handle = state.browser().clone();
 
     let (startup_opener, startup_gate) = startup_gate::StartupGate::closed();
     let mobile_startup = state.begin_mobile_startup();
@@ -451,7 +450,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
             "watching owner process; will shut down if it exits"
         );
     }
-    let browser_for_shutdown = state_browser_handle.clone();
     let shutdown = async move {
         tokio::select! {
             _ = shutdown_signal() => info!("received shutdown signal"),
@@ -459,7 +457,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
                 info!(parent_pid = ?parent_pid, "owner process exited; shutting down chro-server");
             }
         }
-        browser_for_shutdown.shutdown_all().await;
     };
     analytics::dev::record_startup("http_serving_started");
     let _ = serving_started.send(());

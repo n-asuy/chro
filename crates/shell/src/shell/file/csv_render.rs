@@ -127,9 +127,13 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let kind = editor_view::detect_document_kind(path, false);
-        if let Some(view) =
-            self.file_codemirror_content(resource, path, kind, self.file_document_size(resource))
-        {
+        if let Some(view) = self.file_codemirror_content(
+            resource,
+            path,
+            kind,
+            self.file_document_size(resource, cx),
+            cx,
+        ) {
             return Some(
                 div()
                     .size_full()
@@ -148,8 +152,10 @@ impl ChroShell {
         let anchor = csv.anchor;
         let input = csv.cell_input.clone();
         let focus = csv.focus.clone();
-        let dirty = editor.buffer.is_dirty();
-        let saving = editor.active_save.is_some();
+        let (dirty, saving) = {
+            let document = editor.doc();
+            (document.buffer.is_dirty(), document.is_writing())
+        };
         let status = if saving {
             self.text(T::SavingButton)
         } else if dirty {
@@ -168,7 +174,7 @@ impl ChroShell {
             state.clone()
         };
         let total_width = 48.0 + column_count as f32 * 168.0;
-        let list_shell = cx.entity();
+        let list_shell = cx.weak_entity();
         let list_resource = resource.clone();
         let key_resource = resource.clone();
         let save_resource = resource.clone();
@@ -330,12 +336,16 @@ impl ChroShell {
                                                 move |row_index, _window, cx| {
                                                     let values = rows[row_index].clone();
                                                     let resource = list_resource.clone();
-                                                    list_shell.update(cx, |shell, cx| {
-                                                        shell.file_csv_grid_row(
-                                                            resource, row_index, values, active,
-                                                            anchor, cx,
-                                                        )
-                                                    })
+                                                    list_shell
+                                                        .update(cx, |shell, cx| {
+                                                            shell.file_csv_grid_row(
+                                                                resource, row_index, values,
+                                                                active, anchor, cx,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|_| {
+                                                            div().into_any_element()
+                                                        })
                                                 },
                                             )
                                             .size_full(),

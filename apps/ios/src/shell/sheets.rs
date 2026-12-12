@@ -1,8 +1,8 @@
 //! The app's bottom sheet: the phone's form of a desktop menu, popover or
-//! dialog (SwiftUI app: DesignSystem/Sheets.swift). One sheet shows at a
-//! time; presenting another replaces it. The rise and fall are a spring
-//! sampled per frame and applied as the panel's offset, so content a sheet
-//! loads a moment later moves with it. Dragging the grabber down lowers it.
+//! dialog. One sheet shows at a time; presenting another replaces it. The rise
+//! and fall are a spring sampled per frame and applied as the panel's offset,
+//! so content a sheet loads a moment later moves with it. Dragging the grabber
+//! down lowers it.
 use super::motion::Motion;
 use crate::theme::ThemeExt;
 use gpui::{
@@ -120,6 +120,12 @@ impl Render for Sheets {
         }
         let p = cx.palette().clone();
         let screen = window.viewport_size().height;
+        let keyboard = window.insets().ime.bottom;
+        let bottom_padding = if keyboard > px(0.) {
+            (keyboard + px(12.)).max(px(30.))
+        } else {
+            px(30.)
+        };
         let scrim = self
             .layers
             .iter()
@@ -135,7 +141,8 @@ impl Render for Sheets {
                 .inset_0()
                 .bg(scrim_color)
                 .when(presented, |s| {
-                    s.on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+                    s.occlude()
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
                 }),
         );
         for layer in &self.layers {
@@ -158,10 +165,11 @@ impl Render for Sheets {
                     .when(layer.tall, |panel| panel.h(screen * 0.92))
                     .flex()
                     .flex_col()
-                    // 30pt above the screen's bottom edge, as the SwiftUI sheet sits.
-                    .pb(px(30.))
+                    // 30pt above the screen's bottom edge, or above the keyboard.
+                    .pb(bottom_padding)
                     .rounded_t(px(12.))
                     .bg(p.bg)
+                    .occlude()
                     // Taps on the panel stay in the panel.
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
@@ -275,5 +283,60 @@ mod tests {
             sheets.release(id, cx);
             assert!(!sheets.is_presented());
         });
+    }
+
+    #[gpui::test]
+    fn taps_while_a_sheet_is_presented_do_not_reach_the_screen_under_it(cx: &mut TestAppContext) {
+        use gpui::{point, Modifiers};
+
+        struct Host {
+            under_clicks: Rc<Cell<usize>>,
+            sheets: gpui::Entity<Sheets>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.under_clicks.clone();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("under")
+                            .size_full()
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+                    .child(self.sheets.clone())
+            }
+        }
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let under_clicks = Rc::new(Cell::new(0));
+        let (host, cx) = {
+            let under_clicks = under_clicks.clone();
+            cx.add_window_view(move |_, cx| Host {
+                under_clicks,
+                sheets: cx.new(|_| Sheets::default()),
+            })
+        };
+        let sheets = host.read_with(cx, |h, _| h.sheets.clone());
+        sheets.update_in(cx, |sheets, _, cx| {
+            sheets.present(cx.new(|_| Content).into(), false, cx);
+            sheets.layers[0].motion = Motion::new(1., 1., Instant::now());
+        });
+        cx.run_until_parked();
+
+        let viewport = host.update_in(cx, |_, window, _| window.viewport_size());
+        // Tap inside the sheet panel near the bottom.
+        cx.simulate_click(
+            point(px(80.), viewport.height - px(40.)),
+            Modifiers::default(),
+        );
+        assert_eq!(under_clicks.get(), 0);
+        sheets.read_with(cx, |s, _| assert!(s.is_presented()));
+
+        // Tap on the scrim above the sheet: dismisses the sheet without clicking through.
+        cx.simulate_click(point(px(80.), px(20.)), Modifiers::default());
+        assert_eq!(under_clicks.get(), 0);
+        sheets.read_with(cx, |s, _| assert!(!s.is_presented()));
     }
 }

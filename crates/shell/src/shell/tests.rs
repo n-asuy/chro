@@ -1,3 +1,4 @@
+use super::browser::normalize_browser_url;
 use super::{
     activity_group_summary, activity_runs, approval_hover_geometry, approval_hover_opacity,
     approval_question_spring_progress, approval_question_transition_height,
@@ -15,29 +16,29 @@ use super::{
     is_direct_binary_view_path, is_excalidraw_document, is_image_path, is_markdown_path,
     is_pdf_path, is_video_path, looks_like_conversation_file_path, match_global_workspace_shortcut,
     match_workspace_leader, message_action_transition_opacity, next_conversation_find_index,
-    normalize_browser_url, normalize_conversation_chapter_headings,
-    normalize_conversation_file_path_href, normalized_excalidraw_document,
-    optimistic_conversation_entry, optimistic_new_task_row, parse_excalidraw_ipc_document,
-    place_pointer_overlay, preserve_code_line_whitespace, prompt_queue_may_auto_dispatch,
-    remove_composer_trigger, replace_composer_trigger_range, resolve_diff_reveal_path,
-    resolve_markdown_image_urls, right_panel_segment_key_action, run_has_user_message,
-    run_with_model_info, safe_external_url, secondary_shortcut_on, send_now_poll, send_now_start,
-    shell_command_spans, shimmer_highlights, skill_matches_panel_filters, skill_tree_path,
-    source_control_tree_mode, split_composer_file_path, strip_file_line_column_suffix,
-    tasks_with_ui_overlays, thinking_shimmer_color, thinking_toggle_key, tool_action_label,
-    tool_should_default_expand, tool_status_detail, tool_status_in_turn, tree_path_contains_hidden,
-    work_section_heading, work_section_summary, ActivityRunKind, ApprovalRowGeometry,
-    ApprovalSelectionBoundaryKind, ComposerPopoverView, ConfirmationButton, ConfirmationKeyAction,
-    ConversationInlinePiece, ConversationInlineStyle, ConversationInlineText,
-    ConversationLinkAction, ConversationListContent, ConversationMarkdownBlock,
-    ConversationMarkdownDocument, ConversationMarkdownImage, ConversationRowProjection,
-    DiffRevealRequest, DiffRevealSettler, ExecutionOptionsState, GlobalWorkspaceShortcut, Locale,
-    PendingPromptPhase, PendingPromptState, PendingTaskOverlay, ResolvedLocalImage,
-    ReviewChangeKind, ReviewFileRow, RichConversationRow, RichConversationRowKind,
-    RightPanelSegmentKeyAction, SendNowPoll, SendNowStart, ShellToken, SkillsProviderFilter,
-    SkillsScopeFilter, CONTENT_MAX_WIDTH, CONVERSATION_LIST_OVERDRAW,
-    CONVERSATION_MESSAGE_PADDING_X, MARKDOWN_MAX_WIDTH, PANE_CARD_RADIUS, PANE_GAP, TAB_BAR_HEIGHT,
-    TAB_HEIGHT, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TOP_BAR_HEIGHT,
+    normalize_conversation_chapter_headings, normalize_conversation_file_path_href,
+    normalized_excalidraw_document, optimistic_conversation_entry, optimistic_new_task_row,
+    parse_excalidraw_ipc_document, place_pointer_overlay, preserve_code_line_whitespace,
+    prompt_queue_may_auto_dispatch, remove_composer_trigger, replace_composer_trigger_range,
+    resolve_diff_reveal_path, resolve_markdown_image_urls, right_panel_segment_key_action,
+    run_has_user_message, run_with_model_info, safe_external_url, secondary_shortcut_on,
+    send_now_poll, send_now_start, shell_command_spans, shimmer_highlights,
+    skill_matches_panel_filters, skill_tree_path, source_control_tree_mode,
+    split_composer_file_path, strip_file_line_column_suffix, tasks_with_ui_overlays,
+    thinking_shimmer_color, thinking_toggle_key, tool_action_label, tool_should_default_expand,
+    tool_status_detail, tool_status_in_turn, tree_path_contains_hidden, work_section_heading,
+    work_section_summary, ActivityRunKind, ApprovalRowGeometry, ApprovalSelectionBoundaryKind,
+    ComposerPopoverView, ConfirmationButton, ConfirmationKeyAction, ConversationInlinePiece,
+    ConversationInlineStyle, ConversationInlineText, ConversationLinkAction,
+    ConversationListContent, ConversationMarkdownBlock, ConversationMarkdownDocument,
+    ConversationMarkdownImage, ConversationRowProjection, DiffRevealRequest, DiffRevealSettler,
+    ExecutionOptionsState, GlobalWorkspaceShortcut, Locale, PendingPromptPhase, PendingPromptState,
+    PendingTaskOverlay, ResolvedLocalImage, ReviewChangeKind, ReviewFileRow, RichConversationRow,
+    RichConversationRowKind, RightPanelSegmentKeyAction, SendNowPoll, SendNowStart,
+    SessionActivity, SessionOutcome, ShellToken, SkillsProviderFilter, SkillsScopeFilter,
+    CONTENT_MAX_WIDTH, CONVERSATION_LIST_OVERDRAW, CONVERSATION_MESSAGE_PADDING_X,
+    MARKDOWN_MAX_WIDTH, PANE_CARD_RADIUS, PANE_GAP, TAB_BAR_HEIGHT, TAB_HEIGHT, TAB_MAX_WIDTH,
+    TAB_MIN_WIDTH, TOP_BAR_HEIGHT,
 };
 use super::{editor_reveal_offset, line_start_utf16, T};
 
@@ -1198,6 +1199,7 @@ fn promoted_task_overlay_survives_until_authoritative_raw_task_arrives() {
     let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(11));
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let optimistic = backend_protocol::Task {
+        title_pinned: false,
         id: task_id,
         slug: None,
         project_id,
@@ -1243,8 +1245,8 @@ fn promoted_task_overlay_survives_until_authoritative_raw_task_arrives() {
     assert_eq!(displayed, vec![authoritative]);
 }
 
-#[test]
-fn closing_a_tab_mid_run_drops_its_optimistic_running_row() {
+#[gpui::test]
+fn closing_a_tab_mid_run_drops_its_optimistic_running_row(cx: &mut gpui::TestAppContext) {
     let tab_id = TabId(Uuid::from_u128(53));
     let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(59));
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
@@ -1252,46 +1254,34 @@ fn closing_a_tab_mid_run_drops_its_optimistic_running_row() {
     settled.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(61));
     settled.title = "Server title".into();
     settled.status = backend_protocol::TaskStatus::Completed;
-    settled.active_session_id = None;
 
-    let mut state = crate::shell::session::SessionState::default();
-    state.pending_prompts.insert(
+    let mut state = state_with_send(
+        cx,
         tab_id,
-        PendingPromptState {
-            task_id: Some(settled.id),
-            phase: PendingPromptPhase::Running {
-                run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(67)),
-            },
-            restoration: None,
-            retry_queue_item: None,
+        Some(settled.id),
+        PendingPromptPhase::Running {
+            run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(67)),
         },
-    );
-    state.pending_task_rows.insert(
-        tab_id,
         PendingTaskOverlay {
             task: optimistic_new_task_row(tab_id, project_id, "Prompt".into(), timestamp),
-            known_task_ids: HashSet::new(),
-            started_without_task: true,
+            target: None,
             submitted_at: timestamp,
-            run_id: None,
         },
     );
+    state.set_backend_tasks(vec![settled.clone()]);
 
-    state.retain_pending_prompt_tabs(&HashSet::new());
+    assert_eq!(state.activity(&settled), SessionActivity::Running);
 
-    assert!(state.pending_prompts.is_empty());
+    state.retain_send_tabs(&HashSet::new());
+
+    assert!(state.read(|store| store.local().pending_prompts.is_empty()));
     assert!(
-        state.pending_task_rows.is_empty(),
+        state.read(|store| store.local().pending_task_rows.is_empty()),
         "a closed tab keeps no optimistic row; nothing is left to reconcile it away"
     );
-    let displayed = tasks_with_ui_overlays(
-        std::slice::from_ref(&settled),
-        &HashMap::new(),
-        &state.pending_task_rows,
-        &HashMap::new(),
-    );
     assert_eq!(
-        displayed[0].active_session_id, None,
+        state.activity(&settled),
+        SessionActivity::Idle(SessionOutcome::Completed),
         "the finished session must stop showing as running"
     );
 }
@@ -1359,155 +1349,274 @@ fn integration_hints_say_why_a_button_is_inert_and_what_a_merge_will_do() {
     );
 }
 
-#[test]
-fn a_session_the_backend_settled_stops_showing_as_running_without_its_tab_reconciling() {
+#[gpui::test]
+fn a_session_the_backend_settled_stops_showing_as_running_without_its_tab_reconciling(
+    cx: &mut gpui::TestAppContext,
+) {
     // A follow-up was accepted, then nothing reconciled the tab (its run
-    // stream is not loaded). Once the task row shows no active session and was
-    // updated after the send, the overlay must not keep forcing the optimistic
-    // active session onto the real row.
+    // stream is not loaded). Once the task row shows no run active and was
+    // updated after the send, the send no longer keeps the session running.
     let tab_id = TabId(Uuid::from_u128(71));
     let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(73));
     let sent_at = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let mut task = optimistic_new_task_row(tab_id, project_id, "Session".into(), sent_at);
     task.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(79));
     task.created_at -= chrono::Duration::hours(1);
-    let mut overlay_task = task.clone();
-    overlay_task.active_session_id = Some(tab_id.as_uuid());
-    let pending_rows = HashMap::from([(
+    let mut state = state_with_send(
+        cx,
         tab_id,
-        PendingTaskOverlay {
-            task: overlay_task,
-            known_task_ids: HashSet::new(),
-            started_without_task: false,
-            submitted_at: sent_at,
-            run_id: Some(backend_protocol::RunId::from_uuid(Uuid::from_u128(83))),
+        Some(task.id),
+        PendingPromptPhase::Running {
+            run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(83)),
         },
-    )]);
+        PendingTaskOverlay {
+            task: task.clone(),
+            target: Some(task.id),
+            submitted_at: sent_at,
+        },
+    );
+    let mut running = task.clone();
+    running.status = backend_protocol::TaskStatus::InProgress;
+    running.updated_at = sent_at + chrono::Duration::milliseconds(100);
+    state.set_backend_tasks(vec![running.clone()]);
+    assert_eq!(state.activity(&running), SessionActivity::Running);
+
     let mut settled = task.clone();
     settled.status = backend_protocol::TaskStatus::Completed;
-    settled.active_session_id = None;
     settled.updated_at = sent_at + chrono::Duration::milliseconds(300);
-
-    let displayed = tasks_with_ui_overlays(
-        std::slice::from_ref(&settled),
-        &HashMap::new(),
-        &pending_rows,
-        &HashMap::new(),
+    state.set_backend_tasks(vec![settled.clone()]);
+    assert_eq!(state.display_tasks().tasks.as_ref(), &vec![settled.clone()]);
+    assert_eq!(
+        state.activity(&settled),
+        SessionActivity::Idle(SessionOutcome::Completed)
     );
-    assert_eq!(displayed, vec![settled]);
 }
 
-#[test]
-fn an_unaccepted_submission_keeps_its_row_running_through_unrelated_updates() {
+/// A session store in a test app, edited the way the window edits it.
+struct TestSessions<'a> {
+    store: gpui::Entity<crate::shell::session::SessionStore>,
+    cx: &'a mut gpui::TestAppContext,
+}
+
+impl TestSessions<'_> {
+    fn set_backend_tasks(&mut self, tasks: Vec<backend_protocol::Task>) {
+        self.store.update(self.cx, |store, cx| {
+            store.list_tasks(tasks, cx);
+        });
+    }
+
+    fn send(&mut self, tab_id: TabId, pending: PendingPromptState, overlay: PendingTaskOverlay) {
+        self.store.update(self.cx, |store, cx| {
+            store.write_local(cx, |local| {
+                local.pending_prompts.insert(tab_id, pending);
+                local.pending_task_rows.insert(tab_id, overlay);
+            })
+        });
+    }
+
+    fn retain_send_tabs(&mut self, live: &HashSet<TabId>) {
+        self.store
+            .update(self.cx, |store, cx| store.retain_send_tabs(live, cx));
+    }
+
+    fn read<R>(&mut self, read: impl FnOnce(&crate::shell::session::SessionStore) -> R) -> R {
+        self.store.read_with(self.cx, |store, _| read(store))
+    }
+
+    fn activity(&mut self, task: &backend_protocol::Task) -> SessionActivity {
+        self.read(|store| store.activity(task))
+    }
+
+    fn display_tasks(&mut self) -> crate::shell::session::TaskList {
+        self.read(|store| store.display_tasks())
+    }
+}
+
+/// A session store holding one tab's send and its row.
+fn state_with_send(
+    cx: &mut gpui::TestAppContext,
+    tab_id: TabId,
+    task_id: Option<backend_protocol::TaskId>,
+    phase: PendingPromptPhase,
+    overlay: PendingTaskOverlay,
+) -> TestSessions<'_> {
+    let store = cx
+        .update(|cx| gpui::AppContext::new(cx, |_| crate::shell::session::SessionStore::default()));
+    let mut state = TestSessions { store, cx };
+    state.send(
+        tab_id,
+        PendingPromptState {
+            task_id,
+            phase,
+            restoration: None,
+            retry_queue_item: None,
+        },
+        overlay,
+    );
+    state
+}
+
+#[gpui::test]
+fn an_unaccepted_submission_keeps_its_row_running_through_unrelated_updates(
+    cx: &mut gpui::TestAppContext,
+) {
     // Before the backend accepts the run, an update to the task row (a rename,
-    // say) says nothing about the send, so the optimistic session stays.
+    // say) says nothing about the send, so the session stays running.
     let tab_id = TabId(Uuid::from_u128(89));
     let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(97));
     let sent_at = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let mut task = optimistic_new_task_row(tab_id, project_id, "Session".into(), sent_at);
     task.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(101));
-    let overlay_task = task.clone();
-    let pending_rows = HashMap::from([(
+    let mut state = state_with_send(
+        cx,
         tab_id,
+        Some(task.id),
+        PendingPromptPhase::Creating,
         PendingTaskOverlay {
-            task: overlay_task,
-            known_task_ids: HashSet::new(),
-            started_without_task: false,
+            task: task.clone(),
+            target: Some(task.id),
             submitted_at: sent_at,
-            run_id: None,
         },
-    )]);
-    let mut renamed = task.clone();
-    renamed.active_session_id = None;
-    renamed.updated_at = sent_at + chrono::Duration::seconds(1);
-
-    let displayed = tasks_with_ui_overlays(
-        std::slice::from_ref(&renamed),
-        &HashMap::new(),
-        &pending_rows,
-        &HashMap::new(),
     );
-    assert_eq!(displayed[0].active_session_id, Some(tab_id.as_uuid()));
+    let mut renamed = task.clone();
+    renamed.title = "Renamed".into();
+    renamed.status = backend_protocol::TaskStatus::Completed;
+    renamed.updated_at = sent_at + chrono::Duration::seconds(1);
+    state.set_backend_tasks(vec![renamed.clone()]);
+
+    assert_eq!(state.activity(&renamed), SessionActivity::Running);
 }
 
-#[test]
-fn new_task_row_is_visible_before_create_response_without_entering_raw_truth() {
+#[gpui::test]
+fn new_task_row_is_visible_before_create_response_without_entering_raw_truth(
+    cx: &mut gpui::TestAppContext,
+) {
     let tab_id = TabId(Uuid::from_u128(19));
     let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(23));
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let pending = optimistic_new_task_row(tab_id, project_id, "New task prompt".into(), timestamp);
-    let pending_rows = HashMap::from([(
+    let mut state = state_with_send(
+        cx,
         tab_id,
+        None,
+        PendingPromptPhase::Creating,
         PendingTaskOverlay {
             task: pending.clone(),
-            known_task_ids: HashSet::new(),
-            started_without_task: true,
+            target: None,
             submitted_at: timestamp,
-            run_id: None,
         },
-    )]);
-    let raw = Vec::new();
+    );
 
-    let displayed = tasks_with_ui_overlays(&raw, &HashMap::new(), &pending_rows, &HashMap::new());
-    assert_eq!(displayed, vec![pending]);
+    let displayed = state.display_tasks();
+    assert_eq!(displayed.tasks.as_ref(), &vec![pending.clone()]);
     assert!(
-        raw.is_empty(),
+        state.read(|store| store.backend_tasks().is_empty()),
         "UI projection must not mutate raw task truth"
     );
-    assert_eq!(displayed[0].active_session_id, Some(tab_id.as_uuid()));
+    assert_eq!(
+        pending.active_session_id, None,
+        "rows carry no made-up session"
+    );
+    assert_eq!(state.activity(&pending), SessionActivity::Running);
 }
 
-#[test]
-fn unresolved_new_task_adopts_only_a_fresh_same_project_stream_row() {
-    let tab_id = TabId(Uuid::from_u128(29));
-    let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(31));
-    let other_project = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(37));
+#[gpui::test]
+fn an_accepted_new_session_keeps_its_provisional_row_running_until_the_feed_carries_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    // The create result named the task, but the task feed has not delivered
+    // it yet: the provisional row stays listed, and the send still runs it.
+    let tab_id = TabId(Uuid::from_u128(37));
+    let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(41));
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
-    let pending = optimistic_new_task_row(tab_id, project_id, "Pending title".into(), timestamp);
-    let mut known = pending.clone();
-    known.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(41));
-    known.active_session_id = None;
-    known.title = "Known task".into();
-    let mut created = known.clone();
-    created.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(43));
-    created.title = "Server title".into();
-    created.created_at += chrono::Duration::seconds(1);
-    created.updated_at = created.created_at;
-    let mut cross_project = created.clone();
-    cross_project.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(47));
-    cross_project.project_id = other_project;
-    cross_project.created_at += chrono::Duration::seconds(1);
-    cross_project.updated_at = cross_project.created_at;
-    let pending_rows = HashMap::from([(
+    let provisional = optimistic_new_task_row(tab_id, project_id, "Prompt".into(), timestamp);
+    let created = backend_protocol::TaskId::from_uuid(Uuid::from_u128(43));
+    let mut state = state_with_send(
+        cx,
         tab_id,
-        PendingTaskOverlay {
-            task: pending.clone(),
-            known_task_ids: HashSet::from([known.id]),
-            started_without_task: true,
-            submitted_at: timestamp,
-            run_id: None,
+        Some(created),
+        PendingPromptPhase::Running {
+            run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(47)),
         },
-    )]);
+        PendingTaskOverlay {
+            task: provisional.clone(),
+            target: Some(created),
+            submitted_at: timestamp,
+        },
+    );
+
+    assert_eq!(
+        state.display_tasks().tasks.as_ref(),
+        &vec![provisional.clone()]
+    );
+    assert_eq!(state.activity(&provisional), SessionActivity::Running);
+}
+
+#[gpui::test]
+fn an_unaccepted_new_session_never_claims_another_row_in_its_project(
+    cx: &mut gpui::TestAppContext,
+) {
+    // Two sends start new sessions in one project. Before either create
+    // result names its task, the backend streams a task created in that
+    // project: it may be either send's, or another client's. No pending row
+    // may take it over; each stays a provisional row of its own.
+    let first_tab = TabId(Uuid::from_u128(29));
+    let second_tab = TabId(Uuid::from_u128(30));
+    let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(31));
+    let sent_at = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+    let first = optimistic_new_task_row(first_tab, project_id, "First".into(), sent_at);
+    let second = optimistic_new_task_row(second_tab, project_id, "Second".into(), sent_at);
+    let mut streamed = first.clone();
+    streamed.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(43));
+    streamed.title = "Server title".into();
+    streamed.created_at += chrono::Duration::seconds(1);
+    streamed.updated_at = streamed.created_at;
+    let overlay = |task: &backend_protocol::Task| PendingTaskOverlay {
+        task: task.clone(),
+        target: None,
+        submitted_at: sent_at,
+    };
+    let pending_rows =
+        HashMap::from([(first_tab, overlay(&first)), (second_tab, overlay(&second))]);
 
     let displayed = tasks_with_ui_overlays(
-        &[known.clone(), created.clone(), cross_project.clone()],
+        std::slice::from_ref(&streamed),
         &HashMap::new(),
         &pending_rows,
         &HashMap::new(),
     );
-    assert_eq!(displayed.len(), 3);
-    assert!(!displayed.iter().any(|task| task.id == pending.id));
-    let adopted = displayed.iter().find(|task| task.id == created.id).unwrap();
-    assert_eq!(adopted.title, "Server title");
-    assert_eq!(adopted.active_session_id, Some(tab_id.as_uuid()));
-    assert_eq!(
-        displayed
-            .iter()
-            .find(|task| task.id == cross_project.id)
-            .unwrap()
-            .active_session_id,
-        None
+
+    let row = |id| displayed.iter().find(|task| task.id == id);
+    assert_eq!(displayed.len(), 3, "{displayed:?}");
+    assert_eq!(row(streamed.id).unwrap().title, "Server title");
+    assert_eq!(row(first.id), Some(&first));
+    assert_eq!(row(second.id), Some(&second));
+
+    let mut state = state_with_send(
+        cx,
+        first_tab,
+        None,
+        PendingPromptPhase::Creating,
+        overlay(&first),
     );
+    state.send(
+        second_tab,
+        PendingPromptState {
+            task_id: None,
+            phase: PendingPromptPhase::Creating,
+            restoration: None,
+            retry_queue_item: None,
+        },
+        overlay(&second),
+    );
+    state.set_backend_tasks(vec![streamed.clone()]);
+    assert_eq!(
+        state.activity(&streamed),
+        SessionActivity::Idle(SessionOutcome::New),
+        "neither send runs the streamed task"
+    );
+    assert_eq!(state.activity(&first), SessionActivity::Running);
+    assert_eq!(state.activity(&second), SessionActivity::Running);
 }
 
 #[test]
@@ -1518,7 +1627,6 @@ fn follow_up_overlay_keeps_the_streamed_task_fields_it_does_not_own() {
     let sent_at = created_at + chrono::Duration::hours(1);
     let mut delegated = optimistic_new_task_row(tab_id, project_id, "Delegated".into(), created_at);
     delegated.id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(61));
-    delegated.active_session_id = None;
     delegated.delegated_from_title = Some("Parent".into());
     delegated.forked_from_title = Some("Origin".into());
     delegated.worktree_deleted = true;
@@ -1529,10 +1637,8 @@ fn follow_up_overlay_keeps_the_streamed_task_fields_it_does_not_own() {
         tab_id,
         PendingTaskOverlay {
             task: follow_up,
-            known_task_ids: HashSet::from([delegated.id]),
-            started_without_task: false,
+            target: Some(delegated.id),
             submitted_at: sent_at,
-            run_id: None,
         },
     )]);
 
@@ -1550,7 +1656,7 @@ fn follow_up_overlay_keeps_the_streamed_task_fields_it_does_not_own() {
     assert!(overlaid.worktree_deleted);
     assert_eq!(overlaid.last_summary.as_deref(), Some("Done"));
     assert_eq!(overlaid.title, "Delegated");
-    assert_eq!(overlaid.active_session_id, Some(tab_id.as_uuid()));
+    assert_eq!(overlaid.active_session_id, delegated.active_session_id);
     assert_eq!(overlaid.updated_at, sent_at);
 }
 
@@ -1559,6 +1665,7 @@ fn acknowledged_title_override_wins_without_mutating_raw_stream_truth() {
     let task_id = backend_protocol::TaskId::from_uuid(Uuid::from_u128(13));
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let raw = backend_protocol::Task {
+        title_pinned: false,
         id: task_id,
         slug: None,
         project_id: backend_protocol::ProjectId::from_uuid(Uuid::from_u128(17)),
@@ -1775,43 +1882,51 @@ fn visible_history_run_ids(
     visible
 }
 
+/// A run of the task `99`, written at `seconds`.
+pub(super) fn run_fixture(
+    id: u128,
+    status: backend_protocol::RunStatus,
+    seconds: i64,
+) -> backend_protocol::Run {
+    let timestamp = Utc.timestamp_opt(seconds, 0).single().unwrap();
+    backend_protocol::Run {
+        id: backend_protocol::RunId::from_uuid(Uuid::from_u128(id)),
+        slug: None,
+        task_id: backend_protocol::TaskId::from_uuid(Uuid::from_u128(99)),
+        execution_mode: backend_protocol::ExecutionMode::Local,
+        status,
+        run_reason: None,
+        executor_action: None,
+        executor_action_type: None,
+        exit_code: None,
+        dropped: false,
+        before_head_commit: None,
+        after_head_commit: None,
+        branch_name: None,
+        target_branch: None,
+        container_ref: None,
+        workspace_path: None,
+        executor_label: None,
+        resume_session_id: None,
+        worktree_deleted: false,
+        executor_job_id: None,
+        s3_prefix: None,
+        logs_uri: None,
+        summary_uri: None,
+        diffs_prefix: None,
+        logs_retrieval_failed: false,
+        started_at: None,
+        completed_at: None,
+        created_at: timestamp,
+        updated_at: timestamp,
+        failure: None,
+        stop_requested_at: None,
+    }
+}
+
 #[test]
 fn history_window_keeps_the_active_run_and_three_newest_completed_runs() {
-    fn run(id: u128, status: backend_protocol::RunStatus, seconds: i64) -> backend_protocol::Run {
-        let timestamp = Utc.timestamp_opt(seconds, 0).single().unwrap();
-        backend_protocol::Run {
-            id: backend_protocol::RunId::from_uuid(Uuid::from_u128(id)),
-            slug: None,
-            task_id: backend_protocol::TaskId::from_uuid(Uuid::from_u128(99)),
-            execution_mode: backend_protocol::ExecutionMode::Local,
-            status,
-            run_reason: None,
-            executor_action: None,
-            executor_action_type: None,
-            exit_code: None,
-            dropped: false,
-            before_head_commit: None,
-            after_head_commit: None,
-            branch_name: None,
-            target_branch: None,
-            container_ref: None,
-            workspace_path: None,
-            executor_label: None,
-            resume_session_id: None,
-            worktree_deleted: false,
-            executor_job_id: None,
-            s3_prefix: None,
-            logs_uri: None,
-            summary_uri: None,
-            diffs_prefix: None,
-            logs_retrieval_failed: false,
-            started_at: None,
-            completed_at: None,
-            created_at: timestamp,
-            updated_at: timestamp,
-            failure: None,
-        }
-    }
+    let run = run_fixture;
 
     let runs = vec![
         run(1, backend_protocol::RunStatus::Completed, 1),
@@ -2885,81 +3000,6 @@ fn skills_panel_maps_only_workspace_packages_into_visible_tree_paths() {
 }
 
 #[test]
-fn cdp_browser_maps_contained_frames_and_rejects_letterbox_input() {
-    let bounds = gpui::Bounds {
-        origin: gpui::point(gpui::px(10.0), gpui::px(20.0)),
-        size: gpui::size(gpui::px(400.0), gpui::px(400.0)),
-    };
-    let metadata = backend_protocol::ScreencastMetadata {
-        offset_top: 0.0,
-        page_scale_factor: 1.0,
-        device_width: 1_000.0,
-        device_height: 500.0,
-        scroll_offset_x: 0.0,
-        scroll_offset_y: 0.0,
-    };
-    assert_eq!(
-        super::cdp_browser_page_coordinates(
-            gpui::point(gpui::px(210.0), gpui::px(220.0)),
-            Some(bounds),
-            Some((400, 200)),
-            Some(&metadata),
-        ),
-        Some((500.0, 250.0))
-    );
-    assert_eq!(
-        super::cdp_browser_page_coordinates(
-            gpui::point(gpui::px(210.0), gpui::px(50.0)),
-            Some(bounds),
-            Some((400, 200)),
-            Some(&metadata),
-        ),
-        None
-    );
-}
-
-#[test]
-fn cdp_browser_forwards_the_original_keyboard_surface_and_modifier_bits() {
-    assert_eq!(
-        super::cdp_browser_key_name("return", None),
-        Some("Enter".into())
-    );
-    assert_eq!(
-        super::cdp_browser_key_name("left", None),
-        Some("ArrowLeft".into())
-    );
-    assert_eq!(
-        super::cdp_browser_key_name("a", Some("A")),
-        Some("A".into())
-    );
-    assert_eq!(super::cdp_browser_key_name("f1", None), None);
-    // JavaScript's e.key.length is UTF-16 based, so an emoji is not one
-    // printable unit in the pinned CanvasBrowser contract.
-    assert_eq!(super::cdp_browser_key_name("🤖", Some("🤖")), None);
-    assert_eq!(
-        super::cdp_browser_modifier_bits(gpui::Modifiers {
-            alt: true,
-            control: true,
-            platform: true,
-            shift: true,
-            function: false,
-        }),
-        15
-    );
-}
-
-#[test]
-fn cdp_browser_reads_jpeg_geometry_without_decoding_every_streamed_frame() {
-    let jpeg = [
-        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xf4,
-        0x03, 0xe8, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xd9,
-    ];
-    assert_eq!(super::jpeg_dimensions(&jpeg), Some((1_000, 500)));
-    assert_eq!(super::jpeg_dimensions(b"not a jpeg"), None);
-    assert_eq!(super::jpeg_dimensions(&jpeg[..12]), None);
-}
-
-#[test]
 fn codemirror_ipc_preserves_utf16_selection_and_rejects_unsafe_links() {
     let content = "a🤖b\n日本語";
     let message = serde_json::json!({
@@ -3694,7 +3734,7 @@ fn html_preview_annotation_events_accumulate_and_send_one_pass() {
     );
     assert_eq!(
         page.viewport,
-        Some(crate::drafts::AnnotationViewport {
+        Some(domain_rules::prompt_markup::AnnotationViewport {
             width: 1280,
             height: 800
         })
@@ -3749,4 +3789,224 @@ fn init_draws_text_in_grayscale(cx: &mut gpui::TestAppContext) {
         super::init(clock, ui_core::ThemeMode::Light, cx);
         assert_eq!(cx.text_rendering_mode(), gpui::TextRenderingMode::Grayscale);
     });
+}
+
+/// Every surface reads one session projection: a session in progress whose
+/// executor has not attached reads as running in the status bands, the inbox,
+/// the edge and its delegator's row; a run with a stop request puts the
+/// composer in its stopping state, and the lists keep it running.
+#[gpui::test]
+fn every_surface_reads_one_session_projection(cx: &mut gpui::TestAppContext) {
+    use super::test_host::{open_fixture_project, open_window};
+    use crate::edge::model::Status;
+    use crate::session_card::SessionCardStatus;
+    use crate::session_grouping::SessionState;
+
+    let clock = std::rc::Rc::new(super::host::ManualClock::new());
+    let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+    let cx = &mut window_cx;
+    let project = open_fixture_project(&shell, cx);
+    cx.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let now = shell.utc_now();
+            let mut lead =
+                optimistic_new_task_row(TabId(Uuid::from_u128(1)), project, "Lead".into(), now);
+            lead.status = backend_protocol::TaskStatus::Completed;
+            let mut working =
+                optimistic_new_task_row(TabId(Uuid::from_u128(2)), project, "Working".into(), now);
+            working.status = backend_protocol::TaskStatus::InProgress;
+            working.delegated_from_id = Some(lead.id);
+            assert_eq!(working.active_session_id, None);
+            shell.sessions.update(cx, |sessions, cx| {
+                sessions.list_tasks(vec![lead.clone(), working.clone()], cx)
+            });
+            shell
+                .draft_ui_state
+                .insert(crate::session_grouping::STORAGE_KEY.into(), "status".into());
+
+            let agree = |shell: &super::ChroShell, activity: SessionActivity, cx: &gpui::App| {
+                assert_eq!(shell.session_activity(&working, cx), activity);
+                let band = shell
+                    .sidebar_session_groups(cx)
+                    .into_iter()
+                    .find(|group| group.tasks.iter().any(|task| task.id == working.id))
+                    .map(|group| group.key);
+                assert_eq!(band.as_deref(), Some("status:running"));
+                let inbox = shell.inbox_sessions(crate::inbox::SessionOrder::Pager, cx);
+                assert_eq!(
+                    inbox
+                        .iter()
+                        .find(|session| session.id == working.id)
+                        .map(|session| session.state),
+                    Some(SessionCardStatus::Running)
+                );
+                let dot = shell
+                    .edge_dots(cx)
+                    .into_iter()
+                    .find(|dot| dot.id == working.id.to_string())
+                    .map(|dot| dot.status);
+                assert_eq!(dot, Some(Status::Running));
+                let rows = crate::session_rows::build_session_rows(
+                    &[lead.clone(), working.clone()],
+                    &crate::session_rows::SessionRowsOptions {
+                        nest: true,
+                        collapsed: &HashSet::new(),
+                        rank: crate::session_rows::SessionTreeRank::Root,
+                        activity: &|task| shell.session_activity(task, cx),
+                    },
+                );
+                assert_eq!(rows[0].task.id, lead.id);
+                assert_eq!(rows[0].nesting.shown_running_children, 1);
+                assert_eq!(
+                    crate::session_grouping::session_state_of(activity),
+                    SessionState::Running
+                );
+            };
+            agree(shell, SessionActivity::Running, cx);
+
+            // The session's tab loads its runs: one is running, and a stop
+            // was requested for it (here or by another client).
+            shell.open_session(working.id, working.title.clone(), cx);
+            let tab = shell
+                .active_surface_tab()
+                .map(|tab| tab.id)
+                .expect("the session's tab");
+            assert!(shell.tab_is_sending(tab, cx));
+            assert!(!shell.tab_is_stopping(tab, cx));
+            let mut stopping = run_fixture(5, backend_protocol::RunStatus::Running, 1);
+            stopping.task_id = working.id;
+            stopping.stop_requested_at = Some(now);
+            let runs = crate::services::TaskRunsState {
+                loading: false,
+                window: backend_protocol::RunWindow::from_snapshot(vec![stopping], false),
+            };
+            shell.sessions.update(cx, |sessions, cx| {
+                sessions.apply_feed(
+                    crate::services::SessionFeedDelta {
+                        task_runs: HashMap::from([(working.id, Some(runs))]),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            assert!(shell.tab_is_sending(tab, cx));
+            assert!(shell.tab_is_stopping(tab, cx), "the run asked to stop");
+            assert_eq!(
+                shell.tab_session(tab, cx).cancel,
+                crate::session_run_state::CancelAction::None
+            );
+            agree(shell, SessionActivity::Stopping, cx);
+        })
+    });
+}
+
+/// A window's shell owns its children; a child reaches its shell only
+/// weakly, so closing the window releases the shell and all it owns.
+mod lifetime {
+    use std::rc::Rc;
+
+    use super::super::test_host::{
+        open_edge_window, open_fixture_project, open_window_with_surfaces,
+    };
+    use super::super::{ChroShell, ExecutionMenuView};
+
+    /// Closes the window the way the host does and asserts nothing the shell
+    /// owns still holds it. Building with GPUI_LEAK_DETECTION=1 lists every
+    /// handle still alive.
+    fn close_and_assert_released(shell: gpui::Entity<ChroShell>, cx: &mut gpui::VisualTestContext) {
+        let released = shell.downgrade();
+        drop(shell);
+        cx.update(|window, cx| {
+            released
+                .update(cx, |shell: &mut ChroShell, cx| {
+                    shell.prepare_window_close(window, cx)
+                })
+                .expect("the shell is alive until its window closes");
+            window.remove_window();
+        });
+        cx.run_until_parked();
+        released.assert_released();
+    }
+
+    /// Draws the window and lets its feed and drivers run: both wait on
+    /// timers, so time moves on a little.
+    fn draw(clock: &crate::shell::host::ManualClock, cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let tick = std::time::Duration::from_millis(20);
+            clock.advance(tick);
+            cx.executor().advance_clock(tick);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_closed_window_releases_its_shell(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, _host) = open_window_with_surfaces(clock.clone(), cx);
+        let cx = &mut window_cx;
+        let project = open_fixture_project(&shell, cx);
+        draw(&clock, cx);
+
+        // Children that keep callbacks into the shell: the Home composer and
+        // its project picker, a file editor and a browser tab (the feedback
+        // field exists from the start).
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                let home = shell
+                    .active_surface_tab()
+                    .map(|tab| tab.id)
+                    .expect("the project's Home tab");
+                shell.open_execution_menu(home, ExecutionMenuView::Project, window, cx);
+            })
+        });
+        draw(&clock, cx);
+        let scope = backend_protocol::WorkspaceScope::Project(project);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_workspace_file(scope, "notes.txt".into(), cx);
+                for request in shell.api.drain_file_document_loads() {
+                    shell.api.publish_file_document(
+                        request,
+                        Ok(backend_protocol::ProjectFile {
+                            relative_path: "notes.txt".into(),
+                            content: "draft".into(),
+                            size: 5,
+                            truncated: false,
+                            modified_at: None,
+                            revision: Some("disk-0".into()),
+                        }),
+                    );
+                }
+            })
+        });
+        draw(&clock, cx);
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.open_browser_tab(cx)));
+        draw(&clock, cx);
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(
+                !shell.file_editor_sessions.is_empty(),
+                "a file editor opened"
+            );
+            assert!(!shell.browser_sessions.is_empty(), "a browser tab opened");
+            assert!(!shell.branch_search_inputs.is_empty(), "the picker opened");
+        });
+
+        close_and_assert_released(shell, cx);
+    }
+
+    #[gpui::test]
+    fn a_closed_edge_window_releases_its_shell(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_edge_window(clock.clone(), cx);
+        let cx = &mut window_cx;
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.start_edge(window, cx)));
+        draw(&clock, cx);
+
+        close_and_assert_released(shell, cx);
+    }
 }

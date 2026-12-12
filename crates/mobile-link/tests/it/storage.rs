@@ -1,5 +1,19 @@
 use mobile_link::*;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+/// The key at `p`, made there when nothing is.
+fn load_or_create(p: &Path) -> Result<HostKey> {
+    match HostKey::load_if_present(p)? {
+        Some(key) => Ok(key),
+        None => {
+            let key = HostKey::generate();
+            key.persist(p)?;
+            Ok(key)
+        }
+    }
+}
 fn dir() -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "chro-mobile-test-{}-{}",
@@ -13,11 +27,8 @@ fn dir() -> PathBuf {
 fn identity_persistence_and_errors() {
     let d = dir();
     let p = d.join("key.json");
-    let k = HostKey::load_or_generate(&p).unwrap();
-    assert_eq!(
-        k.public_key(),
-        HostKey::load_or_generate(&p).unwrap().public_key()
-    );
+    let k = load_or_create(&p).unwrap();
+    assert_eq!(k.public_key(), load_or_create(&p).unwrap().public_key());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -27,9 +38,9 @@ fn identity_persistence_and_errors() {
         );
     }
     fs::write(&p, b"broken").unwrap();
-    assert!(HostKey::load_or_generate(&p).is_err());
+    assert!(load_or_create(&p).is_err());
     assert_eq!(fs::read(&p).unwrap(), b"broken");
-    assert!(HostKey::load_or_generate(&d).is_err());
+    assert!(load_or_create(&d).is_err());
     fs::remove_dir_all(d).unwrap();
 }
 #[test]
@@ -40,16 +51,32 @@ fn offers_exchange_registry_revoke() {
     let h = HostKey::from_secret([9; 32]);
     let mut o = Offers::default();
     let offer = o
-        .issue(&mut r, &h, "ws://192.168.1.2:6768", "Phone", 1000, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://192.168.1.2:6768",
+            "Phone",
+            &Scope::ALL,
+            1000,
+            false,
+        )
         .unwrap();
     assert_eq!(offer.expires_at, 601000);
     assert!(offer.pairing_url.starts_with("chro://pair?code="));
     assert!(!offer.pairing_url.contains('=') || offer.pairing_url.matches('=').count() == 1);
     assert!(offer.qr_svg.contains("<svg"));
     assert_eq!(
-        o.issue(&mut r, &h, "ws://192.168.1.2:6768", "Phone", 2000, false)
-            .unwrap()
-            .pairing_url,
+        o.issue(
+            &mut r,
+            &h,
+            "ws://192.168.1.2:6768",
+            "Phone",
+            &Scope::ALL,
+            2000,
+            false
+        )
+        .unwrap()
+        .pairing_url,
         offer.pairing_url
     );
     let ticket = offer.offer.device_token.clone();
@@ -82,18 +109,38 @@ fn expiry_rotation_and_external_revoke() {
     let h = HostKey::from_secret([9; 32]);
     let mut o = Offers::default();
     let a = o
-        .issue(&mut r, &h, "ws://localhost:6768", "Phone", 0, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            0,
+            false,
+        )
         .unwrap();
     assert!(r.authenticate(&a.offer.device_token, 600000).is_err());
     let b = o
-        .issue(&mut r, &h, "ws://localhost:6768", "Phone", 600001, true)
+        .issue(
+            &mut r,
+            &h,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            600001,
+            true,
+        )
         .unwrap();
     let c = r.authenticate(&b.offer.device_token, 600002).unwrap();
-    fs::write(&p, "[]").unwrap();
-    assert!(r.check(&c, 600003).is_err());
+    // The registry in memory is the authority: checking reads no file.
     fs::write(&p, "bad").unwrap();
-    assert!(r.revoke(&c.device_id).is_err());
-    assert_eq!(fs::read_to_string(&p).unwrap(), "bad");
+    assert!(r.check(&c, 600003).is_ok());
+    // A revoke is written through before it takes effect.
+    assert!(r.revoke(&c.device_id).unwrap());
+    assert!(r.check(&c, 600004).is_err());
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!([]));
+    assert!(Registry::open(&p).unwrap().devices().is_empty());
     fs::remove_dir_all(d).unwrap();
 }
 #[test]
@@ -103,7 +150,15 @@ fn failed_persistence_does_not_commit() {
     let mut r = Registry::open(&p).unwrap();
     let h = HostKey::from_secret([9; 32]);
     let a = Offers::default()
-        .issue(&mut r, &h, "ws://localhost:6768", "Phone", 1, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            1,
+            false,
+        )
         .unwrap();
     let c = r.authenticate(&a.offer.device_token, 2).unwrap();
     let saved = fs::read(&p).unwrap();
@@ -111,6 +166,10 @@ fn failed_persistence_does_not_commit() {
     fs::create_dir(&p).unwrap();
     assert!(r.revoke(&c.device_id).is_err());
     assert_eq!(r.devices().len(), 1);
+    assert!(
+        r.check(&c, 3).is_ok(),
+        "a revoke that was not saved did not happen"
+    );
     fs::remove_dir(&p).unwrap();
     fs::write(&p, saved).unwrap();
     assert!(r.check(&c, 3).is_ok());
@@ -125,12 +184,12 @@ fn unreadable_identity_is_not_replaced_and_symlinks_are_rejected() {
     use std::os::windows::fs::{symlink_file as symlink, OpenOptionsExt};
     let d = dir();
     let p = d.join("key.json");
-    let host = HostKey::load_or_generate(&p).unwrap();
+    let host = load_or_create(&p).unwrap();
     let original = fs::read(&p).unwrap();
     #[cfg(unix)]
     {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o0)).unwrap();
-        assert!(HostKey::load_or_generate(&p).is_err());
+        assert!(load_or_create(&p).is_err());
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
     }
     #[cfg(windows)]
@@ -140,16 +199,16 @@ fn unreadable_identity_is_not_replaced_and_symlinks_are_rejected() {
             .share_mode(0)
             .open(&p)
             .unwrap();
-        assert!(HostKey::load_or_generate(&p).is_err());
+        assert!(load_or_create(&p).is_err());
         drop(locked);
     }
     assert_eq!(fs::read(&p).unwrap(), original);
     assert_eq!(HostKey::load(&p).unwrap().public_key(), host.public_key());
     let link = d.join("link.json");
     symlink(&p, &link).unwrap();
-    assert!(HostKey::load_or_generate(&link).is_err());
+    assert!(load_or_create(&link).is_err());
     fs::remove_file(&p).unwrap();
-    assert!(HostKey::load_or_generate(&link).is_err());
+    assert!(load_or_create(&link).is_err());
     assert!(!p.exists());
     fs::remove_dir_all(d).unwrap();
 }
@@ -160,11 +219,27 @@ fn ticket_exchange_window_collision_and_rotation() {
     let host = HostKey::generate();
     let mut o = Offers::default();
     let first = o
-        .issue(&mut r, &host, "ws://localhost:6768", "One", 100, false)
+        .issue(
+            &mut r,
+            &host,
+            "ws://localhost:6768",
+            "One",
+            &Scope::ALL,
+            100,
+            false,
+        )
         .unwrap();
     let c1 = r.authenticate(&first.offer.device_token, 200).unwrap();
     let second = o
-        .issue(&mut r, &host, "ws://localhost:6768", "Two", 300, true)
+        .issue(
+            &mut r,
+            &host,
+            "ws://localhost:6768",
+            "Two",
+            &Scope::ALL,
+            300,
+            true,
+        )
         .unwrap();
     let c2 = r.authenticate(&second.offer.device_token, 400).unwrap();
     assert!(r.check(&c1, 500).is_ok());
@@ -202,12 +277,21 @@ fn qr_encoding_and_endpoint_rejections() {
         "ws://host:6768?token=x",
     ] {
         assert!(
-            o.issue(&mut r, &host, endpoint, "Phone", 1, false).is_err(),
+            o.issue(&mut r, &host, endpoint, "Phone", &Scope::ALL, 1, false)
+                .is_err(),
             "{endpoint}"
         );
     }
     let x = o
-        .issue(&mut r, &host, "ws://[::1]:6768", "Phone", 10, false)
+        .issue(
+            &mut r,
+            &host,
+            "ws://[::1]:6768",
+            "Phone",
+            &Scope::ALL,
+            10,
+            false,
+        )
         .unwrap();
     let decoded = URL_SAFE_NO_PAD
         .decode(x.pairing_url.strip_prefix("chro://pair?code=").unwrap())
@@ -230,7 +314,15 @@ fn listener_side_credentials_sources_and_ticket_state() {
     let mut r = Registry::open(&p).unwrap();
     let h = HostKey::from_secret([9; 32]);
     let offer = Offers::default()
-        .issue(&mut r, &h, "ws://192.168.1.2:6768", "Phone", 1000, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://192.168.1.2:6768",
+            "Phone",
+            &Scope::ALL,
+            1000,
+            false,
+        )
         .unwrap();
     let ticket = offer.offer.device_token.clone();
     let row = |r: &Registry| r.devices()[0].clone();
@@ -296,16 +388,100 @@ fn a_host_without_a_registry_file_refuses_tokens_as_unauthorized() {
         Err(Error::Protocol("unauthorized"))
     ));
     assert!(!p.exists(), "refusing a token writes nothing");
-    // A file that vanishes under known devices is not an empty registry.
+    // A registry that cannot be saved does not authenticate.
     let h = HostKey::from_secret([9; 32]);
     let offer = Offers::default()
-        .issue(&mut r, &h, "ws://127.0.0.1:6768", "Phone", 1, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://127.0.0.1:6768",
+            "Phone",
+            &Scope::ALL,
+            1,
+            false,
+        )
         .unwrap();
     fs::remove_file(&p).unwrap();
+    fs::create_dir(&p).unwrap();
     assert!(matches!(
         r.authenticate(&offer.offer.device_token, 2),
         Err(Error::Io(_))
     ));
+    fs::remove_dir_all(d).unwrap();
+}
+
+/// A device holds the scopes it was granted at pairing; one paired before
+/// scopes existed keeps every scope it had, and scope names a newer desktop
+/// wrote survive a rewrite without granting anything here.
+#[test]
+fn devices_hold_the_scopes_granted_at_pairing() {
+    let d = dir();
+    let p = d.join("devices.json");
+    let mut r = Registry::open(&p).unwrap();
+    let h = HostKey::from_secret([9; 32]);
+    let mut o = Offers::default();
+    let narrow = o
+        .issue(
+            &mut r,
+            &h,
+            "ws://127.0.0.1:6768",
+            "Phone",
+            &[Scope::Push],
+            1,
+            false,
+        )
+        .unwrap();
+    let row = |r: &Registry, id: &str| r.devices().iter().find(|d| d.id == id).unwrap().clone();
+    assert_eq!(
+        row(&r, &narrow.offer.paired_device_id).scopes(),
+        [Scope::Push]
+    );
+    // Another grant is another offer, even unrotated.
+    let wide = o
+        .issue(
+            &mut r,
+            &h,
+            "ws://127.0.0.1:6768",
+            "Phone",
+            &Scope::ALL,
+            2,
+            false,
+        )
+        .unwrap();
+    assert_ne!(wide.offer.paired_device_id, narrow.offer.paired_device_id);
+    assert_eq!(row(&r, &wide.offer.paired_device_id).scopes(), Scope::ALL);
+    r.authenticate(&wide.offer.device_token, 3).unwrap();
+
+    let mut rows: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    let id = wide.offer.paired_device_id.clone();
+    let device = rows
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(
+        device["scopes"],
+        serde_json::json!(["git.push", "git.integrate", "approvals.respond"])
+    );
+    device.as_object_mut().unwrap().remove("scopes");
+    let legacy = rows.clone();
+    fs::write(&p, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let r = Registry::open(&p).unwrap();
+    assert_eq!(row(&r, &id).scopes(), Scope::ALL, "paired before scopes");
+
+    let mut future = legacy;
+    future[0]["scopes"] = serde_json::json!(["git.push", "sessions.delete"]);
+    fs::write(&p, serde_json::to_vec(&future).unwrap()).unwrap();
+    let mut r2 = Registry::open(&p).unwrap();
+    assert_eq!(row(&r2, &id).scopes(), [Scope::Push]);
+    let credential = r2.authenticate(&wide.offer.device_token, 4).unwrap();
+    r2.record_source(&credential, "private", 4).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    assert_eq!(
+        saved[0]["scopes"],
+        serde_json::json!(["git.push", "sessions.delete"])
+    );
     fs::remove_dir_all(d).unwrap();
 }
 /// A ticket that was used but never exchanged lives only as long as its
@@ -318,7 +494,15 @@ fn a_used_ticket_expires_with_its_exchange_window() {
     let mut r = Registry::open(d.join("devices.json")).unwrap();
     let h = HostKey::from_secret([9; 32]);
     let offer = Offers::default()
-        .issue(&mut r, &h, "ws://localhost:6768", "Phone", 0, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            0,
+            false,
+        )
         .unwrap();
     let ticket = offer.offer.device_token.clone();
     let first_use = 1000;
@@ -355,7 +539,15 @@ fn an_uncertain_exchange_is_repaired_with_the_same_proposed_token() {
     let mut r = Registry::open(d.join("devices.json")).unwrap();
     let h = HostKey::from_secret([9; 32]);
     let offer = Offers::default()
-        .issue(&mut r, &h, "ws://localhost:6768", "Phone", 0, false)
+        .issue(
+            &mut r,
+            &h,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            0,
+            false,
+        )
         .unwrap();
     let ticket = offer.offer.device_token.clone();
     let c = r.authenticate(&ticket, 1000).unwrap();

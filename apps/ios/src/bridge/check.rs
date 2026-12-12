@@ -1,8 +1,7 @@
 //! Simulator checks of the bridges: `-ChroBridgeCheck <name>` opens a sheet
 //! over the screen the app opened on that drives one bridge through its
-//! public API, so it can be seen working and screenshotted (as the SwiftUI
-//! app's UI tests drive the UIKit parts through launch options). No screen
-//! offers these sheets.
+//! public API, so it can be seen working and screenshotted. No screen offers
+//! these sheets.
 //!
 //!     web           an app-served page in a web view; its title and message are shown above it
 //!     diagram       a Mermaid diagram drawn off screen, shown as an image

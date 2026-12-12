@@ -301,17 +301,8 @@ fn original_tab_kind(value: &Value) -> TabKind {
         "project-diff" => original_id_field(object, "projectId")
             .map(|project_id| TabKind::ProjectDiff { project_id })
             .unwrap_or_else(|| recovery_tab_kind(kind, value)),
-        "browser" => TabKind::Browser {
-            browser_id: object
-                .and_then(|object| object.get("browserId"))
-                .and_then(Value::as_str)
-                .map(|_| BrowserViewId::new()),
-            url: object
-                .and_then(|object| object.get("url"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        },
-        "cdp-browser" => TabKind::CdpBrowser {
+        // The retired screencast browser pane opens as the native browser.
+        "browser" | "cdp-browser" => TabKind::Browser {
             browser_id: object
                 .and_then(|object| object.get("browserId"))
                 .and_then(Value::as_str)
@@ -628,10 +619,6 @@ mod tests {
                 browser_id: None,
                 url: Some("https://example.com".into()),
             },
-            TabKind::CdpBrowser {
-                browser_id: None,
-                url: None,
-            },
             TabKind::Terminal {
                 terminal_id: uuid::Uuid::nil(),
                 cwd: "/repo".into(),
@@ -659,6 +646,66 @@ mod tests {
                 .kind;
             assert_eq!(restored, &kind, "{} did not restore", kind.logical_key());
         }
+    }
+
+    /// The retired screencast browser pane is restored as the native
+    /// browser at the address it showed, in both stored formats.
+    #[test]
+    fn a_saved_screencast_browser_tab_restores_as_the_native_browser() {
+        let mut state = WorkspaceUiState::default();
+        state.layouts.insert(
+            "/repo".into(),
+            PaneLayout::with_tab(Tab::new(TabKind::Overview)),
+        );
+        let mut document = serde_json::to_value(PersistedWorkspaceUi::current(state))
+            .expect("serialize current workspace state");
+        document["state"]["layouts"]["/repo"]["root"]["tabs"][0]["kind"] = serde_json::json!({
+            "type": "cdp-browser",
+            "browser_id": null,
+            "url": "https://example.com/docs"
+        });
+        let decoded = PersistedWorkspaceUi::decode(&document.to_string())
+            .expect("decode a layout saved with the screencast browser");
+        assert_eq!(
+            decoded.state.layouts["/repo"]
+                .active_tab()
+                .map(|tab| &tab.kind),
+            Some(&TabKind::Browser {
+                browser_id: None,
+                url: Some("https://example.com/docs".into()),
+            })
+        );
+
+        let ui_state = serde_json::from_value(serde_json::json!({
+            "workspace-layout:layout:v2:project-1": {
+                "version": 2,
+                "layout": {
+                    "focusedPaneId": "leaf-1",
+                    "root": {
+                        "type": "leaf",
+                        "id": "leaf-1",
+                        "activeTabId": "tab-1",
+                        "tabs": [{
+                            "id": "tab-1",
+                            "kind": {"type": "cdp-browser", "url": "https://example.com/"},
+                            "title": "Example"
+                        }]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let paths = BTreeMap::from([("project-1".into(), "/repo".into())]);
+        let migration = migrate_original_ui_state(&ui_state, &paths, &WorkspaceUiState::default());
+        assert_eq!(
+            migration.state.layouts["/repo"]
+                .active_tab()
+                .map(|tab| &tab.kind),
+            Some(&TabKind::Browser {
+                browser_id: None,
+                url: Some("https://example.com/".into()),
+            })
+        );
     }
 
     #[test]

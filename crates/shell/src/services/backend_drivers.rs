@@ -1,7 +1,8 @@
 //! The drivers that project the backend into one window's service bridge:
 //! the session list (with everything it follows) and the app events. They
-//! run while the backend is ready, on the window's thread, and a driver that
-//! ends (its stream closed) starts again shortly after.
+//! run while the backend is ready on the service executor. A driver that
+//! ends starts again shortly after. Native hosts use a dedicated worker;
+//! deterministic UI schedulers keep execution on their controlled test loop.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -33,11 +34,25 @@ const RESTART_DELAY: Duration = Duration::from_millis(100);
 type Driver = (&'static str, Rc<dyn Fn() -> LocalBoxFuture<'static, ()>>);
 
 /// Starts the window's drivers against the backend behind `host`.
-/// Aborting the returned task stops every driver and everything they
-/// started.
+/// Aborting the returned task stops feeds and command dispatch. The UI-state
+/// writer retains failed edits and stops after its final owner leaves and
+/// every queued revision has been acknowledged.
 pub(crate) fn follow(host: Rc<dyn ui_core::host::Host>, api: SharedApiState) -> rt::JoinHandle<()> {
-    let backend = Backend::new(host.clone());
-    let driver_host = DriverHost::of(&host);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::background::follow(host, api)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        follow_local(Backend::new(host.clone()), DriverHost::of(&host), api)
+    }
+}
+
+pub(super) fn follow_local(
+    backend: Backend,
+    driver_host: DriverHost,
+    api: SharedApiState,
+) -> rt::JoinHandle<()> {
     let session_list = {
         let (backend, api) = (backend.clone(), api.clone());
         Rc::new(move || -> LocalBoxFuture<'static, ()> {

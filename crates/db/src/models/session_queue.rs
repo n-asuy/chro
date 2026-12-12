@@ -95,16 +95,6 @@ impl SessionQueueItem {
             .await
     }
 
-    pub async fn find_by_rowid(
-        pool: &Pool<Sqlite>,
-        rowid: i64,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>("SELECT * FROM session_queue WHERE rowid = ?")
-            .bind(rowid)
-            .fetch_optional(pool)
-            .await
-    }
-
     /// Put the session's queue in the order of `ids`. Refused (`false`, nothing
     /// changed) unless `ids` names exactly the messages waiting now: a message
     /// that started or arrived since the caller read the queue means the

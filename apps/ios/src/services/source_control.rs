@@ -1,6 +1,5 @@
 //! Source Control of a checkout and the integration verbs and diff of a
-//! session's run (SwiftUI app: ChroServices `SourceControlService`, ChroDomain
-//! `IntegrationRules`, `GitErrorMessage`, `ChangeFileTree`).
+//! session's run.
 //!
 //! | call | endpoint |
 //! |---|---|
@@ -18,10 +17,14 @@
 use super::checkout::{decode_diff, CheckoutScope, FileChange, PanelCalls};
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::HttpMethod;
+use mobile_link::client::RawRequest;
+use mobile_link::routes::{self, Scoped};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use server_contract::{FileChangeStatus, GitStatusResponse};
+use serde_json::Value;
+use server_contract::{
+    CommitRequest, DiscardFilesRequest, FileChangeStatus, GitStatusResponse, MergeTaskRunRequest,
+    RebaseTaskRunRequest, StageRequest, UnstageRequest,
+};
 use tokio::sync::mpsc;
 
 /// A file's change kind in `git status`, as the rows draw it.
@@ -540,18 +543,13 @@ impl SourceControlService {
         &self.calls
     }
 
-    async fn git(&self, scope: &CheckoutScope, verb: &str) -> Result<Vec<String>, ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.extend(["git".to_owned(), verb.to_owned()]);
-        Ok(segments)
+    async fn git(&self, route: &Scoped, scope: &CheckoutScope) -> Result<RawRequest, ApiError> {
+        self.calls.scoped(route, scope, &[]).await
     }
 
     pub async fn status(&self, scope: &CheckoutScope) -> Result<GitStatusSnapshot, ApiError> {
-        let segments = self.git(scope, "status").await?;
-        let response: GitStatusResponse = self
-            .calls
-            .json(HttpMethod::Get, &segments, &[], None)
-            .await?;
+        let request = self.git(&routes::GIT_STATUS, scope).await?;
+        let response: GitStatusResponse = self.calls.json(request).await?;
         Ok(response.into())
     }
 
@@ -569,12 +567,11 @@ impl SourceControlService {
         struct Diffs {
             diffs: Vec<Entry>,
         }
-        let segments = self.git(scope, "diff").await?;
-        let query: Vec<(&str, &str)> = base.map(|b| ("base", b)).into_iter().collect();
-        let response: Diffs = self
-            .calls
-            .json(HttpMethod::Get, &segments, &query, None)
-            .await?;
+        let mut request = self.git(&routes::GIT_DIFF, scope).await?;
+        if let Some(base) = base {
+            request = request.query("base", base);
+        }
+        let response: Diffs = self.calls.json(request).await?;
         Ok(response
             .diffs
             .into_iter()
@@ -583,17 +580,8 @@ impl SourceControlService {
     }
 
     /// The verbs that answer the new status; push, pull and discard send no body.
-    async fn status_verb(
-        &self,
-        scope: &CheckoutScope,
-        verb: &str,
-        body: Option<Value>,
-    ) -> Result<GitStatusSnapshot, ApiError> {
-        let segments = self.git(scope, verb).await?;
-        let response: GitStatusResponse = self
-            .calls
-            .json(HttpMethod::Post, &segments, &[], body)
-            .await?;
+    async fn status_verb(&self, request: RawRequest) -> Result<GitStatusSnapshot, ApiError> {
+        let response: GitStatusResponse = self.calls.json(request).await?;
         Ok(response.into())
     }
 
@@ -602,8 +590,11 @@ impl SourceControlService {
         scope: &CheckoutScope,
         paths: &[String],
     ) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "stage", Some(json!({"paths": paths})))
-            .await
+        let request = self.git(&routes::GIT_STAGE, scope).await?;
+        self.status_verb(request.body(&StageRequest {
+            paths: paths.to_vec(),
+        }))
+        .await
     }
 
     pub async fn unstage(
@@ -611,33 +602,36 @@ impl SourceControlService {
         scope: &CheckoutScope,
         paths: &[String],
     ) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "unstage", Some(json!({"paths": paths})))
-            .await
+        let request = self.git(&routes::GIT_UNSTAGE, scope).await?;
+        self.status_verb(request.body(&UnstageRequest {
+            paths: paths.to_vec(),
+        }))
+        .await
     }
 
     pub async fn commit(&self, scope: &CheckoutScope, message: &str) -> Result<(), ApiError> {
-        let segments = self.git(scope, "commit").await?;
+        let request = self.git(&routes::GIT_COMMIT, scope).await?;
         self.calls
-            .send(
-                HttpMethod::Post,
-                &segments,
-                &[],
-                Some(json!({"message": message})),
-            )
+            .send(request.body(&CommitRequest {
+                message: message.to_owned(),
+            }))
             .await
             .map(drop)
     }
 
     pub async fn push(&self, scope: &CheckoutScope) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "push", None).await
+        self.status_verb(self.git(&routes::GIT_PUSH, scope).await?)
+            .await
     }
 
     pub async fn pull(&self, scope: &CheckoutScope) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "pull", None).await
+        self.status_verb(self.git(&routes::GIT_PULL, scope).await?)
+            .await
     }
 
     pub async fn discard_all(&self, scope: &CheckoutScope) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "discard", None).await
+        self.status_verb(self.git(&routes::GIT_DISCARD, scope).await?)
+            .await
     }
 
     pub async fn discard(
@@ -645,8 +639,11 @@ impl SourceControlService {
         scope: &CheckoutScope,
         paths: &[String],
     ) -> Result<GitStatusSnapshot, ApiError> {
-        self.status_verb(scope, "discard-files", Some(json!({"paths": paths})))
-            .await
+        let request = self.git(&routes::GIT_DISCARD_FILES, scope).await?;
+        self.status_verb(request.body(&DiscardFilesRequest {
+            paths: paths.to_vec(),
+        }))
+        .await
     }
 
     pub async fn branch_status(&self, session_id: &str) -> Result<BranchStatus, ApiError> {
@@ -666,12 +663,7 @@ impl SourceControlService {
         let run = self.calls.run(session_id).await?;
         let wire: Wire = self
             .calls
-            .json(
-                HttpMethod::Get,
-                &["rpc", "task-runs", &run.id, "branch-status"],
-                &[],
-                None,
-            )
+            .json(RawRequest::route(&routes::RUN_BRANCH_STATUS, &[&run.id]))
             .await?;
         Ok(BranchStatus {
             commits_ahead: wire.commits_ahead,
@@ -689,10 +681,10 @@ impl SourceControlService {
         let run = self.calls.run(session_id).await?;
         self.calls
             .send(
-                HttpMethod::Post,
-                &["rpc", "task-runs", &run.id, "rebase"],
-                &[],
-                Some(json!({"new_base_branch": onto, "old_base_branch": onto})),
+                RawRequest::route(&routes::RUN_REBASE, &[&run.id]).body(&RebaseTaskRunRequest {
+                    new_base_branch: onto.to_owned(),
+                    old_base_branch: Some(onto.to_owned()),
+                }),
             )
             .await
             .map(drop)
@@ -702,10 +694,8 @@ impl SourceControlService {
         let run = self.calls.run(session_id).await?;
         self.calls
             .send(
-                HttpMethod::Post,
-                &["rpc", "task-runs", &run.id, "merge"],
-                &[],
-                Some(json!({})),
+                RawRequest::route(&routes::RUN_MERGE, &[&run.id])
+                    .body(&MergeTaskRunRequest::default()),
             )
             .await
             .map(drop)
@@ -722,11 +712,8 @@ impl SourceControlService {
         scope: &CheckoutScope,
         path: &str,
     ) -> Result<(Vec<u8>, String), ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.push("binary-file".into());
-        self.calls
-            .bytes(&segments, &[("relative_path", path)])
-            .await
+        let request = self.calls.scoped(&routes::BINARY_FILE, scope, &[]).await?;
+        self.calls.bytes(request.query("relative_path", path)).await
     }
 
     /// Signals once at subscription, then whenever the checkout or its git state changes.
@@ -740,6 +727,7 @@ mod tests {
     use super::change_tree::*;
     use super::*;
     use crate::services::checkout::testing::*;
+    use serde_json::json;
     use std::collections::HashSet;
 
     #[test]

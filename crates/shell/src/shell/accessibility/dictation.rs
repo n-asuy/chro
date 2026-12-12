@@ -10,9 +10,10 @@ impl ChroShell {
         parent: accesskit::NodeId,
         key: &str,
         tab: TabId,
-        x: f64,
-        y: f64,
+        origin: (f64, f64),
+        cx: &App,
     ) -> bool {
+        let (x, y) = origin;
         if !self.voice_supported() {
             return false;
         }
@@ -46,7 +47,7 @@ impl ChroShell {
             LogicalRect::new(x + 240., y + 38., 32., 32.),
             format!("dictation.start:{tab}"),
             NodeState {
-                disabled: !self.composer_destination_available(tab),
+                disabled: !self.composer_destination_available(tab, cx),
                 ..NodeState::default()
             },
         );

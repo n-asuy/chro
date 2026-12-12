@@ -325,9 +325,9 @@ impl Dictation {
             })
             .await
             .context("the dictation engine could not be downloaded")?;
-        // Engines of earlier versions are never loaded again; free their space.
-        if let Err(error) = self.packs.prune_other_versions() {
-            tracing::warn!("[dictation] earlier engines were not removed: {error:#}");
+        // Preserve every engine still referenced by another app inventory.
+        if let Err(error) = self.packs.prune_unreferenced() {
+            tracing::warn!("[dictation] unreferenced engines were not removed: {error:#}");
         }
         self.model
             .download(|received| on_received(engine + received))
@@ -399,10 +399,7 @@ impl Dictation {
         );
         self.speech.stop().await;
         self.model.remove()?;
-        match std::fs::remove_dir_all(self.packs.config().directory()) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
+        self.packs.remove_reference()?;
         self.set_download(Download::Idle);
         self.emit_status();
         Ok(())
@@ -523,7 +520,7 @@ impl Dictation {
                 let _ = events.send(Event::Level {
                     owner: owner.clone(),
                     levels: levels.to_vec(),
-                    interval_ms: crate::level::CHUNK_MS,
+                    interval_ms: domain_rules::voice_level::FRAME_SECONDS * 1000.0,
                 });
             });
         });

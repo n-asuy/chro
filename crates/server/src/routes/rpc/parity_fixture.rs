@@ -11,9 +11,9 @@
 //! any other in-progress session, is rejected, because the next server start
 //! fails them with the wall clock. The waiting run is stored Running with
 //! its session active and recorded as held ([`TaskRun::hold`]): every
-//! `parity-fixture` server holds it open at startup, before the orphan
-//! sweep, with a live log store and no agent. The store starts with the
-//! run's logged conversation, replayed as for a finished run, so clients
+//! `parity-fixture` server starts it at startup, before the orphan sweep,
+//! under a [`HeldRun`] driver that runs no agent. Its live log starts with
+//! the run's logged conversation, replayed as for a finished run, so clients
 //! following the run see it and every approval created for it, the way they
 //! would for an agent's run. Approvals themselves are not
 //! part of the document; the capture steps create them at run time.
@@ -31,8 +31,8 @@ use db::{
     types::{ArchiveReason, ExecutionMode, RunStatus, TaskStatus},
 };
 use local_runtime::LocalRuntime;
+use local_runtime::RuntimeError;
 use log_types::LogEntry;
-use runtime::{Runtime, RuntimeError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -326,6 +326,15 @@ impl ImportPlan {
                 .as_deref()
                 .map(|workspace| resolve(profile_dir, workspace))
                 .transpose()?;
+            if run.dropped {
+                return Err(format!("run {}: dropped runs are not recorded", run.id));
+            }
+            let executor = run
+                .executor_label
+                .as_deref()
+                .map(serde_json::from_str::<server_contract::ExecutorProfileId>)
+                .transpose()
+                .map_err(|err| format!("run {}: executor_label is not a profile: {err}", run.id))?;
             runs.push((
                 TaskRun {
                     id: run.id,
@@ -337,27 +346,24 @@ impl ImportPlan {
                     executor_action: run.executor_action,
                     executor_action_type: run.executor_action_type,
                     exit_code: run.exit_code,
-                    dropped: run.dropped,
                     before_head_commit: run.before_head_commit,
                     after_head_commit: run.after_head_commit,
                     branch_name: run.branch_name,
                     target_branch: run.target_branch,
                     container_ref: workspace.clone(),
                     workspace_path: workspace,
-                    executor_label: run.executor_label,
+                    executor,
                     resume_session_id: run.resume_session_id,
                     worktree_deleted: run.worktree_deleted,
                     executor_job_id: None,
                     s3_prefix: None,
-                    logs_uri: None,
-                    summary_uri: None,
-                    diffs_prefix: None,
-                    logs_retrieval_failed: false,
                     started_at: run.started_at,
                     completed_at: run.completed_at,
                     created_at: run.created_at,
                     updated_at: run.updated_at,
                     failure: None,
+                    stop_requested_at: None,
+                    retired: Default::default(),
                 },
                 run.log,
             ));
@@ -518,7 +524,7 @@ async fn import_fixture(
         state.runtime().append_logs(run.id, log).await?;
     }
     if let Some(run_id) = plan.held_run {
-        state.runtime().hold_run(run_id).await?;
+        hold(state.runtime(), run_id).await?;
     }
     Ok(Json(plan.report()))
 }
@@ -528,9 +534,61 @@ async fn import_fixture(
 pub(crate) async fn hold_fixture_runs(runtime: &LocalRuntime) -> Result<(), RuntimeError> {
     for run_id in TaskRun::held_ids(runtime.db().pool()).await? {
         tracing::info!(%run_id, "holding fixture run open");
-        runtime.hold_run(run_id).await?;
+        hold(runtime, run_id).await?;
     }
     Ok(())
+}
+
+/// Start `run_id` under a [`HeldRun`] driver.
+async fn hold(runtime: &LocalRuntime, run_id: Uuid) -> Result<(), RuntimeError> {
+    let run = TaskRun::get(runtime.db().pool(), run_id).await?;
+    let session_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM task_sessions WHERE task_run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_one(runtime.db().pool())
+            .await?;
+    let history = runtime.replay_run_log(run_id).await?;
+    runtime
+        .start_run_with(
+            local_runtime::ExecutionStartParams {
+                task_run_id: run_id,
+                executor_session_id: session_id,
+                prompt: String::new(),
+                workspace_path: run
+                    .workspace_path
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default(),
+                resume_session_id: None,
+                fork_session: false,
+                session_title_request: None,
+            },
+            Box::new(HeldRun { history }),
+        )
+        .await
+}
+
+/// A run with no agent behind it: its live log starts with its replayed
+/// conversation, and it stays running until it is stopped.
+struct HeldRun {
+    history: Vec<LogEntry>,
+}
+
+impl local_runtime::RunDriver for HeldRun {
+    fn drive<'a>(
+        &'a self,
+        run: &'a local_runtime::RunContext,
+    ) -> futures::future::BoxFuture<'a, local_runtime::RunEnd> {
+        Box::pin(async move {
+            for entry in &self.history {
+                // The run has not finished; its clients must keep following.
+                if !matches!(entry, LogEntry::Finished) {
+                    run.log.store().push(entry.clone());
+                }
+            }
+            run.stop.cancelled().await;
+            local_runtime::RunEnd::reported(executors::RunOutcome::Cancelled)
+        })
+    }
 }
 
 #[cfg(test)]

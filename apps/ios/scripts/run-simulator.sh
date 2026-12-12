@@ -5,8 +5,7 @@
 #   apps/ios/scripts/run-simulator.sh [--device <name>] [--screenshot <png>] [-- <cargo args>]
 #
 # The simulator defaults to "Chro GPUI" (an iPhone 16 Pro created on first
-# use), so the SwiftUI app can stay installed on another simulator for
-# side-by-side comparison. Cargo arguments default to `--profile preview`.
+# use). Cargo arguments default to `--profile preview`.
 set -euo pipefail
 
 device="Chro GPUI"
@@ -29,12 +28,7 @@ build=${MACOS_CROSS_BUILD:-$HOME/.claude/skills/macos-cross/build.sh}
 executable=$(cd "$root" && "$build" ios -p ios --bin chro-ios --locked "${cargo_args[@]}" | tail -1)
 [ -x "$executable" ] || { echo "the build brought back no executable" >&2; exit 1; }
 
-app=$(dirname "$executable")/Chro.app
-rm -rf "$app"
-mkdir -p "$app"
-cp "$executable" "$app/chro-ios"
-cp "$ios_dir/bundle/Info.plist" "$app/Info.plist"
-codesign --force --sign - "$app" >/dev/null
+app=$("$ios_dir/scripts/bundle-app.sh" "$executable" "$(dirname "$executable")/Chro.app")
 
 udid=$(xcrun simctl list devices available -j |
   jq -r --arg name "$device" '[.devices[][] | select(.name == $name)][0].udid // empty')

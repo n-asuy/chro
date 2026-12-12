@@ -120,7 +120,7 @@ jobs:
       - name: Import Apple signing certificate
         if: github.event_name == 'push'
         env:
-          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           test -n "$CERTIFICATE"
@@ -176,14 +176,14 @@ jobs:
       - name: Notarize, staple and recreate updater archive
         if: github.event_name == 'push'
         env:
-          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CHRO_RELEASE_TARGET: ${{ matrix.target }}
         run: |
-          test -n "$APPLE_NOTARY_KEY"
-          test -n "$APPLE_NOTARY_KEY_ID"
-          test -n "$APPLE_NOTARY_ISSUER_ID"
+          test -n "$APPLE_ID"
+          test -n "$APPLE_APP_SPECIFIC_PASSWORD"
+          test -n "$APPLE_TEAM_ID"
           target="$CHRO_RELEASE_TARGET"
           app="target/$target/release/bundle/osx/Chro.app"
           case "$target" in
@@ -192,11 +192,9 @@ jobs:
             *) echo "unsupported macOS target: $target" >&2; exit 1 ;;
           esac
           bash scripts/check-macos-bundle.sh "$app" "$expected_arch"
-          key="$RUNNER_TEMP/AuthKey_$APPLE_NOTARY_KEY_ID.p8"
           archive="$RUNNER_TEMP/Chro-notary.zip"
-          printf '%s' "$APPLE_NOTARY_KEY" > "$key"
           ditto -c -k --keepParent "$app" "$archive"
-          xcrun notarytool submit "$archive" --key "$key" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+          xcrun notarytool submit "$archive" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           xcrun stapler staple "$app"
           xcrun stapler validate "$app"
           codesign --verify --deep --strict "$app"
@@ -212,21 +210,15 @@ jobs:
       - name: Sign the native pack inventory and prove the signed app loads it
         if: github.event_name == 'push' && matrix.target == 'aarch64-apple-darwin'
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CHRO_RELEASE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          test -n "$MINISIGN_PRIVATE_KEY"
           brew install minisign
           target="$CHRO_RELEASE_TARGET"
           manifest="dist/native-packs-$target.json"
-          key="$RUNNER_TEMP/chro-updater.key"
-          public_key="$RUNNER_TEMP/chro-updater.pub"
-          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
-          base64 -d -i apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
-          minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig"
-          rm -f "$key"
-          minisign -Vm "$manifest" -x "$manifest.minisig" -p "$public_key"
+          bash scripts/sign-updater.sh "$manifest"
           # Positive admission: the notarized, hardened app with library
           # validation must accept the engine signed with the same certificate
           # and reach the engine's model-open call. No model is needed for that.
@@ -359,20 +351,17 @@ jobs:
 
       - name: Sign updater packages and generate target manifests
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          test -n "$MINISIGN_PRIVATE_KEY"
-          key="$RUNNER_TEMP/chro-updater.key"
           public_key="$RUNNER_TEMP/chro-updater.pub"
-          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
           base64 -d apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
           version="${GITHUB_REF_NAME#v}"
           notes="$(python3 scripts/release.py notes "$version")"
           printf '%s\n' "$notes" > dist/release-notes.md
           for package in dist/*.app.tar.gz dist/*-setup.exe; do
-            minisign -S -s "$key" -m "$package" -x "$package.minisig"
-            minisign -Vm "$package" -x "$package.minisig" -p "$public_key"
+            bash scripts/sign-updater.sh "$package"
             signature="$(base64 -w0 < "$package.minisig")"
             filename="$(basename "$package")"
             case "$filename" in
@@ -384,15 +373,11 @@ jobs:
             url="https://github.com/${CHRO_UPDATE_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${filename}"
             jq -n --arg version "$version" --arg notes "$notes" --arg url "$url" --arg signature "$signature" \
               '{version:$version,notes:$notes,url:$url,signature:$signature}' > "dist/latest-$target.json"
-            minisign -S -s "$key" -m "dist/latest-$target.json" -x "dist/latest-$target.json.minisig"
-            minisign -Vm "dist/latest-$target.json" -x "dist/latest-$target.json.minisig" -p "$public_key"
+            bash scripts/sign-updater.sh "dist/latest-$target.json"
           done
 
           python3 scripts/release.py compatibility-feeds dist
-          for os in darwin windows; do
-            minisign -S -s "$key" -m "dist/latest-$os.json" -x "dist/latest-$os.json.minisig"
-            minisign -Vm "dist/latest-$os.json" -x "dist/latest-$os.json.minisig" -p "$public_key"
-          done
+          bash scripts/sign-updater.sh dist/latest-darwin.json dist/latest-windows.json
           # Installed apps fetch their engine from their own release tag.
           minisign -Vm dist/native-packs-aarch64-apple-darwin.json -x dist/native-packs-aarch64-apple-darwin.json.minisig -p "$public_key"
 
@@ -442,13 +427,13 @@ jobs:
       - name: Replace latest manifests with a signed disable or rollback
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MINISIGN_PRIVATE_KEY: ${{ secrets.CHRO_UPDATER_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CHRO_UPDATER_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RECOVERY_ACTION: ${{ inputs.recovery_action }}
           RECOVERY_RELEASE_TAG: ${{ inputs.release_tag }}
           ROLLBACK_TAG: ${{ inputs.rollback_tag }}
         run: |
           set -euo pipefail
-          test -n "$MINISIGN_PRIVATE_KEY"
           test "$(gh release view --repo "$CHRO_UPDATE_REPOSITORY" --json tagName --jq .tagName)" = "$RECOVERY_RELEASE_TAG"
           if [ "$RECOVERY_ACTION" = rollback ]; then
             test -n "$ROLLBACK_TAG"
@@ -460,11 +445,6 @@ jobs:
 
           mkdir source recovery
           gh release download "$source_tag" --repo "$CHRO_UPDATE_REPOSITORY" --pattern 'latest-*.json' --dir source
-          key="$RUNNER_TEMP/chro-updater.key"
-          public_key="$RUNNER_TEMP/chro-updater.pub"
-          printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
-          base64 -d apps/desktop/packaging/updater-public-key.pub.b64 > "$public_key"
-
           for target in darwin-aarch64 darwin-x86_64 windows-x86_64; do
             input="source/latest-$target.json"
             output="recovery/latest-$target.json"
@@ -474,12 +454,8 @@ jobs:
             else
               jq '.disabled = false | .allowDowngrade = true | .notes = ("Emergency rollback. " + (.notes // ""))' "$input" > "$output"
             fi
-            minisign -S -s "$key" -m "$output" -x "$output.minisig"
-            minisign -Vm "$output" -x "$output.minisig" -p "$public_key"
+            bash scripts/sign-updater.sh "$output"
           done
           python3 scripts/release.py compatibility-feeds recovery
-          for os in darwin windows; do
-            minisign -S -s "$key" -m "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig"
-            minisign -Vm "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig" -p "$public_key"
-          done
+          bash scripts/sign-updater.sh recovery/latest-darwin.json recovery/latest-windows.json
           gh release upload "$RECOVERY_RELEASE_TAG" --repo "$CHRO_UPDATE_REPOSITORY" recovery/* --clobber

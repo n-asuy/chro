@@ -7,7 +7,7 @@ use gpui::Stateful;
 
 use super::super::*;
 use crate::services::{SessionQueueAction, SessionQueueCommand, SessionQueueCommandResult};
-use crate::session_queue::{
+use domain_rules::queue::{
     move_queue_item, pending_queue_order, queued_message_preview, rewrite_queued_text,
     split_queued_message,
 };
@@ -104,7 +104,7 @@ impl ChroShell {
         pending: PendingQueueCommand,
     ) {
         let id = Uuid::new_v4();
-        self.session_state
+        self.session_ui
             .session_queue_ui
             .commands
             .insert(id, (tab_id, pending));
@@ -120,7 +120,7 @@ impl ChroShell {
         result: SessionQueueCommandResult,
         cx: &mut Context<Self>,
     ) {
-        let ui = &mut self.session_state.session_queue_ui;
+        let ui = &mut self.session_ui.session_queue_ui;
         let Some((tab_id, pending)) = ui.commands.remove(&result.id) else {
             return;
         };
@@ -155,7 +155,7 @@ impl ChroShell {
     /// queue changed under, and any row that started or was withdrawn.
     pub(in crate::shell) fn prune_session_queue_ui(&mut self) {
         let api = self.api.clone();
-        let ui = &mut self.session_state.session_queue_ui;
+        let ui = &mut self.session_ui.session_queue_ui;
         ui.dropped_orders.retain(|task_id, order| {
             pending_queue_order(&queue_item_ids(&api.session_queue(*task_id)), Some(order))
                 .is_some()
@@ -172,7 +172,7 @@ impl ChroShell {
     fn displayed_session_queue(&self, task_id: TaskId) -> Vec<backend_protocol::SessionQueueItem> {
         let mut items = self.api.session_queue(task_id);
         let dropped = self
-            .session_state
+            .session_ui
             .session_queue_ui
             .dropped_orders
             .get(&task_id);
@@ -188,7 +188,7 @@ impl ChroShell {
         let Some(next) = move_queue_item(&ids, from, to) else {
             return;
         };
-        self.session_state
+        self.session_ui
             .session_queue_ui
             .dropped_orders
             .insert(task_id, next.clone());
@@ -201,12 +201,7 @@ impl ChroShell {
     }
 
     fn send_queued_message_now(&mut self, tab_id: TabId, task_id: TaskId, item_id: Uuid) {
-        if !self
-            .session_state
-            .session_queue_ui
-            .sending_now
-            .insert(item_id)
-        {
+        if !self.session_ui.session_queue_ui.sending_now.insert(item_id) {
             return;
         }
         self.request_session_queue_command(
@@ -227,7 +222,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let input = PromptInput::build(cx, "");
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let submit_shell = shell.clone();
         input.update(cx, |input, cx| {
             input.set_content(split_queued_message(prompt).1.to_string(), cx);
@@ -236,7 +231,7 @@ impl ChroShell {
                 if key != "escape" {
                     return false;
                 }
-                shell.update(cx, |shell, cx| {
+                let _ = shell.update(cx, |shell, cx| {
                     shell.cancel_queued_message_edit(item_id, cx);
                 });
                 true
@@ -245,13 +240,13 @@ impl ChroShell {
             // newline and the Return that confirms an IME conversion never does.
             input.set_on_submit(move |text, _window, cx| {
                 let text = text.to_string();
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.save_queued_message_edit(tab_id, item_id, &text, cx);
                 });
             });
         });
         input.read(cx).focus_handle().focus(window, cx);
-        self.session_state.session_queue_ui.editors.insert(
+        self.session_ui.session_queue_ui.editors.insert(
             item_id,
             QueuedMessageEditor {
                 task_id,
@@ -263,7 +258,7 @@ impl ChroShell {
     }
 
     fn cancel_queued_message_edit(&mut self, item_id: Uuid, cx: &mut Context<Self>) {
-        self.session_state.session_queue_ui.editors.remove(&item_id);
+        self.session_ui.session_queue_ui.editors.remove(&item_id);
         cx.notify();
     }
 
@@ -274,7 +269,7 @@ impl ChroShell {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let ui = &self.session_state.session_queue_ui;
+        let ui = &self.session_ui.session_queue_ui;
         let Some(editor) = ui.editors.get(&item_id).filter(|editor| !editor.saving) else {
             return;
         };
@@ -293,12 +288,7 @@ impl ChroShell {
             return;
         }
         let prompt = rewrite_queued_text(&item.prompt, text);
-        if let Some(editor) = self
-            .session_state
-            .session_queue_ui
-            .editors
-            .get_mut(&item_id)
-        {
+        if let Some(editor) = self.session_ui.session_queue_ui.editors.get_mut(&item_id) {
             editor.saving = true;
         }
         self.request_session_queue_command(
@@ -353,7 +343,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let save_input = editor.input.clone();
-        let save_shell = cx.entity();
+        let save_shell = cx.weak_entity();
         let cancel_shell = save_shell.clone();
         vec![
             input_chrome(&editor.input, cx)
@@ -378,7 +368,7 @@ impl ChroShell {
                 if event.standard_click() {
                     cx.stop_propagation();
                     let text = save_input.read(cx).content().to_string();
-                    save_shell.update(cx, |shell, cx| {
+                    let _ = save_shell.update(cx, |shell, cx| {
                         shell.save_queued_message_edit(tab_id, item_id, &text, cx);
                     });
                 }
@@ -397,7 +387,7 @@ impl ChroShell {
             .on_click(move |event: &ClickEvent, _window, cx| {
                 if event.standard_click() {
                     cx.stop_propagation();
-                    cancel_shell.update(cx, |shell, cx| {
+                    let _ = cancel_shell.update(cx, |shell, cx| {
                         shell.cancel_queued_message_edit(item_id, cx);
                     });
                 }
@@ -418,11 +408,11 @@ impl ChroShell {
         let item_id = item.id;
         let prompt = item.prompt.clone();
         let sending = self
-            .session_state
+            .session_ui
             .session_queue_ui
             .sending_now
             .contains(&item_id);
-        let edit_shell = cx.entity();
+        let edit_shell = cx.weak_entity();
         let send_shell = edit_shell.clone();
         let withdraw_shell = edit_shell.clone();
         vec![
@@ -441,7 +431,7 @@ impl ChroShell {
                     .on_click(move |event: &ClickEvent, window, cx| {
                         if event.standard_click() {
                             cx.stop_propagation();
-                            edit_shell.update(cx, |shell, cx| {
+                            let _ = edit_shell.update(cx, |shell, cx| {
                                 shell.begin_queued_message_edit(
                                     tab_id, task_id, item_id, &prompt, window, cx,
                                 );
@@ -463,7 +453,7 @@ impl ChroShell {
                     .on_click(move |event: &ClickEvent, _window, cx| {
                         if event.standard_click() {
                             cx.stop_propagation();
-                            send_shell.update(cx, |shell, cx| {
+                            let _ = send_shell.update(cx, |shell, cx| {
                                 shell.send_queued_message_now(tab_id, task_id, item_id);
                                 cx.notify();
                             });
@@ -484,7 +474,7 @@ impl ChroShell {
             .on_click(move |event: &ClickEvent, _window, cx| {
                 if event.standard_click() {
                     cx.stop_propagation();
-                    withdraw_shell.update(cx, |shell, _cx| {
+                    let _ = withdraw_shell.update(cx, |shell, _cx| {
                         shell.api.request_queue_withdrawal(task_id, item_id);
                     });
                 }
@@ -505,7 +495,7 @@ impl ChroShell {
     ) -> AnyElement {
         let item_id = item.id;
         let group = SharedString::from(format!("session-queue-item-{item_id}"));
-        let ui = &self.session_state.session_queue_ui;
+        let ui = &self.session_ui.session_queue_ui;
         let editor = ui.editors.get(&item_id);
         let editing = editor.is_some();
         let drag_source = ui.drag_source_index.clone();
@@ -526,7 +516,7 @@ impl ChroShell {
             .and_then(|index| ids.get(index))
             .copied();
         let below = ids.get(index + 1).copied();
-        let key_shell = cx.entity();
+        let key_shell = cx.weak_entity();
         let drop_shell = key_shell.clone();
         let grip = div()
             .id(SharedString::from(format!("session-queue-grip-{item_id}")))
@@ -555,7 +545,7 @@ impl ChroShell {
                         window.prevent_default();
                         cx.stop_propagation();
                         if let Some(target) = target {
-                            key_shell.update(cx, |shell, cx| {
+                            let _ = key_shell.update(cx, |shell, cx| {
                                 shell.move_queued_message(tab_id, task_id, item_id, target);
                                 cx.notify();
                             });
@@ -613,9 +603,9 @@ impl ChroShell {
             .hover(|style| style.bg(p::hover()))
             .on_drop(move |drag: &QueueRowDrag, _window, cx| {
                 let from = drag.item_id;
-                drop_shell.update(cx, |shell, cx| {
+                let _ = drop_shell.update(cx, |shell, cx| {
                     shell
-                        .session_state
+                        .session_ui
                         .session_queue_ui
                         .drag_source_index
                         .set(None);

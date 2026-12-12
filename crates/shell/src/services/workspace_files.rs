@@ -99,31 +99,6 @@ pub(super) async fn run_workspace_file_operation(
             )
             .await
             .map(|_| None),
-        WorkspaceFileOperation::SaveFile {
-            scope,
-            workspace_root,
-            relative_path,
-            content,
-            expected_revision,
-            ..
-        } => {
-            let mut request = backend_protocol::WriteProjectFileRequest {
-                relative_path: relative_path.clone(),
-                content: content.clone(),
-                expected_revision: expected_revision.clone(),
-            };
-            let file = if let Some(root) = workspace_root {
-                request.relative_path = std::path::Path::new(relative_path)
-                    .strip_prefix(root)
-                    .map_err(|error| error.to_string())?
-                    .to_string_lossy()
-                    .into_owned();
-                client.write_attached_workspace_file(root, &request).await
-            } else {
-                client.write_workspace_file(*scope, &request).await
-            };
-            file.map(|file| file.file.revision.or(file.file.modified_at))
-        }
         WorkspaceFileOperation::WriteBinaryFile {
             project_id,
             relative_path,
@@ -303,20 +278,6 @@ pub(super) fn validate_workspace_file_operation(
         WorkspaceFileOperation::Reveal { relative_path, .. } => {
             if relative_path.is_empty() || std::path::Path::new(relative_path).is_absolute() {
                 Ok(())
-            } else {
-                validate(relative_path)
-            }
-        }
-        WorkspaceFileOperation::SaveFile {
-            relative_path,
-            workspace_root,
-            scope,
-            ..
-        } => {
-            if let Some(root) = workspace_root {
-                crate::files_state::FileResourceKey::attached(*scope, root, relative_path)
-                    .map(|_| ())
-                    .ok_or_else(|| "Workspace path must stay within the attached root".into())
             } else {
                 validate(relative_path)
             }

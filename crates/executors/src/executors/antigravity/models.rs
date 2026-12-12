@@ -10,7 +10,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{cli_manifest, command::CommandBuilder, executors::ExecutorError, spawn::Invocation};
+use crate::{
+    cli_manifest,
+    command::CommandBuilder,
+    env::EnvPolicy,
+    executors::ExecutorError,
+    spawn::{StdioPlan, spawn_agent},
+};
 
 /// One selectable model: `value` is passed verbatim as `--model`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -41,19 +47,17 @@ pub async fn list_available_models() -> Vec<AntigravityModelOption> {
 }
 
 async fn query() -> Result<Vec<AntigravityModelOption>, ExecutorError> {
-    let Invocation { program, args } = CommandBuilder::for_manifest(&cli_manifest::ANTIGRAVITY)
-        .extend_params(["models"])
-        .build_initial()?
-        .into_resolved()
-        .await?;
-    let output = process::tokio_command(program)
-        .args(&args)
-        .current_dir(std::env::temp_dir())
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
+    let output = spawn_agent(
+        CommandBuilder::for_manifest(&cli_manifest::ANTIGRAVITY)
+            .extend_params(["models"])
+            .build_initial()?,
+        Some(&std::env::temp_dir()),
+        EnvPolicy::helper().defaults(&[("NO_COLOR", "1")]),
+        StdioPlan::output(),
+    )
+    .await?
+    .wait_with_output()
+    .await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ExecutorError::Io(std::io::Error::other(

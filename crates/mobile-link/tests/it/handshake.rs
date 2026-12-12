@@ -74,7 +74,7 @@ fn hello_rejections() {
 fn ready_rejections() {
     let h = Hello::parse(&hello().to_string(), &Context::direct()).unwrap();
     let host = HostKey::from_secret([8; 32]);
-    let ready = h.ready(host.public_key(), [4; 32]);
+    let ready = h.ready(host.public_key(), None, [4; 32]);
     assert!(validate_ready(&ready.to_string(), &h, &host.public_key()).is_ok());
     for k in ready.as_object().unwrap().keys() {
         let mut v = ready.clone();
@@ -105,11 +105,11 @@ fn ready_rejections() {
 #[test]
 fn auth_rejections() {
     let good = json!({"type":"e2ee_auth","v":2,"transcriptHashB64":STANDARD.encode([3;32]),"deviceToken":"a".repeat(48)});
-    assert!(validate_auth(&good.to_string(), &[3; 32]).is_ok());
+    assert!(validate_auth(&good.to_string(), &[3; 32], Version::V2).is_ok());
     for k in good.as_object().unwrap().keys() {
         let mut v = good.clone();
         v.as_object_mut().unwrap().remove(k);
-        assert!(validate_auth(&v.to_string(), &[3; 32]).is_err());
+        assert!(validate_auth(&v.to_string(), &[3; 32], Version::V2).is_err());
     }
     for (k, x) in [
         ("type", json!("wrong")),
@@ -122,7 +122,7 @@ fn auth_rejections() {
     ] {
         let mut v = good.clone();
         v[k] = x;
-        assert!(validate_auth(&v.to_string(), &[3; 32]).is_err());
+        assert!(validate_auth(&v.to_string(), &[3; 32], Version::V2).is_err());
     }
 }
 #[test]
@@ -136,6 +136,7 @@ fn responder_lifecycle() {
             &host,
             "ws://localhost:6768",
             "Phone",
+            &Scope::ALL,
             1,
             false,
         )
@@ -159,10 +160,19 @@ fn responder_lifecycle() {
         .unwrap();
     let client = HostKey::from_secret([7; 32]);
     let keys = SessionKeys::derive(
-        client.shared(dp).unwrap(),
+        Version::V2,
+        &client.shared(dp).unwrap(),
         &[2; 32],
         &dn,
-        &transcript(&Context::direct(), &client.public_key(), &[2; 32], &dp, &dn),
+        &transcript(
+            Version::V2,
+            &Context::direct(),
+            &client.public_key(),
+            &[2; 32],
+            &dp,
+            None,
+            &dn,
+        ),
     );
     let auth = json!({"type":"e2ee_auth","v":2,"transcriptHashB64":STANDARD.encode(keys.transcript_hash),"deviceToken":offer.offer.device_token});
     let f = keys
@@ -230,10 +240,19 @@ fn connected(registry: &mut Registry, host: HostKey) -> (Responder, SessionKeys)
         .unwrap();
     let client = HostKey::from_secret([7; 32]);
     let keys = SessionKeys::derive(
-        client.shared(dp).unwrap(),
+        Version::V2,
+        &client.shared(dp).unwrap(),
         &[2; 32],
         &dn,
-        &transcript(&Context::direct(), &client.public_key(), &[2; 32], &dp, &dn),
+        &transcript(
+            Version::V2,
+            &Context::direct(),
+            &client.public_key(),
+            &[2; 32],
+            &dp,
+            None,
+            &dn,
+        ),
     );
     (server, keys)
 }
@@ -264,7 +283,15 @@ fn responder_auth_errors_and_closed_state() {
     let mut r = Registry::open(&p).unwrap();
     let host = HostKey::generate();
     let offer = Offers::default()
-        .issue(&mut r, &host, "ws://localhost:6768", "Phone", 1, false)
+        .issue(
+            &mut r,
+            &host,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            1,
+            false,
+        )
         .unwrap();
     let (mut s, k) = connected(&mut r, host.clone());
     assert_auth_error(
@@ -291,8 +318,10 @@ fn responder_auth_errors_and_closed_state() {
         let (mut s, k) = connected(&mut r, host.clone());
         assert_auth_error(s.receive(msg, 102, &mut r), &k, AuthError::BadAuth, 0);
     }
+    // A registry that cannot save the authentication refuses it.
     let (mut s, k) = connected(&mut r, host.clone());
-    std::fs::write(&p, "invalid").unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
     assert_auth_error(
         s.receive(
             auth(&k, &offer.offer.device_token, k.transcript_hash),
@@ -303,7 +332,7 @@ fn responder_auth_errors_and_closed_state() {
         AuthError::RegistryUnavailable,
         0,
     );
-    std::fs::remove_file(p).unwrap();
+    std::fs::remove_dir(p).unwrap();
 }
 #[test]
 fn revoke_is_checked_before_decryption_and_failures_reset() {
@@ -311,7 +340,15 @@ fn revoke_is_checked_before_decryption_and_failures_reset() {
     let mut r = Registry::open(&p).unwrap();
     let host = HostKey::generate();
     let offer = Offers::default()
-        .issue(&mut r, &host, "ws://localhost:6768", "Phone", 1, false)
+        .issue(
+            &mut r,
+            &host,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            1,
+            false,
+        )
         .unwrap();
     let (mut s, k) = connected(&mut r, host);
     s.receive(
@@ -346,7 +383,7 @@ fn revoke_is_checked_before_decryption_and_failures_reset() {
 fn missing_nested_fields_and_noncanonical_base64() {
     let h = Hello::parse(&hello().to_string(), &Context::direct()).unwrap();
     let host = HostKey::generate();
-    let ready = h.ready(host.public_key(), [4; 32]);
+    let ready = h.ready(host.public_key(), None, [4; 32]);
     for (base, object, keys) in [
         (
             hello(),
@@ -399,6 +436,7 @@ fn listener_steps_answer_hello_and_accept_auth() {
             &host,
             "ws://localhost:6768",
             "Phone",
+            &Scope::ALL,
             1,
             false,
         )
@@ -409,14 +447,25 @@ fn listener_steps_answer_hello_and_accept_auth() {
         let (ready, mut framer) =
             answer_hello(&host, &Context::direct(), &hello().to_string()).unwrap();
         let h = Hello::parse(&hello().to_string(), &Context::direct()).unwrap();
-        let dn = validate_ready(&ready, &h, &host.public_key()).unwrap();
+        let dn = validate_ready(&ready, &h, &host.public_key())
+            .unwrap()
+            .desktop_nonce;
         let client = HostKey::from_secret([7; 32]);
         let dp = host.public_key();
         let keys = SessionKeys::derive(
-            client.shared(dp).unwrap(),
+            Version::V2,
+            &client.shared(dp).unwrap(),
             &[2; 32],
             &dn,
-            &transcript(&Context::direct(), &client.public_key(), &[2; 32], &dp, &dn),
+            &transcript(
+                Version::V2,
+                &Context::direct(),
+                &client.public_key(),
+                &[2; 32],
+                &dp,
+                None,
+                &dn,
+            ),
         );
         let p = json!({"type":"e2ee_auth","v":2,"transcriptHashB64":STANDARD.encode(proof.unwrap_or(keys.transcript_hash)),"deviceToken":token});
         let frame = keys
@@ -467,5 +516,86 @@ fn listener_steps_answer_hello_and_accept_auth() {
     let (_, mut framer) = answer_hello(&host, &Context::direct(), &hello().to_string()).unwrap();
     let refusal = accept_auth(&mut framer, b"not a frame", 10, &mut registry).unwrap_err();
     assert_eq!(refusal.error, AuthError::BadAuth);
+    std::fs::remove_file(p).unwrap();
+}
+/// The desktop answers each hello in its own version: v2 for phones that
+/// predate v3, v3 with a desktop key for this connection only. A session
+/// takes only its own version's auth message.
+#[test]
+fn the_desktop_answers_each_hello_in_its_version() {
+    let p = std::env::temp_dir().join(format!("chro-versions-{}.json", rand::random::<u64>()));
+    let mut registry = Registry::open(&p).unwrap();
+    let host = HostKey::generate();
+    let offer = Offers::default()
+        .issue(
+            &mut registry,
+            &host,
+            "ws://localhost:6768",
+            "Phone",
+            &Scope::ALL,
+            1,
+            false,
+        )
+        .unwrap();
+    // One handshake up to the phone's keys; the auth message names `auth_version`.
+    let attempt = |version: Version, auth_version: u8, registry: &mut Registry| {
+        let mut hello_json = hello();
+        hello_json["v"] = json!(version.number());
+        let (ready, mut framer) =
+            answer_hello(&host, &Context::direct(), &hello_json.to_string()).unwrap();
+        let ready: Value = serde_json::from_str(&ready).unwrap();
+        assert_eq!(ready["v"], version.number());
+        assert_eq!(
+            ready.get("desktopEphemeralKeyB64").is_some(),
+            version == Version::V3
+        );
+        assert_eq!(framer.version(), version);
+        let h = Hello::parse(&hello_json.to_string(), &Context::direct()).unwrap();
+        let parsed = validate_ready(&ready.to_string(), &h, &host.public_key()).unwrap();
+        let client = HostKey::from_secret([7; 32]);
+        let dp = host.public_key();
+        let mut shared = client.shared(dp).unwrap().to_vec();
+        if let Some(de) = parsed.desktop_ephemeral {
+            shared.extend(client.shared(de).unwrap());
+        }
+        let keys = SessionKeys::derive(
+            version,
+            &shared,
+            &[2; 32],
+            &parsed.desktop_nonce,
+            &transcript(
+                version,
+                &Context::direct(),
+                &client.public_key(),
+                &[2; 32],
+                &dp,
+                parsed.desktop_ephemeral.as_ref(),
+                &parsed.desktop_nonce,
+            ),
+        );
+        let auth = json!({"type":"e2ee_auth","v":auth_version,"transcriptHashB64":STANDARD.encode(keys.transcript_hash),"deviceToken":offer.offer.device_token});
+        let frame = keys
+            .seal_at(0, Kind::Text, 0, auth.to_string().as_bytes())
+            .unwrap();
+        accept_auth(&mut framer, &frame, 10, registry).map(|accepted| {
+            let reply: Value = serde_json::from_slice(
+                &keys
+                    .open_at(1, Kind::Text, 0, &accepted.sealed_reply)
+                    .unwrap(),
+            )
+            .unwrap();
+            reply["v"].clone()
+        })
+    };
+    for (version, other) in [(Version::V2, 3), (Version::V3, 2)] {
+        assert_eq!(
+            attempt(version, other, &mut registry).unwrap_err().error,
+            AuthError::BadAuth
+        );
+        assert_eq!(
+            attempt(version, version.number(), &mut registry).unwrap(),
+            json!(version.number())
+        );
+    }
     std::fs::remove_file(p).unwrap();
 }

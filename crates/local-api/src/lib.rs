@@ -1,4 +1,4 @@
-//! Local API + CLI bridge.
+//! Window operations and discovery for the desktop CLI.
 //!
 //! Reproduces the reconstructed design: the GUI exposes its state over a local
 //! API after the window is visible, and writes a discovery file the CLI reads
@@ -13,10 +13,8 @@ pub mod server;
 
 pub use server::{
     read_discoveries, select_discovery, ApiState, BackendContractResponse, BackendIdentityResponse,
-    BackendPhaseResponse, BackendResponse, CommandAppliedResponse, CommandRefusal,
-    DiffSummaryResponse, DiscoveryRecord, DiscoverySelector, DiscoveryTarget, HealthResponse,
-    LayoutPaneResponse, LayoutTabKindResponse, LayoutTabResponse, LayoutViewsResponse,
-    LocalApiSurface, OpenRequest, ProviderStatusResponse, ProvidersResponse, ServerError,
-    SessionProjectResponse, SessionTaskResponse, SessionsResponse, SetTabTitleRequest, ViewApplied,
-    WorktreeRefreshStateResponse, WorktreeStatusResponse,
+    BackendPhaseResponse, BackendResponse, CommandAppliedResponse, CommandRefusal, DiscoveryRecord,
+    DiscoverySelector, DiscoveryTarget, HealthResponse, LayoutPaneResponse, LayoutTabKindResponse,
+    LayoutTabResponse, LayoutViewsResponse, LocalApiSurface, OpenRequest, ServerError,
+    SetTabTitleRequest, ViewApplied,
 };

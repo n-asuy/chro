@@ -11,8 +11,20 @@ use db::models::{normalize_badge_color, ProjectRecord};
 use filesystem::{
     MediaEntry, WorkspaceEntry, WorkspaceEntryDetail, WorkspaceEntryType, WorkspaceFile,
 };
-use runtime::{ProjectFileService, Runtime};
-use serde::{Deserialize, Serialize};
+use local_runtime::ProjectFileService;
+use server_contract::ResolveFileQuery;
+pub(crate) use server_contract::{
+    CopyEntryRequest, CopyEntryResponse, CreateDirectoryRequest, CreateDirectoryResponse,
+    DeleteProjectFileResponse, EnsureProjectRequest, MediaEnvelope, MediaItem as MediaItemResponse,
+    MediaQuery, Project as ProjectListItem, ProjectEntriesEnvelope, ProjectEntriesQuery,
+    ProjectEntry as ProjectEntryResponse, ProjectEnvelope, ProjectFile as ProjectFileResponse,
+    ProjectFileEnvelope, ProjectFileQuery, ProjectLineMatch, ProjectSearchQuery,
+    ProjectSearchResponse, ProjectSearchResult, ProjectsEnvelope, RenameEntryRequest,
+    RenameEntryResponse, ResolveFileResponse, RevealInFinderRequest,
+    SetProjectBadgeColorRequest as SetBadgeColorRequest, WriteBinaryFileResponse,
+    WriteProjectFileRequest,
+};
+
 use sha2::{Digest as _, Sha256};
 use std::{
     path::PathBuf,
@@ -75,13 +87,6 @@ pub(super) fn router() -> Router<AppState> {
         )
 }
 
-#[derive(Debug, Deserialize)]
-struct SetBadgeColorRequest {
-    /// Preset palette name or hex color ("#rrggbb", "#rgb", with or without
-    /// the hash); `null` removes the color.
-    badge_color: Option<String>,
-}
-
 /// Set or clear a project's identity color. The value is normalized to
 /// `#rrggbb`; invalid input is rejected rather than silently dropped.
 async fn set_project_badge_color(
@@ -106,42 +111,32 @@ async fn set_project_badge_color(
 
     let updated =
         ProjectRecord::set_badge_color(state.pool(), project.id, normalized.as_deref()).await?;
-    Ok(Json(ProjectEnvelope::resolve(&state, updated).await?))
+    Ok(Json(resolve_project_envelope(&state, updated).await?))
 }
 
-#[derive(Debug, Serialize)]
-struct ProjectEnvelope {
+/// Wrap a project, resolving `is_general` from the persisted registry.
+async fn resolve_project_envelope(
+    state: &AppState,
     project: ProjectRecord,
-    /// True when this is a hidden "General" project that backs scratch chats.
-    /// The frontend uses it to hide git affordances and surface the "Choose
-    /// project" picker for general chats.
-    is_general: bool,
+) -> Result<ProjectEnvelope, ApiError> {
+    let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
+    Ok(ProjectEnvelope {
+        is_general: general_ids.contains(&project.id),
+        project: super::wire::response(project)?,
+    })
 }
 
-impl ProjectEnvelope {
-    /// Wrap a project, resolving `is_general` from the persisted registry.
-    async fn resolve(state: &AppState, project: ProjectRecord) -> Result<Self, ApiError> {
-        let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
-        Ok(Self {
-            is_general: general_ids.contains(&project.id),
-            project,
-        })
+/// Wrap one project, resolving `is_general` from the persisted registry.
+pub(super) async fn resolve_project_list_item(
+    pool: &sqlx::SqlitePool,
+    project: ProjectRecord,
+) -> Result<ProjectListItem, ApiError> {
+    let general_ids = ProjectRecord::general_project_ids(pool).await?;
+    Ok(ProjectEnvelope {
+        is_general: general_ids.contains(&project.id),
+        project: super::wire::response(project)?,
     }
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectListItem {
-    #[serde(flatten)]
-    project: ProjectRecord,
-    /// True for the hidden "General" project that backs scratch chats. Lets the
-    /// cross-project inbox keep its sessions visible while dropping sessions
-    /// from projects the user removed from the sidebar.
-    is_general: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectsEnvelope {
-    projects: Vec<ProjectListItem>,
+    .into())
 }
 
 /// List every known project. Used by the cross-project inbox to resolve task
@@ -151,18 +146,15 @@ async fn list_projects(State(state): State<AppState>) -> Result<Json<ProjectsEnv
     let projects = ProjectRecord::list_all(state.pool())
         .await?
         .into_iter()
-        .map(|project| ProjectListItem {
-            is_general: general_ids.contains(&project.id),
-            project,
+        .map(|project| {
+            Ok(ProjectEnvelope {
+                is_general: general_ids.contains(&project.id),
+                project: super::wire::response(project)?,
+            }
+            .into())
         })
-        .collect();
+        .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Json(ProjectsEnvelope { projects }))
-}
-
-#[derive(Debug, Deserialize)]
-struct EnsureProjectRequest {
-    name: Option<String>,
-    git_repo_path: String,
 }
 
 async fn ensure_project(
@@ -182,7 +174,7 @@ async fn ensure_project(
     .await?;
 
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope::resolve(&state, project).await?))
+    Ok(Json(resolve_project_envelope(&state, project).await?))
 }
 
 /// Ensure the hidden "General" project that backs general-purpose ("scratch")
@@ -211,7 +203,7 @@ async fn ensure_general_project(
     ProjectRecord::register_general_project(state.pool(), project.id).await?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
     Ok(Json(ProjectEnvelope {
-        project,
+        project: super::wire::response(project)?,
         is_general: true,
     }))
 }
@@ -227,118 +219,51 @@ async fn get_project(
             other => ApiError::Sqlx(other),
         })?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope::resolve(&state, project).await?))
+    Ok(Json(resolve_project_envelope(&state, project).await?))
 }
 
-#[derive(Debug, Deserialize)]
-struct ProjectEntriesQuery {
-    relative_path: Option<String>,
-    /// If true, returns the entire tree structure recursively
-    #[serde(default)]
-    recursive: bool,
-    /// Entry payload detail level: "basic" | "full" (default: "full")
-    detail: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ProjectFileQuery {
-    relative_path: String,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct ProjectEntriesEnvelope {
-    entries: Vec<ProjectEntryResponse>,
-}
-
-impl ProjectEntriesEnvelope {
-    /// Build an envelope from raw workspace entries. Shared with the task-run
-    /// entries endpoint so both project and worktree listings use one shape.
-    pub(super) fn from_entries(entries: Vec<WorkspaceEntry>) -> Self {
-        Self {
-            entries: entries
-                .into_iter()
-                .map(ProjectEntryResponse::from)
-                .collect(),
-        }
+/// Build an envelope from raw workspace entries. Shared with the task-run
+/// entries endpoint so both project and worktree listings use one shape.
+pub(super) fn project_entries(entries: Vec<WorkspaceEntry>) -> ProjectEntriesEnvelope {
+    ProjectEntriesEnvelope {
+        entries: entries.into_iter().map(project_entry).collect(),
     }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ProjectEntryResponse {
-    r#type: String,
-    name: String,
-    display_name: String,
-    relative_path: String,
-    extension: Option<String>,
-    has_children: Option<bool>,
-    size: Option<u64>,
-    modified_at: Option<String>,
-    created_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    children: Option<Vec<ProjectEntryResponse>>,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectFileEnvelope {
-    file: ProjectFileResponse,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectFileResponse {
-    relative_path: String,
-    content: String,
-    size: u64,
-    truncated: bool,
-    modified_at: Option<String>,
-    revision: Option<String>,
 }
 
 pub(super) fn content_revision(content: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(content.as_bytes()))
 }
 
-impl From<WorkspaceEntry> for ProjectEntryResponse {
-    fn from(entry: WorkspaceEntry) -> Self {
-        Self {
-            r#type: match entry.entry_type {
-                WorkspaceEntryType::Directory => "directory".into(),
-                WorkspaceEntryType::File => "file".into(),
-            },
-            name: entry.name,
-            display_name: entry.display_name,
-            relative_path: entry.relative_path,
-            extension: entry.extension,
-            has_children: entry.has_children,
-            size: entry.size,
-            modified_at: format_system_time(entry.modified),
-            created_at: format_system_time(entry.created),
-            children: entry
-                .children
-                .map(|c| c.into_iter().map(ProjectEntryResponse::from).collect()),
-        }
+pub(super) fn project_entry(entry: WorkspaceEntry) -> ProjectEntryResponse {
+    ProjectEntryResponse {
+        entry_type: match entry.entry_type {
+            WorkspaceEntryType::Directory => "directory".into(),
+            WorkspaceEntryType::File => "file".into(),
+        },
+        name: entry.name,
+        display_name: entry.display_name,
+        relative_path: entry.relative_path,
+        extension: entry.extension,
+        has_children: entry.has_children,
+        size: entry.size,
+        modified_at: format_system_time(entry.modified),
+        created_at: format_system_time(entry.created),
+        children: entry
+            .children
+            .map(|c| c.into_iter().map(project_entry).collect()),
     }
 }
 
-impl From<WorkspaceFile> for ProjectFileResponse {
-    fn from(file: WorkspaceFile) -> Self {
-        let revision = content_revision(&file.content);
-        Self {
-            relative_path: file.relative_path,
-            content: file.content,
-            size: file.size,
-            truncated: file.truncated,
-            modified_at: format_system_time(file.modified),
-            revision: Some(revision),
-        }
+pub(super) fn project_file(file: WorkspaceFile) -> ProjectFileResponse {
+    let revision = content_revision(&file.content);
+    ProjectFileResponse {
+        relative_path: file.relative_path,
+        content: file.content,
+        size: file.size,
+        truncated: file.truncated,
+        modified_at: format_system_time(file.modified),
+        revision: Some(revision),
     }
-}
-
-/// Query for the gallery media listing. Shared by the project and task-run
-/// media endpoints.
-#[derive(Debug, Deserialize)]
-pub(super) struct MediaQuery {
-    pub(super) limit: Option<usize>,
 }
 
 const DEFAULT_MEDIA_LIMIT: usize = 2000;
@@ -352,43 +277,21 @@ pub(super) fn media_limit(limit: Option<usize>) -> usize {
         .clamp(1, MAX_MEDIA_LIMIT)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MediaItemResponse {
-    relative_path: String,
-    kind: String,
-    size: Option<u64>,
-    modified_at: Option<String>,
-}
-
-impl From<MediaEntry> for MediaItemResponse {
-    fn from(entry: MediaEntry) -> Self {
-        Self {
-            relative_path: entry.relative_path,
-            kind: entry.kind.as_str().to_string(),
-            size: entry.size,
-            modified_at: format_system_time(entry.modified),
-        }
+pub(super) fn media_item(entry: MediaEntry) -> MediaItemResponse {
+    MediaItemResponse {
+        relative_path: entry.relative_path,
+        kind: entry.kind.as_str().to_string(),
+        size: entry.size,
+        modified_at: format_system_time(entry.modified),
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MediaEnvelope {
-    items: Vec<MediaItemResponse>,
-    /// True when more media exist than `limit`, so the gallery can say the view
-    /// is capped rather than implying it shows everything.
-    truncated: bool,
-}
-
-impl MediaEnvelope {
-    /// Build an envelope from a media listing. Shared with the task-run media
-    /// endpoint so both scopes return one shape.
-    pub(super) fn from_media(items: Vec<MediaEntry>, truncated: bool) -> Self {
-        Self {
-            items: items.into_iter().map(MediaItemResponse::from).collect(),
-            truncated,
-        }
+/// Build an envelope from a media listing. Shared with the task-run media
+/// endpoint so both scopes return one shape.
+pub(super) fn media_envelope(items: Vec<MediaEntry>, truncated: bool) -> MediaEnvelope {
+    MediaEnvelope {
+        items: items.into_iter().map(media_item).collect(),
+        truncated,
     }
 }
 
@@ -427,7 +330,7 @@ async fn list_project_entries(
             .await?
     };
 
-    Ok(Json(ProjectEntriesEnvelope::from_entries(entries)))
+    Ok(Json(project_entries(entries)))
 }
 
 async fn list_project_media(
@@ -438,7 +341,7 @@ async fn list_project_media(
     let (_, project_path) = resolve_project_path(&state, &project_id).await?;
     let service = ProjectFileService::new(state.runtime(), project_path);
     let (items, truncated) = service.list_media(media_limit(query.limit)).await?;
-    Ok(Json(MediaEnvelope::from_media(items, truncated)))
+    Ok(Json(media_envelope(items, truncated)))
 }
 
 async fn read_project_file(
@@ -458,7 +361,7 @@ async fn read_project_file(
         read_text_resolving(&service, &query.relative_path, &[project_root.as_str()]).await?;
 
     Ok(Json(ProjectFileEnvelope {
-        file: ProjectFileResponse::from(file),
+        file: project_file(file),
     }))
 }
 
@@ -500,13 +403,6 @@ async fn read_project_binary_file(
         read_binary_resolving(&service, &query.relative_path, &[project_root.as_str()]).await?;
 
     stream_binary_response(binary_file, "private, max-age=3600", &headers).await
-}
-
-#[derive(Debug, Serialize)]
-struct WriteBinaryFileResponse {
-    relative_path: String,
-    size: u64,
-    mime_type: String,
 }
 
 async fn write_project_binary_file(
@@ -565,14 +461,6 @@ async fn write_project_binary_file(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-struct WriteProjectFileRequest {
-    relative_path: String,
-    content: String,
-    #[serde(default)]
-    expected_revision: Option<String>,
-}
-
 async fn write_project_file(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -594,13 +482,8 @@ async fn write_project_file(
         .await?;
 
     Ok(Json(ProjectFileEnvelope {
-        file: ProjectFileResponse::from(file),
+        file: project_file(file),
     }))
-}
-
-#[derive(Debug, Serialize)]
-struct DeleteProjectFileResponse {
-    deleted_path: String,
 }
 
 async fn delete_project_file(
@@ -623,16 +506,6 @@ async fn delete_project_file(
     Ok(Json(DeleteProjectFileResponse { deleted_path }))
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateDirectoryRequest {
-    relative_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct CreateDirectoryResponse {
-    entry: ProjectEntryResponse,
-}
-
 async fn create_project_directory(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -647,19 +520,8 @@ async fn create_project_directory(
         .await?;
 
     Ok(Json(CreateDirectoryResponse {
-        entry: ProjectEntryResponse::from(entry),
+        entry: project_entry(entry),
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct RenameEntryRequest {
-    old_relative_path: String,
-    new_relative_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct RenameEntryResponse {
-    new_relative_path: String,
 }
 
 async fn rename_project_entry(
@@ -682,17 +544,6 @@ async fn rename_project_entry(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-struct CopyEntryRequest {
-    source_relative_path: String,
-    dest_relative_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct CopyEntryResponse {
-    entry: ProjectEntryResponse,
-}
-
 async fn copy_project_entry(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -711,57 +562,8 @@ async fn copy_project_entry(
         .await?;
 
     Ok(Json(CopyEntryResponse {
-        entry: ProjectEntryResponse::from(entry),
+        entry: project_entry(entry),
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct ProjectSearchQuery {
-    q: String,
-    #[serde(default)]
-    mode: Option<String>,
-    /// "name" (default) searches file names/paths; "folder" searches the same
-    /// index for folders only (an empty `q` lists every folder); "content"
-    /// runs full-text search.
-    #[serde(default)]
-    kind: Option<String>,
-    /// "sensitive" / "insensitive" overrides content-search smart-case; absent = smart.
-    #[serde(default)]
-    case: Option<String>,
-    /// Content-search ordering: "relevance" (default), "modified-desc",
-    /// "modified-asc", "name-asc", "name-desc", "path-asc", "path-desc".
-    #[serde(default)]
-    sort: Option<String>,
-    #[serde(default)]
-    files_only: Option<bool>,
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectLineMatch {
-    line_number: u64,
-    line_content: String,
-    ranges: Vec<[u32; 2]>,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectSearchResult {
-    path: String,
-    is_file: bool,
-    match_type: String,
-    /// Matching lines for content search; empty for name/path results.
-    line_matches: Vec<ProjectLineMatch>,
-    /// Last-modified time (RFC3339) for content results; `None` for name search.
-    modified_at: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ProjectSearchResponse {
-    results: Vec<ProjectSearchResult>,
-    /// Content search only; name search leaves these at defaults.
-    total_files: usize,
-    total_line_matches: usize,
-    truncated: bool,
 }
 
 /// Matching lines kept per file in a content search.
@@ -873,7 +675,6 @@ async fn search_project_files(
     };
     let options = SearchOptions::new(limit).with_mode(mode).entries(entries);
 
-    state.runtime().ensure_search_cache_watch(&project_path);
     let search_results = state
         .runtime()
         .file_search_cache()
@@ -903,17 +704,6 @@ async fn search_project_files(
         total_line_matches: 0,
         truncated: false,
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct ResolveFileQuery {
-    name: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ResolveFileResponse {
-    root: Option<String>,
-    relative_path: Option<String>,
 }
 
 async fn resolve_project_file(
@@ -960,17 +750,11 @@ pub(super) async fn resolve_in_root(
     if !root.is_dir() {
         return None;
     }
-    state.runtime().ensure_search_cache_watch(root);
     state
         .runtime()
         .file_search_cache()
         .resolve(root, name)
         .await
-}
-
-#[derive(Debug, Deserialize)]
-struct RevealInFinderRequest {
-    relative_path: String,
 }
 
 async fn reveal_in_finder(

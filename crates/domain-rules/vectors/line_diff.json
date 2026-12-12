@@ -1,0 +1,1110 @@
+{
+  "cases": [
+    {
+      "budget": null,
+      "new": "a\nB\nc\ne\nd\n",
+      "old": "a\nb\nc\nd\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "B"
+        },
+        {
+          "kind": "context",
+          "newLine": 3,
+          "oldLine": 3,
+          "text": "c"
+        },
+        {
+          "kind": "addition",
+          "newLine": 4,
+          "oldLine": null,
+          "text": "e"
+        },
+        {
+          "kind": "context",
+          "newLine": 5,
+          "oldLine": 4,
+          "text": "d"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "p\nq\n",
+      "old": "x\ny\nz\n",
+      "rows": [
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 1,
+          "text": "x"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "y"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 3,
+          "text": "z"
+        },
+        {
+          "kind": "addition",
+          "newLine": 1,
+          "oldLine": null,
+          "text": "p"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "q"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "c\nb\na\nb\na\nc\n",
+      "old": "a\nb\nc\na\nb\nb\na\n",
+      "rows": [
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 3,
+          "text": "c"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 4,
+          "text": "a"
+        },
+        {
+          "kind": "context",
+          "newLine": 2,
+          "oldLine": 5,
+          "text": "b"
+        },
+        {
+          "kind": "addition",
+          "newLine": 3,
+          "oldLine": null,
+          "text": "a"
+        },
+        {
+          "kind": "context",
+          "newLine": 4,
+          "oldLine": 6,
+          "text": "b"
+        },
+        {
+          "kind": "context",
+          "newLine": 5,
+          "oldLine": 7,
+          "text": "a"
+        },
+        {
+          "kind": "addition",
+          "newLine": 6,
+          "oldLine": null,
+          "text": "c"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "a\nb\n",
+      "old": "a\r\nb\r\n",
+      "rows": [
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "addition",
+          "newLine": 1,
+          "oldLine": null,
+          "text": "a"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "b"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "a\nb\n",
+      "old": "a\nb",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "b"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "a\nc",
+      "old": "a\nb",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "c"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "a\n",
+      "old": "",
+      "rows": [
+        {
+          "kind": "addition",
+          "newLine": 1,
+          "oldLine": null,
+          "text": "a"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "",
+      "old": "a\n",
+      "rows": [
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 1,
+          "text": "a"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "",
+      "old": "",
+      "rows": []
+    },
+    {
+      "budget": null,
+      "new": "same\n",
+      "old": "same\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "same"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "\n\n",
+      "old": "\n\n\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": ""
+        },
+        {
+          "kind": "context",
+          "newLine": 2,
+          "oldLine": 2,
+          "text": ""
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 3,
+          "text": ""
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "l1\ntwo\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl12\n",
+      "old": "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "l1"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "l2"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "two"
+        },
+        {
+          "kind": "context",
+          "newLine": 3,
+          "oldLine": 3,
+          "text": "l3"
+        },
+        {
+          "kind": "context",
+          "newLine": 4,
+          "oldLine": 4,
+          "text": "l4"
+        },
+        {
+          "kind": "context",
+          "newLine": 5,
+          "oldLine": 5,
+          "text": "l5"
+        },
+        {
+          "kind": "context",
+          "newLine": 6,
+          "oldLine": 6,
+          "text": "l6"
+        },
+        {
+          "kind": "context",
+          "newLine": 7,
+          "oldLine": 7,
+          "text": "l7"
+        },
+        {
+          "kind": "context",
+          "newLine": 8,
+          "oldLine": 8,
+          "text": "l8"
+        },
+        {
+          "kind": "context",
+          "newLine": 9,
+          "oldLine": 9,
+          "text": "l9"
+        },
+        {
+          "kind": "context",
+          "newLine": 10,
+          "oldLine": 10,
+          "text": "l10"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 11,
+          "text": "l11"
+        },
+        {
+          "kind": "context",
+          "newLine": 11,
+          "oldLine": 12,
+          "text": "l12"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "b1\nb2\nb3\na1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\na13\na14\na15\na16\na17\na18\na19\na20\na21\na22\na23\na24\na25\na26\na27\na28\na29\na30\na31\na32\na33\na34\na35\na36\na37\na38\na39\na40\n",
+      "old": "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\na13\na14\na15\na16\na17\na18\na19\na20\na21\na22\na23\na24\na25\na26\na27\na28\na29\na30\na31\na32\na33\na34\na35\na36\na37\na38\na39\na40\n",
+      "rows": [
+        {
+          "kind": "addition",
+          "newLine": 1,
+          "oldLine": null,
+          "text": "b1"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "b2"
+        },
+        {
+          "kind": "addition",
+          "newLine": 3,
+          "oldLine": null,
+          "text": "b3"
+        },
+        {
+          "kind": "context",
+          "newLine": 4,
+          "oldLine": 1,
+          "text": "a1"
+        },
+        {
+          "kind": "context",
+          "newLine": 5,
+          "oldLine": 2,
+          "text": "a2"
+        },
+        {
+          "kind": "context",
+          "newLine": 6,
+          "oldLine": 3,
+          "text": "a3"
+        },
+        {
+          "kind": "context",
+          "newLine": 7,
+          "oldLine": 4,
+          "text": "a4"
+        },
+        {
+          "kind": "context",
+          "newLine": 8,
+          "oldLine": 5,
+          "text": "a5"
+        },
+        {
+          "kind": "context",
+          "newLine": 9,
+          "oldLine": 6,
+          "text": "a6"
+        },
+        {
+          "kind": "context",
+          "newLine": 10,
+          "oldLine": 7,
+          "text": "a7"
+        },
+        {
+          "kind": "context",
+          "newLine": 11,
+          "oldLine": 8,
+          "text": "a8"
+        },
+        {
+          "kind": "context",
+          "newLine": 12,
+          "oldLine": 9,
+          "text": "a9"
+        },
+        {
+          "kind": "context",
+          "newLine": 13,
+          "oldLine": 10,
+          "text": "a10"
+        },
+        {
+          "kind": "context",
+          "newLine": 14,
+          "oldLine": 11,
+          "text": "a11"
+        },
+        {
+          "kind": "context",
+          "newLine": 15,
+          "oldLine": 12,
+          "text": "a12"
+        },
+        {
+          "kind": "context",
+          "newLine": 16,
+          "oldLine": 13,
+          "text": "a13"
+        },
+        {
+          "kind": "context",
+          "newLine": 17,
+          "oldLine": 14,
+          "text": "a14"
+        },
+        {
+          "kind": "context",
+          "newLine": 18,
+          "oldLine": 15,
+          "text": "a15"
+        },
+        {
+          "kind": "context",
+          "newLine": 19,
+          "oldLine": 16,
+          "text": "a16"
+        },
+        {
+          "kind": "context",
+          "newLine": 20,
+          "oldLine": 17,
+          "text": "a17"
+        },
+        {
+          "kind": "context",
+          "newLine": 21,
+          "oldLine": 18,
+          "text": "a18"
+        },
+        {
+          "kind": "context",
+          "newLine": 22,
+          "oldLine": 19,
+          "text": "a19"
+        },
+        {
+          "kind": "context",
+          "newLine": 23,
+          "oldLine": 20,
+          "text": "a20"
+        },
+        {
+          "kind": "context",
+          "newLine": 24,
+          "oldLine": 21,
+          "text": "a21"
+        },
+        {
+          "kind": "context",
+          "newLine": 25,
+          "oldLine": 22,
+          "text": "a22"
+        },
+        {
+          "kind": "context",
+          "newLine": 26,
+          "oldLine": 23,
+          "text": "a23"
+        },
+        {
+          "kind": "context",
+          "newLine": 27,
+          "oldLine": 24,
+          "text": "a24"
+        },
+        {
+          "kind": "context",
+          "newLine": 28,
+          "oldLine": 25,
+          "text": "a25"
+        },
+        {
+          "kind": "context",
+          "newLine": 29,
+          "oldLine": 26,
+          "text": "a26"
+        },
+        {
+          "kind": "context",
+          "newLine": 30,
+          "oldLine": 27,
+          "text": "a27"
+        },
+        {
+          "kind": "context",
+          "newLine": 31,
+          "oldLine": 28,
+          "text": "a28"
+        },
+        {
+          "kind": "context",
+          "newLine": 32,
+          "oldLine": 29,
+          "text": "a29"
+        },
+        {
+          "kind": "context",
+          "newLine": 33,
+          "oldLine": 30,
+          "text": "a30"
+        },
+        {
+          "kind": "context",
+          "newLine": 34,
+          "oldLine": 31,
+          "text": "a31"
+        },
+        {
+          "kind": "context",
+          "newLine": 35,
+          "oldLine": 32,
+          "text": "a32"
+        },
+        {
+          "kind": "context",
+          "newLine": 36,
+          "oldLine": 33,
+          "text": "a33"
+        },
+        {
+          "kind": "context",
+          "newLine": 37,
+          "oldLine": 34,
+          "text": "a34"
+        },
+        {
+          "kind": "context",
+          "newLine": 38,
+          "oldLine": 35,
+          "text": "a35"
+        },
+        {
+          "kind": "context",
+          "newLine": 39,
+          "oldLine": 36,
+          "text": "a36"
+        },
+        {
+          "kind": "context",
+          "newLine": 40,
+          "oldLine": 37,
+          "text": "a37"
+        },
+        {
+          "kind": "context",
+          "newLine": 41,
+          "oldLine": 38,
+          "text": "a38"
+        },
+        {
+          "kind": "context",
+          "newLine": 42,
+          "oldLine": 39,
+          "text": "a39"
+        },
+        {
+          "kind": "context",
+          "newLine": 43,
+          "oldLine": 40,
+          "text": "a40"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+      "old": "fn main() {\n    println!(\"hi\");\n}\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "fn main() {"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "    println!(\"hi\");"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "    let x = 1;"
+        },
+        {
+          "kind": "addition",
+          "newLine": 3,
+          "oldLine": null,
+          "text": "    println!(\"{x}\");"
+        },
+        {
+          "kind": "context",
+          "newLine": 4,
+          "oldLine": 3,
+          "text": "}"
+        }
+      ]
+    },
+    {
+      "budget": 0,
+      "new": "a\nc\nb\nd\ne\n",
+      "old": "a\nb\nc\nd\ne\n",
+      "rows": [
+        {
+          "kind": "context",
+          "newLine": 1,
+          "oldLine": 1,
+          "text": "a"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "b"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 3,
+          "text": "c"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "c"
+        },
+        {
+          "kind": "addition",
+          "newLine": 3,
+          "oldLine": null,
+          "text": "b"
+        },
+        {
+          "kind": "context",
+          "newLine": 4,
+          "oldLine": 4,
+          "text": "d"
+        },
+        {
+          "kind": "context",
+          "newLine": 5,
+          "oldLine": 5,
+          "text": "e"
+        }
+      ]
+    },
+    {
+      "budget": 100,
+      "new": "n1\nn2\nn3\nn4\nn5\nn6\nn7\nn8\nn9\nn10\nn11\nn12\nn13\nn14\nn15\nn16\nn17\nn18\nn19\nn20\nn21\nn22\nn23\nn24\nn25\nn26\nn27\nn28\nn29\nn30\n",
+      "old": "o1\no2\no3\no4\no5\no6\no7\no8\no9\no10\no11\no12\no13\no14\no15\no16\no17\no18\no19\no20\no21\no22\no23\no24\no25\no26\no27\no28\no29\no30\n",
+      "rows": [
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 1,
+          "text": "o1"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 2,
+          "text": "o2"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 3,
+          "text": "o3"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 4,
+          "text": "o4"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 5,
+          "text": "o5"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 6,
+          "text": "o6"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 7,
+          "text": "o7"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 8,
+          "text": "o8"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 9,
+          "text": "o9"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 10,
+          "text": "o10"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 11,
+          "text": "o11"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 12,
+          "text": "o12"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 13,
+          "text": "o13"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 14,
+          "text": "o14"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 15,
+          "text": "o15"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 16,
+          "text": "o16"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 17,
+          "text": "o17"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 18,
+          "text": "o18"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 19,
+          "text": "o19"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 20,
+          "text": "o20"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 21,
+          "text": "o21"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 22,
+          "text": "o22"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 23,
+          "text": "o23"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 24,
+          "text": "o24"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 25,
+          "text": "o25"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 26,
+          "text": "o26"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 27,
+          "text": "o27"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 28,
+          "text": "o28"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 29,
+          "text": "o29"
+        },
+        {
+          "kind": "deletion",
+          "newLine": null,
+          "oldLine": 30,
+          "text": "o30"
+        },
+        {
+          "kind": "addition",
+          "newLine": 1,
+          "oldLine": null,
+          "text": "n1"
+        },
+        {
+          "kind": "addition",
+          "newLine": 2,
+          "oldLine": null,
+          "text": "n2"
+        },
+        {
+          "kind": "addition",
+          "newLine": 3,
+          "oldLine": null,
+          "text": "n3"
+        },
+        {
+          "kind": "addition",
+          "newLine": 4,
+          "oldLine": null,
+          "text": "n4"
+        },
+        {
+          "kind": "addition",
+          "newLine": 5,
+          "oldLine": null,
+          "text": "n5"
+        },
+        {
+          "kind": "addition",
+          "newLine": 6,
+          "oldLine": null,
+          "text": "n6"
+        },
+        {
+          "kind": "addition",
+          "newLine": 7,
+          "oldLine": null,
+          "text": "n7"
+        },
+        {
+          "kind": "addition",
+          "newLine": 8,
+          "oldLine": null,
+          "text": "n8"
+        },
+        {
+          "kind": "addition",
+          "newLine": 9,
+          "oldLine": null,
+          "text": "n9"
+        },
+        {
+          "kind": "addition",
+          "newLine": 10,
+          "oldLine": null,
+          "text": "n10"
+        },
+        {
+          "kind": "addition",
+          "newLine": 11,
+          "oldLine": null,
+          "text": "n11"
+        },
+        {
+          "kind": "addition",
+          "newLine": 12,
+          "oldLine": null,
+          "text": "n12"
+        },
+        {
+          "kind": "addition",
+          "newLine": 13,
+          "oldLine": null,
+          "text": "n13"
+        },
+        {
+          "kind": "addition",
+          "newLine": 14,
+          "oldLine": null,
+          "text": "n14"
+        },
+        {
+          "kind": "addition",
+          "newLine": 15,
+          "oldLine": null,
+          "text": "n15"
+        },
+        {
+          "kind": "addition",
+          "newLine": 16,
+          "oldLine": null,
+          "text": "n16"
+        },
+        {
+          "kind": "addition",
+          "newLine": 17,
+          "oldLine": null,
+          "text": "n17"
+        },
+        {
+          "kind": "addition",
+          "newLine": 18,
+          "oldLine": null,
+          "text": "n18"
+        },
+        {
+          "kind": "addition",
+          "newLine": 19,
+          "oldLine": null,
+          "text": "n19"
+        },
+        {
+          "kind": "addition",
+          "newLine": 20,
+          "oldLine": null,
+          "text": "n20"
+        },
+        {
+          "kind": "addition",
+          "newLine": 21,
+          "oldLine": null,
+          "text": "n21"
+        },
+        {
+          "kind": "addition",
+          "newLine": 22,
+          "oldLine": null,
+          "text": "n22"
+        },
+        {
+          "kind": "addition",
+          "newLine": 23,
+          "oldLine": null,
+          "text": "n23"
+        },
+        {
+          "kind": "addition",
+          "newLine": 24,
+          "oldLine": null,
+          "text": "n24"
+        },
+        {
+          "kind": "addition",
+          "newLine": 25,
+          "oldLine": null,
+          "text": "n25"
+        },
+        {
+          "kind": "addition",
+          "newLine": 26,
+          "oldLine": null,
+          "text": "n26"
+        },
+        {
+          "kind": "addition",
+          "newLine": 27,
+          "oldLine": null,
+          "text": "n27"
+        },
+        {
+          "kind": "addition",
+          "newLine": 28,
+          "oldLine": null,
+          "text": "n28"
+        },
+        {
+          "kind": "addition",
+          "newLine": 29,
+          "oldLine": null,
+          "text": "n29"
+        },
+        {
+          "kind": "addition",
+          "newLine": 30,
+          "oldLine": null,
+          "text": "n30"
+        }
+      ]
+    },
+    {
+      "budget": null,
+      "new": "y\n",
+      "old": {
+        "repeat": "x\n",
+        "times": 262145
+      },
+      "rows": null
+    }
+  ],
+  "maxBytes": 524288,
+  "workBudget": 50000000
+}

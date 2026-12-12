@@ -1,15 +1,19 @@
 //! Pure, synchronous mobile link protocol: the desktop's responder and the
 //! phone's initiator; no sockets, runtime, or wall clock.
 //!
-//! `HostKey::load_or_generate(path)` persists the host identity. `Registry::open`
-//! loads credentials; `Offers::issue` returns an offer, URL, expiry and SVG.
+//! `HostKey` is the host identity: `persist` and `load_if_present` keep it in a
+//! private file, `export_secret`/`import_secret` in another store (the
+//! desktop keeps it in the OS keychain where there is one). `Registry::open`
+//! loads credentials once and keeps them in memory, writing every change
+//! through to disk; `Offers::issue` returns an offer, URL, expiry and SVG for
+//! a device that will hold the given `Scope`s.
 //! `Responder::new` pins the listener's `Context` and connection time (milliseconds).
 //! Feed WebSocket messages to `receive(WireMessage, now_ms, &mut Registry)`.
 //! Apply returned `Action`s in order: send messages, deliver authenticated payloads,
 //! then close if requested. Call `tick` for the handshake deadline. Call `send`
 //! only in actual send order, after accepting the payload into the listener queue.
-//! Every incoming ready-state frame rechecks the registry on disk and credential
-//! revision. Serialize registry access and all calls on each responder externally.
+//! Every incoming ready-state frame rechecks the credential against the registry
+//! in memory. Serialize registry access and all calls on each responder externally.
 //! Ticket exchange uses the authenticated `Credential` from `credential()` and
 //! `Registry::exchange_ticket(credential, new_device_token, now_ms)`; the RPC params
 //! are `{deviceToken: new_device_token}`. New-token authentication commits rotation.
@@ -21,7 +25,9 @@ mod crypto;
 mod handshake;
 mod initiator;
 mod offer;
+pub mod routes;
 mod storage;
+pub mod wire;
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub use crypto::*;
 pub use handshake::*;

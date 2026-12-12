@@ -188,7 +188,7 @@ pub fn check(root: &Path) -> Result<()> {
         "stapler staple",
         "stapler validate",
         "spctl --assess",
-        "minisign -S",
+        "bash scripts/sign-updater.sh",
         "minisign -Vm",
         "updater-public-key.pub.b64",
         "target: x86_64-apple-darwin",
@@ -232,6 +232,9 @@ mod tests {
             std::fs::copy(checkout.join(path), target).unwrap();
         }
         check(fixture.path()).unwrap();
+        // A normal checkout's packaging/current-contract gate needs no private
+        // Tauri-era plan, ledger, source checkout or baseline files.
+        crate::check(fixture.path().to_path_buf()).unwrap();
         for (case, file, gate) in [
             (
                 "Windows runner",

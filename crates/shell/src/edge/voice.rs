@@ -111,6 +111,11 @@ impl Session {
         true
     }
 
+    /// Events wait for the edge to take them.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     pub fn drain(&mut self) -> Vec<Event> {
         self.events.drain(..).collect()
     }

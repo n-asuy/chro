@@ -21,7 +21,6 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use db::models::{ArchivedWorktree, TaskRecord};
-use runtime::Runtime;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{info, warn};
@@ -255,7 +254,7 @@ async fn run_pass(
     if !outcome.removed.is_empty() {
         // Flags every session that used a removed worktree, so the next send
         // rebuilds it from the branch.
-        housekeeping::reconcile_db_flags(runtime.db()).await?;
+        housekeeping::reconcile_db_flags(runtime.db(), runtime.events()).await?;
     }
 
     Ok(ArchivedWorktreeReport {

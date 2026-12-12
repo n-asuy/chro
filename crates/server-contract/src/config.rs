@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::fmt;
-use std::str::FromStr;
 
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,6 +20,8 @@ pub enum AppTheme {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppearanceConfig {
+    #[serde(default, flatten)]
+    pub retained: Map<String, Value>,
     #[serde(default = "default_app_theme")]
     pub theme: AppTheme,
 }
@@ -156,6 +156,12 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateAppearanceConfigRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub accent: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<AppTheme>,
 }
@@ -185,138 +191,7 @@ pub struct UpdateMergeSettingsRequest {
     pub merge_commit_template: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum BaseCodingAgent {
-    ClaudeCode,
-    Codex,
-    Pi,
-    Gemini,
-    Grok,
-    Antigravity,
-    Hermes,
-}
-
-impl BaseCodingAgent {
-    /// Every agent the server can drive, in the order the UI lists them.
-    pub const ALL: [Self; 7] = [
-        Self::ClaudeCode,
-        Self::Codex,
-        Self::Pi,
-        Self::Gemini,
-        Self::Grok,
-        Self::Antigravity,
-        Self::Hermes,
-    ];
-
-    /// Name people see in the picker and in `chro agent list`.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Pi => "Pi",
-            Self::Gemini => "Gemini CLI",
-            Self::Grok => "Grok CLI",
-            Self::Antigravity => "Antigravity",
-            Self::Hermes => "Hermes",
-        }
-    }
-
-    /// Inverse of [`Self::cli_name`].
-    pub fn from_cli_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|agent| agent.cli_name() == name)
-    }
-
-    /// Manifest name of the agent's CLI (`claude`, `codex`, `pi`, `gemini`,
-    /// `grok`), as reported by the CLI status route and used as a stable
-    /// machine-readable id in control identifiers.
-    pub const fn cli_name(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "claude",
-            Self::Codex => "codex",
-            Self::Pi => "pi",
-            Self::Gemini => "gemini",
-            Self::Grok => "grok",
-            Self::Antigravity => "antigravity",
-            Self::Hermes => "hermes",
-        }
-    }
-}
-
-impl fmt::Display for BaseCodingAgent {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::ClaudeCode => "CLAUDE_CODE",
-            Self::Codex => "CODEX",
-            Self::Pi => "PI",
-            Self::Gemini => "GEMINI",
-            Self::Grok => "GROK",
-            Self::Antigravity => "ANTIGRAVITY",
-            Self::Hermes => "HERMES",
-        })
-    }
-}
-
-impl FromStr for BaseCodingAgent {
-    type Err = ();
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "CLAUDE_CODE" => Ok(Self::ClaudeCode),
-            "CODEX" => Ok(Self::Codex),
-            "PI" => Ok(Self::Pi),
-            "GEMINI" => Ok(Self::Gemini),
-            "GROK" => Ok(Self::Grok),
-            "ANTIGRAVITY" => Ok(Self::Antigravity),
-            "HERMES" => Ok(Self::Hermes),
-            _ => Err(()),
-        }
-    }
-}
-
-fn deserialize_profile_agent<'de, D>(deserializer: D) -> Result<BaseCodingAgent, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = String::deserialize(deserializer)?;
-    let normalized = raw.replace('-', "_").to_ascii_uppercase();
-    BaseCodingAgent::from_str(&normalized).map_err(|()| {
-        D::Error::custom(format!(
-            "unknown executor '{raw}' (normalized to '{normalized}')"
-        ))
-    })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-    Ultra,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "kebab-case")]
-pub enum SpeedMode {
-    Standard,
-    Fast,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct ExecutorProfileId {
-    #[serde(alias = "profile", deserialize_with = "deserialize_profile_agent")]
-    pub executor: BaseCodingAgent,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub variant: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speed: Option<SpeedMode>,
-}
+pub use agent_identity::{BaseCodingAgent, ExecutorProfileId, ReasoningEffort, SpeedMode};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -368,6 +243,8 @@ pub enum ReasoningSummaryFormat {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaudeCode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub append_prompt: AppendPrompt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,6 +543,20 @@ pub struct UiStateEnvelope {
     #[serde(default)]
     pub database: String,
     pub ui_state: Map<String, Value>,
+    /// Content revision of `ui_state` (`sha256:…`). A read passing it back
+    /// as `known_revision` is answered 304 Not Modified while it is current.
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// The answer to a UI-state write sent with `response=revision`: the
+/// revision the patch was applied to and the one it produced, without the
+/// state itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiStateWriteRevision {
+    pub database: String,
+    pub previous_revision: String,
+    pub revision: String,
 }
 
 pub type UiStatePatch = Map<String, Value>;
@@ -673,6 +564,7 @@ pub type UiStatePatch = Map<String, Value>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
     fn nullable_patch_fields_distinguish_missing_clear_and_set() {

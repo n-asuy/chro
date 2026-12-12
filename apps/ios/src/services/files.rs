@@ -1,5 +1,4 @@
-//! Files and Search of the right dock (SwiftUI app: ChroServices
-//! `FilesService`, ChroDomain `FileTree`, `FileNaming`, `FileSearchInput`).
+//! Files and Search of the right dock.
 //!
 //! Reads: `…/entries`, `/rpc/projects/:project_id/search`, the run's diff
 //! stream (stats only) and the repo events. Writes (project scope only, as on
@@ -8,10 +7,14 @@
 use super::checkout::{CheckoutScope, PanelCalls};
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::HttpMethod;
-use serde_json::{json, Value};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
+use serde_json::Value;
 use server_contract::operator::ErrorCode;
-use server_contract::{ProjectEntriesEnvelope, ProjectEntry, ProjectSearchResponse};
+use server_contract::{
+    CopyEntryRequest, CreateDirectoryRequest, ProjectEntriesEnvelope, ProjectEntry,
+    ProjectSearchResponse, RenameEntryRequest, WriteProjectFileRequest,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::sync::mpsc;
@@ -807,7 +810,7 @@ impl FilesService {
             CheckoutScope::Project(id) => {
                 let project: Value = self
                     .calls
-                    .json(HttpMethod::Get, &["rpc", "projects", id], &[], None)
+                    .json(RawRequest::route(&routes::PROJECT, &[id]))
                     .await?;
                 project["project"]["git_repo_path"]
                     .as_str()
@@ -827,19 +830,16 @@ impl FilesService {
     pub async fn project_name(&self, project_id: &str) -> Result<String, ApiError> {
         let project: Value = self
             .calls
-            .json(HttpMethod::Get, &["rpc", "projects", project_id], &[], None)
+            .json(RawRequest::route(&routes::PROJECT, &[project_id]))
             .await?;
         Ok(project["project"]["name"].as_str().unwrap_or("").to_owned())
     }
 
     /// Every entry of the checkout, recursively, as the server lists them.
     pub async fn entries(&self, scope: &CheckoutScope) -> Result<Vec<FileTreeEntry>, ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.push("entries".into());
-        let envelope: ProjectEntriesEnvelope = self
-            .calls
-            .json(HttpMethod::Get, &segments, &[("recursive", "true")], None)
-            .await?;
+        let request = self.calls.scoped(&routes::ENTRIES, scope, &[]).await?;
+        let envelope: ProjectEntriesEnvelope =
+            self.calls.json(request.query("recursive", "true")).await?;
         let mut flat = Vec::new();
         fn collect(entries: Vec<ProjectEntry>, flat: &mut Vec<FileTreeEntry>) {
             for entry in entries {
@@ -887,25 +887,15 @@ impl FilesService {
         if query.trim().is_empty() {
             return Ok(FileSearchResults::default());
         }
-        let limit = limit.to_string();
-        let mut parameters = vec![
-            ("q", query),
-            ("kind", "content"),
-            ("limit", limit.as_str()),
-            ("sort", sort.wire()),
-        ];
+        let mut request = RawRequest::route(&routes::PROJECT_SEARCH, &[project_id])
+            .query("q", query)
+            .query("kind", "content")
+            .query("limit", limit.to_string())
+            .query("sort", sort.wire());
         if match_case {
-            parameters.push(("case", "sensitive"));
+            request = request.query("case", "sensitive");
         }
-        let response: ProjectSearchResponse = self
-            .calls
-            .json(
-                HttpMethod::Get,
-                &["rpc", "projects", project_id, "search"],
-                &parameters,
-                None,
-            )
-            .await?;
+        let response: ProjectSearchResponse = self.calls.json(request).await?;
         Ok(FileSearchResults {
             total_files: response.total_files,
             total_line_matches: response.total_line_matches,
@@ -924,16 +914,11 @@ impl FilesService {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let limit = limit.to_string();
-        let response: ProjectSearchResponse = self
-            .calls
-            .json(
-                HttpMethod::Get,
-                &["rpc", "projects", project_id, "search"],
-                &[("q", query), ("kind", "name"), ("limit", limit.as_str())],
-                None,
-            )
-            .await?;
+        let request = RawRequest::route(&routes::PROJECT_SEARCH, &[project_id])
+            .query("q", query)
+            .query("kind", "name")
+            .query("limit", limit.to_string());
+        let response: ProjectSearchResponse = self.calls.json(request).await?;
         Ok(response.results.into_iter().map(hit).collect())
     }
 
@@ -944,20 +929,24 @@ impl FilesService {
         content: &str,
     ) -> Result<(), ApiError> {
         self.write(
-            HttpMethod::Put,
-            project_id,
-            "file",
-            json!({"relative_path": path, "content": content}),
+            RawRequest::route(&routes::PROJECT_FILE_CREATE, &[project_id]).body(
+                &WriteProjectFileRequest {
+                    relative_path: path.to_owned(),
+                    content: content.to_owned(),
+                    expected_revision: None,
+                },
+            ),
         )
         .await
     }
 
     pub async fn create_directory(&self, project_id: &str, path: &str) -> Result<(), ApiError> {
         self.write(
-            HttpMethod::Post,
-            project_id,
-            "directory",
-            json!({"relative_path": path}),
+            RawRequest::route(&routes::PROJECT_DIRECTORY_CREATE, &[project_id]).body(
+                &CreateDirectoryRequest {
+                    relative_path: path.to_owned(),
+                },
+            ),
         )
         .await
     }
@@ -965,52 +954,34 @@ impl FilesService {
     /// Rename or move.
     pub async fn rename(&self, project_id: &str, from: &str, to: &str) -> Result<(), ApiError> {
         self.write(
-            HttpMethod::Post,
-            project_id,
-            "rename",
-            json!({"old_relative_path": from, "new_relative_path": to}),
+            RawRequest::route(&routes::PROJECT_RENAME, &[project_id]).body(&RenameEntryRequest {
+                old_relative_path: from.to_owned(),
+                new_relative_path: to.to_owned(),
+            }),
         )
         .await
     }
 
     pub async fn copy(&self, project_id: &str, from: &str, to: &str) -> Result<(), ApiError> {
         self.write(
-            HttpMethod::Post,
-            project_id,
-            "copy",
-            json!({"source_relative_path": from, "dest_relative_path": to}),
+            RawRequest::route(&routes::PROJECT_COPY, &[project_id]).body(&CopyEntryRequest {
+                source_relative_path: from.to_owned(),
+                dest_relative_path: to.to_owned(),
+            }),
         )
         .await
     }
 
     pub async fn delete(&self, project_id: &str, path: &str) -> Result<(), ApiError> {
-        self.calls
-            .send(
-                HttpMethod::Delete,
-                &["rpc", "projects", project_id, "file"],
-                &[("relative_path", path)],
-                None,
-            )
-            .await
-            .map(drop)
+        self.write(
+            RawRequest::route(&routes::PROJECT_FILE_DELETE, &[project_id])
+                .query("relative_path", path),
+        )
+        .await
     }
 
-    async fn write(
-        &self,
-        method: HttpMethod,
-        project_id: &str,
-        verb: &str,
-        body: Value,
-    ) -> Result<(), ApiError> {
-        self.calls
-            .send(
-                method,
-                &["rpc", "projects", project_id, verb],
-                &[],
-                Some(body),
-            )
-            .await
-            .map(drop)
+    async fn write(&self, request: RawRequest) -> Result<(), ApiError> {
+        self.calls.send(request).await.map(drop)
     }
 }
 
@@ -1036,6 +1007,7 @@ mod tests {
     use super::search_input::*;
     use super::*;
     use crate::services::checkout::testing::*;
+    use serde_json::json;
 
     fn paths(rows: &[TreeRow]) -> Vec<(&str, usize)> {
         rows.iter()

@@ -6,7 +6,9 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
+use terminal_core::transcript::{TranscriptFuture, TranscriptStore};
 
 use futures::{FutureExt, StreamExt};
 
@@ -27,8 +29,10 @@ use terminal_core::{
 use ui_core::host::{Handle, HostError, HostFuture, PtyEvent, PtySpec, Terminals};
 use ui_core::i18n::{Locale, MessageKey as M};
 
-use crate::pane::{header, GRID_PADDING};
-use crate::terminal_element::{row_element, CELL_WIDTH, LINE_HEIGHT};
+use crate::pane::{grid_size, header, GRID_PADDING};
+use crate::terminal_element::{
+    row_element_with_metrics, TerminalMetrics, DEFAULT_FONT_SIZE_INDEX, FONT_SIZES,
+};
 
 const SNAPSHOT_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
@@ -81,15 +85,17 @@ struct TerminalGridRow {
     cells: Vec<Cell>,
     cursor_column: Option<usize>,
     selection: Option<Selection>,
+    metrics: TerminalMetrics,
 }
 
 impl Render for TerminalGridRow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        row_element(
+        row_element_with_metrics(
             self.row_index,
             &self.cells,
             self.cursor_column,
             self.selection,
+            self.metrics,
         )
     }
 }
@@ -120,6 +126,8 @@ pub struct TerminalSession {
     last_grid_cursor: Option<(usize, usize, bool)>,
     focus: FocusHandle,
     bounds: Bounds<Pixels>,
+    last_bounds: Option<Bounds<Pixels>>,
+    font_size_index: usize,
     selecting: bool,
     selection_kind: SelectionKind,
     selection_anchor: Option<Selection>,
@@ -137,6 +145,8 @@ pub struct TerminalSession {
     scroll_accumulator: LineScrollAccumulator,
     transcript: TerminalTranscript,
     snapshot_path: Option<PathBuf>,
+    snapshot_store: Option<Arc<dyn TranscriptStore>>,
+    snapshot_loaded: bool,
     /// Output recorded since the last persisted snapshot; a checkpoint is
     /// scheduled while this is set.
     snapshot_dirty: bool,
@@ -157,20 +167,10 @@ impl TerminalSession {
     ) -> Self {
         let search_input = Self::build_search_input(locale, cx);
         Self::start_cursor_blink(cx);
-        let transcript = snapshot_path
-            .as_deref()
-            .and_then(|path| {
-                TerminalTranscript::load(path, DEFAULT_MAX_TRANSCRIPT_BYTES)
-                    .map_err(|error| {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(?path, %error, "terminal snapshot could not be restored");
-                        }
-                    })
-                    .ok()
-            })
-            .unwrap_or_else(|| {
-                TerminalTranscript::new(80, 24, DEFAULT_MAX_TRANSCRIPT_BYTES)
-            });
+        let snapshot_store = cx
+            .try_global::<crate::TranscriptPersistence>()
+            .map(|store| store.0.clone());
+        let transcript = TerminalTranscript::new(80, 24, DEFAULT_MAX_TRANSCRIPT_BYTES);
         let mut model = transcript.restore_model(10_000);
         let initial_snapshot = model.snapshot();
         let initial_cursor_visible =
@@ -187,6 +187,7 @@ impl TerminalSession {
                         && initial_snapshot.cursor.row == row_index)
                         .then_some(initial_snapshot.cursor.column),
                     selection: None,
+                    metrics: TerminalMetrics::default(),
                 })
             })
             .collect();
@@ -215,6 +216,8 @@ impl TerminalSession {
             last_grid_cursor,
             focus: cx.focus_handle().tab_stop(true),
             bounds: Bounds::default(),
+            last_bounds: None,
+            font_size_index: DEFAULT_FONT_SIZE_INDEX,
             selecting: false,
             selection_kind: SelectionKind::Simple,
             selection_anchor: None,
@@ -230,10 +233,45 @@ impl TerminalSession {
             scroll_accumulator: LineScrollAccumulator::default(),
             transcript,
             snapshot_path,
+            snapshot_store,
+            snapshot_loaded: false,
             snapshot_dirty: false,
         };
-        session.start_process(cx);
+        cx.on_app_quit(|session, _| {
+            let checkpoint = session.persist_snapshot();
+            async move {
+                let _ = checkpoint.await;
+            }
+        })
+        .detach();
+        session.restore_and_start(cx);
         session
+    }
+
+    fn restore_and_start(&mut self, cx: &mut Context<Self>) {
+        let Some((store, path)) = self.snapshot_store.clone().zip(self.snapshot_path.clone())
+        else {
+            self.snapshot_loaded = true;
+            self.start_process(cx);
+            return;
+        };
+        let restored = store.load(path);
+        self.process = Some(cx.spawn(async move |session: WeakEntity<Self>, cx| {
+            let transcript = restored.await;
+            let _ = session.update(cx, |session, cx| {
+                if let Ok(transcript) = transcript {
+                    session.model = transcript.restore_model(10_000);
+                    session.transcript = transcript;
+                    if let Some(bounds) = session.last_bounds {
+                        session.resize_to_bounds(bounds, cx);
+                    }
+                    session.sync_grid_rows(true, cx);
+                }
+                session.snapshot_loaded = true;
+                session.start_process(cx);
+                cx.notify();
+            });
+        }));
     }
 
     fn build_search_input(locale: Locale, cx: &mut Context<Self>) -> Entity<TextInput> {
@@ -344,6 +382,7 @@ impl TerminalSession {
     }
 
     fn sync_grid_rows(&mut self, cursor_blink_visible: bool, cx: &mut Context<Self>) {
+        let metrics = self.metrics();
         let snapshot = self.model.snapshot();
         let cursor_visible =
             cursor_blink_visible && snapshot.cursor.visible && snapshot.display_offset == 0;
@@ -371,6 +410,7 @@ impl TerminalSession {
                         cursor_column: (cursor_visible && cursor.0 == row_index)
                             .then_some(cursor.1),
                         selection: self.model.selection(),
+                        metrics,
                     })
                 })
                 .collect();
@@ -385,11 +425,51 @@ impl TerminalSession {
                     row.cursor_column =
                         (cursor_visible && cursor.0 == row_index).then_some(cursor.1);
                     row.selection = selection;
+                    row.metrics = metrics;
                     cx.notify();
                 });
             }
         }
         self.last_grid_cursor = Some(cursor);
+    }
+
+    pub fn font_size(&self) -> f32 {
+        FONT_SIZES[self.font_size_index]
+    }
+
+    fn metrics(&self) -> TerminalMetrics {
+        TerminalMetrics::new(self.font_size())
+    }
+
+    /// Returns whether the font size changed. Callers should consume the
+    /// shortcut even at a limit.
+    pub fn zoom_in(&mut self, cx: &mut Context<Self>) -> bool {
+        self.set_font_size_index((self.font_size_index + 1).min(FONT_SIZES.len() - 1), cx)
+    }
+
+    pub fn zoom_out(&mut self, cx: &mut Context<Self>) -> bool {
+        self.set_font_size_index(self.font_size_index.saturating_sub(1), cx)
+    }
+
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        self.set_font_size_index(DEFAULT_FONT_SIZE_INDEX, cx)
+    }
+
+    fn set_font_size_index(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if index == self.font_size_index {
+            return false;
+        }
+        self.font_size_index = index;
+        self.scroll_accumulator = LineScrollAccumulator::default();
+        if let Some(bounds) = self.last_bounds {
+            self.resize_to_bounds(bounds, cx);
+        }
+        // Font metrics invalidate every retained row even if cols/rows did not change.
+        self.grid_rows.clear();
+        self.sync_grid_rows(self.cursor_blink_visible, cx);
+        self.refresh_search(cx);
+        cx.notify();
+        true
     }
 
     pub fn id(&self) -> TerminalId {
@@ -420,22 +500,20 @@ impl TerminalSession {
     /// Closing a terminal tab is intentional and must not leave restorable
     /// history behind. App shutdown simply drops the session and persists it.
     pub fn discard_snapshot(&mut self) {
-        if let Some(path) = self.snapshot_path.take() {
-            if let Err(error) = std::fs::remove_file(&path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(?path, %error, "terminal snapshot could not be discarded");
-                }
-            }
+        if let Some((store, path)) = self.snapshot_store.as_ref().zip(self.snapshot_path.take()) {
+            drop(store.discard(path));
         }
     }
 
-    fn persist_snapshot(&self) {
-        let Some(path) = &self.snapshot_path else {
-            return;
-        };
-        if let Err(error) = self.transcript.save_atomic(path) {
-            tracing::warn!(?path, %error, "terminal snapshot could not be persisted");
+    fn persist_snapshot(&self) -> TranscriptFuture<()> {
+        if self.snapshot_loaded {
+            if let Some((store, path)) =
+                self.snapshot_store.as_ref().zip(self.snapshot_path.clone())
+            {
+                return store.checkpoint(path, self.transcript.clone());
+            }
         }
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
@@ -450,6 +528,7 @@ impl TerminalSession {
         self.pending_input_bytes = 0;
         self.error = None;
         self.snapshot_dirty = false;
+        self.snapshot_loaded = true;
         self.start_process(cx);
         cx.notify();
     }
@@ -551,7 +630,7 @@ impl TerminalSession {
                     self.input_writer = None;
                     self.pending_input.clear();
                     self.pending_input_bytes = 0;
-                    self.persist_snapshot();
+                    drop(self.persist_snapshot());
                     self.snapshot_dirty = false;
                 }
                 Err(error) => {
@@ -565,7 +644,10 @@ impl TerminalSession {
     }
 
     fn schedule_snapshot_checkpoint(&mut self, cx: &mut Context<Self>) {
-        if self.snapshot_path.is_none() || std::mem::replace(&mut self.snapshot_dirty, true) {
+        if self.snapshot_path.is_none()
+            || self.snapshot_store.is_none()
+            || std::mem::replace(&mut self.snapshot_dirty, true)
+        {
             return;
         }
         cx.spawn(async move |session: WeakEntity<Self>, cx| {
@@ -574,7 +656,7 @@ impl TerminalSession {
                 .await;
             let _ = session.update(cx, |session, _cx| {
                 if std::mem::take(&mut session.snapshot_dirty) {
-                    session.persist_snapshot();
+                    drop(session.persist_snapshot());
                 }
             });
         })
@@ -670,12 +752,8 @@ impl TerminalSession {
 
     fn resize_to_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.bounds = bounds;
-        let columns = ((f32::from(bounds.size.width) - GRID_PADDING * 2.0) / CELL_WIDTH)
-            .floor()
-            .max(1.0) as u16;
-        let rows = ((f32::from(bounds.size.height) - GRID_PADDING * 2.0) / LINE_HEIGHT)
-            .floor()
-            .max(1.0) as u16;
+        self.last_bounds = Some(bounds);
+        let (columns, rows) = grid_size(bounds, self.metrics());
         let snapshot = self.model.snapshot();
         if snapshot.columns == usize::from(columns) && snapshot.rows == usize::from(rows) {
             return;
@@ -690,6 +768,28 @@ impl TerminalSession {
         self.pause_cursor_blink();
         let platform_modifiers = event.keystroke.modifiers;
         let lower = event.keystroke.key.to_ascii_lowercase();
+        if platform_modifiers.secondary(cx) && !platform_modifiers.alt {
+            let handled = match lower.as_str() {
+                "=" | "+" => {
+                    self.zoom_in(cx);
+                    true
+                }
+                "-" => {
+                    self.zoom_out(cx);
+                    true
+                }
+                "0" => {
+                    self.reset_zoom(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if platform_modifiers.secondary(cx) && lower == "f" {
             self.open_search(window, cx);
             window.prevent_default();
@@ -792,10 +892,11 @@ impl TerminalSession {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(px(LINE_HEIGHT));
+        let line_height = self.metrics().line_height;
+        let delta = event.delta.pixel_delta(px(line_height));
         let rows =
             self.scroll_accumulator
-                .consume(f32::from(delta.y), LINE_HEIGHT, event.touch_phase);
+                .consume(f32::from(delta.y), line_height, event.touch_phase);
         if rows == 0 {
             return;
         }
@@ -976,15 +1077,15 @@ impl TerminalSession {
             return None;
         }
         let snapshot = self.model.snapshot();
-        let column = (x / CELL_WIDTH).floor() as usize;
-        let row = (y / LINE_HEIGHT).floor() as usize;
+        let column = (x / self.metrics().cell_width).floor() as usize;
+        let row = (y / self.metrics().line_height).floor() as usize;
         (row < snapshot.rows && column < snapshot.columns).then_some((row, column))
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        self.persist_snapshot();
+        drop(self.persist_snapshot());
         self.close_process();
     }
 }
@@ -1063,6 +1164,7 @@ impl Render for TerminalSession {
             ),
             SessionStatus::Spawning => None,
         };
+        let metrics = self.metrics();
         div()
             .id(SharedString::from(format!(
                 "terminal-session-{}",
@@ -1104,12 +1206,15 @@ impl Render for TerminalSession {
                         grid.child(
                             div()
                                 .absolute()
-                                .left(px(GRID_PADDING + snapshot.cursor.column as f32 * CELL_WIDTH))
-                                .top(px(GRID_PADDING + snapshot.cursor.row as f32 * LINE_HEIGHT))
-                                .h(px(LINE_HEIGHT))
+                                .left(px(GRID_PADDING
+                                    + snapshot.cursor.column as f32 * metrics.cell_width))
+                                .top(px(
+                                    GRID_PADDING + snapshot.cursor.row as f32 * metrics.line_height
+                                ))
+                                .h(px(metrics.line_height))
                                 .px(px(1.0))
                                 .font_family(crate::terminal_element::TERMINAL_FONT)
-                                .text_size(px(12.5))
+                                .text_size(px(metrics.font_size))
                                 .text_color(rgb(0xF2F4F8))
                                 .bg(rgb(0x36577A))
                                 .underline()
@@ -1133,12 +1238,13 @@ impl Render for TerminalSession {
                                     gpui::point(
                                         bounds.origin.x
                                             + px(GRID_PADDING
-                                                + snapshot.cursor.column as f32 * CELL_WIDTH),
+                                                + snapshot.cursor.column as f32
+                                                    * metrics.cell_width),
                                         bounds.origin.y
                                             + px(GRID_PADDING
-                                                + snapshot.cursor.row as f32 * LINE_HEIGHT),
+                                                + snapshot.cursor.row as f32 * metrics.line_height),
                                     ),
-                                    size(px(CELL_WIDTH), px(LINE_HEIGHT)),
+                                    size(px(metrics.cell_width), px(metrics.line_height)),
                                 );
                                 window.handle_input(
                                     &session.focus,
@@ -1404,10 +1510,11 @@ impl InputHandler for TerminalInputHandler {
         &mut self,
         range_utf16: Range<usize>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
         let mut bounds = self.cursor_bounds;
-        bounds.origin.x += px(CELL_WIDTH * range_utf16.start as f32);
+        let metrics = self.terminal.read(cx).metrics();
+        bounds.origin.x += px(metrics.cell_width * range_utf16.start as f32);
         Some(bounds)
     }
 
@@ -1468,6 +1575,7 @@ fn utf16_substring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_element::{CELL_WIDTH, LINE_HEIGHT};
 
     #[test]
     fn terminal_scroll_accumulates_sub_line_trackpad_deltas() {
@@ -1649,6 +1757,87 @@ mod tests {
         }
 
         #[gpui::test]
+        fn restores_through_the_host_before_spawning_and_emits_transcripts(
+            cx: &mut TestAppContext,
+        ) {
+            use std::sync::{Arc, Mutex};
+            use terminal_core::transcript::{TranscriptFuture, TranscriptStore};
+            struct Store {
+                restore: Mutex<Option<oneshot::Receiver<std::io::Result<TerminalTranscript>>>>,
+                writes: Mutex<Vec<TerminalTranscript>>,
+                discarded: Mutex<bool>,
+            }
+            impl TranscriptStore for Store {
+                fn load(&self, _: PathBuf) -> TranscriptFuture<TerminalTranscript> {
+                    let reply = self.restore.lock().unwrap().take().unwrap();
+                    Box::pin(async move { reply.await.unwrap() })
+                }
+                fn checkpoint(
+                    &self,
+                    _: PathBuf,
+                    transcript: TerminalTranscript,
+                ) -> TranscriptFuture<()> {
+                    self.writes.lock().unwrap().push(transcript);
+                    Box::pin(std::future::ready(Ok(())))
+                }
+                fn discard(&self, _: PathBuf) -> TranscriptFuture<()> {
+                    *self.discarded.lock().unwrap() = true;
+                    Box::pin(std::future::ready(Ok(())))
+                }
+            }
+            let (sender, restore) = oneshot::channel();
+            let store = Arc::new(Store {
+                restore: Mutex::new(Some(restore)),
+                writes: Mutex::new(Vec::new()),
+                discarded: Mutex::new(false),
+            });
+            cx.update(|cx| cx.set_global(crate::TranscriptPersistence(store.clone())));
+            let terminals = Rc::new(ScriptedTerminals::default());
+            let session = cx.new(|cx| {
+                TerminalSession::new(
+                    terminals.clone(),
+                    TerminalId::new(),
+                    launch(),
+                    Some(PathBuf::from("/host/opaque.term")),
+                    Locale::En,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            assert!(
+                terminals.calls().is_empty(),
+                "restoration must not block the UI or race PTY output"
+            );
+            let mut transcript = TerminalTranscript::new(93, 27, DEFAULT_MAX_TRANSCRIPT_BYTES);
+            transcript.record(b"retained output");
+            sender.send(Ok(transcript)).unwrap();
+            cx.run_until_parked();
+            assert!(grid_text(&session, cx).contains("retained output"));
+            assert!(
+                matches!(&terminals.calls()[0], Call::Spawn(spec) if spec.columns == 93 && spec.rows == 27)
+            );
+            let events = terminals.complete_spawn(Handle(4));
+            events
+                .unbounded_send(Ok(PtyEvent::Output(b"new output".to_vec())))
+                .unwrap();
+            cx.run_until_parked();
+            session.update(cx, |session, _| {
+                drop(session.persist_snapshot());
+                session.discard_snapshot();
+            });
+            assert!(!store.writes.lock().unwrap().is_empty());
+            assert!(*store.discarded.lock().unwrap());
+            let before = store.writes.lock().unwrap().len();
+            drop(session);
+            cx.run_until_parked();
+            assert_eq!(
+                store.writes.lock().unwrap().len(),
+                before,
+                "discarded tabs cannot resurrect snapshots on drop"
+            );
+        }
+
+        #[gpui::test]
         fn spawns_the_launch_at_the_grid_size_and_sends_input_typed_while_spawning_in_order(
             cx: &mut TestAppContext,
         ) {
@@ -1681,6 +1870,105 @@ mod tests {
                 assert_eq!(session.status, SessionStatus::Ready);
                 assert_eq!(session.pending_input_bytes, 0);
             });
+        }
+
+        #[gpui::test]
+        fn zoom_steps_resize_grid_transcript_and_pty_and_rebuild_rows(cx: &mut TestAppContext) {
+            let terminals = Rc::new(ScriptedTerminals::default());
+            let session = session(&terminals, cx);
+            let _events = terminals.complete_spawn(Handle(11));
+            cx.run_until_parked();
+            session.update(cx, |session, cx| {
+                session.resize_to_bounds(bounds_for(100, 30), cx);
+                let old_row = session.grid_rows[0].clone();
+                assert_eq!(session.font_size(), 12.5);
+                assert!(session.zoom_in(cx));
+                assert_eq!(session.font_size(), 14.0);
+                let snapshot = session.model.snapshot();
+                assert_eq!((snapshot.columns, snapshot.rows), (89, 26));
+                let restored = session.transcript.restore_model(10_000).snapshot();
+                assert_eq!((restored.columns, restored.rows), (89, 26));
+                assert_ne!(session.grid_rows[0].entity_id(), old_row.entity_id());
+                assert!(session
+                    .grid_rows
+                    .iter()
+                    .all(|row| row.read(cx).metrics.font_size == 14.0));
+                assert!(session.zoom_out(cx));
+                assert_eq!(session.font_size(), 12.5);
+                let snapshot = session.model.snapshot();
+                assert_eq!((snapshot.columns, snapshot.rows), (100, 30));
+                assert!(!session.reset_zoom(cx));
+                assert!(session.zoom_in(cx));
+                assert!(session.reset_zoom(cx));
+                assert_eq!(session.font_size(), 12.5);
+                assert_eq!(session.transcript.dimensions(), (100, 30));
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                terminals.calls()[1..],
+                [
+                    Call::Resize(Handle(11), 100, 30),
+                    Call::Resize(Handle(11), 89, 26),
+                    Call::Resize(Handle(11), 100, 30),
+                    Call::Resize(Handle(11), 89, 26),
+                    Call::Resize(Handle(11), 100, 30),
+                ]
+            );
+        }
+
+        #[gpui::test]
+        fn zoom_limits_and_reset_work_before_layout_without_resizing_the_pty(
+            cx: &mut TestAppContext,
+        ) {
+            let terminals = Rc::new(ScriptedTerminals::default());
+            let session = session(&terminals, cx);
+            session.update(cx, |session, cx| {
+                for &expected in &FONT_SIZES[3..] {
+                    assert!(session.zoom_in(cx));
+                    assert_eq!(session.font_size(), expected);
+                }
+                assert!(!session.zoom_in(cx));
+                for &expected in FONT_SIZES[..FONT_SIZES.len() - 1].iter().rev() {
+                    assert!(session.zoom_out(cx));
+                    assert_eq!(session.font_size(), expected);
+                }
+                assert!(!session.zoom_out(cx));
+                assert!(session.reset_zoom(cx));
+                assert_eq!(session.font_size(), 12.5);
+                assert!(!session.reset_zoom(cx));
+                let snapshot = session.model.snapshot();
+                assert_eq!((snapshot.columns, snapshot.rows), (80, 24));
+            });
+            assert_eq!(terminals.calls().len(), 1);
+        }
+
+        #[gpui::test]
+        fn zoom_rebuilds_rows_even_when_grid_dimensions_are_unchanged(cx: &mut TestAppContext) {
+            let terminals = Rc::new(ScriptedTerminals::default());
+            let session = session(&terminals, cx);
+            session.update(cx, |session, cx| {
+                session.resize_to_bounds(bounds_for(1, 1), cx);
+                session.sync_grid_rows(true, cx);
+                let old_row = session.grid_rows[0].clone();
+                assert!(session.zoom_in(cx));
+                let snapshot = session.model.snapshot();
+                assert_eq!((snapshot.columns, snapshot.rows), (1, 1));
+                assert_ne!(session.grid_rows[0].entity_id(), old_row.entity_id());
+                assert_eq!(session.grid_rows[0].read(cx).metrics.font_size, 14.0);
+            });
+        }
+
+        #[gpui::test]
+        fn zoom_while_spawning_reaches_the_pty_when_it_becomes_ready(cx: &mut TestAppContext) {
+            let terminals = Rc::new(ScriptedTerminals::default());
+            let session = session(&terminals, cx);
+            session.update(cx, |session, cx| {
+                session.resize_to_bounds(bounds_for(100, 30), cx);
+                session.zoom_in(cx);
+            });
+            let _events = terminals.complete_spawn(Handle(12));
+            cx.run_until_parked();
+            assert_eq!(terminals.calls()[1..], [Call::Resize(Handle(12), 89, 26)]);
         }
 
         #[gpui::test]

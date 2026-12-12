@@ -6,6 +6,7 @@
 //! execution live in the `cbase` crate; these handlers only resolve the project
 //! path and bridge file I/O.
 
+pub(crate) use server_contract::{CbasePersistResponse, CbaseQueryRequest, SetPropertyRequest};
 use std::path::PathBuf;
 
 use axum::{
@@ -13,10 +14,10 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use cbase::{CbaseDocument, CbaseError, PersistInput};
+use cbase::CbaseError;
 use db::models::ProjectRecord;
-use runtime::ProjectFileService;
-use serde::{Deserialize, Serialize};
+use local_runtime::ProjectFileService;
+use server_contract::{CbaseDocument, PersistInput};
 
 use super::path_resolve::require_internal;
 use crate::{ApiError, AppState};
@@ -74,6 +75,7 @@ async fn run_query(
     .await
     .map_err(|err| ApiError::Internal(err.to_string()))?
     .map_err(map_cbase_error)
+    .and_then(super::wire::response)
 }
 
 /// Parse failures are returned in-band on the document, so any error here is an
@@ -83,20 +85,6 @@ fn map_cbase_error(error: CbaseError) -> ApiError {
         CbaseError::Io(err) => ApiError::Internal(err.to_string()),
         CbaseError::Parse(message) => ApiError::BadRequest(message),
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CbaseQueryRequest {
-    content: String,
-    #[serde(default)]
-    base_path: Option<String>,
-    #[serde(default)]
-    view_id: Option<String>,
-    #[serde(default)]
-    offset: Option<usize>,
-    #[serde(default)]
-    limit: Option<usize>,
 }
 
 async fn query_cbase(
@@ -130,13 +118,6 @@ async fn query_cbase(
     Ok(Json(document))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CbasePersistResponse {
-    content: String,
-    document: CbaseDocument,
-}
-
 async fn persist_cbase(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -149,11 +130,15 @@ async fn persist_cbase(
     let project_path = resolve_project_path(&state, &project_id).await?;
     let project_root = project_path.to_string_lossy().to_string();
 
-    let content = cbase::prepare_persist(&input).map_err(map_cbase_error)?;
+    let content =
+        cbase::prepare_persist(&super::wire::request(input.clone())?).map_err(map_cbase_error)?;
     let resolved = require_internal(&input.base_path, &project_root)?;
-    ProjectFileService::new(state.runtime(), project_path.clone())
-        .write_file(&resolved, &content)
+    let saved = ProjectFileService::new(state.runtime(), project_path.clone())
+        .write_file_with_revision(&resolved, &content, input.expected_revision.as_deref())
         .await?;
+    let revision = saved
+        .revision()
+        .ok_or_else(|| ApiError::Internal("saved document has no revision".into()))?;
 
     let view_id = input.view_id.clone();
     let document = run_query(
@@ -166,18 +151,11 @@ async fn persist_cbase(
         DEFAULT_CBASE_PAGE_SIZE,
     )
     .await?;
-    Ok(Json(CbasePersistResponse { content, document }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetPropertyRequest {
-    /// Relative path of the row's markdown file.
-    file_path: String,
-    /// Frontmatter key to write.
-    key: String,
-    /// New value; `null` removes the key.
-    value: serde_json::Value,
+    Ok(Json(CbasePersistResponse {
+        revision: Some(revision),
+        content,
+        document: super::wire::response(document)?,
+    }))
 }
 
 /// Rewrite one frontmatter property of a row file. The UI applies the change
@@ -199,17 +177,23 @@ async fn set_cbase_property(
     let project_root = project_path.to_string_lossy().to_string();
     let resolved = require_internal(&request.file_path, &project_root)?;
 
-    let absolute = project_path.join(&resolved);
-    let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(absolute))
-        .await
-        .map_err(|err| ApiError::Internal(err.to_string()))?
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
-
-    let updated = cbase::set_frontmatter_property(&content, &request.key, &request.value)
-        .map_err(map_cbase_error)?;
-
+    let expected = request
+        .expected_revision
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("expectedRevision is required; reload before editing".into())
+        })?;
     ProjectFileService::new(state.runtime(), project_path)
-        .write_file(&resolved, &updated)
+        .edit_file(&resolved, &expected, move |content| {
+            cbase::set_frontmatter_property(content, &request.key, &request.value).map_err(
+                |error| {
+                    filesystem::FilesystemError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error,
+                    ))
+                },
+            )
+        })
         .await?;
 
     Ok(axum::http::StatusCode::NO_CONTENT)

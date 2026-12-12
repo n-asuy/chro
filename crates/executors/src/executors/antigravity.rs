@@ -16,6 +16,7 @@
 //!
 //! Runs recorded in print mode still replay, through [`print_log`].
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod models;
 mod print_log;
 mod tools;
@@ -38,7 +39,7 @@ use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder, apply_overrides},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
         AppendPrompt, AvailabilityInfo, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
         acp::{
@@ -46,7 +47,7 @@ use crate::{
             client::AcpClient, protocol::RpcError,
         },
     },
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
 };
 
 /// The mode in which the server asks before edits and commands, so every
@@ -58,9 +59,12 @@ const AUTH_REQUIRED: i64 = -32000;
 
 /// How chro reads Antigravity's side of ACP.
 pub static PROFILE: AcpProfile = AcpProfile {
-    name: "Antigravity",
+    name: crate::BaseCodingAgent::Antigravity.label(),
     session_id_key: "chro_antigravity_session_id",
-    error_key: "chro_antigravity_error",
+    error_key: crate::agent_spec::AgentSpec::for_agent(crate::BaseCodingAgent::Antigravity)
+        .error_dialect
+        .marker()
+        .expect("ACP error marker"),
     launch_hint: "Check that `agy acp` starts in a terminal.",
     update_hint: "Update it with `agy update`.",
     // The server has no question tool: every request is a tool's.
@@ -119,17 +123,14 @@ fn error_kind(message: &str) -> NormalizedEntryError {
 
 /// The marker line for an error chro raised around an Antigravity run.
 pub fn error_line(message: &str) -> String {
-    AcpError::other(message).line(&PROFILE)
+    crate::BaseCodingAgent::Antigravity
+        .spec()
+        .error_line(message)
 }
 
 /// The CLI's config home (`~/.gemini/antigravity-cli`).
 pub fn antigravity_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::ANTIGRAVITY)
-}
-
-/// MCP servers the CLI loads (`agy mcp add` writes here).
-fn mcp_config_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".gemini").join("config").join("mcp_config.json"))
+    crate::BaseCodingAgent::Antigravity.spec().config_home()
 }
 
 /// Antigravity CLI agent configuration.
@@ -209,26 +210,17 @@ impl Antigravity {
         target: SessionTarget,
     ) -> Result<SpawnedChild, ExecutorError> {
         let env = env.clone().with_profile(&self.cmd);
-        let Invocation { program, args } = self
-            .build_command_builder()?
-            .build_initial()?
-            .into_resolved()
-            .await?;
-
-        let mut process = process::tokio_command(&program);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args)
-            .env("NO_COLOR", "1");
-        env.apply_to_command(&mut process);
+        let child = spawn_agent(
+            self.build_command_builder()?.build_initial()?,
+            Some(current_dir),
+            EnvPolicy::session(&env).defaults(&[("NO_COLOR", "1")]),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         acp::start(
             &PROFILE,
-            process::group(&mut process).spawn()?,
+            child,
             Approvals {
                 service: self.approvals_service.clone(),
                 auto_approve: self.auto_approve(),
@@ -308,7 +300,7 @@ impl StandardCodingAgentExecutor for Antigravity {
     }
 
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        mcp_config_path()
+        crate::BaseCodingAgent::Antigravity.spec().mcp_config_path()
     }
 
     /// The CLI keeps its sign-in in the OS keychain and has no status

@@ -10,6 +10,7 @@ use thiserror::Error;
 
 mod atomic_save;
 pub mod git_watcher;
+pub mod ignore_policy;
 #[cfg(target_os = "macos")]
 mod mac_snapshot;
 pub mod watcher;
@@ -19,8 +20,10 @@ pub use git_watcher::{
     resolve_git_dirs, GitEventScope, GitStateEvent, GitStateEventBatch, GitStateEventKind,
     GitStateSubscription, GitStateWatcherService, ResolvedGitDirs,
 };
+pub use ignore_policy::IgnorePolicy;
 pub use watcher::{
-    FilesystemWatcherError, WorktreeEvent, WorktreeEventBatch, WorktreeEventKind,
+    FilesystemWatcherError, Readiness, WatcherUnavailable, WorktreeEvent, WorktreeEventBatch,
+    WorktreeEventKind, WorktreeEventSource, WorktreeFeed, WorktreeSubscription,
     WorktreeWatcherService,
 };
 pub use workspace::{

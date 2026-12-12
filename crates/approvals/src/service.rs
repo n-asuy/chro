@@ -1,17 +1,17 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
-use log_types::{LogEntry, LogEntryPusher};
-use thiserror::Error;
-use tokio::{
-    sync::{oneshot, RwLock},
-    time::sleep,
+use db::{
+    models::{ApprovalResolution, ApprovalRow},
+    DBService,
 };
+use thiserror::Error;
+use tokio::sync::{broadcast, oneshot, Mutex};
 use uuid::Uuid;
 
 use crate::types::{
-    ApprovalActor, ApprovalPendingInfo, ApprovalRequest, ApprovalResponse, ApprovalStatus,
-    CreateApprovalRequest,
+    ApprovalActor, ApprovalPendingInfo, ApprovalRecord, ApprovalRequest, ApprovalResponse,
+    ApprovalStatus, CreateApprovalRequest,
 };
 
 #[derive(Debug, Error)]
@@ -20,6 +20,10 @@ pub enum ApprovalError {
     NotFound,
     #[error("approval already completed")]
     AlreadyCompleted,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("stored approval is malformed: {0}")]
+    Malformed(#[from] serde_json::Error),
 }
 
 /// Data sent when an approval is resolved.
@@ -31,62 +35,43 @@ pub struct ApprovalResolvedData {
 
 pub type ApprovalWaiter = oneshot::Receiver<ApprovalResolvedData>;
 
-pub struct Approvals<S: LogEntryPusher + 'static> {
-    pending: Arc<RwLock<HashMap<String, PendingApproval>>>,
-    completed: Arc<RwLock<HashMap<String, ApprovalStatus>>>,
-    msg_stores: Arc<RwLock<HashMap<Uuid, Arc<S>>>>,
+const TOPIC_CAPACITY: usize = 256;
+
+/// Approvals agents ask for, stored in the database, and the waiters of the
+/// agents blocked on them in this process.
+///
+/// Every change (a new request, an answer, a timeout) is published on the
+/// service's own topic ([`Approvals::subscribe`]). An approval nobody answers
+/// is resolved by [`ApprovalActor::System`]: at its deadline, or when its run
+/// ends first ([`Approvals::close_run`]).
+#[derive(Clone)]
+pub struct Approvals {
+    db: DBService,
+    waiters: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<ApprovalResolvedData>>>>>,
+    changes: broadcast::Sender<ApprovalRecord>,
 }
 
-impl<S: LogEntryPusher + 'static> Clone for Approvals<S> {
-    fn clone(&self) -> Self {
+impl Approvals {
+    pub fn new(db: DBService) -> Self {
         Self {
-            pending: Arc::clone(&self.pending),
-            completed: Arc::clone(&self.completed),
-            msg_stores: Arc::clone(&self.msg_stores),
-        }
-    }
-}
-
-struct PendingApproval {
-    request: ApprovalRequest,
-    waiters: Vec<oneshot::Sender<ApprovalResolvedData>>,
-}
-
-impl PendingApproval {
-    fn new(
-        request: ApprovalRequest,
-        waiter: Option<oneshot::Sender<ApprovalResolvedData>>,
-    ) -> Self {
-        Self {
-            request,
-            waiters: waiter.into_iter().collect(),
+            db,
+            waiters: Arc::new(Mutex::new(HashMap::new())),
+            changes: broadcast::channel(TOPIC_CAPACITY).0,
         }
     }
 
-    fn notify(&mut self, data: ApprovalResolvedData) {
-        for tx in self.waiters.drain(..) {
-            let _ = tx.send(data.clone());
-        }
-    }
-}
-
-impl<S: LogEntryPusher + 'static> Approvals<S> {
-    pub fn new(msg_stores: Arc<RwLock<HashMap<Uuid, Arc<S>>>>) -> Self {
-        Self {
-            pending: Arc::new(RwLock::new(HashMap::new())),
-            completed: Arc::new(RwLock::new(HashMap::new())),
-            msg_stores,
-        }
+    /// Every approval change from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<ApprovalRecord> {
+        self.changes.subscribe()
     }
 
     pub async fn create_with_waiter(
         &self,
         payload: CreateApprovalRequest,
     ) -> Result<(ApprovalRequest, ApprovalWaiter), ApprovalError> {
-        let request = ApprovalRequest::new(payload);
-        let (tx, rx) = oneshot::channel();
-        let request = self.register_pending(request, Some(tx)).await?;
-        Ok((request, rx))
+        self.register(ApprovalRequest::new(payload), true)
+            .await
+            .map(|(request, waiter)| (request, waiter.expect("a waiter was asked for")))
     }
 
     /// Mirror an authenticated remote request without changing its identity or
@@ -96,36 +81,65 @@ impl<S: LogEntryPusher + 'static> Approvals<S> {
         &self,
         request: ApprovalRequest,
     ) -> Result<(ApprovalRequest, ApprovalWaiter), ApprovalError> {
-        let (tx, rx) = oneshot::channel();
-        let request = self.register_pending(request, Some(tx)).await?;
-        Ok((request, rx))
+        self.register(request, true)
+            .await
+            .map(|(request, waiter)| (request, waiter.expect("a waiter was asked for")))
     }
 
     pub async fn create(
         &self,
         payload: CreateApprovalRequest,
     ) -> Result<ApprovalRequest, ApprovalError> {
-        let request = ApprovalRequest::new(payload);
-        self.register_pending(request, None).await
+        self.register(ApprovalRequest::new(payload), false)
+            .await
+            .map(|(request, _)| request)
     }
 
-    async fn register_pending(
+    async fn register(
         &self,
         request: ApprovalRequest,
-        waiter: Option<oneshot::Sender<ApprovalResolvedData>>,
-    ) -> Result<ApprovalRequest, ApprovalError> {
-        let id = request.id.clone();
-        {
-            let mut pending = self.pending.write().await;
-            if pending.contains_key(&id) || self.completed.read().await.contains_key(&id) {
-                return Err(ApprovalError::AlreadyCompleted);
-            }
-            pending.insert(id.clone(), PendingApproval::new(request.clone(), waiter));
+        wait: bool,
+    ) -> Result<(ApprovalRequest, Option<ApprovalWaiter>), ApprovalError> {
+        let row = ApprovalRow {
+            id: request.id.clone(),
+            task_run_id: request.task_run_id,
+            tool_name: request.tool_name.clone(),
+            tool_input: serde_json::to_string(&request.tool_input)?,
+            status: "pending".to_string(),
+            denial_reason: None,
+            answers: None,
+            responded_by: None,
+            created_at: request.created_at,
+            timeout_at: request.timeout_at,
+            resolved_at: None,
+        };
+        // The waiter is in place before the row exists, so an answer that
+        // arrives the moment it is stored still reaches the agent.
+        let waiter = if wait {
+            let (tx, rx) = oneshot::channel();
+            self.waiters
+                .lock()
+                .await
+                .entry(request.id.clone())
+                .or_default()
+                .push(tx);
+            Some(rx)
+        } else {
+            None
+        };
+        if !row.insert(self.db.pool()).await? {
+            // The id is taken: this caller's waiter is dropped with its
+            // receiver, and the existing approval's waiters stay.
+            return Err(ApprovalError::AlreadyCompleted);
         }
-        self.push_patch(&request, &ApprovalStatus::Pending, PatchOp::Add, None)
-            .await;
-        self.spawn_timeout_watcher(id).await;
-        Ok(request)
+        self.publish(ApprovalRecord {
+            request: request.clone(),
+            status: ApprovalStatus::Pending,
+            answers: None,
+            responded_by: None,
+        });
+        self.spawn_timeout(request.id.clone(), request.timeout_at);
+        Ok((request, waiter))
     }
 
     pub async fn respond(
@@ -133,231 +147,236 @@ impl<S: LogEntryPusher + 'static> Approvals<S> {
         id: &str,
         response: ApprovalResponse,
     ) -> Result<ApprovalStatus, ApprovalError> {
-        let entry = self.pending.write().await.remove(id);
-        match entry {
-            Some(mut pending) => {
-                let status = response.status.clone();
-                let responded_by = response.responded_by.clone();
-                let data = ApprovalResolvedData {
-                    status: response.status,
-                    answers: response.answers,
-                };
-                pending.notify(data);
-                self.completed
-                    .write()
-                    .await
-                    .insert(id.to_string(), status.clone());
-                self.push_patch(
-                    &pending.request,
-                    &status,
-                    PatchOp::Replace,
-                    Some(&responded_by),
-                )
-                .await;
-                Ok(status)
+        if response.status == ApprovalStatus::Pending {
+            return Err(ApprovalError::AlreadyCompleted);
+        }
+        self.resolve(id, response).await
+    }
+
+    async fn resolve(
+        &self,
+        id: &str,
+        response: ApprovalResponse,
+    ) -> Result<ApprovalStatus, ApprovalError> {
+        let (status, denial_reason) = match &response.status {
+            ApprovalStatus::Denied { reason } => ("denied", reason.clone()),
+            other => (other.as_str(), None),
+        };
+        let resolution = ApprovalResolution {
+            status: status.to_string(),
+            denial_reason,
+            answers: response
+                .answers
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            responded_by: serde_json::to_string(&response.responded_by)?,
+            resolved_at: Utc::now(),
+        };
+        if !ApprovalRow::resolve(self.db.pool(), id, &resolution).await? {
+            return match ApprovalRow::find(self.db.pool(), id).await? {
+                Some(_) => Err(ApprovalError::AlreadyCompleted),
+                None => Err(ApprovalError::NotFound),
+            };
+        }
+        let data = ApprovalResolvedData {
+            status: response.status.clone(),
+            answers: response.answers.clone(),
+        };
+        for waiter in self.waiters.lock().await.remove(id).unwrap_or_default() {
+            let _ = waiter.send(data.clone());
+        }
+        if let Some(record) = self.find(id).await? {
+            self.publish(record);
+        }
+        Ok(response.status)
+    }
+
+    /// Resolve every approval of `run_id` still pending: its run ended, so
+    /// nothing can act on an answer any more.
+    pub async fn close_run(&self, run_id: Uuid) -> Result<(), ApprovalError> {
+        for row in ApprovalRow::list_by_run(self.db.pool(), run_id).await? {
+            if row.status == "pending" {
+                self.expire(&row.id).await;
             }
-            None => {
-                if self.completed.read().await.contains_key(id) {
-                    Err(ApprovalError::AlreadyCompleted)
-                } else {
-                    Err(ApprovalError::NotFound)
-                }
-            }
+        }
+        Ok(())
+    }
+
+    /// Resolve every pending approval whose run is over, as at startup when
+    /// no agent of an earlier process is left to answer.
+    pub async fn close_ended_runs(&self) -> Result<(), ApprovalError> {
+        for row in ApprovalRow::pending_of_ended_runs(self.db.pool()).await? {
+            self.expire(&row.id).await;
+        }
+        Ok(())
+    }
+
+    async fn expire(&self, id: &str) {
+        let expired = ApprovalResponse {
+            status: ApprovalStatus::TimedOut,
+            answers: None,
+            responded_by: ApprovalActor::System,
+        };
+        match self.resolve(id, expired).await {
+            Ok(_) | Err(ApprovalError::AlreadyCompleted) | Err(ApprovalError::NotFound) => {}
+            Err(error) => tracing::warn!(approval_id = %id, %error, "approval was not expired"),
         }
     }
 
-    pub async fn status(&self, id: &str) -> Option<ApprovalStatus> {
-        if let Some(status) = self.completed.read().await.get(id) {
-            return Some(status.clone());
-        }
-        if let Some(pending) = self.pending.read().await.get(id) {
-            if Utc::now() >= pending.request.timeout_at {
-                return Some(ApprovalStatus::TimedOut);
+    /// The approval's current status, or `None` when it does not exist. A
+    /// pending approval past its deadline reads as timed out.
+    pub async fn status(&self, id: &str) -> Result<Option<ApprovalStatus>, ApprovalError> {
+        Ok(self.find(id).await?.map(|record| {
+            if record.status == ApprovalStatus::Pending && Utc::now() >= record.request.timeout_at {
+                ApprovalStatus::TimedOut
+            } else {
+                record.status
             }
-            return Some(ApprovalStatus::Pending);
-        }
-        None
+        }))
+    }
+
+    /// The approval, whatever its status.
+    pub async fn find(&self, id: &str) -> Result<Option<ApprovalRecord>, ApprovalError> {
+        ApprovalRow::find(self.db.pool(), id)
+            .await?
+            .map(record_of)
+            .transpose()
     }
 
     /// Return the full pending request for a run, if any. Unlike
     /// [`Self::pending`], this includes `tool_input`, so callers can surface
     /// what the agent is blocked on (e.g. the AskUserQuestion question text).
-    pub async fn pending_request_for_run(&self, task_run_id: Uuid) -> Option<ApprovalRequest> {
-        self.pending
-            .read()
-            .await
-            .values()
-            .find(|pending| pending.request.task_run_id == task_run_id)
-            .map(|pending| pending.request.clone())
+    pub async fn pending_request_for_run(
+        &self,
+        task_run_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, ApprovalError> {
+        Ok(self
+            .list_for_run(task_run_id)
+            .await?
+            .into_iter()
+            .find(|record| record.status == ApprovalStatus::Pending)
+            .map(|record| record.request))
     }
 
-    pub async fn pending(&self) -> Vec<ApprovalPendingInfo> {
-        self.pending
-            .read()
-            .await
-            .values()
-            .map(|pending| ApprovalPendingInfo {
-                approval_id: pending.request.id.clone(),
-                task_run_id: pending.request.task_run_id,
-                tool_name: pending.request.tool_name.clone(),
-                requested_at: pending.request.created_at,
-                timeout_at: pending.request.timeout_at,
-                task_id: None,
-                task_slug: None,
-            })
+    pub async fn pending(&self) -> Result<Vec<ApprovalPendingInfo>, ApprovalError> {
+        ApprovalRow::pending(self.db.pool())
+            .await?
+            .into_iter()
+            .map(|row| record_of(row).map(|record| record.pending_info()))
             .collect()
     }
 
-    /// Return the full pending request for an approval id, if it is still
-    /// pending. Used to surface `tool_input` (e.g. the AskUserQuestion prompt)
-    /// and to resolve the owning run for the self-approval ban.
-    pub async fn request(&self, id: &str) -> Option<ApprovalRequest> {
-        self.pending
-            .read()
-            .await
-            .get(id)
-            .map(|pending| pending.request.clone())
+    /// Return the full request for an approval id, if it is still pending.
+    /// Used to surface `tool_input` (e.g. the AskUserQuestion prompt) and to
+    /// resolve the owning run for the self-approval ban.
+    pub async fn request(&self, id: &str) -> Result<Option<ApprovalRequest>, ApprovalError> {
+        Ok(self
+            .find(id)
+            .await?
+            .filter(|record| record.status == ApprovalStatus::Pending)
+            .map(|record| record.request))
     }
 
-    async fn spawn_timeout_watcher(&self, id: String)
-    where
-        Self: Clone,
-    {
+    /// A run's approvals, in the order they were asked.
+    pub async fn list_for_run(&self, run_id: Uuid) -> Result<Vec<ApprovalRecord>, ApprovalError> {
+        ApprovalRow::list_by_run(self.db.pool(), run_id)
+            .await?
+            .into_iter()
+            .map(record_of)
+            .collect()
+    }
+
+    fn publish(&self, record: ApprovalRecord) {
+        let _ = self.changes.send(record);
+    }
+
+    fn spawn_timeout(&self, id: String, timeout_at: DateTime<Utc>) {
         let approvals = self.clone();
         tokio::spawn(async move {
-            let maybe_request = {
-                approvals
-                    .pending
-                    .read()
-                    .await
-                    .get(&id)
-                    .map(|p| p.request.clone())
-            };
-            if let Some(request) = maybe_request {
-                let duration = timeout_duration(request.timeout_at);
-                sleep(duration).await;
-                approvals.mark_timed_out(&id).await;
-            }
+            tokio::time::sleep(timeout_duration(timeout_at)).await;
+            approvals.expire(&id).await;
         });
     }
+}
 
-    async fn mark_timed_out(&self, id: &str) {
-        let entry = self.pending.write().await.remove(id);
-        if let Some(mut pending) = entry {
-            let status = ApprovalStatus::TimedOut;
-            let data = ApprovalResolvedData {
-                status: status.clone(),
-                answers: None,
-            };
-            pending.notify(data);
-            self.completed
-                .write()
-                .await
-                .insert(id.to_string(), status.clone());
-            self.push_patch(&pending.request, &status, PatchOp::Replace, None)
-                .await;
-        }
-    }
-
-    async fn push_patch(
-        &self,
-        request: &ApprovalRequest,
-        status: &ApprovalStatus,
-        op: PatchOp,
-        responded_by: Option<&ApprovalActor>,
-    ) {
-        if let Some(store) = self.msg_store_for_run(request.task_run_id).await {
-            let value = approval_patch_value(request, status, op, responded_by);
-            store.push(LogEntry::JsonPatch(value));
-        }
-    }
-
-    async fn msg_store_for_run(&self, task_run_id: Uuid) -> Option<Arc<S>> {
-        self.msg_stores.read().await.get(&task_run_id).cloned()
-    }
+fn record_of(row: ApprovalRow) -> Result<ApprovalRecord, ApprovalError> {
+    let status = match row.status.as_str() {
+        "pending" => ApprovalStatus::Pending,
+        "approved" => ApprovalStatus::Approved,
+        "denied" => ApprovalStatus::Denied {
+            reason: row.denial_reason,
+        },
+        _ => ApprovalStatus::TimedOut,
+    };
+    Ok(ApprovalRecord {
+        request: ApprovalRequest {
+            id: row.id,
+            task_run_id: row.task_run_id,
+            tool_name: row.tool_name,
+            tool_input: serde_json::from_str(&row.tool_input)?,
+            created_at: row.created_at,
+            timeout_at: row.timeout_at,
+        },
+        status,
+        answers: row
+            .answers
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        responded_by: row
+            .responded_by
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+    })
 }
 
 fn timeout_duration(timeout_at: DateTime<Utc>) -> Duration {
-    let now = Utc::now();
-    if timeout_at <= now {
-        Duration::from_secs(0)
-    } else {
-        (timeout_at - now)
-            .to_std()
-            .unwrap_or_else(|_| Duration::from_secs(0))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PatchOp {
-    Add,
-    Replace,
-}
-
-fn approval_patch_value(
-    request: &ApprovalRequest,
-    status: &ApprovalStatus,
-    op: PatchOp,
-    responded_by: Option<&ApprovalActor>,
-) -> serde_json::Value {
-    let escaped_id = escape_json_pointer_segment(&request.id);
-    let value = serde_json::json!({
-        "id": request.id,
-        "task_run_id": request.task_run_id,
-        "tool_name": request.tool_name,
-        "tool_input": request.tool_input,
-        "created_at": request.created_at,
-        "timeout_at": request.timeout_at,
-        "status": status,
-        "responded_by": responded_by,
-    });
-
-    let op_value = match op {
-        PatchOp::Add => "add",
-        PatchOp::Replace => "replace",
-    };
-
-    serde_json::json!([
-        {
-            "op": op_value,
-            "path": format!("/approvals/{}", escaped_id),
-            "value": value
-        }
-    ])
-}
-
-fn escape_json_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+    (timeout_at - Utc::now()).to_std().unwrap_or(Duration::ZERO)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    #[derive(Default)]
-    struct CapturingPusher {
-        entries: Mutex<Vec<LogEntry>>,
+    /// A database with one run to attach approvals to.
+    async fn approvals_with_run() -> (Approvals, Uuid, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DBService::new_with_path(dir.path().join("approvals.db"))
+            .await
+            .unwrap();
+        let project_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO project_records (id, name, git_repo_path) VALUES (?, 'p', '/tmp/p')",
+        )
+        .bind(project_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO task_records (id, project_id, title) VALUES (?, ?, 't')")
+            .bind(task_id)
+            .bind(project_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO task_runs (id, task_id, status) VALUES (?, ?, 'running')")
+            .bind(run_id)
+            .bind(task_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        (Approvals::new(db), run_id, dir)
     }
 
-    impl LogEntryPusher for CapturingPusher {
-        fn push(&self, entry: LogEntry) {
-            self.entries.lock().unwrap().push(entry);
+    fn bash(run_id: Uuid) -> CreateApprovalRequest {
+        CreateApprovalRequest {
+            task_run_id: run_id,
+            tool_name: "Bash".to_string(),
+            tool_input: serde_json::json!({ "command": "ls" }),
         }
-    }
-
-    fn last_patch(pusher: &CapturingPusher) -> serde_json::Value {
-        pusher
-            .entries
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                LogEntry::JsonPatch(value) => Some(value.clone()),
-                _ => None,
-            })
-            .expect("expected a json patch")
     }
 
     #[test]
@@ -370,23 +389,13 @@ mod tests {
         assert!(matches!(response.responded_by, ApprovalActor::User));
     }
 
+    /// The approval is stored, so another reader (another request, a later
+    /// process) sees it and who answered it.
     #[tokio::test]
-    async fn respond_records_actor_in_transcript_patch() {
-        let run_id = Uuid::new_v4();
+    async fn an_answered_approval_is_stored_with_who_answered() {
+        let (approvals, run_id, _dir) = approvals_with_run().await;
         let parent_session = Uuid::new_v4();
-        let pusher = Arc::new(CapturingPusher::default());
-        let mut stores = HashMap::new();
-        stores.insert(run_id, Arc::clone(&pusher));
-        let approvals = Approvals::new(Arc::new(RwLock::new(stores)));
-
-        let request = approvals
-            .create(CreateApprovalRequest {
-                task_run_id: run_id,
-                tool_name: "Bash".to_string(),
-                tool_input: serde_json::json!({ "command": "ls" }),
-            })
-            .await
-            .unwrap();
+        let request = approvals.create(bash(run_id)).await.unwrap();
 
         approvals
             .respond(
@@ -402,21 +411,105 @@ mod tests {
             .await
             .unwrap();
 
-        // The resolved-approval patch carries the responder, so the run's
-        // transcript is the audit log of who approved.
-        let patch = last_patch(&pusher);
-        let responded_by = &patch[0]["value"]["responded_by"];
-        assert_eq!(responded_by["kind"], "agent");
-        assert_eq!(responded_by["session"], parent_session.to_string());
+        let reread = Approvals::new(approvals.db.clone());
+        let record = reread.find(&request.id).await.unwrap().unwrap();
+        assert_eq!(record.status, ApprovalStatus::Approved);
+        assert_eq!(
+            record.responded_by,
+            Some(ApprovalActor::Agent {
+                session: parent_session
+            })
+        );
+        let patch = record.patch();
+        let log_types::LogEntry::JsonPatch(patch) = patch else {
+            panic!("a patch");
+        };
+        assert_eq!(patch[0]["value"]["responded_by"]["kind"], "agent");
+        assert!(reread.pending().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn every_change_is_published_on_the_approvals_topic() {
+        let (approvals, run_id, _dir) = approvals_with_run().await;
+        let mut changes = approvals.subscribe();
+        let (request, _waiter) = approvals.create_with_waiter(bash(run_id)).await.unwrap();
+        approvals
+            .respond(
+                &request.id,
+                ApprovalResponse {
+                    status: ApprovalStatus::Denied {
+                        reason: Some("no".into()),
+                    },
+                    answers: None,
+                    responded_by: ApprovalActor::User,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            changes.recv().await.unwrap().status,
+            ApprovalStatus::Pending
+        );
+        let resolved = changes.recv().await.unwrap();
+        assert_eq!(
+            resolved.status,
+            ApprovalStatus::Denied {
+                reason: Some("no".into())
+            }
+        );
+        assert_eq!(resolved.responded_by, Some(ApprovalActor::User));
+    }
+
+    /// An approval nobody answered is resolved by the system, never recorded
+    /// as a person's answer.
+    #[tokio::test]
+    async fn an_approval_left_when_its_run_ends_times_out_by_the_system() {
+        let (approvals, run_id, _dir) = approvals_with_run().await;
+        let (request, waiter) = approvals.create_with_waiter(bash(run_id)).await.unwrap();
+
+        approvals.close_run(run_id).await.unwrap();
+
+        assert_eq!(waiter.await.unwrap().status, ApprovalStatus::TimedOut);
+        let record = approvals.find(&request.id).await.unwrap().unwrap();
+        assert_eq!(record.status, ApprovalStatus::TimedOut);
+        assert_eq!(record.responded_by, Some(ApprovalActor::System));
+    }
+
+    #[tokio::test]
+    async fn an_approval_past_its_deadline_times_out_by_the_system() {
+        let (approvals, run_id, _dir) = approvals_with_run().await;
+        let mut request = ApprovalRequest::new(bash(run_id));
+        request.timeout_at = Utc::now();
+        let (request, waiter) = approvals.forward_with_waiter(request).await.unwrap();
+
+        assert_eq!(waiter.await.unwrap().status, ApprovalStatus::TimedOut);
+        let record = approvals.find(&request.id).await.unwrap().unwrap();
+        assert_eq!(record.responded_by, Some(ApprovalActor::System));
+    }
+
+    #[tokio::test]
+    async fn approvals_of_runs_that_ended_are_closed_at_startup() {
+        let (approvals, run_id, _dir) = approvals_with_run().await;
+        let request = approvals.create(bash(run_id)).await.unwrap();
+        sqlx::query("UPDATE task_runs SET status = 'failed' WHERE id = ?")
+            .bind(run_id)
+            .execute(approvals.db.pool())
+            .await
+            .unwrap();
+
+        approvals.close_ended_runs().await.unwrap();
+
+        assert_eq!(
+            approvals.status(&request.id).await.unwrap(),
+            Some(ApprovalStatus::TimedOut)
+        );
+    }
+
     #[tokio::test]
     async fn forwarded_request_keeps_the_log_id_deadline_and_answer_waiter() {
-        let approvals = Approvals::<CapturingPusher>::new(Arc::new(RwLock::new(HashMap::new())));
-        let mut original = ApprovalRequest::new(CreateApprovalRequest {
-            task_run_id: Uuid::new_v4(),
-            tool_name: "Bash".into(),
-            tool_input: serde_json::json!({"command": "pwd"}),
-        });
+        let (approvals, run_id, _dir) = approvals_with_run().await;
+        let mut original = ApprovalRequest::new(bash(run_id));
         original.timeout_at = Utc::now() + chrono::Duration::minutes(5);
         let (forwarded, waiter) = approvals
             .forward_with_waiter(original.clone())
@@ -444,5 +537,18 @@ mod tests {
             ApprovalStatus::Approved
         ));
         assert!(approvals.forward_with_waiter(original).await.is_err());
+        assert!(matches!(
+            approvals
+                .respond(
+                    &forwarded.id,
+                    ApprovalResponse {
+                        status: ApprovalStatus::Approved,
+                        answers: None,
+                        responded_by: ApprovalActor::User,
+                    },
+                )
+                .await,
+            Err(ApprovalError::AlreadyCompleted)
+        ));
     }
 }

@@ -22,7 +22,7 @@ use ui_core::host::{
 use gpui::AppContext as _;
 
 use super::accessibility::AccessibilityBridge;
-use super::services::BackendBroker;
+use super::services::{BackendBroker, OperatorWindows};
 use ::shell::metrics::LaunchMetrics;
 
 /// What the updater keeps between a check, a download and an install.
@@ -41,6 +41,9 @@ pub(crate) struct DesktopProcess {
     updates: RefCell<Updates>,
     /// Every window's host events, for process-wide statuses.
     windows: RefCell<Vec<std::rc::Weak<HostEvents>>>,
+    /// The live workspace windows the local operator API reaches.
+    pub(crate) operator_windows: OperatorWindows,
+    operator_api_started: std::cell::Cell<bool>,
 }
 
 impl DesktopProcess {
@@ -50,7 +53,19 @@ impl DesktopProcess {
             metrics,
             updates: RefCell::default(),
             windows: RefCell::default(),
+            operator_windows: OperatorWindows::default(),
+            operator_api_started: std::cell::Cell::new(false),
         }
+    }
+
+    /// Starts the local operator API the first time a window is visible, so
+    /// it never competes with first paint; later calls do nothing. The
+    /// server outlives every window and reaches whichever ones are open.
+    pub(crate) fn start_operator_api(&self) {
+        if self.operator_api_started.replace(true) {
+            return;
+        }
+        super::services::serve_operator_api(self.operator_windows.clone(), self.broker.clone());
     }
 
     /// Publishes every change of the supervised backend's phase to every
@@ -234,8 +249,12 @@ impl DesktopRuntime {
             Lifecycle::WindowVisible => Ok(()),
             Lifecycle::WindowActive(active) => {
                 crate::windowing::set_active(&self.window_id, active);
+                // Whether a main window is in front decides the edge's
+                // presence, and the edge window's own focus its text entry.
+                self.app.update(crate::host::edge::wake);
                 self.accessibility.borrow_mut().set_window_focused(active);
                 if active {
+                    self.process.operator_windows.activate(&self.window_id);
                     self.sync_menus();
                 }
                 Ok(())
@@ -299,11 +318,6 @@ impl DesktopRuntime {
                 self.export_diagnostics(runtime_summary).await
             }
             Lifecycle::SetWindowWorkspace { workspace } => {
-                crate::windowing::attach_workspace_watcher(
-                    &self.window_id,
-                    workspace.as_deref(),
-                    &self.process.metrics,
-                );
                 crate::windowing::set_workspace(&self.window_id, workspace);
                 Ok(())
             }

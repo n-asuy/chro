@@ -1,58 +1,17 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
 use uuid::Uuid;
 
 use crate::{
     AssetQuery, BinaryBody, BranchInfo, ContextRefRequest, ExecutorProfileId, ImageUploadMultipart,
-    NoContent, ProjectEntriesEnvelope, ProjectRecord, Run, RunId, RunStatus, Task, TaskId,
-    TaskMerge,
+    NoContent, Project, ProjectEntriesEnvelope, Run, RunId, RunStatus, Task, TaskId, TaskMerge,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum LogEntry {
-    Stdout(String),
-    Stderr(String),
-    JsonPatch(Value),
-    SessionId(String),
-    UiEvent(UiEventPayload),
-    UserPrompt(String),
-    Finished,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum UiEventKind {
-    OpenSettings,
-    /// An automation was created, changed, read or deleted, by any client.
-    AutomationsChanged,
-    /// Settings changed outside the app's own settings screens (`chro
-    /// settings set`); windows reload them.
-    SettingsChanged,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UiEventPayload {
-    pub kind: UiEventKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ExecutionEnvelope {
-    pub execution: ExecutionProcessRecord,
-}
+pub use log_types::{LogEntry, UiEventKind, UiEventPayload};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskRunsResponse {
     pub runs: Vec<Run>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CreateTaskRunRequest {
-    pub task_id: TaskId,
-    pub executor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,18 +22,10 @@ pub struct UpdateGitRequest {
     pub workspace_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StartExecutionProcessRequest {
-    pub task_attempt_id: Uuid,
-    pub run_reason: Option<String>,
-    pub executor: Option<String>,
-    pub resume_session_id: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StartExecutionSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_location: Option<crate::ExecutionLocation>,
+    pub execution_location: Option<String>,
     pub prompt: String,
     pub workspace_path: String,
     pub resume_session_id: Option<String>,
@@ -91,22 +42,6 @@ pub struct StartExecutionSessionRequest {
 }
 
 pub type StartExecutionSessionResponse = crate::StartedExecution;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UpdateStatusRequest {
-    pub status: RunStatus,
-    pub exit_code: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AppendLogsRequest {
-    pub entries: Vec<LogEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TaskRunLogsResponse {
-    pub entries: Vec<LogEntry>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskTranscriptResponse {
@@ -272,24 +207,7 @@ pub struct TaskRunWithTaskResponse {
 pub struct TaskRunTaskProjectResponse {
     pub task_run: Run,
     pub task: Task,
-    pub project: ProjectRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ExecutionProcessRecord {
-    pub id: RunId,
-    pub task_attempt_id: Uuid,
-    pub run_reason: Option<String>,
-    pub status: RunStatus,
-    pub exit_code: Option<i32>,
-    pub executor: Option<String>,
-    pub resume_from_session_id: Option<String>,
-    pub before_head_commit: Option<String>,
-    pub after_head_commit: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub project: Project,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +227,6 @@ pub type TaskRunImageUploadMultipart = ImageUploadMultipart;
 pub type TaskImageUploadMultipart = ImageUploadMultipart;
 pub type CancelExecutionResponse = NoContent;
 pub type AbortConflictsResponse = NoContent;
-pub type AppendLogsResponse = NoContent;
 pub type RevealTaskRunResponse = NoContent;
 pub type MarkWorktreeDeletedResponse = NoContent;
 pub type TaskRunEntriesResponse = ProjectEntriesEnvelope;

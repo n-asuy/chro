@@ -1,5 +1,4 @@
-//! Images a reply links on the web, fetched over the system's URL session as
-//! the SwiftUI app's `WebImage.fetch` does.
+//! Images a reply links on the web, fetched over the system's URL session.
 
 /// The status and body of a GET; an error when the network could not be reached.
 pub fn get(

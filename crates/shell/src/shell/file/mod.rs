@@ -3,6 +3,7 @@
 mod cbase_render;
 mod changed_tree;
 mod csv_render;
+mod documents;
 mod editor_protocol;
 mod excalidraw;
 mod formats;
@@ -15,6 +16,7 @@ mod rows;
 mod state;
 
 pub(in crate::shell) use changed_tree::ChangedFileTrees;
+pub(in crate::shell) use documents::{DocumentChanges, DocumentStore};
 pub(super) use editor_protocol::*;
 pub(super) use excalidraw::*;
 pub(super) use formats::*;
@@ -22,6 +24,7 @@ pub(super) use media::*;
 pub(in crate::shell) use rows::FileTreeRows;
 pub(in crate::shell) use state::*;
 
+use super::surface_events::SurfaceSource;
 use super::*;
 use crate::search_suggestions::{
     apply_search_suggestion, effective_selection, folder_request, search_suggestions,
@@ -64,8 +67,8 @@ impl ChroShell {
         }
     }
 
-    fn file_uses_large_text_safe_mode(&self, resource: &FileResourceKey) -> bool {
-        self.file_documents.get(resource).is_some_and(|state| {
+    fn file_uses_large_text_safe_mode(&self, resource: &FileResourceKey, cx: &App) -> bool {
+        self.documents.read(cx).get(resource).is_some_and(|state| {
             matches!(
                 state,
                 FileDocumentState::Ready(file)
@@ -74,29 +77,26 @@ impl ChroShell {
         })
     }
 
-    fn file_document_size(&self, resource: &FileResourceKey) -> Option<u64> {
-        match self.file_documents.get(resource) {
+    fn file_document_size(&self, resource: &FileResourceKey, cx: &App) -> Option<u64> {
+        match self.documents.read(cx).get(resource) {
             Some(FileDocumentState::Ready(file)) => Some(file.size),
             _ => None,
         }
     }
 
-    pub(super) fn ensure_open_file_documents(&self) {
-        for tab in self.surface_tabs() {
-            let TabKind::File { path, task_run_id } = &tab.kind else {
-                continue;
-            };
+    /// Reads every document something shows and this window does not hold.
+    pub(super) fn ensure_open_file_documents(&self, cx: &App) {
+        for resource in self.document_users() {
+            let path = &resource.relative_path;
             if is_direct_binary_view_path(path) || editor_view::is_xlsx_path(path) {
                 continue;
             }
-            if let Some(resource) = self.file_resource(path, *task_run_id) {
-                // Runs on every UI feed tick: asking for a document the shell
-                // already holds would republish it and wake the feed again.
-                if self.file_documents.contains_key(&resource) {
-                    continue;
-                }
-                self.api.request_file_document(resource, false);
+            // Runs on every UI feed tick: asking for a document the shell
+            // already holds would republish it and wake the feed again.
+            if self.documents.read(cx).contains(&resource) {
+                continue;
             }
+            self.api.request_file_document(resource, false);
         }
     }
 
@@ -104,9 +104,11 @@ impl ChroShell {
     /// resource so a later switch to the source view survives document
     /// refreshes, and it is kept out of the edit-session pass because read-only
     /// scopes (task-run worktrees) never reach that pass.
-    fn ensure_html_preview_defaults(&mut self) {
+    fn ensure_html_preview_defaults(&mut self, cx: &App) {
         let html_documents = self
-            .file_documents
+            .documents
+            .read(cx)
+            .documents()
             .iter()
             .filter(|(resource, state)| {
                 matches!(state, FileDocumentState::Ready(_))
@@ -123,15 +125,24 @@ impl ChroShell {
     }
 
     pub(super) fn ensure_file_editor_sessions(&mut self, cx: &mut Context<Self>) {
+        self.release_unused_documents(cx);
         self.ensure_workbooks(cx);
-        self.ensure_html_preview_defaults();
+        self.ensure_html_preview_defaults(cx);
+        let users = self.document_users();
         let documents = self
-            .file_documents
+            .documents
+            .read(cx)
+            .documents()
             .iter()
             .filter_map(|(resource, state)| {
                 let FileDocumentState::Ready(file) = state else {
                     return None;
                 };
+                // Only a document something shows gets an editor; one whose
+                // last view closed before its read landed is released below.
+                if !users.contains(resource) {
+                    return None;
+                }
                 let kind = editor_view::detect_document_kind(&resource.relative_path, false);
                 // A base persists through project endpoints only.
                 let writable = resource.is_writable()
@@ -147,8 +158,9 @@ impl ChroShell {
                     .file_editor_sessions
                     .get(resource)
                     .is_some_and(|session| {
-                        session.active_save.is_some()
-                            || session.last_external_revision.as_ref() == external_revision
+                        let document = session.doc();
+                        document.is_writing()
+                            || document.disk_revision.as_ref() == external_revision
                     })
                 {
                     return None;
@@ -160,37 +172,38 @@ impl ChroShell {
         for (resource, file) in documents {
             let kind = editor_view::detect_document_kind(&resource.relative_path, false);
             let config = self
-                .settings_state
-                .editor_config
+                .settings
+                .read(cx)
+                .editor()
                 .current()
                 .cloned()
                 .unwrap_or_default();
             let (show_line_numbers, text_size, line_height) =
                 file_editor_presentation(kind, &config);
-            if let Some(session) = self.file_editor_sessions.get_mut(&resource) {
+            if let Some(session) = self.file_editor_sessions.get(&resource) {
                 let external_revision = file.revision.clone().or(file.modified_at.clone());
+                let mut document = session.doc();
                 // A read landing during our own write says nothing about the
                 // file; the document is reconciled once the write settles.
-                if external_revision != session.last_external_revision
-                    && session.active_save.is_none()
-                {
+                if external_revision != document.disk_revision && !document.is_writing() {
                     // A scene is JSON the canvas owns: a text merge would corrupt
                     // it, and the view cannot take new text in place anyway.
                     if kind == editor_view::DocumentKind::Excalidraw {
-                        session.last_external_revision = external_revision;
+                        document.disk_revision = external_revision;
                         continue;
                     }
-                    let change = session
+                    let change = document
                         .buffer
                         .apply_external_change(&file.content, external_revision.clone());
-                    session.last_external_revision = external_revision;
-                    if change != editor_view::ExternalChange::Unchanged {
-                        let next = session.buffer.content();
-                        if !is_markdown_path(&resource.relative_path) {
-                            session.input.update(cx, |input, cx| {
-                                input.set_content(next, cx);
-                            });
-                        }
+                    document.disk_revision = external_revision;
+                    let next = document.buffer.content();
+                    drop(document);
+                    if change != editor_view::ExternalChange::Unchanged
+                        && !is_markdown_path(&resource.relative_path)
+                    {
+                        session.input.update(cx, |input, cx| {
+                            input.set_content(next, cx);
+                        });
                     }
                     reconciled.push((resource, change));
                 }
@@ -198,7 +211,7 @@ impl ChroShell {
             }
             let input = PromptInput::build(cx, "Start writing…");
             let callback_resource = resource.clone();
-            let shell = cx.entity();
+            let shell = cx.weak_entity();
             input.update(cx, |input, cx| {
                 input.set_element_id(
                     format!(
@@ -215,24 +228,20 @@ impl ChroShell {
                 input.set_on_change(move |content, _window, cx| {
                     let content = content.to_string();
                     let resource = callback_resource.clone();
-                    shell.update(cx, |shell, cx| {
-                        shell.file_editor_changed(resource, content, cx)
-                    });
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.file_editor_changed(resource, content, cx)
+                        })
+                        .ok();
                 });
             });
-            self.file_editor_sessions.insert(
-                resource,
-                FileEditorSession {
-                    input,
-                    buffer: editor_view::TextBuffer::new(
-                        &file.content,
-                        file.revision.clone().or(file.modified_at.clone()),
-                    ),
-                    autosave: editor_view::AutosaveCoordinator::default(),
-                    active_save: None,
-                    last_external_revision: file.revision.or(file.modified_at),
-                },
+            let document = crate::services::DocumentSession::new(
+                resource.clone(),
+                &file.content,
+                file.revision.or(file.modified_at),
             );
+            self.file_editor_sessions
+                .insert(resource, FileEditorSession { input, document });
         }
         for (resource, change) in reconciled {
             self.sync_file_editor_tab_dirty(&resource);
@@ -253,18 +262,117 @@ impl ChroShell {
         self.ensure_file_frontmatter_editors(cx);
         #[cfg(not(target_arch = "wasm32"))]
         self.ensure_native_markdown_editors(cx);
-        self.ensure_file_codemirror_sessions();
+        self.ensure_file_codemirror_sessions(cx);
         self.ensure_file_excalidraw_sessions(cx);
-        self.sync_open_document_subscriptions();
+        self.sync_open_document_subscriptions(cx);
     }
 
-    /// Text documents follow the disk. Drawings do not: their canvas cannot take
-    /// new text in place, and a three-way text merge would corrupt the scene.
-    fn sync_open_document_subscriptions(&self) {
-        let scopes = self
-            .file_editor_sessions
+    /// The documents a tab, card or open side panel of this window shows:
+    /// their users. A document without one is released once its edits are
+    /// saved.
+    pub(super) fn document_users(&self) -> HashSet<FileResourceKey> {
+        let side_panel = &self.session_cards.side_panel;
+        let open_side_panel = side_panel.tab.as_ref().filter(|_| side_panel.is_open());
+        self.workspace
+            .layout
+            .tabs()
+            .into_iter()
+            .chain(self.empty_pane_drafts.values())
+            .chain(self.session_cards.surfaces.values().map(|s| &s.tab))
+            .chain(open_side_panel)
+            .filter_map(|tab| match &tab.kind {
+                TabKind::File { path, task_run_id } => self.file_resource(path, *task_run_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Releases every document nothing shows any more, except one whose
+    /// edits are not on disk yet: that one goes once its writer finishes (its
+    /// write result runs this again).
+    pub(super) fn release_unused_documents(&mut self, cx: &mut Context<Self>) {
+        let users = self.document_users();
+        let mut held = self
+            .documents
+            .read(cx)
+            .documents()
             .keys()
-            .filter(|resource| follows_disk(resource))
+            .chain(self.file_editor_sessions.keys())
+            .chain(self.file_codemirror_sessions.keys())
+            .filter(|resource| !users.contains(resource))
+            .cloned()
+            .collect::<HashSet<_>>();
+        #[cfg(not(target_arch = "wasm32"))]
+        held.extend(
+            self.file_native_editors
+                .keys()
+                .filter(|resource| !users.contains(resource))
+                .cloned(),
+        );
+        held.extend(
+            self.file_native_views
+                .borrow()
+                .keys()
+                .filter(|resource| !users.contains(resource))
+                .cloned(),
+        );
+        for resource in held {
+            let unsaved = self
+                .file_editor_sessions
+                .get(&resource)
+                .is_some_and(|session| session.doc().has_unsaved_work());
+            if !unsaved {
+                self.release_document(&resource, cx);
+            }
+        }
+        self.sync_open_document_subscriptions(cx);
+    }
+
+    /// Drops everything this window holds for `resource`: its editors, their
+    /// change tracking and native surfaces, its cached text, and the services'
+    /// copy of it.
+    fn release_document(&mut self, resource: &FileResourceKey, cx: &mut Context<Self>) {
+        self.documents.update(cx, |documents, cx| {
+            documents.retain(|held| held != resource, cx)
+        });
+        self.file_editor_sessions.remove(resource);
+        self.file_editor_preview.remove(resource);
+        self.file_html_initialized.remove(resource);
+        self.file_editor_finds.remove(resource);
+        self.file_title_focus_out_subscriptions.remove(resource);
+        self.file_media_viewers.remove(resource);
+        self.pending_file_changes.remove(resource);
+        self.file_image_states.remove(resource);
+        self.file_native_views.borrow_mut().remove(resource);
+        self.file_codemirror_sessions.remove(resource);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.file_native_editors.remove(resource);
+        self.file_excalidraw_sessions.remove(resource);
+        self.pending_codemirror_find_requests.remove(resource);
+        self.file_document_list_states.borrow_mut().remove(resource);
+        self.file_reveal_lines.borrow_mut().remove(resource);
+        self.file_reveal_columns.borrow_mut().remove(resource);
+        self.file_views.release(resource);
+        self.knowledge_views.release(resource);
+        self.api.release_file_document(resource);
+    }
+
+    /// The documents whose disk changes this window follows: the text
+    /// documents it shows. Drawings do not follow the disk: their canvas
+    /// cannot take new text in place, and a three-way text merge would
+    /// corrupt the scene.
+    fn followed_documents(&self, cx: &App) -> Vec<FileResourceKey> {
+        let documents = self.documents.read(cx);
+        self.document_users()
+            .into_iter()
+            .filter(|resource| documents.contains(resource) && follows_disk(resource))
+            .collect()
+    }
+
+    fn sync_open_document_subscriptions(&self, cx: &App) {
+        let scopes = self
+            .followed_documents(cx)
+            .into_iter()
             .map(|resource| resource.scope)
             .collect();
         self.api.sync_open_document_subscriptions(scopes);
@@ -273,30 +381,35 @@ impl ChroShell {
     pub(super) fn apply_open_document_invalidation(
         &mut self,
         invalidation: OpenDocumentInvalidation,
+        cx: &App,
     ) {
-        for (resource, session) in &self.file_editor_sessions {
+        let followed = self.followed_documents(cx);
+        for resource in followed {
             let changed = invalidation.paths.as_ref().is_none_or(|paths| {
                 paths.iter().any(|path| {
                     path == &resource.relative_path
                         || path.trim_start_matches('/') == resource.relative_path
                 })
             });
-            if resource.scope == invalidation.scope
-                && changed
-                && follows_disk(resource)
-                && session.active_save.is_none()
-            {
-                self.api.refresh_file_document(resource.clone());
+            // A change our own write made is reconciled once the write settles.
+            let writing = self
+                .file_editor_sessions
+                .get(&resource)
+                .is_some_and(|session| session.doc().is_writing());
+            if resource.scope == invalidation.scope && changed && !writing {
+                self.api.refresh_file_document(resource);
             }
         }
     }
 
     pub(super) fn ensure_cbase_sessions(&mut self, cx: &mut Context<Self>) {
         let sources = self
-            .file_documents
+            .documents
+            .read(cx)
+            .documents()
             .iter()
             .filter_map(|(resource, state)| {
-                if self.file_uses_large_text_safe_mode(resource)
+                if self.file_uses_large_text_safe_mode(resource, cx)
                     || editor_view::detect_document_kind(&resource.relative_path, false)
                         != editor_view::DocumentKind::Cbase
                 {
@@ -309,7 +422,10 @@ impl ChroShell {
                 let (content, revision) = self
                     .file_editor_sessions
                     .get(resource)
-                    .map(|editor| (editor.buffer.content(), editor.buffer.revision()))
+                    .map(|editor| {
+                        let document = editor.doc();
+                        (document.buffer.content(), document.buffer.revision())
+                    })
                     .unwrap_or_else(|| (file.content.clone(), stable_text_hash(&file.content)));
                 Some((resource.clone(), project_id, content, revision))
             })
@@ -339,12 +455,13 @@ impl ChroShell {
             }
             let silent = query.document.is_some();
             let filter_value_input = crate::input_chrome::build_text_input(cx, "Value");
-            let filter_shell = cx.entity();
+            let filter_shell = cx.weak_entity();
             let filter_resource = resource.clone();
             filter_value_input.update(cx, |input, _cx| {
                 input.set_on_submit(move |_value, _window, cx| {
                     let resource = filter_resource.clone();
-                    filter_shell.update(cx, |shell, cx| shell.add_cbase_filter(resource, cx));
+                    let _ =
+                        filter_shell.update(cx, |shell, cx| shell.add_cbase_filter(resource, cx));
                 });
             });
             self.knowledge_views.sessions.insert(
@@ -1023,9 +1140,13 @@ impl ChroShell {
         let base_path = resource.relative_path.clone();
         self.api.request_cbase_persist(CbasePersistLoadRequest {
             project_id,
-            resource,
+            resource: resource.clone(),
             source_revision: session.source_revision,
             request: backend_protocol::PersistInput {
+                expected_revision: self
+                    .file_editor_sessions
+                    .get(&resource)
+                    .and_then(|editor| editor.doc().disk_revision.clone()),
                 base_path,
                 definition,
                 properties: document.properties.clone(),
@@ -1052,7 +1173,7 @@ impl ChroShell {
         let current_revision = self
             .file_editor_sessions
             .get(&resource)
-            .map(|editor| editor.buffer.revision());
+            .map(|editor| editor.doc().buffer.revision());
         if current_revision != Some(outcome.request.source_revision) {
             if let Some(session) = self.knowledge_views.sessions.get_mut(&resource) {
                 session.persist_queued = false;
@@ -1075,25 +1196,37 @@ impl ChroShell {
         }
         match outcome.result {
             Ok(result) => {
-                if let Some(editor) = self.file_editor_sessions.get_mut(&resource) {
-                    let external_revision = editor.last_external_revision.clone();
-                    editor.buffer =
-                        editor_view::TextBuffer::new(&result.content, external_revision);
+                if let Some(editor) = self.file_editor_sessions.get(&resource) {
+                    {
+                        let mut document = editor.doc();
+                        let disk_revision = result
+                            .revision
+                            .clone()
+                            .or_else(|| document.disk_revision.clone());
+                        document.disk_revision = disk_revision.clone();
+                        document.buffer =
+                            editor_view::TextBuffer::new(&result.content, disk_revision);
+                    }
                     editor.input.update(cx, |input, cx| {
                         input.set_content(result.content.clone(), cx)
                     });
                 }
-                if let Some(FileDocumentState::Ready(file)) = self.file_documents.get_mut(&resource)
-                {
-                    file.content.clone_from(&result.content);
-                    file.size = result.content.len() as u64;
-                }
+                self.documents.update(cx, |documents, cx| {
+                    documents.record_written(
+                        &resource,
+                        &result.content,
+                        result.revision.clone(),
+                        cx,
+                    )
+                });
                 if let Some(session) = self.knowledge_views.sessions.get_mut(&resource) {
                     session.source_content.clone_from(&result.content);
                     session.source_revision = self
                         .file_editor_sessions
                         .get(&resource)
-                        .map_or(session.source_revision, |editor| editor.buffer.revision());
+                        .map_or(session.source_revision, |editor| {
+                            editor.doc().buffer.revision()
+                        });
                     if !queued {
                         let generation = session.query.begin_query(true, false);
                         session
@@ -1346,14 +1479,14 @@ impl ChroShell {
         let date_month = knowledge_view::date_picker_month(&value, self.local_now().date_naive());
         let table_focus = session.focus.clone();
         let input = crate::input_chrome::build_text_input(cx, "Value");
-        let submit_shell = cx.entity();
+        let submit_shell = cx.weak_entity();
         let submit_resource = resource.clone();
         input.update(cx, |input, cx| {
             input.set_content(initial, cx);
             input.set_on_submit(move |text, window, cx| {
                 let text = text.to_owned();
                 let resource = submit_resource.clone();
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.commit_cbase_cell_edit(resource, text, cx)
                 });
                 table_focus.focus(window, cx);
@@ -1696,12 +1829,12 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn ensure_file_codemirror_sessions(&mut self) {
+    pub(super) fn ensure_file_codemirror_sessions(&mut self, cx: &App) {
         let renders_in_codemirror = |shell: &Self, resource: &FileResourceKey| {
             if is_markdown_path(&resource.relative_path) {
                 return false;
             }
-            let size = shell.file_document_size(resource);
+            let size = shell.file_document_size(resource, cx);
             let structured = match editor_view::detect_document_kind(&resource.relative_path, false)
             {
                 editor_view::DocumentKind::Csv { .. } => None,
@@ -1716,32 +1849,35 @@ impl ChroShell {
             .iter()
             .filter(|(resource, _)| renders_in_codemirror(self, resource))
             .map(|(resource, editor)| {
+                let document = editor.doc();
                 (
                     resource.clone(),
-                    editor.buffer.content(),
-                    editor.last_external_revision.clone(),
+                    document.buffer.content(),
+                    document.disk_revision.clone(),
                 )
             })
             .collect::<Vec<_>>();
         // Resources without an edit session (task-run worktrees, external
         // absolute paths) still get a read-only source view; the fetched
         // document is its source of truth.
-        sources.extend(self.file_documents.iter().filter_map(|(resource, state)| {
-            if resource.is_writable()
-                || self.file_editor_sessions.contains_key(resource)
-                || !renders_in_codemirror(self, resource)
-            {
-                return None;
-            }
-            let FileDocumentState::Ready(file) = state else {
-                return None;
-            };
-            Some((
-                resource.clone(),
-                file.content.clone(),
-                file.revision.clone().or_else(|| file.modified_at.clone()),
-            ))
-        }));
+        sources.extend(self.documents.read(cx).documents().iter().filter_map(
+            |(resource, state)| {
+                if resource.is_writable()
+                    || self.file_editor_sessions.contains_key(resource)
+                    || !renders_in_codemirror(self, resource)
+                {
+                    return None;
+                }
+                let FileDocumentState::Ready(file) = state else {
+                    return None;
+                };
+                Some((
+                    resource.clone(),
+                    file.content.clone(),
+                    file.revision.clone().or_else(|| file.modified_at.clone()),
+                ))
+            },
+        ));
         let mut synchronize = Vec::new();
         let mut metadata_updates = Vec::new();
         for (resource, content, external_revision) in sources {
@@ -1767,18 +1903,27 @@ impl ChroShell {
                 }
                 continue;
             }
-            let initial_frontmatter_metadata = self.file_frontmatter_metadata(&resource, &content);
+            let initial_frontmatter_metadata =
+                self.file_frontmatter_metadata(&resource, &content, cx);
+            let native_view = self.surface_slot(SurfaceSource::CodeMirror(
+                resource.clone(),
+                CodeMirrorSurface::Editor,
+            ));
+            let frontmatter_native_view = self.surface_slot(SurfaceSource::CodeMirror(
+                resource.clone(),
+                CodeMirrorSurface::FrontmatterBody,
+            ));
             self.file_codemirror_sessions.insert(
                 resource,
                 FileCodeMirrorSession {
                     initial_frontmatter_metadata,
                     ready: false,
-                    native_view: crate::surface_slot::SurfaceSlot::new(),
+                    native_view,
                     initial_frontmatter_body: editor_view::FrontmatterDocument::parse(&content)
                         .body
                         .to_string(),
                     initial_content: content,
-                    frontmatter_native_view: crate::surface_slot::SurfaceSlot::new(),
+                    frontmatter_native_view,
                     frontmatter_ready: false,
                     source_external_revision: external_revision,
                     sent_change_base: None,
@@ -1788,7 +1933,7 @@ impl ChroShell {
             );
         }
         for (resource, content, view) in metadata_updates {
-            let metadata = self.file_frontmatter_metadata(&resource, &content);
+            let metadata = self.file_frontmatter_metadata(&resource, &content, cx);
             if !view.is_mounted() {
                 if let Some(session) = self.file_codemirror_sessions.get_mut(&resource) {
                     session.initial_frontmatter_metadata = metadata.clone();
@@ -1812,8 +1957,9 @@ impl ChroShell {
 
     pub(super) fn apply_editor_presentation_to_fallbacks(&self, cx: &mut Context<Self>) {
         let config = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();
@@ -1829,7 +1975,9 @@ impl ChroShell {
 
     pub(super) fn ensure_file_excalidraw_sessions(&mut self, cx: &mut Context<Self>) {
         let sources = self
-            .file_documents
+            .documents
+            .read(cx)
+            .documents()
             .iter()
             .filter_map(|(resource, state)| {
                 if self.file_excalidraw_sessions.contains_key(resource)
@@ -1844,7 +1992,7 @@ impl ChroShell {
                 let content = self
                     .file_editor_sessions
                     .get(resource)
-                    .map(|editor| editor.buffer.content())
+                    .map(|editor| editor.doc().buffer.content())
                     .unwrap_or_else(|| file.content.clone());
                 Some((resource.clone(), content))
             })
@@ -1858,10 +2006,11 @@ impl ChroShell {
                 .collect::<HashSet<_>>();
             let mut uploaded_file_refs = excalidraw_file_refs(&content);
             uploaded_file_refs.retain(|file_id, _| !pending_file_ids.contains(file_id.as_str()));
+            let native_view = self.surface_slot(SurfaceSource::Drawing(resource.clone()));
             self.file_excalidraw_sessions.insert(
                 resource.clone(),
                 FileExcalidrawSession {
-                    native_view: crate::surface_slot::SurfaceSlot::new(),
+                    native_view,
                     initial_document: None,
                     embedded_at_load: excalidraw_embedded_file_ids(&content),
                     uploaded_file_refs,
@@ -2131,208 +2280,205 @@ impl ChroShell {
         )
     }
 
-    pub(super) fn apply_excalidraw_ipc_messages(&mut self, cx: &mut Context<Self>) {
-        let _profile = crate::metrics::idle::detail("ipc.excalidraw");
-        let updates = self
-            .file_excalidraw_sessions
-            .iter_mut()
-            .filter_map(|(resource, session)| {
-                session
-                    .native_view
-                    .take_messages()
-                    .into_iter()
-                    .rev()
-                    .find_map(|message| parse_excalidraw_ipc_document(&message))
-                    .map(|document| (resource.clone(), document))
-            })
-            .collect::<Vec<_>>();
-        for (resource, document) in updates {
-            if !matches!(resource.scope, backend_protocol::WorkspaceScope::Project(_))
-                || resource.is_external()
-                || resource.workspace_root.is_some()
-            {
-                continue;
-            }
-            let (document, uploads) = self.prepare_excalidraw_save(&resource, document);
-            for upload in uploads {
-                let operation = WorkspaceFileOperation::WriteBinaryFile {
-                    project_id: match upload.resource.scope {
-                        backend_protocol::WorkspaceScope::Project(project_id) => project_id,
-                        backend_protocol::WorkspaceScope::Run(_) => continue,
-                    },
-                    relative_path: upload.relative_path.clone(),
-                    bytes: upload.bytes.clone(),
-                };
-                let id = self.api.request_workspace_file_operation(operation.clone());
-                self.pending_workspace_file_operations.insert(id, operation);
-                self.pending_excalidraw_asset_uploads.insert(id, upload);
-            }
-            let changed = self
-                .file_editor_sessions
-                .get(&resource)
-                .is_some_and(|editor| editor.buffer.content() != document);
-            if !changed {
-                continue;
-            }
-            if let Some(editor) = self.file_editor_sessions.get(&resource) {
-                editor
-                    .input
-                    .update(cx, |input, cx| input.set_content(document.clone(), cx));
-            }
-            self.file_editor_changed(resource, document, cx);
+    /// Takes one message a drawing sent, when it arrives: the drawing as it
+    /// stands after an edit.
+    pub(super) fn apply_drawing_message(
+        &mut self,
+        resource: FileResourceKey,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = parse_excalidraw_ipc_document(message) else {
+            return;
+        };
+        if !matches!(resource.scope, backend_protocol::WorkspaceScope::Project(_))
+            || resource.is_external()
+            || resource.workspace_root.is_some()
+        {
+            return;
+        }
+        let (document, uploads) = self.prepare_excalidraw_save(&resource, document);
+        for upload in uploads {
+            let operation = WorkspaceFileOperation::WriteBinaryFile {
+                project_id: match upload.resource.scope {
+                    backend_protocol::WorkspaceScope::Project(project_id) => project_id,
+                    backend_protocol::WorkspaceScope::Run(_) => continue,
+                },
+                relative_path: upload.relative_path.clone(),
+                bytes: upload.bytes.clone(),
+            };
+            let id = self.api.request_workspace_file_operation(operation.clone());
+            self.pending_workspace_file_operations.insert(id, operation);
+            self.pending_excalidraw_asset_uploads.insert(id, upload);
+        }
+        let changed = self
+            .file_editor_sessions
+            .get(&resource)
+            .is_some_and(|editor| editor.doc().buffer.content() != document);
+        if !changed {
+            return;
+        }
+        if let Some(editor) = self.file_editor_sessions.get(&resource) {
+            editor
+                .input
+                .update(cx, |input, cx| input.set_content(document.clone(), cx));
+        }
+        self.file_editor_changed(resource, document, cx);
+    }
+
+    /// Takes one message a file's CodeMirror surface sent, when it arrives.
+    pub(super) fn apply_codemirror_message(
+        &mut self,
+        resource: FileResourceKey,
+        surface: CodeMirrorSurface,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(event) = parse_codemirror_ipc_message(message) else {
+            return;
+        };
+        let ready = matches!(event, CodeMirrorIpcEvent::Ready);
+        self.codemirror_edit_origin =
+            matches!(event, CodeMirrorIpcEvent::Change { .. }).then_some(surface);
+        self.apply_codemirror_event(resource, surface, event, cx);
+        self.codemirror_edit_origin = None;
+        if ready {
+            self.apply_pending_file_reveals(cx);
         }
     }
 
-    pub(super) fn apply_codemirror_ipc_messages(&mut self, cx: &mut Context<Self>) {
-        let _profile = crate::metrics::idle::detail("ipc.codemirror");
-        let mut events = Vec::new();
-        for (resource, session) in &mut self.file_codemirror_sessions {
-            let mut collect = |view: &crate::surface_slot::SurfaceSlot, surface| {
-                events.extend(
-                    view.take_messages()
-                        .into_iter()
-                        .filter_map(parse_codemirror_ipc_message)
-                        .map(|event| (resource.clone(), surface, event)),
-                );
-            };
-            collect(&session.native_view, CodeMirrorSurface::Editor);
-            collect(
-                &session.frontmatter_native_view,
-                CodeMirrorSurface::FrontmatterBody,
-            );
-            if let Some(changes) = &session.changes {
-                collect(&changes.native_view, CodeMirrorSurface::Changes);
-            }
-        }
-        for (resource, surface, event) in events {
-            let frontmatter_body = surface == CodeMirrorSurface::FrontmatterBody;
-            self.codemirror_edit_origin =
-                matches!(event, CodeMirrorIpcEvent::Change { .. }).then_some(surface);
-            match event {
-                CodeMirrorIpcEvent::Change {
-                    content,
-                    anchor,
-                    head,
-                } => {
-                    if frontmatter_body {
-                        let byte_range = utf16_range_to_byte_range(&content, anchor, head);
-                        if let Some(frontmatter) =
-                            self.file_views.frontmatter_editors.get(&resource)
-                        {
-                            frontmatter.body_input.update(cx, |input, cx| {
-                                input.set_content(content.clone(), cx);
-                                input.select_byte_range(byte_range, cx);
-                            });
-                        }
-                        self.update_file_frontmatter_body(resource.clone(), content, cx);
-                        continue;
-                    }
-                    let selection = editor_selection_from_utf16(&content, anchor, head);
+    fn apply_codemirror_event(
+        &mut self,
+        resource: FileResourceKey,
+        surface: CodeMirrorSurface,
+        event: CodeMirrorIpcEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let frontmatter_body = surface == CodeMirrorSurface::FrontmatterBody;
+        match event {
+            CodeMirrorIpcEvent::Change {
+                content,
+                anchor,
+                head,
+            } => {
+                if frontmatter_body {
                     let byte_range = utf16_range_to_byte_range(&content, anchor, head);
-                    if let Some(editor) = self.file_editor_sessions.get(&resource) {
-                        editor.input.update(cx, |input, cx| {
+                    if let Some(frontmatter) = self.file_views.frontmatter_editors.get(&resource) {
+                        frontmatter.body_input.update(cx, |input, cx| {
                             input.set_content(content.clone(), cx);
                             input.select_byte_range(byte_range, cx);
                         });
                     }
-                    self.file_editor_changed(resource.clone(), content, cx);
-                    if let Some(editor) = self.file_editor_sessions.get_mut(&resource) {
-                        _ = editor.buffer.set_selection(selection);
-                    }
+                    self.update_file_frontmatter_body(resource.clone(), content, cx);
+                    return;
                 }
-                CodeMirrorIpcEvent::Selection { anchor, head } => {
-                    if frontmatter_body {
-                        let Some(frontmatter) = self.file_views.frontmatter_editors.get(&resource)
-                        else {
-                            continue;
-                        };
-                        let content = frontmatter.document.body.clone();
-                        let byte_range = utf16_range_to_byte_range(&content, anchor, head);
-                        frontmatter
-                            .body_input
-                            .update(cx, |input, cx| _ = input.select_byte_range(byte_range, cx));
-                        continue;
-                    }
-                    let Some(editor) = self.file_editor_sessions.get_mut(&resource) else {
-                        continue;
+                let selection = editor_selection_from_utf16(&content, anchor, head);
+                let byte_range = utf16_range_to_byte_range(&content, anchor, head);
+                if let Some(editor) = self.file_editor_sessions.get(&resource) {
+                    editor.input.update(cx, |input, cx| {
+                        input.set_content(content.clone(), cx);
+                        input.select_byte_range(byte_range, cx);
+                    });
+                }
+                self.file_editor_changed(resource.clone(), content, cx);
+                if let Some(editor) = self.file_editor_sessions.get_mut(&resource) {
+                    _ = editor.doc().buffer.set_selection(selection);
+                }
+            }
+            CodeMirrorIpcEvent::Selection { anchor, head } => {
+                if frontmatter_body {
+                    let Some(frontmatter) = self.file_views.frontmatter_editors.get(&resource)
+                    else {
+                        return;
                     };
-                    let content = editor.buffer.content();
-                    _ = editor
+                    let content = frontmatter.document.body.clone();
+                    let byte_range = utf16_range_to_byte_range(&content, anchor, head);
+                    frontmatter
+                        .body_input
+                        .update(cx, |input, cx| _ = input.select_byte_range(byte_range, cx));
+                    return;
+                }
+                let Some(editor) = self.file_editor_sessions.get_mut(&resource) else {
+                    return;
+                };
+                let content = {
+                    let mut document = editor.doc();
+                    let content = document.buffer.content();
+                    _ = document
                         .buffer
                         .set_selection(editor_selection_from_utf16(&content, anchor, head));
-                    let byte_range = utf16_range_to_byte_range(&content, anchor, head);
-                    editor
-                        .input
-                        .update(cx, |input, cx| _ = input.select_byte_range(byte_range, cx));
-                }
-                CodeMirrorIpcEvent::PropertyEdit {
-                    key,
-                    operation,
-                    value,
-                } => {
-                    self.edit_native_frontmatter_property(
-                        resource.clone(),
-                        key,
-                        operation,
-                        value,
-                        cx,
-                    );
-                }
-                CodeMirrorIpcEvent::DocumentTitle { title } => {
-                    self.commit_markdown_title(resource.clone(), title, cx);
-                    self.sync_frontmatter_metadata(&resource);
-                }
-                CodeMirrorIpcEvent::ChangesRequest => {
-                    self.toggle_file_changes(resource.clone(), cx)
-                }
-                CodeMirrorIpcEvent::FrontmatterSource => {
-                    self.file_views.frontmatter_source.insert(resource.clone());
-                    cx.notify();
-                }
-                CodeMirrorIpcEvent::FindRequest => {
-                    self.pending_codemirror_find_requests
-                        .insert(resource.clone());
-                    cx.notify();
-                }
-                CodeMirrorIpcEvent::SaveRequest => {
-                    self.save_file_editor_now(resource.clone(), cx);
-                }
-                CodeMirrorIpcEvent::InternalLink { path } => {
+                    content
+                };
+                let byte_range = utf16_range_to_byte_range(&content, anchor, head);
+                editor
+                    .input
+                    .update(cx, |input, cx| _ = input.select_byte_range(byte_range, cx));
+            }
+            CodeMirrorIpcEvent::PropertyEdit {
+                key,
+                operation,
+                value,
+            } => {
+                self.edit_native_frontmatter_property(resource.clone(), key, operation, value, cx);
+            }
+            CodeMirrorIpcEvent::DocumentTitle { title } => {
+                self.commit_markdown_title(resource.clone(), title, cx);
+                self.sync_frontmatter_metadata(&resource, cx);
+            }
+            CodeMirrorIpcEvent::ChangesRequest => self.toggle_file_changes(resource.clone(), cx),
+            CodeMirrorIpcEvent::FrontmatterSource => {
+                self.file_views.frontmatter_source.insert(resource.clone());
+                cx.notify();
+            }
+            CodeMirrorIpcEvent::FindRequest => {
+                self.pending_codemirror_find_requests
+                    .insert(resource.clone());
+                cx.notify();
+            }
+            CodeMirrorIpcEvent::SaveRequest => {
+                self.save_file_editor_now(resource.clone(), cx);
+            }
+            CodeMirrorIpcEvent::InternalLink { path } => {
+                self.open_editor_internal_link(resource.clone(), path, cx);
+            }
+            CodeMirrorIpcEvent::EmbedLink { path, embed_type } => {
+                if embed_type.as_deref() == Some("note") {
                     self.open_editor_internal_link(resource.clone(), path, cx);
                 }
-                CodeMirrorIpcEvent::EmbedLink { path, embed_type } => {
-                    if embed_type.as_deref() == Some("note") {
-                        self.open_editor_internal_link(resource.clone(), path, cx);
-                    }
-                }
-                CodeMirrorIpcEvent::ExternalLink { url } => {
-                    self.open_external_url(&url, cx);
-                }
-                CodeMirrorIpcEvent::Ready => {
-                    if let Some(session) = self.file_codemirror_sessions.get_mut(&resource) {
-                        match surface {
-                            CodeMirrorSurface::Editor => {
-                                session.ready = true;
-                                session.sent_change_base = None;
-                            }
-                            CodeMirrorSurface::FrontmatterBody => {
-                                session.frontmatter_ready = true;
-                                session.sent_frontmatter_change_base = None;
-                            }
-                            CodeMirrorSurface::Changes => {
-                                if let Some(changes) = &mut session.changes {
-                                    changes.ready = true;
-                                }
+            }
+            CodeMirrorIpcEvent::ExternalLink { url } => {
+                self.open_external_url(&url, cx);
+            }
+            CodeMirrorIpcEvent::Ready => {
+                if let Some(session) = self.file_codemirror_sessions.get_mut(&resource) {
+                    match surface {
+                        CodeMirrorSurface::Editor => {
+                            session.ready = true;
+                            session.sent_change_base = None;
+                        }
+                        CodeMirrorSurface::FrontmatterBody => {
+                            session.frontmatter_ready = true;
+                            session.sent_frontmatter_change_base = None;
+                        }
+                        CodeMirrorSurface::Changes => {
+                            if let Some(changes) = &mut session.changes {
+                                changes.ready = true;
                             }
                         }
                     }
-                    if frontmatter_body {
-                        self.sync_frontmatter_metadata(&resource);
-                    }
+                }
+                if frontmatter_body {
+                    self.sync_frontmatter_metadata(&resource, cx);
                 }
             }
         }
-        self.codemirror_edit_origin = None;
+    }
+
+    /// Moves each editor asked to reveal a line there, once it is ready and
+    /// shown.
+    // `cx` moves the caret of a native editor, which only native targets have.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub(super) fn apply_pending_file_reveals(&mut self, cx: &mut Context<Self>) {
         let pending = self
             .file_reveal_lines
             .borrow()
@@ -2376,7 +2522,7 @@ impl ChroShell {
             let content = self
                 .file_editor_sessions
                 .get(&resource)
-                .map(|editor| editor.buffer.content())
+                .map(|editor| editor.doc().buffer.content())
                 .unwrap_or_else(|| session.initial_content.clone());
             let column = self
                 .file_reveal_columns
@@ -2392,71 +2538,64 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn apply_html_preview_ipc_messages(&mut self, cx: &mut Context<Self>) {
-        let _profile = crate::metrics::idle::detail("ipc.html");
-        let events = self
-            .file_native_views
-            .borrow()
-            .iter()
-            .flat_map(|(resource, native_view)| {
-                native_view
-                    .take_messages()
-                    .into_iter()
-                    .filter_map(parse_html_preview_ipc_message)
-                    .map(|event| (resource.clone(), event))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        for (resource, event) in events {
-            match &event {
-                HtmlPreviewIpcEvent::MediaMetadata {
-                    width,
-                    height,
-                    pages,
-                } => {
-                    let label = if let Some(pages) = pages {
-                        self.text(T::FilePdfPages)
-                            .replace("{count}", &pages.to_string())
-                    } else if let (Some(width), Some(height)) = (width, height) {
-                        format!("{width} × {height} px")
-                    } else {
-                        continue;
-                    };
-                    self.file_views.media_metadata.insert(resource, label);
-                    cx.notify();
-                    continue;
-                }
-                HtmlPreviewIpcEvent::AnnotateReady => {
-                    self.sync_preview_annotations(&resource);
-                    continue;
-                }
-                HtmlPreviewIpcEvent::AnnotateExit => {
-                    self.set_preview_annotating(resource, false, cx);
-                    continue;
-                }
-                HtmlPreviewIpcEvent::AnnotateAdd { note, viewport } => {
-                    self.add_preview_annotation(resource, (**note).clone(), *viewport, cx);
-                    continue;
-                }
-                HtmlPreviewIpcEvent::Link { .. } | HtmlPreviewIpcEvent::ExitFullscreen => {}
+    /// Takes one message a file's preview or viewer sent, when it arrives.
+    pub(super) fn apply_html_preview_message(
+        &mut self,
+        resource: FileResourceKey,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(event) = parse_html_preview_ipc_message(message) else {
+            return;
+        };
+        match &event {
+            HtmlPreviewIpcEvent::MediaMetadata {
+                width,
+                height,
+                pages,
+            } => {
+                let label = if let Some(pages) = pages {
+                    self.text(T::FilePdfPages)
+                        .replace("{count}", &pages.to_string())
+                } else if let (Some(width), Some(height)) = (width, height) {
+                    format!("{width} × {height} px")
+                } else {
+                    return;
+                };
+                self.file_views.media_metadata.insert(resource, label);
+                cx.notify();
+                return;
             }
-            match resolve_html_preview_link(&event, &resource.relative_path) {
-                Some(HtmlPreviewLinkTarget::External(url)) => self.open_external_url(&url, cx),
-                Some(HtmlPreviewLinkTarget::File(path)) => {
-                    self.open_workspace_file(resource.scope, path, cx)
-                }
-                None => {}
+            HtmlPreviewIpcEvent::AnnotateReady => {
+                self.sync_preview_annotations(&resource);
+                return;
             }
+            HtmlPreviewIpcEvent::AnnotateExit => {
+                self.set_preview_annotating(resource, false, cx);
+                return;
+            }
+            HtmlPreviewIpcEvent::AnnotateAdd { note, viewport } => {
+                self.add_preview_annotation(resource, (**note).clone(), *viewport, cx);
+                return;
+            }
+            HtmlPreviewIpcEvent::Link { .. } | HtmlPreviewIpcEvent::ExitFullscreen => {}
+        }
+        match resolve_html_preview_link(&event, &resource.relative_path) {
+            Some(HtmlPreviewLinkTarget::External(url)) => self.open_external_url(&url, cx),
+            Some(HtmlPreviewLinkTarget::File(path)) => {
+                self.open_workspace_file(resource.scope, path, cx)
+            }
+            None => {}
         }
     }
 
     /// Cache key for the preview URL. An edited document follows its buffer;
     /// a read-only scope follows whatever the backend last reported on disk.
-    fn html_preview_revision(&self, resource: &FileResourceKey) -> u64 {
+    fn html_preview_revision(&self, resource: &FileResourceKey, cx: &App) -> u64 {
         if let Some(session) = self.file_editor_sessions.get(resource) {
-            return session.buffer.revision();
+            return session.doc().buffer.revision();
         }
-        match self.file_documents.get(resource) {
+        match self.documents.read(cx).get(resource) {
             Some(FileDocumentState::Ready(file)) => stable_text_hash(
                 file.revision
                     .as_deref()
@@ -2472,6 +2611,7 @@ impl ChroShell {
     pub(in crate::shell) fn served_asset_target(
         &self,
         resource: &FileResourceKey,
+        cx: &App,
     ) -> Option<String> {
         if !self.backend_ready() {
             return None;
@@ -2493,8 +2633,9 @@ impl ChroShell {
                 .then(|| {
                     crate::files_state::containing_asset_root(
                         &resource.relative_path,
-                        self.session_state
-                            .backend_projects
+                        self.sessions
+                            .read(cx)
+                            .backend_projects()
                             .iter()
                             .map(|project| project.git_repo_path.as_str()),
                     )
@@ -2516,7 +2657,7 @@ impl ChroShell {
         path.push_str(&format!(
             "{}_r={}&_locale={}",
             if path.contains('?') { '&' } else { '?' },
-            self.html_preview_revision(resource),
+            self.html_preview_revision(resource, cx),
             self.locale().language_tag()
         ));
         Some(path)
@@ -2552,17 +2693,6 @@ impl ChroShell {
         Some(path)
     }
 
-    pub(in crate::shell) fn html_preview_native_view(
-        &self,
-        resource: &FileResourceKey,
-    ) -> crate::surface_slot::SurfaceSlot {
-        self.file_native_views
-            .borrow_mut()
-            .entry(resource.clone())
-            .or_default()
-            .clone()
-    }
-
     pub(super) fn set_html_preview_mode(
         &mut self,
         resource: FileResourceKey,
@@ -2573,7 +2703,7 @@ impl ChroShell {
             let dirty = self
                 .file_editor_sessions
                 .get(&resource)
-                .is_some_and(|session| session.buffer.is_dirty());
+                .is_some_and(|session| session.doc().buffer.is_dirty());
             if dirty {
                 self.save_file_editor_now(resource.clone(), cx);
             } else if let Some(native_view) = self.file_native_views.borrow().get(&resource) {
@@ -2594,7 +2724,7 @@ impl ChroShell {
         let dirty = self
             .file_editor_sessions
             .get(&resource)
-            .is_some_and(|session| session.buffer.is_dirty());
+            .is_some_and(|session| session.doc().buffer.is_dirty());
         if dirty {
             self.save_file_editor_now(resource, cx);
         } else if let Some(native_view) = self.file_native_views.borrow().get(&resource) {
@@ -2734,12 +2864,14 @@ impl ChroShell {
             backend_protocol::WorkspaceScope::Run(run) => Some(run),
             _ => None,
         };
-        let (path, run) = self.resolve_conversation_file_target(path, run);
+        let (path, run) = self.resolve_conversation_file_target(path, run, cx);
         let scope = run
             .map(backend_protocol::WorkspaceScope::Run)
             .unwrap_or(scope);
         let path = self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|tree| {
                 let WorkspaceTreeState::Ready(tree) = tree else {
@@ -2772,14 +2904,15 @@ impl ChroShell {
         self.open_workspace_file(scope, path, cx);
     }
 
-    fn sync_frontmatter_metadata(&self, resource: &FileResourceKey) {
+    fn sync_frontmatter_metadata(&self, resource: &FileResourceKey, cx: &App) {
         if let (Some(session), Some(editor)) = (
             self.file_codemirror_sessions.get(resource),
             self.file_editor_sessions.get(resource),
         ) {
+            let content = editor.doc().buffer.content();
             evaluate_codemirror_command(
                 &session.frontmatter_native_view,
-                serde_json::json!({ "name": "set-frontmatter", "value": self.file_frontmatter_metadata(resource, &editor.buffer.content()) }),
+                serde_json::json!({ "name": "set-frontmatter", "value": self.file_frontmatter_metadata(resource, &content, cx) }),
             );
         }
     }
@@ -2799,7 +2932,7 @@ impl ChroShell {
                 .update(cx, |editor, cx| editor.set_content(content, cx));
         }
         let origin = self.codemirror_edit_origin;
-        let metadata = self.file_frontmatter_metadata(resource, content);
+        let metadata = self.file_frontmatter_metadata(resource, content, cx);
         let Some(session) = self.file_codemirror_sessions.get_mut(resource) else {
             return;
         };
@@ -2868,14 +3001,14 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
         let input = crate::input_chrome::build_text_input(cx, "Value");
-        let callback_shell = cx.entity();
+        let callback_shell = cx.weak_entity();
         input.update(cx, |input, cx| {
             input.set_content(value, cx);
             input.set_on_change(move |value, _window, cx| {
                 let resource = resource.clone();
                 let key = key.clone();
                 let value = value.to_string();
-                callback_shell.update(cx, |shell, cx| {
+                let _ = callback_shell.update(cx, |shell, cx| {
                     shell.update_file_frontmatter_property(resource, key, value, cx)
                 });
             });
@@ -2888,21 +3021,22 @@ impl ChroShell {
             .file_editor_sessions
             .iter()
             .filter(|(resource, editor)| {
-                !self.file_uses_large_text_safe_mode(resource)
+                !self.file_uses_large_text_safe_mode(resource, cx)
                     && is_markdown_path(&resource.relative_path)
                     && self
                         .file_views
                         .frontmatter_editors
                         .get(*resource)
                         .is_none_or(|frontmatter| {
-                            frontmatter.source_revision != editor.buffer.revision()
+                            frontmatter.source_revision != editor.doc().buffer.revision()
                         })
             })
             .map(|(resource, editor)| {
+                let document = editor.doc();
                 (
                     resource.clone(),
-                    editor.buffer.content(),
-                    editor.buffer.revision(),
+                    document.buffer.content(),
+                    document.buffer.revision(),
                 )
             })
             .collect::<Vec<_>>();
@@ -2917,9 +3051,9 @@ impl ChroShell {
             }
             let document = editor_view::FrontmatterDocument::parse(&content);
             let title_input = PromptInput::build(cx, self.text(T::FileDocumentTitle));
-            let title_shell = cx.entity();
+            let title_shell = cx.weak_entity();
             let title_resource = resource.clone();
-            let submit_shell = cx.entity();
+            let submit_shell = cx.weak_entity();
             let submit_resource = resource.clone();
             title_input.update(cx, |input, cx| {
                 input.set_element_id(
@@ -2944,7 +3078,7 @@ impl ChroShell {
                 input.set_content(markdown_document_title(&title_resource.relative_path), cx);
                 input.set_on_change(move |_title, _window, cx| {
                     let resource = title_resource.clone();
-                    title_shell.update(cx, |shell, cx| {
+                    let _ = title_shell.update(cx, |shell, cx| {
                         if let Some(session) =
                             shell.file_views.frontmatter_editors.get_mut(&resource)
                         {
@@ -2956,7 +3090,7 @@ impl ChroShell {
                 input.set_on_submit(move |title, _window, cx| {
                     let title = title.to_string();
                     let resource = submit_resource.clone();
-                    submit_shell.update(cx, |shell, cx| {
+                    let _ = submit_shell.update(cx, |shell, cx| {
                         shell.commit_markdown_title(resource, title, cx)
                     });
                 });
@@ -2978,7 +3112,7 @@ impl ChroShell {
                 })
                 .collect();
             let body_input = PromptInput::build(cx, "Start writing…");
-            let body_shell = cx.entity();
+            let body_shell = cx.weak_entity();
             let body_resource = resource.clone();
             body_input.update(cx, |input, cx| {
                 input.set_element_id(
@@ -2995,14 +3129,14 @@ impl ChroShell {
                 input.set_on_change(move |body, _window, cx| {
                     let resource = body_resource.clone();
                     let body = body.to_string();
-                    body_shell.update(cx, |shell, cx| {
+                    let _ = body_shell.update(cx, |shell, cx| {
                         shell.update_file_frontmatter_body(resource, body, cx)
                     });
                 });
             });
             let new_property_input =
                 crate::input_chrome::build_text_input(cx, self.text(T::FilePropertyAdd));
-            let add_shell = cx.entity();
+            let add_shell = cx.weak_entity();
             let add_resource = resource.clone();
             new_property_input.update(cx, |input, _cx| {
                 input.set_on_submit(move |_key, window, cx| {
@@ -3011,7 +3145,7 @@ impl ChroShell {
                     let shell = add_shell.clone();
                     let resource = add_resource.clone();
                     window.defer(cx, move |_, cx| {
-                        shell.update(cx, |shell, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
                             shell.submit_new_file_frontmatter_property(resource, cx)
                         });
                     });
@@ -3079,10 +3213,10 @@ impl ChroShell {
             let property_resource = resource.clone();
             let property_blur =
                 cx.on_focus_out(&property_focus, window, move |_shell, _, window, cx| {
-                    let shell = cx.entity();
+                    let shell = cx.weak_entity();
                     let resource = property_resource.clone();
                     window.defer(cx, move |_, cx| {
-                        shell.update(cx, |shell, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
                             if shell.file_views.frontmatter_adding.contains(&resource) {
                                 shell.submit_new_file_frontmatter_property(resource, cx);
                             }
@@ -3143,7 +3277,7 @@ impl ChroShell {
             return;
         }
         let parent = parent_relative_path(&resource.relative_path);
-        let siblings = self.workspace_sibling_names(resource.scope, parent);
+        let siblings = self.workspace_sibling_names(resource.scope, parent, cx);
         if siblings.iter().any(|sibling| sibling == &name) {
             if let Some(session) = self.file_views.frontmatter_editors.get_mut(&resource) {
                 session.title_error = Some("A file with that name already exists".into());
@@ -3369,7 +3503,7 @@ impl ChroShell {
         if let Some(revision) = self
             .file_editor_sessions
             .get(&resource)
-            .map(|editor| editor.buffer.revision())
+            .map(|editor| editor.doc().buffer.revision())
         {
             if let Some(frontmatter) = self.file_views.frontmatter_editors.get_mut(&resource) {
                 frontmatter.source_revision = revision;
@@ -3382,7 +3516,7 @@ impl ChroShell {
             .file_editor_sessions
             .iter()
             .filter_map(|(resource, editor)| {
-                if self.file_uses_large_text_safe_mode(resource) {
+                if self.file_uses_large_text_safe_mode(resource, cx) {
                     return None;
                 }
                 let editor_view::DocumentKind::Csv { delimiter } =
@@ -3390,11 +3524,12 @@ impl ChroShell {
                 else {
                     return None;
                 };
+                let document = editor.doc();
                 Some((
                     resource.clone(),
                     delimiter,
-                    editor.buffer.content(),
-                    editor.buffer.revision(),
+                    document.buffer.content(),
+                    document.buffer.revision(),
                 ))
             })
             .collect::<Vec<_>>();
@@ -3417,7 +3552,7 @@ impl ChroShell {
                 continue;
             }
             let cell_input = crate::input_chrome::build_text_input(cx, "Cell value");
-            let callback_shell = cx.entity();
+            let callback_shell = cx.weak_entity();
             let callback_resource = resource.clone();
             cell_input.update(cx, |input, cx| {
                 input.set_content(
@@ -3430,7 +3565,7 @@ impl ChroShell {
                 input.set_on_change(move |value, _window, cx| {
                     let resource = callback_resource.clone();
                     let value = value.to_string();
-                    callback_shell.update(cx, |shell, cx| {
+                    let _ = callback_shell.update(cx, |shell, cx| {
                         shell.update_file_csv_cell(resource, value, cx)
                     });
                 });
@@ -3488,7 +3623,7 @@ impl ChroShell {
         if let Some(revision) = self
             .file_editor_sessions
             .get(&resource)
-            .map(|editor| editor.buffer.revision())
+            .map(|editor| editor.doc().buffer.revision())
         {
             if let Some(csv) = self.file_views.csv_editors.get_mut(&resource) {
                 csv.source_revision = revision;
@@ -3685,8 +3820,8 @@ impl ChroShell {
             return;
         };
         if is_markdown_path(&resource.relative_path) {
-            session.buffer.adopt_native_text(&content);
-            let revision = session.buffer.revision();
+            session.doc().buffer.adopt_native_text(&content);
+            let revision = session.doc().buffer.revision();
             let document = editor_view::FrontmatterDocument::parse(&content);
             if let Some(frontmatter) = self.file_views.frontmatter_editors.get_mut(&resource) {
                 if frontmatter.document.properties == document.properties
@@ -3698,7 +3833,7 @@ impl ChroShell {
             }
             self.ensure_file_frontmatter_editors(cx);
         } else {
-            session.buffer.replace_all(&content);
+            session.doc().buffer.replace_all(&content);
         }
         self.sync_file_editor_tab_dirty(&resource);
         if let Some(query) = self
@@ -3720,7 +3855,7 @@ impl ChroShell {
         let content = self
             .file_editor_sessions
             .get(&resource)
-            .map(|session| session.buffer.content());
+            .map(|session| session.doc().buffer.content());
         if let Some(content) = content {
             self.sync_codemirror_content(&resource, &content, cx);
         }
@@ -3736,8 +3871,8 @@ impl ChroShell {
         let now = self.now_millis();
         let Some(due) = self
             .file_editor_sessions
-            .get_mut(resource)
-            .and_then(|session| session.autosave.on_edit(now))
+            .get(resource)
+            .and_then(|session| session.doc().on_edit(now))
         else {
             return;
         };
@@ -3780,14 +3915,14 @@ impl ChroShell {
             return;
         };
         let changed = if redo {
-            session.buffer.redo()
+            session.doc().buffer.redo()
         } else {
-            session.buffer.undo()
+            session.doc().buffer.undo()
         };
         if !changed {
             return;
         }
-        let content = session.buffer.content();
+        let content = session.doc().buffer.content();
         session
             .input
             .update(cx, |input, cx| input.set_content(content.clone(), cx));
@@ -3803,7 +3938,7 @@ impl ChroShell {
         let dirty = self
             .file_editor_sessions
             .get(resource)
-            .is_some_and(|session| session.buffer.is_dirty());
+            .is_some_and(|session| session.doc().buffer.is_dirty());
         let tabs = self
             .workspace
             .layout
@@ -3829,58 +3964,33 @@ impl ChroShell {
         }
     }
 
+    /// The armed save's timer fired: save if the deadline has passed.
     pub(super) fn poll_file_editor_autosave(
         &mut self,
         resource: FileResourceKey,
         cx: &mut Context<Self>,
     ) {
         let now = self.now_millis();
-        let request = self
+        let due = self
             .file_editor_sessions
-            .get_mut(&resource)
-            .and_then(|session| session.autosave.poll(now, &session.buffer));
-        self.start_file_editor_save(resource, request, cx);
+            .get(&resource)
+            .is_some_and(|session| session.doc().save_due(now));
+        if due {
+            self.save_file_editor_now(resource, cx);
+        }
     }
 
+    /// Asks for the document's current text to be saved. Its writer follows
+    /// a write already on its way with this one.
     pub(super) fn save_file_editor_now(
         &mut self,
         resource: FileResourceKey,
         cx: &mut Context<Self>,
     ) {
-        let request = self
-            .file_editor_sessions
-            .get_mut(&resource)
-            .and_then(|session| session.autosave.save_now(&session.buffer));
-        self.start_file_editor_save(resource, request, cx);
-    }
-
-    fn start_file_editor_save(
-        &mut self,
-        resource: FileResourceKey,
-        request: Option<editor_view::SaveRequest>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(request) = request else {
-            return;
-        };
-        self.api.discard_file_document_reads(&resource);
-        let operation = WorkspaceFileOperation::SaveFile {
-            workspace_root: resource.workspace_root.clone(),
-            scope: resource.scope,
-            relative_path: resource.relative_path.clone(),
-            content: request.content,
-            revision: request.revision,
-            expected_revision: self
-                .file_editor_sessions
-                .get(&resource)
-                .and_then(|session| session.last_external_revision.clone()),
-        };
-        let id = self.api.request_workspace_file_operation(operation.clone());
-        self.pending_workspace_file_operations.insert(id, operation);
-        if let Some(session) = self.file_editor_sessions.get_mut(&resource) {
-            session.active_save = Some(id);
+        if let Some(session) = self.file_editor_sessions.get(&resource) {
+            self.api.save_document(&session.document);
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Leaving a file writes it without waiting for the save delay. Every way
@@ -3910,12 +4020,13 @@ impl ChroShell {
 
     /// Start saving every edited file now rather than after the autosave
     /// delay, as the reference flushes its editors before its page unloads.
-    /// A file whose earlier save is still in flight keeps that save only.
+    /// A file whose earlier save is still in flight is written again with
+    /// its newest text right after it.
     pub(super) fn save_unsaved_file_edits(&mut self, cx: &mut Context<Self>) {
         let edited = self
             .file_editor_sessions
             .iter()
-            .filter(|(_, session)| session.buffer.is_dirty())
+            .filter(|(_, session)| session.doc().buffer.is_dirty())
             .map(|(resource, _)| resource.clone())
             .collect::<Vec<_>>();
         for resource in edited {
@@ -3943,21 +4054,21 @@ impl ChroShell {
     ) {
         if !self.file_editor_finds.contains_key(&resource) {
             let input = crate::input_chrome::build_text_input(cx, "Find in file");
-            let change_shell = cx.entity();
+            let change_shell = cx.weak_entity();
             let change_resource = resource.clone();
-            let submit_shell = cx.entity();
+            let submit_shell = cx.weak_entity();
             let submit_resource = resource.clone();
             input.update(cx, |input, _cx| {
                 input.set_on_change(move |query, _window, cx| {
                     let query = query.to_string();
                     let resource = change_resource.clone();
-                    change_shell.update(cx, |shell, cx| {
+                    let _ = change_shell.update(cx, |shell, cx| {
                         shell.update_file_editor_find(resource, query, cx)
                     });
                 });
                 input.set_on_submit(move |_query, _window, cx| {
                     let resource = submit_resource.clone();
-                    submit_shell
+                    let _ = submit_shell
                         .update(cx, |shell, cx| shell.step_file_editor_find(resource, 1, cx));
                 });
             });
@@ -4021,8 +4132,8 @@ impl ChroShell {
         let full_content = || {
             self.file_editor_sessions
                 .get(&resource)
-                .map(|session| session.buffer.content())
-                .or_else(|| match self.file_documents.get(&resource) {
+                .map(|session| session.doc().buffer.content())
+                .or_else(|| match self.documents.read(cx).get(&resource) {
                     Some(FileDocumentState::Ready(file)) => Some(file.content.clone()),
                     _ => None,
                 })
@@ -4304,7 +4415,9 @@ impl ChroShell {
             return;
         };
         if self
-            .project_folder_suggestions
+            .workspace_store
+            .read(cx)
+            .project_folder_suggestions()
             .get(&project_id)
             .is_some_and(|folders| folders.partial == partial)
         {
@@ -4328,13 +4441,16 @@ impl ChroShell {
     }
 
     /// The suggestion list for `query`, empty once dismissed with Escape.
-    pub(super) fn file_search_suggestions(&self, query: &str) -> Vec<SearchSuggestion> {
+    pub(super) fn file_search_suggestions(&self, query: &str, cx: &App) -> Vec<SearchSuggestion> {
         if self.file_search_dismissed_suggestion_query.as_deref() == Some(query) {
             return Vec::new();
         }
-        let folders = self
-            .active_server_project_id()
-            .and_then(|project_id| self.project_folder_suggestions.get(&project_id));
+        let folders = self.active_server_project_id().and_then(|project_id| {
+            self.workspace_store
+                .read(cx)
+                .project_folder_suggestions()
+                .get(&project_id)
+        });
         search_suggestions(query, folders, &self.file_search_history)
     }
 
@@ -4345,7 +4461,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let query = self.file_search_input.read(cx).content().to_string();
-        let items = self.file_search_suggestions(&query);
+        let items = self.file_search_suggestions(&query, cx);
         if let Some(next) = items
             .get(index)
             .and_then(|suggestion| apply_search_suggestion(&query, suggestion))
@@ -4356,8 +4472,8 @@ impl ChroShell {
 
     /// The query Enter produces by choosing the selected suggestion, or
     /// `None` when the list is empty and Enter should run the search.
-    pub(super) fn selected_file_search_completion(&self, query: &str) -> Option<String> {
-        let items = self.file_search_suggestions(query);
+    pub(super) fn selected_file_search_completion(&self, query: &str, cx: &App) -> Option<String> {
+        let items = self.file_search_suggestions(query, cx);
         effective_selection(&items, self.file_search_selected_suggestion)
             .and_then(|index| apply_search_suggestion(query, &items[index]))
     }
@@ -4370,7 +4486,7 @@ impl ChroShell {
         query: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let items = self.file_search_suggestions(query);
+        let items = self.file_search_suggestions(query, cx);
         if items.is_empty() {
             return false;
         }
@@ -4456,23 +4572,23 @@ impl ChroShell {
         self.open_workspace_file(scope, path, cx);
     }
 
-    pub(super) fn ensure_active_workspace_tree(&self, force: bool) {
-        let Some(scope) = self.active_workspace_scope() else {
+    pub(super) fn ensure_active_workspace_tree(&self, force: bool, cx: &App) {
+        let Some(scope) = self.active_workspace_scope(cx) else {
             return;
         };
         // Runs on every UI feed tick while the file panel is open: asking for a
         // tree the shell already holds would republish it and wake the feed
         // again. Only a scope without local state needs the service.
         self.api.sync_workspace_tree_subscription(Some(scope));
-        if !force && self.workspace_trees.contains_key(&scope) {
-            self.hydrate_expanded_file_tree_directories();
+        if !force && self.workspace_store.read(cx).trees().contains_key(&scope) {
+            self.hydrate_expanded_file_tree_directories(cx);
             return;
         }
         self.api.request_workspace_tree(scope, None, force);
     }
 
-    pub(super) fn hydrate_expanded_file_tree_directories(&self) {
-        for (scope, state) in &self.workspace_trees {
+    pub(super) fn hydrate_expanded_file_tree_directories(&self, cx: &App) {
+        for (scope, state) in self.workspace_store.read(cx).trees() {
             if let WorkspaceTreeState::Ready(tree) = state {
                 let expanded = self
                     .file_tree_expanded
@@ -4489,8 +4605,11 @@ impl ChroShell {
         &self,
         scope: backend_protocol::WorkspaceScope,
         parent: &str,
+        cx: &App,
     ) -> Vec<String> {
-        self.workspace_trees
+        self.workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|state| match state {
                 WorkspaceTreeState::Ready(tree) => Some(if parent.is_empty() {
@@ -4518,6 +4637,7 @@ impl ChroShell {
     pub(super) fn selected_workspace_parent(
         &self,
         scope: backend_protocol::WorkspaceScope,
+        cx: &App,
     ) -> String {
         let Some((selected_scope, selected_path)) = &self.file_tree_selected else {
             return String::new();
@@ -4525,7 +4645,9 @@ impl ChroShell {
         if *selected_scope != scope || Path::new(selected_path).is_absolute() {
             return String::new();
         }
-        self.workspace_trees
+        self.workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|state| match state {
                 WorkspaceTreeState::Ready(tree) => tree.node(selected_path),
@@ -4556,7 +4678,8 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let scope = backend_protocol::WorkspaceScope::Project(project_id);
-        let name = default_new_entry_name(self.workspace_sibling_names(scope, parent), Some(kind));
+        let name =
+            default_new_entry_name(self.workspace_sibling_names(scope, parent, cx), Some(kind));
         let relative_path = crate::files_state::join_relative_path(parent, &name);
         self.request_workspace_file_operation(
             WorkspaceFileOperation::CreateFile {
@@ -4575,7 +4698,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let scope = backend_protocol::WorkspaceScope::Project(project_id);
-        let name = default_new_entry_name(self.workspace_sibling_names(scope, parent), None);
+        let name = default_new_entry_name(self.workspace_sibling_names(scope, parent, cx), None);
         self.request_workspace_file_operation(
             WorkspaceFileOperation::CreateDirectory {
                 project_id,
@@ -4596,6 +4719,7 @@ impl ChroShell {
         let siblings = self.workspace_sibling_names(
             backend_protocol::WorkspaceScope::Project(project_id),
             parent,
+            cx,
         );
         let dest_relative_path = duplicate_entry_path(&relative_path, &siblings, is_file);
         self.request_workspace_file_operation(
@@ -4702,7 +4826,7 @@ impl ChroShell {
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>(),
         );
-        let mut siblings = self.workspace_sibling_names(drag.scope, target_parent);
+        let mut siblings = self.workspace_sibling_names(drag.scope, target_parent, cx);
         let mut operations = Vec::new();
         for source in paths {
             let directory = drag
@@ -4755,7 +4879,7 @@ impl ChroShell {
             .entry(drag.scope)
             .or_default()
             .insert(target_parent.into());
-        self.persist_file_tree_expansion(drag.scope);
+        self.persist_file_tree_expansion(drag.scope, cx);
         for operation in operations {
             self.request_workspace_file_operation(operation, cx);
         }
@@ -4797,7 +4921,7 @@ impl ChroShell {
     ) {
         let scope = backend_protocol::WorkspaceScope::Project(project_id);
         let mut occupied = self
-            .workspace_sibling_names(scope, target_parent)
+            .workspace_sibling_names(scope, target_parent, cx)
             .into_iter()
             .collect::<HashSet<_>>();
         let files = entries
@@ -4821,7 +4945,7 @@ impl ChroShell {
                 .entry(scope)
                 .or_default()
                 .insert(target_parent.to_string());
-            self.persist_file_tree_expansion(scope);
+            self.persist_file_tree_expansion(scope, cx);
         }
         self.request_workspace_file_operation(
             WorkspaceFileOperation::ImportExternalFiles { project_id, files },
@@ -4838,7 +4962,7 @@ impl ChroShell {
             return;
         };
         let scope = backend_protocol::WorkspaceScope::Project(project_id);
-        if self.workspace_trees.get(&scope).is_some_and(
+        if self.workspace_store.read(cx).trees().get(&scope).is_some_and(
             |state| matches!(state, WorkspaceTreeState::Ready(tree) if tree.node(&path).is_some()),
         ) {
             self.pending_created_entry_rename = None;
@@ -4856,7 +4980,9 @@ impl ChroShell {
         let scope = backend_protocol::WorkspaceScope::Project(project_id);
         self.reveal_file_tree_path(scope, &old_relative_path, cx);
         let directory = self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|state| match state {
                 WorkspaceTreeState::Ready(tree) => tree.node(&old_relative_path),
@@ -4870,7 +4996,7 @@ impl ChroShell {
             .to_string();
         let selection = crate::files_state::file_tree_rename_selection(&initial_name, directory);
         let input = PromptInput::build(cx, self.locale().text(M::FileTreeRename));
-        let submit_shell = cx.entity();
+        let submit_shell = cx.weak_entity();
         input.update(cx, |input, cx| {
             input.set_single_line(true);
             input.set_submit_on_plain_enter(true);
@@ -4881,7 +5007,7 @@ impl ChroShell {
             input.select_byte_range(selection, cx);
             input.set_on_submit(move |value, _window, cx| {
                 let value = value.to_string();
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.submit_workspace_file_rename(value, cx)
                 });
             });
@@ -4937,7 +5063,9 @@ impl ChroShell {
             .next()
             .unwrap_or(&pending.old_relative_path);
         let directory = self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&backend_protocol::WorkspaceScope::Project(
                 pending.project_id,
             ))
@@ -4956,6 +5084,7 @@ impl ChroShell {
         let siblings = self.workspace_sibling_names(
             backend_protocol::WorkspaceScope::Project(pending.project_id),
             parent,
+            cx,
         );
         if siblings.iter().any(|sibling| sibling == &name) {
             if let Some(pending) = self.pending_file_rename.as_mut() {
@@ -5042,8 +5171,9 @@ impl ChroShell {
             FileTreeMenuAction::CopyFullPath => match menu.scope {
                 backend_protocol::WorkspaceScope::Project(project_id) => {
                     if let Some(root) = self
-                        .session_state
-                        .backend_projects
+                        .sessions
+                        .read(cx)
+                        .backend_projects()
                         .iter()
                         .find(|project| project.id == project_id)
                         .map(|project| project.git_repo_path.as_str())
@@ -5069,7 +5199,7 @@ impl ChroShell {
                 if let backend_protocol::WorkspaceScope::Project(_) = menu.scope {
                     if Path::new(&menu.relative_path).is_absolute() {
                         cx.reveal_path(Path::new(&menu.relative_path));
-                    } else if let Some(root) = self.file_tree_project_path(menu.scope) {
+                    } else if let Some(root) = self.file_tree_project_path(menu.scope, cx) {
                         cx.reveal_path(&Path::new(root).join(&menu.relative_path));
                     }
                 } else {
@@ -5107,10 +5237,10 @@ impl ChroShell {
         }
         let search_input =
             crate::input_chrome::build_text_input(cx, self.text(T::MoveItemsSearchPlaceholder));
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         search_input.update(cx, |input, _cx| {
             input.set_on_change(move |_value, _window, cx| {
-                shell.update(cx, |_shell, cx| cx.notify());
+                let _ = shell.update(cx, |_shell, cx| cx.notify());
             });
         });
         self.pending_file_move = Some(PendingFileMove {
@@ -5156,7 +5286,9 @@ impl ChroShell {
         }
 
         let scope = backend_protocol::WorkspaceScope::Project(pending.project_id);
-        let Some(WorkspaceTreeState::Ready(tree)) = self.workspace_trees.get(&scope) else {
+        let Some(WorkspaceTreeState::Ready(tree)) =
+            self.workspace_store.read(cx).trees().get(&scope)
+        else {
             return Vec::new();
         };
         let mut destinations = vec![(String::new(), self.text(T::MoveItemsProjectRoot).into(), 0)];
@@ -5217,7 +5349,9 @@ impl ChroShell {
                 .unwrap_or_default()
         };
         let sources = self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|state| match state {
                 WorkspaceTreeState::Ready(tree) => Some(
@@ -5241,7 +5375,7 @@ impl ChroShell {
             return;
         }
 
-        let mut siblings = self.workspace_sibling_names(scope, &target_parent);
+        let mut siblings = self.workspace_sibling_names(scope, &target_parent, cx);
         let mut operations = Vec::new();
         for (source, is_directory) in sources {
             match plan_internal_file_drop(
@@ -5273,7 +5407,7 @@ impl ChroShell {
                 .entry(scope)
                 .or_default()
                 .insert(target_parent);
-            self.persist_file_tree_expansion(scope);
+            self.persist_file_tree_expansion(scope, cx);
         }
         self.pending_file_move = None;
         for (old_relative_path, new_relative_path) in operations {
@@ -5289,6 +5423,64 @@ impl ChroShell {
         cx.notify();
     }
 
+    /// Shows what a document's write did. The document's session already
+    /// recorded it, and its writer has gone on to any newer save asked for;
+    /// the window only updates what it shows.
+    pub(super) fn apply_document_write_result(
+        &mut self,
+        write: crate::services::DocumentWriteResult,
+        cx: &mut Context<Self>,
+    ) {
+        let resource = write.resource;
+        self.sync_file_editor_tab_dirty(&resource);
+        match &write.result {
+            Ok(disk_revision) => {
+                // The pages already hold what was just written.
+                if let Some(codemirror) = self.file_codemirror_sessions.get_mut(&resource) {
+                    codemirror
+                        .source_external_revision
+                        .clone_from(disk_revision);
+                }
+                self.documents.update(cx, |documents, cx| {
+                    documents.record_written(&resource, &write.content, disk_revision.clone(), cx)
+                });
+                if is_html_path(&resource.relative_path)
+                    && self.file_editor_preview.contains(&resource)
+                {
+                    if let Some(native_view) = self.file_native_views.borrow().get(&resource) {
+                        native_view.command(ui_core::host::SurfaceCommand::Reload);
+                    }
+                }
+            }
+            // The file moved under us: read it, and the merge schedules the
+            // next save.
+            Err(error) if error.contains("file revision conflict") => {
+                self.api.refresh_file_document(resource.clone());
+            }
+            Err(error) => self.show_lasting_toast(
+                format!(
+                    "Failed to save file “{}”: {error}. {SAVE_FAILURE_ADVICE}",
+                    resource.relative_path
+                ),
+                cx,
+            ),
+        }
+        let git_scope = match resource.scope {
+            backend_protocol::WorkspaceScope::Project(project_id) => {
+                backend_protocol::GitScope::Project(project_id)
+            }
+            backend_protocol::WorkspaceScope::Run(run_id) => {
+                backend_protocol::GitScope::Run(run_id)
+            }
+        };
+        self.api
+            .request_review_refresh(git_scope, crate::review_state::RefreshTrigger::Background);
+        self.sync_frontmatter_metadata(&resource, cx);
+        // A document whose last view closed while it saved goes now.
+        self.release_unused_documents(cx);
+        cx.notify();
+    }
+
     pub(super) fn apply_workspace_file_operation_result(
         &mut self,
         outcome: WorkspaceFileOperationResult,
@@ -5297,7 +5489,6 @@ impl ChroShell {
         let request_id = outcome.request.id;
         let cbase_new_note = self.pending_cbase_new_notes.remove(&request_id);
         self.pending_workspace_file_operations.remove(&request_id);
-        self.workspace_file_operation_progress.remove(&request_id);
         let operation = outcome.request.operation;
         if let WorkspaceFileOperation::WriteBinaryFile { project_id, .. } = &operation {
             let succeeded = outcome.result.is_ok();
@@ -5312,86 +5503,6 @@ impl ChroShell {
                 Err(error) => {
                     self.show_toast(format!("Image upload failed: {error}"), true, cx);
                 }
-            }
-            cx.notify();
-            return;
-        }
-        if let WorkspaceFileOperation::SaveFile {
-            scope,
-            relative_path,
-            content,
-            revision: _,
-            expected_revision: _,
-            workspace_root,
-        } = &operation
-        {
-            let resource = workspace_root
-                .as_deref()
-                .and_then(|root| FileResourceKey::attached(*scope, root, relative_path))
-                .or_else(|| FileResourceKey::new(*scope, relative_path.clone()));
-            if let Some(resource) = resource.as_ref() {
-                let now = self.now_millis();
-                if let Some(session) = self.file_editor_sessions.get_mut(resource) {
-                    session.active_save = None;
-                    session
-                        .autosave
-                        .finish(now, outcome.result.clone(), &mut session.buffer);
-                    if let Ok(external_revision) = &outcome.result {
-                        session.last_external_revision = external_revision.clone();
-                    }
-                }
-                self.sync_file_editor_tab_dirty(resource);
-                if let Ok(external_revision) = &outcome.result {
-                    // The pages already hold what was just written.
-                    if let Some(codemirror) = self.file_codemirror_sessions.get_mut(resource) {
-                        codemirror
-                            .source_external_revision
-                            .clone_from(external_revision);
-                    }
-                    if let Some(FileDocumentState::Ready(file)) =
-                        self.file_documents.get_mut(resource)
-                    {
-                        file.content = content.clone();
-                        file.size = content.len() as u64;
-                        file.revision = external_revision.clone();
-                    }
-                    if is_html_path(&resource.relative_path)
-                        && self.file_editor_preview.contains(resource)
-                    {
-                        if let Some(native_view) = self.file_native_views.borrow().get(resource) {
-                            native_view.command(ui_core::host::SurfaceCommand::Reload);
-                        }
-                    }
-                }
-            }
-            let git_scope = match scope {
-                backend_protocol::WorkspaceScope::Project(project_id) => {
-                    backend_protocol::GitScope::Project(*project_id)
-                }
-                backend_protocol::WorkspaceScope::Run(run_id) => {
-                    backend_protocol::GitScope::Run(*run_id)
-                }
-            };
-            self.api
-                .request_review_refresh(git_scope, crate::review_state::RefreshTrigger::Background);
-            if let Some(resource) = resource {
-                match &outcome.result {
-                    // The file moved under us: read it, and the merge schedules
-                    // the next save.
-                    Err(error) if error.contains("file revision conflict") => {
-                        self.api.refresh_file_document(resource.clone());
-                    }
-                    Err(error) => self.show_lasting_toast(
-                        format!(
-                            "Failed to save file “{}”: {error}. {SAVE_FAILURE_ADVICE}",
-                            resource.relative_path
-                        ),
-                        cx,
-                    ),
-                    Ok(_) => {}
-                }
-                self.sync_frontmatter_metadata(&resource);
-                self.poll_file_editor_autosave(resource, cx);
             }
             cx.notify();
             return;
@@ -5458,7 +5569,7 @@ impl ChroShell {
         let Some(editor) = self.file_editor_sessions.get(&upload.resource) else {
             return;
         };
-        let current = editor.buffer.content();
+        let current = editor.doc().buffer.content();
         let Some(updated) = settled_excalidraw_asset_document(&current, &upload, succeeded) else {
             return;
         };
@@ -5477,8 +5588,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         match operation {
-            WorkspaceFileOperation::SaveFile { .. }
-            | WorkspaceFileOperation::WriteBinaryFile { .. } => {}
+            WorkspaceFileOperation::WriteBinaryFile { .. } => {}
             WorkspaceFileOperation::CreateFile {
                 project_id,
                 relative_path,
@@ -5572,10 +5682,15 @@ impl ChroShell {
                         .iter()
                         .map(|path| remap(path).unwrap_or_else(|| path.clone()))
                         .collect();
-                    self.persist_file_tree_expansion(scope);
+                    self.persist_file_tree_expansion(scope, cx);
                 }
-                self.file_documents.retain(|resource, _| {
-                    resource.scope != scope || remap(&resource.relative_path).is_none()
+                self.documents.update(cx, |documents, cx| {
+                    documents.retain(
+                        |resource| {
+                            resource.scope != scope || remap(&resource.relative_path).is_none()
+                        },
+                        cx,
+                    )
                 });
                 self.persist_workspace_ui();
             }
@@ -5602,8 +5717,11 @@ impl ChroShell {
                 for tab_id in tabs {
                     self.close_tab(tab_id, cx);
                 }
-                self.file_documents.retain(|resource, _| {
-                    resource.scope != scope || !deleted(&resource.relative_path)
+                self.documents.update(cx, |documents, cx| {
+                    documents.retain(
+                        |resource| resource.scope != scope || !deleted(&resource.relative_path),
+                        cx,
+                    )
                 });
                 if self
                     .file_tree_selected
@@ -5624,7 +5742,7 @@ impl ChroShell {
                 }
                 if let Some(expanded) = self.file_tree_expanded.get_mut(&scope) {
                     expanded.retain(|path| !deleted(path));
-                    self.persist_file_tree_expansion(scope);
+                    self.persist_file_tree_expansion(scope, cx);
                 }
             }
             WorkspaceFileOperation::ImportExternalFiles { project_id, files } => {
@@ -5654,7 +5772,7 @@ impl ChroShell {
         Some(self.changed_file_trees.get(scope))
     }
 
-    pub(super) fn sync_changed_file_trees(&mut self) {
+    pub(super) fn sync_changed_file_trees(&mut self, cx: &App) {
         let scopes = self
             .workspace
             .layout
@@ -5673,7 +5791,7 @@ impl ChroShell {
                     task_run_id: Some(run_id),
                 }
                 | TabKind::Diff { run_id } => Some(run_id),
-                _ => self.selected_run_id_for_tab(tab.id),
+                _ => self.selected_run_id_for_tab(tab.id, cx),
             })
             .collect::<HashSet<_>>();
         for run_id in scopes {
@@ -5709,6 +5827,7 @@ impl ChroShell {
     pub(super) fn file_tree_rows(
         &self,
         scope: backend_protocol::WorkspaceScope,
+        cx: &App,
     ) -> Arc<Vec<VisibleFileRow>> {
         let expanded = self.file_tree_expanded.get(&scope);
         if let Some(tree) = self.changed_file_tree(scope) {
@@ -5719,18 +5838,20 @@ impl ChroShell {
                 None,
             );
         }
-        let Some(WorkspaceTreeState::Ready(tree)) = self.workspace_trees.get(&scope) else {
+        let Some(WorkspaceTreeState::Ready(tree)) =
+            self.workspace_store.read(cx).trees().get(&scope)
+        else {
             return Arc::default();
         };
         let collapsed = self.file_tree_collapsed_roots.contains(&scope);
         let name = self
-            .file_tree_project_path(scope)
+            .file_tree_project_path(scope, cx)
             .and_then(|root| Path::new(root).file_name())
             .and_then(|name| name.to_str())
             .unwrap_or_else(|| self.text(T::ProjectRoot));
         self.file_tree_rows_cache.project(
             tree,
-            self.workspace_tree_epochs.get(&scope).copied().unwrap_or(0),
+            self.workspace_store.read(cx).tree_epoch(scope),
             expanded.unwrap_or_else(|| empty_string_set()),
             Some((name, collapsed)),
         )
@@ -5741,6 +5862,7 @@ impl ChroShell {
         scope: backend_protocol::WorkspaceScope,
         relative_path: &str,
         is_directory: bool,
+        cx: &App,
     ) -> Option<DecorationStatus> {
         let path = relative_path.trim_matches('/');
         let backend_protocol::WorkspaceScope::Project(project_id) = scope else {
@@ -5749,7 +5871,9 @@ impl ChroShell {
             return self.changed_file_trees.status(scope, path, is_directory);
         };
         let decorations = &self
-            .review_store
+            .workspace_store
+            .read(cx)
+            .reviews()
             .state(backend_protocol::GitScope::Project(project_id))?
             .snapshot
             .decorated_tree
@@ -5777,22 +5901,28 @@ impl ChroShell {
         state.clone()
     }
 
-    pub(super) fn file_tree_project_path(
+    pub(super) fn file_tree_project_path<'a>(
         &self,
         scope: backend_protocol::WorkspaceScope,
-    ) -> Option<&str> {
+        cx: &'a App,
+    ) -> Option<&'a str> {
         let backend_protocol::WorkspaceScope::Project(project_id) = scope else {
             return None;
         };
-        self.session_state
-            .backend_projects
+        self.sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.id == project_id)
             .map(|project| project.git_repo_path.as_str())
     }
 
-    pub(super) fn persist_file_tree_expansion(&mut self, scope: backend_protocol::WorkspaceScope) {
-        let Some(path) = self.file_tree_project_path(scope) else {
+    pub(super) fn persist_file_tree_expansion(
+        &mut self,
+        scope: backend_protocol::WorkspaceScope,
+        cx: &App,
+    ) {
+        let Some(path) = self.file_tree_project_path(scope, cx) else {
             return;
         };
         let Some(key) = file_tree_storage_key(path) else {
@@ -5839,7 +5969,7 @@ impl ChroShell {
                     .to_string_lossy()
                     .into_owned();
                 let scope = backend_protocol::WorkspaceScope::Project(project_id);
-                if shell.file_tree_project_path(scope) == Some(path.as_str()) {
+                if shell.file_tree_project_path(scope, cx) == Some(path.as_str()) {
                     return;
                 }
                 let roots = shell
@@ -5859,7 +5989,7 @@ impl ChroShell {
                     .or_default()
                     .insert(path);
                 shell.persist_attached_workspace_roots(project_id);
-                shell.persist_file_tree_expansion(scope);
+                shell.persist_file_tree_expansion(scope, cx);
                 cx.notify();
             });
         })
@@ -5905,30 +6035,22 @@ impl ChroShell {
     }
 
     /// Attached roots remain live after the one-time composer/expansion hydration.
-    pub(super) fn reconcile_attached_workspace_roots(
-        &mut self,
-        ui_state: &serde_json::Map<String, serde_json::Value>,
-    ) {
-        for project in &self.session_state.backend_projects {
+    /// Follows each project's attached roots as the UI-state document holds
+    /// them.
+    pub(super) fn reconcile_attached_workspace_roots(&mut self, cx: &App) {
+        for project in self.sessions.read(cx).backend_projects() {
             let key = crate::files_state::attached_roots_storage_key(project.id);
-            let roots = crate::files_state::load_attached_roots(ui_state.get(&key));
+            let roots = crate::files_state::load_attached_roots(self.draft_ui_state.get(&key));
             self.file_tree_attached_roots.insert(project.id, roots);
-            match ui_state.get(&key) {
-                Some(value) => {
-                    self.draft_ui_state.insert(key, value.clone());
-                }
-                None => {
-                    self.draft_ui_state.remove(&key);
-                }
-            }
         }
     }
 
     pub(super) fn hydrate_file_tree_expansions(
         &mut self,
         ui_state: &serde_json::Map<String, serde_json::Value>,
+        cx: &App,
     ) {
-        for project in &self.session_state.backend_projects {
+        for project in self.sessions.read(cx).backend_projects() {
             let scope = backend_protocol::WorkspaceScope::Project(project.id);
             let roots = self
                 .file_tree_attached_roots
@@ -5979,9 +6101,9 @@ impl ChroShell {
                 self.file_tree_collapsed_roots.insert(scope);
             }
             if let Some(state) = self.file_tree_list_states.borrow().get(&scope) {
-                state.reset(self.file_tree_rows(scope).len());
+                state.reset(self.file_tree_rows(scope, cx).len());
             }
-            self.persist_file_tree_expansion(scope);
+            self.persist_file_tree_expansion(scope, cx);
             cx.notify();
             return;
         }
@@ -5989,7 +6111,9 @@ impl ChroShell {
         if !expanded.insert(path.clone()) {
             expanded.remove(&path);
         } else if self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .and_then(|state| match state {
                 WorkspaceTreeState::Ready(tree) => tree.node(&path),
@@ -6000,9 +6124,9 @@ impl ChroShell {
             self.api.request_workspace_tree(scope, Some(path), false);
         }
         if let Some(state) = self.file_tree_list_states.borrow().get(&scope) {
-            state.reset(self.file_tree_rows(scope).len());
+            state.reset(self.file_tree_rows(scope, cx).len());
         }
-        self.persist_file_tree_expansion(scope);
+        self.persist_file_tree_expansion(scope, cx);
         cx.notify();
     }
 
@@ -6040,7 +6164,7 @@ impl ChroShell {
             .or_default()
             .extend(ancestors);
         self.pending_file_tree_reveal = Some((scope, path));
-        self.persist_file_tree_expansion(scope);
+        self.persist_file_tree_expansion(scope, cx);
         self.advance_pending_file_tree_reveal(cx);
     }
 
@@ -6079,7 +6203,9 @@ impl ChroShell {
         let Some((scope, path)) = self.pending_file_tree_reveal.clone() else {
             return;
         };
-        let Some(WorkspaceTreeState::Ready(tree)) = self.workspace_trees.get(&scope) else {
+        let Some(WorkspaceTreeState::Ready(tree)) =
+            self.workspace_store.read(cx).trees().get(&scope)
+        else {
             self.api.request_workspace_tree(scope, None, false);
             return;
         };
@@ -6095,7 +6221,7 @@ impl ChroShell {
                 None => return,
             }
         }
-        let rows = self.file_tree_rows(scope);
+        let rows = self.file_tree_rows(scope, cx);
         let Some(index) = rows.iter().position(|row| row.relative_path == path) else {
             return;
         };
@@ -6103,7 +6229,7 @@ impl ChroShell {
         if !super::render::center_list_row(&state, index, 28.0) {
             if self.workspace.chrome.right_dock.active_panel == Some(RightDockPanel::FileTree)
                 && !self.workspace.chrome.right_dock.collapsed
-                && self.active_workspace_scope() == Some(scope)
+                && self.active_workspace_scope(cx) == Some(scope)
             {
                 cx.notify();
             }
@@ -6172,7 +6298,7 @@ impl ChroShell {
         }
         if shift {
             let visible_paths = self
-                .file_tree_rows(scope)
+                .file_tree_rows(scope, cx)
                 .iter()
                 .map(|row| row.relative_path.clone())
                 .collect::<Vec<_>>();
@@ -6235,10 +6361,10 @@ impl ChroShell {
         if !self.file_tree_focus.is_focused(window) {
             return false;
         }
-        let Some(scope) = self.active_workspace_scope() else {
+        let Some(scope) = self.active_workspace_scope(cx) else {
             return false;
         };
-        let rows = self.file_tree_rows(scope);
+        let rows = self.file_tree_rows(scope, cx);
         if rows.is_empty() {
             return false;
         }
@@ -6337,12 +6463,12 @@ impl ChroShell {
         path: String,
         cx: &mut Context<Self>,
     ) {
-        self.apply_native_pane_focus(cx);
         if let backend_protocol::WorkspaceScope::Project(project_id) = scope {
             if self.active_server_project_id() != Some(project_id) {
                 if let Some(project) = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == project_id)
                     .cloned()
@@ -6374,5 +6500,168 @@ impl ChroShell {
         self.ensure_open_file_images(cx);
         self.persist_workspace_ui();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::shell::host::ManualClock;
+    use crate::shell::test_host::{open_fixture_project, open_window_writing_files};
+
+    /// Lets the window's feed and drivers run: both wait on timers, so time
+    /// moves on a little (well short of the closing window's write timeout).
+    fn settle(clock: &ManualClock, cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            let tick = Duration::from_millis(20);
+            clock.advance(tick);
+            cx.executor().advance_clock(tick);
+            cx.run_until_parked();
+        }
+    }
+
+    /// Opens `path` of the fixture project in a tab and lands its read.
+    fn open_document(
+        shell: &Entity<ChroShell>,
+        clock: &ManualClock,
+        cx: &mut gpui::VisualTestContext,
+        path: &str,
+    ) -> (TabId, FileResourceKey) {
+        let project = open_fixture_project(shell, cx);
+        let scope = backend_protocol::WorkspaceScope::Project(project);
+        let resource = FileResourceKey::new(scope, path).unwrap();
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_workspace_file(scope, path.into(), cx);
+                let request = shell
+                    .api
+                    .drain_file_document_loads()
+                    .into_iter()
+                    .find(|request| request.resource == resource)
+                    .expect("the tab reads its document");
+                shell.api.publish_file_document(
+                    request,
+                    Ok(backend_protocol::ProjectFile {
+                        relative_path: path.into(),
+                        content: "draft".into(),
+                        size: 5,
+                        truncated: false,
+                        modified_at: None,
+                        revision: Some("disk-0".into()),
+                    }),
+                );
+            })
+        });
+        settle(clock, cx);
+        let tab_id = cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .workspace
+                .layout
+                .active_tab()
+                .map(|tab| tab.id)
+                .expect("the file tab is active")
+        });
+        (tab_id, resource)
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_of_a_saved_document_releases_it(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, _host) = open_window_writing_files(clock.clone(), cx);
+        let cx = &mut window_cx;
+        let (tab_id, resource) = open_document(&shell, &clock, cx, "notes.txt");
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(shell.file_editor_sessions.contains_key(&resource));
+            assert!(shell
+                .api
+                .open_document_subscriptions()
+                .contains(&resource.scope));
+        });
+
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.close_tab(tab_id, cx)));
+        settle(&clock, cx);
+
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(!shell.file_editor_sessions.contains_key(&resource));
+            assert!(!shell.file_codemirror_sessions.contains_key(&resource));
+            assert!(!shell.documents.read(cx).contains(&resource));
+            assert!(!shell.api.holds_file_document(&resource));
+            assert!(shell.api.open_document_subscriptions().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_document_closed_while_it_saves_goes_once_its_write_lands(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_writing_files(clock.clone(), cx);
+        let cx = &mut window_cx;
+        let (tab_id, resource) = open_document(&shell, &clock, cx, "notes.txt");
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.file_editor_changed(resource.clone(), "edited".into(), cx);
+                shell.close_tab(tab_id, cx);
+            })
+        });
+        settle(&clock, cx);
+        assert_eq!(host.held_file_writes(), ["edited"]);
+        cx.update(|_, cx| {
+            assert!(
+                shell.read(cx).file_editor_sessions.contains_key(&resource),
+                "the editor stays while its write is out"
+            );
+        });
+
+        host.land_file_write();
+        settle(&clock, cx);
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(!shell.file_editor_sessions.contains_key(&resource));
+            assert!(!shell.api.holds_file_document(&resource));
+        });
+    }
+
+    /// An edit made while the previous save is out, then the window closing:
+    /// the closed window applies no result, yet the newest text is written
+    /// right after the first write lands.
+    #[gpui::test]
+    fn closing_the_window_writes_an_edit_made_during_the_previous_save(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_writing_files(clock.clone(), cx);
+        let cx = &mut window_cx;
+        let (_, resource) = open_document(&shell, &clock, cx, "notes.txt");
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.file_editor_changed(resource.clone(), "A".into(), cx);
+                shell.save_file_editor_now(resource.clone(), cx);
+            })
+        });
+        settle(&clock, cx);
+        assert_eq!(host.held_file_writes(), ["A"]);
+
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.file_editor_changed(resource.clone(), "AB".into(), cx);
+                shell.prepare_window_close(window, cx);
+            })
+        });
+        settle(&clock, cx);
+        host.land_file_write();
+        settle(&clock, cx);
+        assert_eq!(host.held_file_writes(), ["AB"]);
+        host.land_file_write();
+        settle(&clock, cx);
+        cx.update(|_, cx| {
+            let document = shell.read(cx).file_editor_sessions[&resource].doc();
+            assert!(!document.has_unsaved_work());
+            assert_eq!(document.disk_revision.as_deref(), Some("disk-2"));
+        });
     }
 }

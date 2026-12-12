@@ -10,7 +10,8 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{future::Future, pin::Pin};
 
 use crate::TerminalModel;
 
@@ -21,6 +22,18 @@ const HEADER_LEN: usize = MAGIC.len() + 2 + 2 + 2 + 4;
 /// Four MiB keeps lengthy sessions useful without allowing restored terminal
 /// tabs to grow application memory or the data directory without bound.
 pub const DEFAULT_MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Completion of a host-owned persistence operation. Dispatch happens at call
+/// time, so dropping a checkpoint future never cancels its write.
+pub type TranscriptFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
+
+/// The host owns all transcript I/O, ordering and shutdown durability. Views
+/// only restore transcript values and emit new values or explicit discards.
+pub trait TranscriptStore: Send + Sync {
+    fn load(&self, path: PathBuf) -> TranscriptFuture<TerminalTranscript>;
+    fn checkpoint(&self, path: PathBuf, transcript: TerminalTranscript) -> TranscriptFuture<()>;
+    fn discard(&self, path: PathBuf) -> TranscriptFuture<()>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalTranscript {

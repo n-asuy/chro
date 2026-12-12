@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use backend_protocol::{Task, TaskContextRef, TaskId, TaskStatus};
+use backend_protocol::{Task, TaskContextRef, TaskId};
+
+use crate::session_run_state::{SessionActivity, SessionOutcome};
 
 /// How a counterpart relates to the session, read from the session's side.
 /// Declared strongest first: one counterpart shows once, under the strongest
@@ -90,13 +92,14 @@ fn path_title(path: &str) -> String {
         .to_string()
 }
 
-fn delegation_state(task: Option<&Task>, handed_off: bool) -> Option<DelegationState> {
-    if task.is_some_and(|task| task.active_session_id.is_some()) {
-        return Some(DelegationState::Running);
-    }
-    match task.map(|task| &task.status) {
-        Some(TaskStatus::Failed) => Some(DelegationState::Failed),
-        Some(TaskStatus::Completed) => Some(DelegationState::Done),
+fn delegation_state(
+    activity: Option<SessionActivity>,
+    handed_off: bool,
+) -> Option<DelegationState> {
+    match activity {
+        Some(activity) if activity.is_busy() => Some(DelegationState::Running),
+        Some(SessionActivity::Idle(SessionOutcome::Failed)) => Some(DelegationState::Failed),
+        Some(SessionActivity::Idle(SessionOutcome::Completed)) => Some(DelegationState::Done),
         _ => handed_off.then_some(DelegationState::Done),
     }
 }
@@ -128,6 +131,7 @@ pub fn session_relations(
     outgoing: &[TaskContextRef],
     incoming: &[TaskContextRef],
     tasks_by_id: &HashMap<TaskId, &Task>,
+    activity: impl Fn(&Task) -> SessionActivity,
 ) -> Vec<SessionRelation> {
     let mut edges = Vec::new();
     let mut paths = Vec::<SessionRelation>::new();
@@ -193,7 +197,7 @@ pub fn session_relations(
                 title,
                 target: RelationTarget::Task(edge.task_id),
                 state: (edge.relation == SessionRelationKind::DelegatedTo)
-                    .then(|| delegation_state(task, edge.handed_off))
+                    .then(|| delegation_state(task.map(&activity), edge.handed_off))
                     .flatten(),
             }
         })
@@ -236,9 +240,12 @@ pub fn shown_relation_group<'a>(
 
 /// For each task, how many of the sessions it delegated are running right now.
 /// Tasks with none are absent.
-pub fn running_delegation_counts(tasks: &[Task]) -> HashMap<TaskId, usize> {
+pub fn running_delegation_counts(
+    tasks: &[Task],
+    activity: impl Fn(&Task) -> SessionActivity,
+) -> HashMap<TaskId, usize> {
     let mut counts = HashMap::new();
-    for task in tasks.iter().filter(|task| task.active_session_id.is_some()) {
+    for task in tasks.iter().filter(|task| activity(task).is_busy()) {
         if let Some(delegator) = task.delegated_from_id {
             *counts.entry(delegator).or_insert(0) += 1;
         }
@@ -249,7 +256,8 @@ pub fn running_delegation_counts(tasks: &[Task]) -> HashMap<TaskId, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend_protocol::ProjectId;
+    use crate::session_run_state::task_activity;
+    use backend_protocol::{ProjectId, TaskStatus};
     use chrono::{TimeZone, Utc};
     use uuid::Uuid;
 
@@ -268,6 +276,7 @@ mod tests {
     fn task(name: &str) -> Task {
         let at = Utc.with_ymd_and_hms(2026, 10, 31, 0, 0, 0).unwrap();
         Task {
+            title_pinned: false,
             id: id(name),
             slug: None,
             project_id: ProjectId::from_uuid(Uuid::from_u128(1)),
@@ -361,7 +370,7 @@ mod tests {
             title: "Schema migration".into(),
             ..task("child")
         }];
-        let rows = session_relations(me(), &[], &incoming, &by_id(&tasks));
+        let rows = session_relations(me(), &[], &incoming, &by_id(&tasks), task_activity);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].relation, SessionRelationKind::DelegatedTo);
         assert_eq!(rows[0].target, RelationTarget::Task(id("child")));
@@ -376,7 +385,7 @@ mod tests {
             status: TaskStatus::Completed,
             ..task("child")
         }];
-        let rows = session_relations(me(), &outgoing, &incoming, &by_id(&tasks));
+        let rows = session_relations(me(), &outgoing, &incoming, &by_id(&tasks), task_activity);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].relation, SessionRelationKind::DelegatedTo);
         assert_eq!(rows[0].state, Some(DelegationState::Done));
@@ -386,7 +395,7 @@ mod tests {
     fn shows_the_delegating_task_once_on_the_delegated_side() {
         let outgoing = [labeled(outgoing_to("delegate", "lead"), "Billing revamp")];
         let incoming = [incoming_from("handoff", "lead")];
-        let rows = session_relations(me(), &outgoing, &incoming, &HashMap::new());
+        let rows = session_relations(me(), &outgoing, &incoming, &HashMap::new(), task_activity);
         assert_eq!(
             rows,
             [SessionRelation {
@@ -409,7 +418,7 @@ mod tests {
                 ..reference("session")
             },
         ];
-        let rows = session_relations(me(), &outgoing, &[], &HashMap::new());
+        let rows = session_relations(me(), &outgoing, &[], &HashMap::new(), task_activity);
         assert_eq!(
             rows.iter()
                 .map(|row| row.title.as_str())
@@ -440,9 +449,14 @@ mod tests {
                 status: TaskStatus::Completed,
                 ..task("running")
             },
-            task("queued"),
+            // Not started: the server keeps a task in progress only while a
+            // run is active.
+            Task {
+                status: TaskStatus::Pending,
+                ..task("queued")
+            },
         ];
-        let rows = session_relations(me(), &[], &incoming, &by_id(&tasks));
+        let rows = session_relations(me(), &[], &incoming, &by_id(&tasks), task_activity);
         assert_eq!(
             rows.iter()
                 .map(|row| (row.target.clone(), row.state))
@@ -468,7 +482,7 @@ mod tests {
     #[test]
     fn treats_a_handed_off_child_as_done_even_after_it_was_deleted() {
         let outgoing = [labeled(outgoing_to("handoff", "gone"), "x")];
-        let rows = session_relations(me(), &outgoing, &[], &HashMap::new());
+        let rows = session_relations(me(), &outgoing, &[], &HashMap::new(), task_activity);
         assert_eq!(rows[0].state, Some(DelegationState::Done));
     }
 
@@ -487,7 +501,7 @@ mod tests {
             incoming_from("delegate", "child"),
             incoming_from("fork", "copy"),
         ];
-        let rows = session_relations(me(), &outgoing, &incoming, &HashMap::new());
+        let rows = session_relations(me(), &outgoing, &incoming, &HashMap::new(), task_activity);
         let task_row = |name: &str| RelationTarget::Task(id(name));
         assert_eq!(
             rows.iter()
@@ -521,7 +535,7 @@ mod tests {
                 ..outgoing_path("file", "README.md")
             },
         ];
-        let rows = session_relations(me(), &outgoing, &[], &HashMap::new());
+        let rows = session_relations(me(), &outgoing, &[], &HashMap::new(), task_activity);
         assert_eq!(
             rows,
             [
@@ -550,7 +564,7 @@ mod tests {
     #[test]
     fn skips_edges_that_point_back_at_the_session_itself_or_at_nothing() {
         let outgoing = [outgoing_to("session", "me"), reference("session")];
-        assert!(session_relations(me(), &outgoing, &[], &HashMap::new()).is_empty());
+        assert!(session_relations(me(), &outgoing, &[], &HashMap::new(), task_activity).is_empty());
     }
 
     #[test]
@@ -565,13 +579,16 @@ mod tests {
             },
             ..task(name)
         };
-        let counts = running_delegation_counts(&[
-            task("lead"),
-            delegated("a", "lead", true),
-            delegated("b", "lead", true),
-            delegated("c", "lead", false),
-            delegated("d", "other", true),
-        ]);
+        let counts = running_delegation_counts(
+            &[
+                task("lead"),
+                delegated("a", "lead", true),
+                delegated("b", "lead", true),
+                delegated("c", "lead", false),
+                delegated("d", "other", true),
+            ],
+            task_activity,
+        );
         assert_eq!(counts.get(&id("lead")), Some(&2));
         assert_eq!(counts.get(&id("other")), Some(&1));
         assert!(!counts.contains_key(&id("a")));

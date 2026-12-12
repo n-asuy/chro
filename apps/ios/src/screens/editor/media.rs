@@ -1,9 +1,8 @@
-//! Media files (SwiftUI app: Editor/MediaViewers.swift). Images draw with
-//! GPUI's decoder, fitted on the tonal background under the media header
-//! (dimensions and zoom; GPUI images do not rotate, so Rotate is not offered)
-//! with the path footer. PDFs show PDFKit's pages under the media header
-//! (page count, zoom 50%–300% in 25% steps, rotate); video and audio play in
-//! the system player (src/bridge/media.rs).
+//! Media files. Images draw with GPUI's decoder, fitted on the tonal background
+//! under the media header (dimensions and zoom; GPUI images do not rotate, so
+//! Rotate is not offered) with the path footer. PDFs show PDFKit's pages under
+//! the media header (page count, zoom 50%–300% in 25% steps, rotate); video and
+//! audio play in the system player (src/bridge/media.rs).
 use super::{editor_status, file_nav_bar, tool_button};
 use crate::bridge::media::{MediaPlayer, PdfPages, PDF_ZOOM_MAX, PDF_ZOOM_MIN};
 use crate::screens::diff::image_of;

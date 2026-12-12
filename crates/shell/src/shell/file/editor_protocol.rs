@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use crate::drafts::{AnnotationRect, AnnotationViewport, PageAnnotation};
 use crate::shell::text_util::utf16_offset_to_byte;
+use domain_rules::prompt_markup::{AnnotationRect, AnnotationViewport, PageAnnotation};
 
 /// Upper bounds for page-controlled strings carried into a prompt.
 const ANNOTATION_SELECTOR_LIMIT: usize = 512;

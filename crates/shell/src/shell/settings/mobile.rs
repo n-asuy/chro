@@ -1,6 +1,13 @@
 //! Native desktop phone pairing settings and its asynchronous request bridge.
 use super::*;
 use crate::mobile_pairing::{MobileAction, MobileRequest, MobileResult, DEVICE_POLL_MS};
+use crate::settings_view::{
+    settings_page_header, SETTINGS_BUTTON_HEIGHT, SETTINGS_CONTROL_TEXT_SIZE,
+    SETTINGS_DESCRIPTION_LINE_HEIGHT, SETTINGS_DESCRIPTION_SIZE, SETTINGS_META_LINE_HEIGHT,
+    SETTINGS_META_SIZE, SETTINGS_ROW_PADDING_X, SETTINGS_ROW_PADDING_Y,
+    SETTINGS_ROW_TITLE_LINE_HEIGHT, SETTINGS_ROW_TITLE_SIZE, SETTINGS_SECTION_GAP,
+    SETTINGS_SECTION_TITLE_LINE_HEIGHT, SETTINGS_SECTION_TITLE_SIZE,
+};
 
 /// A pairing code renews only while the window's frames are shown: a
 /// minimized, hidden or fully covered window waits until it is seen again.
@@ -20,7 +27,7 @@ fn mobile_button(
         .tab_stop(!disabled)
         .focus_visible(p::focus_ring_style)
         .px(px(10.0))
-        .h(px(30.0))
+        .h(px(SETTINGS_BUTTON_HEIGHT))
         .max_w_full()
         .overflow_hidden()
         .line_clamp(1)
@@ -30,7 +37,8 @@ fn mobile_button(
         .rounded(px(6.0))
         .border_1()
         .border_color(p::card_border())
-        .text_size(px(13.0))
+        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p::text())
         .when(disabled, |button| button.opacity(0.45))
         .when(!disabled, |button| {
@@ -46,10 +54,23 @@ fn mobile_button(
 fn mobile_error(heading: impl Into<SharedString>, message: Option<&str>) -> Option<AnyElement> {
     message.map(|message| {
         div()
-            .text_size(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
             .text_color(p::deleted())
-            .child(heading.into())
-            .child(div().child(message.to_owned()))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(heading.into()),
+            )
+            .child(
+                div()
+                    .text_size(px(SETTINGS_META_SIZE))
+                    .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                    .child(message.to_owned()),
+            )
             .into_any_element()
     })
 }
@@ -352,18 +373,27 @@ impl ChroShell {
         let mut address = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(self.text(T::MobileAddressTitle)),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(p::muted())
-                    .child(self.text(T::MobileAddressDescription)),
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p::text())
+                            .child(self.text(T::MobileAddressTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                            .text_color(p::muted())
+                            .child(self.text(T::MobileAddressDescription)),
+                    ),
             )
             .child(
                 div()
@@ -388,12 +418,19 @@ impl ChroShell {
                     )),
             );
         if state.interfaces_loading {
-            address = address.child(self.text(T::MobileAddressLoading));
+            address = address.child(
+                div()
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                    .text_color(p::muted())
+                    .child(self.text(T::MobileAddressLoading)),
+            );
         }
         if state.loaded && state.addresses.is_empty() {
             address = address.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                     .text_color(p::muted())
                     .child(self.text(T::MobileAddressEmpty)),
             );
@@ -430,7 +467,15 @@ impl ChroShell {
                 ));
             }
             if !state.preference.custom_addresses.is_empty() {
-                menu = menu.child(self.text(T::MobileAddressCustomSection));
+                menu = menu.child(
+                    div()
+                        .px(px(4.0))
+                        .pt(px(2.0))
+                        .text_size(px(SETTINGS_META_SIZE))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p::muted())
+                        .child(self.text(T::MobileAddressCustomSection)),
+                );
             }
             for (index, entry) in state.preference.custom_addresses.iter().enumerate() {
                 let picked = entry.clone();
@@ -485,27 +530,36 @@ impl ChroShell {
             address = address.child(
                 div()
                     .occlude()
-                    .p(px(14.0))
+                    .p(px(12.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(p::blue())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(self.text(T::MobileCustomAddressTitle))
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p::text())
+                            .child(self.text(T::MobileCustomAddressTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                             .text_color(p::muted())
                             .child(self.text(T::MobileCustomAddressDescription)),
                     )
-                    .child(text_field(
-                        self.settings_state.mobile_address_input.clone(),
-                        cx,
-                    ))
+                    .child(
+                        text_field(self.settings_state.mobile_address_input.clone(), cx)
+                            .text_size(px(SETTINGS_CONTROL_TEXT_SIZE)),
+                    )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_META_SIZE))
+                            .line_height(px(SETTINGS_META_LINE_HEIGHT))
                             .text_color(p::muted())
                             .child(self.text(T::MobileCustomAddressHint)),
                     )
@@ -549,8 +603,8 @@ impl ChroShell {
         let mut offer = div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(mobile_button(
+            .gap(px(10.0))
+            .child(div().flex().child(mobile_button(
                 "mobile-generate",
                 if state.offer.is_some() {
                     self.text(T::MobileRegenerate)
@@ -559,9 +613,14 @@ impl ChroShell {
                 },
                 busy || state.generating || state.selected_address().is_none(),
                 cx.surface_listener(|shell, _, _, cx| shell.generate_mobile_offer(false, cx)),
-            ))
+            )))
             .when(state.generating, |view| {
-                view.child(self.text(T::LoadingMessage))
+                view.child(
+                    div()
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .text_color(p::muted())
+                        .child(self.text(T::LoadingMessage)),
+                )
             })
             .children(mobile_error(
                 self.text(T::MobileOfferError),
@@ -569,47 +628,78 @@ impl ChroShell {
             ));
         if let Some(current) = &state.offer {
             if state.expired(now) {
-                offer = offer.child(self.text(T::MobileQrExpired));
+                offer = offer.child(
+                    div()
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                        .text_color(p::muted())
+                        .child(self.text(T::MobileQrExpired)),
+                );
             } else {
-                offer = offer.child(self.text(T::MobileQrReady));
+                offer = offer.child(
+                    div()
+                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p::text())
+                        .child(self.text(T::MobileQrReady)),
+                );
                 if let Some(qr) = mobile_qr(&current.pairing_url) {
                     offer = offer.child(qr);
                 } else {
-                    offer = offer.child(self.text(T::MobileQrRenderFailed));
+                    offer = offer.child(
+                        div()
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                            .text_color(p::error_text())
+                            .child(self.text(T::MobileQrRenderFailed)),
+                    );
                 }
                 let url = current.pairing_url.clone();
                 offer = offer
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                             .child(self.text(T::MobileQrInstructions)),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                             .text_color(p::muted())
                             .child(self.text(T::MobileQrRefreshNote)),
                     )
-                    .child(div().text_size(px(12.0)).child(format!(
-                        "{}: {}",
-                        self.text(T::MobileEndpointLabel),
-                        current.endpoint
-                    )))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                            .child(format!(
+                                "{}: {}",
+                                self.text(T::MobileEndpointLabel),
+                                current.endpoint
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                            .text_color(p::muted())
                             .child(self.text(T::MobileCopyLinkLabel)),
                     )
                     .child(
                         div()
                             .w_full()
                             .overflow_hidden()
-                            .text_size(px(11.0))
+                            .font_family(p::MONO_FONT)
+                            .text_size(px(SETTINGS_META_SIZE))
+                            .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                            .text_color(p::muted())
                             .line_clamp(2)
                             .text_ellipsis()
                             .child(current.pairing_url.clone()),
                     )
-                    .child(mobile_button(
+                    .child(div().flex().child(mobile_button(
                         "mobile-copy",
                         if state.copied_until > now {
                             self.text(T::MobileCopyLinkDone)
@@ -623,21 +713,41 @@ impl ChroShell {
                                 shell.utc_now().timestamp_millis() + 2_000;
                             cx.notify();
                         }),
-                    ));
+                    )));
             }
         }
-        let mut devices = div().flex().flex_col().gap(px(12.0));
+        let mut devices = div().flex().flex_col();
+        let mut has_device_rows = false;
         if !state.devices_loaded && state.devices_loading {
-            devices = devices.child(self.text(T::MobileDevicesLoading));
+            has_device_rows = true;
+            devices = devices.child(
+                div()
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                    .text_color(p::muted())
+                    .child(self.text(T::MobileDevicesLoading)),
+            );
         }
         if state.devices_loaded && state.devices.is_empty() {
-            devices = devices.child(self.text(if state.offer.is_some() && !state.expired(now) {
-                T::MobileDevicesEmptyWithCode
-            } else {
-                T::MobileDevicesEmpty
-            }));
+            has_device_rows = true;
+            devices = devices.child(
+                div()
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                    .text_color(p::muted())
+                    .child(self.text(if state.offer.is_some() && !state.expired(now) {
+                        T::MobileDevicesEmptyWithCode
+                    } else {
+                        T::MobileDevicesEmpty
+                    })),
+            );
         }
         for (index, device) in state.devices.iter().enumerate() {
+            has_device_rows = true;
             let target = device.clone();
             let date = i64::try_from(device.paired_at)
                 .ok()
@@ -655,22 +765,45 @@ impl ChroShell {
                 .unwrap_or_default();
             devices = devices.child(
                 div()
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(11.0))
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(p::card_border_alpha(0.3))
+                    })
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
-                        div().child(device.name.clone()).child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(p::muted())
-                                .child(self.text_with(T::MobileDevicePairedOn, &[("date", &date)])),
-                        ),
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                    .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p::text())
+                                    .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                    .line_height(px(16.0))
+                                    .text_color(p::muted())
+                                    .child(
+                                        self.text_with(T::MobileDevicePairedOn, &[("date", &date)]),
+                                    ),
+                            ),
                     )
                     .child(mobile_button(
                         format!("mobile-revoke-{index}"),
-                        self.text_with(T::MobileDeviceRevokeLabel, &[("name", &device.name)]),
+                        self.text(T::MobileDeviceRevoke),
                         state.revoking,
                         cx.surface_listener(move |shell, _, _, cx| {
                             shell.settings_state.mobile_panel.pending_revoke = Some(target.clone());
@@ -680,89 +813,146 @@ impl ChroShell {
                     )),
             );
         }
-        devices = devices
-            .children(mobile_error(
-                self.text(T::MobileDevicesLoadError),
-                state.devices_error.as_deref(),
-            ))
-            .children(mobile_error(
-                self.text_with(
-                    T::MobileRevokeError,
-                    &[(
-                        "name",
-                        state.revoke_error_name.as_deref().unwrap_or_default(),
-                    )],
-                ),
-                state.revoke_error.as_deref(),
-            ))
-            .child(mobile_button(
-                "mobile-devices-refresh",
-                self.text(T::MobileDevicesRetry),
-                state.devices_loading || state.revoking,
-                cx.surface_listener(|shell, _, _, cx| shell.reload_mobile_devices(false, cx)),
-            ));
-        if let Some(device) = &state.pending_revoke {
-            devices = devices.child(
-                div()
-                    .occlude()
-                    .p(px(14.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p::deleted())
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(self.text_with(T::MobileRevokeConfirmTitle, &[("name", &device.name)]))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .child(self.text(T::MobileRevokeConfirmDescription)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(mobile_button(
-                                "mobile-revoke-confirm",
-                                self.text(T::MobileDeviceRevoke),
-                                state.revoking,
-                                cx.surface_listener(|shell, _, _, cx| {
-                                    shell.confirm_mobile_revoke(cx)
-                                }),
-                            ))
-                            .child(mobile_button(
-                                "mobile-revoke-cancel",
-                                self.text(T::MobileRevokeCancel),
-                                state.revoking,
-                                cx.surface_listener(|shell, _, _, cx| {
-                                    shell.settings_state.mobile_panel.pending_revoke = None;
-                                    cx.notify();
-                                }),
-                            )),
+        if state.devices_error.is_some()
+            || state.revoke_error.is_some()
+            || state.pending_revoke.is_some()
+        {
+            let mut notices = div()
+                .px(px(SETTINGS_ROW_PADDING_X))
+                .py(px(12.0))
+                .when(has_device_rows, |footer| {
+                    footer.border_t_1().border_color(p::card_border_alpha(0.3))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .children(mobile_error(
+                    self.text(T::MobileDevicesLoadError),
+                    state.devices_error.as_deref(),
+                ))
+                .children(mobile_error(
+                    self.text_with(
+                        T::MobileRevokeError,
+                        &[(
+                            "name",
+                            state.revoke_error_name.as_deref().unwrap_or_default(),
+                        )],
                     ),
-            );
+                    state.revoke_error.as_deref(),
+                ));
+            if let Some(device) = &state.pending_revoke {
+                notices = notices.child(
+                    div()
+                        .occlude()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p::deleted())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p::text())
+                                .child(self.text_with(
+                                    T::MobileRevokeConfirmTitle,
+                                    &[("name", &device.name)],
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                .text_color(p::muted())
+                                .child(self.text(T::MobileRevokeConfirmDescription)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(mobile_button(
+                                    "mobile-revoke-confirm",
+                                    self.text(T::MobileDeviceRevoke),
+                                    state.revoking,
+                                    cx.surface_listener(|shell, _, _, cx| {
+                                        shell.confirm_mobile_revoke(cx)
+                                    }),
+                                ))
+                                .child(mobile_button(
+                                    "mobile-revoke-cancel",
+                                    self.text(T::MobileRevokeCancel),
+                                    state.revoking,
+                                    cx.surface_listener(|shell, _, _, cx| {
+                                        shell.settings_state.mobile_panel.pending_revoke = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
+            devices = devices.child(notices);
         }
+        let devices_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_SECTION_TITLE_SIZE))
+                                    .line_height(px(SETTINGS_SECTION_TITLE_LINE_HEIGHT))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p::text())
+                                    .child(self.text(T::MobileDevicesTitle)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                                    .text_color(p::muted())
+                                    .child(self.text(T::MobileDevicesDescription)),
+                            ),
+                    )
+                    .child(mobile_button(
+                        "mobile-devices-refresh",
+                        self.text(if state.devices_error.is_some() {
+                            T::MobileDevicesRetry
+                        } else {
+                            T::ReloadButton
+                        }),
+                        state.devices_loading || state.revoking,
+                        cx.surface_listener(|shell, _, _, cx| {
+                            shell.reload_mobile_devices(false, cx)
+                        }),
+                    )),
+            )
+            .child(settings_card().overflow_hidden().child(devices));
         let root = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(24.0))
-            .child(
-                div()
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.text(T::MobileSettingsTitle)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .text_size(px(13.0))
-                            .text_color(p::muted())
-                            .child(self.text(T::MobileSettingsDescription)),
-                    ),
-            )
+            .gap(px(SETTINGS_SECTION_GAP))
+            .child(settings_page_header(
+                self.text(T::MobileSettingsTitle),
+                Some(self.text(T::MobileSettingsDescription).into()),
+            ))
             .child(
                 settings_section(
                     self.text(T::MobilePairTitle),
@@ -770,21 +960,15 @@ impl ChroShell {
                 )
                 .child(
                     settings_card()
-                        .p(px(20.0))
+                        .p(px(SETTINGS_ROW_PADDING_X))
                         .flex()
                         .flex_col()
-                        .gap(px(16.0))
+                        .gap(px(14.0))
                         .child(address)
                         .child(offer),
                 ),
             )
-            .child(
-                settings_section(
-                    self.text(T::MobileDevicesTitle),
-                    Some(self.text(T::MobileDevicesDescription)),
-                )
-                .child(settings_card().p(px(20.0)).child(devices)),
-            );
+            .child(devices_section);
         // Windows asks before a firewall lets the phone reach the listener.
         let root = if self.platform() != ui_core::host::Platform::Windows {
             root
@@ -796,15 +980,24 @@ impl ChroShell {
                 .and_then(|url| url.port());
             root.child(
                 div()
-                    .text_size(px(12.0))
-                    .child(self.text(T::MobileFirewallTitle))
-                    .child(match port {
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p::text())
+                            .child(self.text(T::MobileFirewallTitle)),
+                    )
+                    .child(div().text_color(p::muted()).child(match port {
                         Some(port) => self.text_with(
                             T::MobileFirewallDescriptionWithPort,
                             &[("port", &port.to_string())],
                         ),
                         None => self.text(T::MobileFirewallDescription).to_owned(),
-                    }),
+                    })),
             )
         };
         root.into_any_element()

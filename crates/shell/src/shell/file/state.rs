@@ -26,6 +26,25 @@ pub(in crate::shell) struct FileViewState {
     pub(in crate::shell) annotations: HashMap<FileResourceKey, PreviewAnnotationsState>,
 }
 
+impl FileViewState {
+    /// Forgets everything held for a document no view shows any more.
+    pub(in crate::shell) fn release(&mut self, resource: &FileResourceKey) {
+        self.workbooks.remove(resource);
+        self.workbook_loading.remove(resource);
+        self.workbook_sheets.borrow_mut().remove(resource);
+        self.media_metadata.remove(resource);
+        self.code_scrolls.borrow_mut().remove(resource);
+        self.image_scrolls.borrow_mut().remove(resource);
+        self.csv_editors.remove(resource);
+        self.csv_list_states.borrow_mut().remove(resource);
+        self.frontmatter_editors.remove(resource);
+        self.frontmatter_source.remove(resource);
+        self.frontmatter_collapsed.remove(resource);
+        self.frontmatter_adding.remove(resource);
+        self.annotations.remove(resource);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::shell) enum AnnotationTarget {
     #[default]
@@ -70,8 +89,8 @@ impl FrontmatterHeaderControls {
 #[derive(Default)]
 pub(in crate::shell) struct PreviewAnnotationsState {
     pub(in crate::shell) active: bool,
-    pub(in crate::shell) notes: Vec<crate::drafts::PageAnnotation>,
-    pub(in crate::shell) viewport: Option<crate::drafts::AnnotationViewport>,
+    pub(in crate::shell) notes: Vec<domain_rules::prompt_markup::PageAnnotation>,
+    pub(in crate::shell) viewport: Option<domain_rules::prompt_markup::AnnotationViewport>,
     /// Explicit new-session choices survive while existing session tabs remain open.
     pub(in crate::shell) target: AnnotationTarget,
 }
@@ -79,8 +98,8 @@ pub(in crate::shell) struct PreviewAnnotationsState {
 impl PreviewAnnotationsState {
     pub(in crate::shell) fn add_note(
         &mut self,
-        note: crate::drafts::PageAnnotation,
-        viewport: Option<crate::drafts::AnnotationViewport>,
+        note: domain_rules::prompt_markup::PageAnnotation,
+        viewport: Option<domain_rules::prompt_markup::AnnotationViewport>,
     ) {
         self.notes.push(note);
         if viewport.is_some() {
@@ -91,12 +110,12 @@ impl PreviewAnnotationsState {
     pub(in crate::shell) fn take_page(
         &mut self,
         path: &str,
-    ) -> Option<crate::drafts::PageAnnotations> {
+    ) -> Option<domain_rules::prompt_markup::PageAnnotations> {
         if self.notes.is_empty() {
             return None;
         }
         self.active = false;
-        Some(crate::drafts::PageAnnotations {
+        Some(domain_rules::prompt_markup::PageAnnotations {
             path: path.to_string(),
             viewport: self.viewport,
             notes: std::mem::take(&mut self.notes),
@@ -111,6 +130,14 @@ pub(in crate::shell) struct KnowledgeViewState {
     pub(in crate::shell) sessions: HashMap<FileResourceKey, CbasePaneSession>,
     pub(in crate::shell) cache: knowledge_view::CbaseDocumentCache,
     pub(in crate::shell) list_states: RefCell<HashMap<FileResourceKey, ListState>>,
+}
+
+impl KnowledgeViewState {
+    /// Forgets the pane of a base no view shows any more.
+    pub(in crate::shell) fn release(&mut self, resource: &FileResourceKey) {
+        self.sessions.remove(resource);
+        self.list_states.borrow_mut().remove(resource);
+    }
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ impl ChroShell {
         let multiline = annotation_is_multiline(content);
         let visible = self.annotation_visible_text(key, content);
         let toggle_key = key.to_string();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let retry_prompt = match error_type {
             Some(backend_protocol::NormalizedEntryError::MalformedToolCall) => Some(
                 "Your previous tool call was malformed and did not run, so the turn stopped. Re-issue that tool call as a proper tool call and continue from where you left off.",
@@ -135,7 +135,7 @@ impl ChroShell {
             _ => None,
         };
         let body_key = key.to_string();
-        let body_shell = cx.entity();
+        let body_shell = cx.weak_entity();
         div()
             .id(SharedString::from(format!("annotation-card-{key}")))
             .when(multiline, |card| {
@@ -144,7 +144,7 @@ impl ChroShell {
                         if !event.standard_click() {
                             return;
                         }
-                        body_shell.update(cx, |shell, cx| {
+                        let _ = body_shell.update(cx, |shell, cx| {
                             shell.toggle_annotation(&body_key, cx);
                         });
                     })
@@ -172,7 +172,7 @@ impl ChroShell {
                         .cursor_pointer()
                         .on_click(move |_event, _window, cx| {
                             cx.stop_propagation();
-                            shell.update(cx, |shell, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
                                 shell.toggle_annotation(&toggle_key, cx);
                             });
                         })
@@ -193,7 +193,7 @@ impl ChroShell {
                 )
             })
             .when_some(retry_prompt, |card, prompt| {
-                let retry_shell = cx.entity();
+                let retry_shell = cx.weak_entity();
                 card.child(
                     div()
                         .id(SharedString::from(format!("retry-conversation-{key}")))
@@ -210,7 +210,7 @@ impl ChroShell {
                         .cursor_pointer()
                         .hover(|style| style.bg(p::primary_alpha(0.06)))
                         .on_click(move |_event, _window, cx| {
-                            retry_shell.update(cx, |shell, cx| {
+                            let _ = retry_shell.update(cx, |shell, cx| {
                                 shell.retry_conversation_turn(tab_id, prompt, cx);
                             });
                         })

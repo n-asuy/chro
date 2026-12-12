@@ -93,7 +93,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = metric.key(message_key);
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         canvas(
             move |bounds, _window, cx| {
                 let measurement = f32::from(match metric {
@@ -103,7 +103,7 @@ impl ChroShell {
                 let key = key.clone();
                 let shell = shell.clone();
                 cx.defer(move |cx| {
-                    shell.update(cx, |shell, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
                         let measurements = &mut shell.conversation_views.measured_long_messages;
                         if measurements
                             .get(&key)
@@ -130,7 +130,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = message_key.to_owned();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         div()
             .id(SharedString::from(format!("request-fold-{message_key}")))
             .track_focus(&self.transcript_control_focus(&format!("request-fold-{message_key}"), cx))
@@ -147,7 +147,7 @@ impl ChroShell {
                     return;
                 }
                 cx.stop_propagation();
-                shell.update(cx, |shell, cx| {
+                let _ = shell.update(cx, |shell, cx| {
                     shell.set_long_message_expanded(tab_id, key.clone(), !expanded, cx);
                 });
             })

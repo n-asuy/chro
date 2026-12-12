@@ -53,7 +53,6 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 workspace = { workspace = true }
 ui-core.workspace = true
 settings.workspace = true
-file-index.workspace = true
 terminal-core.workspace = true
 terminal-view.workspace = true
 directories.workspace = true

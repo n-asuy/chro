@@ -5,10 +5,10 @@
 //! - [`permission`] reads whether the app may notify; [`request_permission`]
 //!   asks (alert, sound, badge) and resolves to whether it may.
 //! - [`post`] shows a [`LocalNotification`] now. It respects the phone's own
-//!   switch, Settings › Notifications › Enable Notifications
-//!   ([`ENABLED_KEY`], on by default, as the SwiftUI app keeps it): with it
-//!   off nothing is posted and the result is [`Posted::Disabled`].
-//!   Notifications show as banners while the app is open too.
+//!   switch, Settings › Notifications › Enable Notifications ([`ENABLED_KEY`],
+//!   on by default): with it off nothing is posted and the result is
+//!   [`Posted::Disabled`]. Notifications show as banners while the app is open
+//!   too.
 //! - [`remove`] takes posted notifications away by id.
 //! - [`on_open`] calls back with the id of a notification the user tapped;
 //!   a screen maps the id it chose (for example `session:<id>`) to where to go.
@@ -21,8 +21,7 @@
 use crate::store::Defaults;
 use gpui::{App, Task};
 
-/// The device setting the Notifications pane writes (SettingsRules.swift
-/// `DeviceSettingKey.notificationsEnabled`).
+/// The device setting the Notifications pane writes.
 pub const ENABLED_KEY: &str = "chro.notifications.enabled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

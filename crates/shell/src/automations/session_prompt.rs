@@ -2,7 +2,7 @@
 
 use backend_protocol::{DisplayEntry, NormalizedEntryType};
 
-use crate::user_content::parse_context_from_content;
+use domain_rules::prompt_markup::parse_context_from_content;
 
 /// The first request of a session, as the user wrote it (attached context
 /// blocks stripped).

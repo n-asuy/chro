@@ -7,7 +7,7 @@ use db::{
     models::{ProjectRecord, SessionQueueItem, TaskContextRef, TaskRecord, TaskRun},
     types::RunStatus,
 };
-use runtime::{Runtime, TaskService};
+use local_runtime::TaskService;
 use server_contract::operator::api::{
     ApprovalView, ProjectView, QueuedMessage, SessionRef, SessionState, SessionView, TurnView,
 };
@@ -70,7 +70,7 @@ pub(crate) async fn pending_approvals(
     state: &AppState,
 ) -> Result<Vec<(ApprovalPendingInfo, Option<Uuid>)>, V1Error> {
     let mut out = Vec::new();
-    for info in state.runtime().approvals().pending().await {
+    for info in state.runtime().approvals().pending().await? {
         let task_id = TaskRun::find_by_id(state.pool(), info.task_run_id)
             .await?
             .map(|run| run.task_id);
@@ -217,9 +217,10 @@ pub(crate) async fn approval_view(
     })
 }
 
-/// Whether a run counts as in flight for turn bookkeeping.
+/// Whether a run counts as in flight for turn bookkeeping: pending, running,
+/// or stopping (a stopped run's process is not gone yet).
 pub(crate) fn is_in_flight(run: &TaskRun) -> bool {
-    !run.dropped && matches!(run.status, RunStatus::Pending | RunStatus::Running)
+    matches!(run.status, RunStatus::Pending | RunStatus::Running)
 }
 
 #[cfg(test)]

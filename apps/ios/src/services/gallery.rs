@@ -1,9 +1,8 @@
-//! The media of a project or a run (SwiftUI app: ChroServices
-//! `GalleryService`, ChroDomain `GalleryMedia`; gallery/gallery-panel.tsx).
+//! The media of a project or a run (gallery/gallery-panel.tsx).
 use super::checkout::{CheckoutScope, PanelCalls};
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::HttpMethod;
+use mobile_link::routes;
 use server_contract::MediaEnvelope;
 
 /// Renderable media the gallery lists (files/media-types.ts).
@@ -85,17 +84,10 @@ impl GalleryService {
         scope: &CheckoutScope,
         limit: usize,
     ) -> Result<MediaListing, ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.push("media".into());
-        let limit = limit.to_string();
+        let request = self.calls.scoped(&routes::MEDIA, scope, &[]).await?;
         let envelope: MediaEnvelope = self
             .calls
-            .json(
-                HttpMethod::Get,
-                &segments,
-                &[("limit", limit.as_str())],
-                None,
-            )
+            .json(request.query("limit", limit.to_string()))
             .await?;
         Ok(MediaListing {
             truncated: envelope.truncated,
@@ -122,11 +114,8 @@ impl GalleryService {
         scope: &CheckoutScope,
         path: &str,
     ) -> Result<(Vec<u8>, String), ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.push("binary-file".into());
-        self.calls
-            .bytes(&segments, &[("relative_path", path)])
-            .await
+        let request = self.calls.scoped(&routes::BINARY_FILE, scope, &[]).await?;
+        self.calls.bytes(request.query("relative_path", path)).await
     }
 }
 

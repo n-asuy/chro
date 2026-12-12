@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.67"
+version = "0.1.68"
 description = "Chro is an AI-powered productivity desktop application."
 edition.workspace = true
 license.workspace = true
@@ -58,12 +58,10 @@ workspace = { workspace = true }
 shell.workspace = true
 ui-core.workspace = true
 settings = { workspace = true, features = ["native"] }
-file-index.workspace = true
 terminal-core = { workspace = true, features = ["native-pty"] }
 terminal-view.workspace = true
 directories.workspace = true
 chat-view.workspace = true
-agent.workspace = true
 local-api.workspace = true
 backend-client.workspace = true
 backend-protocol.workspace = true

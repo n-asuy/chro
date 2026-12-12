@@ -116,7 +116,7 @@ impl RenderOnce for Select {
             .px(px(10.0))
             .rounded(theme.radius_md)
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(px(12.0))
             .text_color(if value.is_some() {
                 theme.foreground
             } else {
@@ -175,7 +175,8 @@ impl RenderOnce for Select {
                                     div()
                                         .px(px(10.0))
                                         .py(px(6.0))
-                                        .text_size(px(10.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.muted_foreground)
                                         .child(heading),
                                 )
@@ -191,9 +192,9 @@ impl RenderOnce for Select {
                                     .items_center()
                                     .gap(px(16.0))
                                     .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .text_size(px(13.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .text_size(px(12.0))
                                     .text_color(theme.foreground)
                                     .cursor_pointer()
                                     .hover(|style| style.bg(theme.hover))

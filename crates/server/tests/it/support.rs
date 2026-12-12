@@ -1,43 +1,66 @@
+#[cfg(not(target_os = "macos"))]
 use notify::Watcher;
+#[cfg(target_os = "macos")]
+mod macos;
 use std::path::Path;
 use std::time::Duration;
 
 /// Watch before starting work; inspect state before consuming each event so
 /// coalescing and atomic renames cannot lose a readiness notification.
 pub struct Changes {
+    #[cfg(target_os = "macos")]
+    native: macos::Notifications,
+    #[cfg(not(target_os = "macos"))]
     _watcher: notify::RecommendedWatcher,
+    #[cfg(not(target_os = "macos"))]
     events: tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
 }
 impl Changes {
     pub fn new(directory: &Path) -> Self {
-        let (send, events) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = send.send(event);
-        })
-        .unwrap();
-        watcher
-            .watch(directory, notify::RecursiveMode::Recursive)
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                native: macos::Notifications::new(directory),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (send, events) = tokio::sync::mpsc::unbounded_channel();
+            let mut watcher = notify::recommended_watcher(move |event| {
+                let _ = send.send(event);
+            })
             .unwrap();
-        Self {
-            _watcher: watcher,
-            events,
+            watcher
+                .watch(directory, notify::RecursiveMode::Recursive)
+                .unwrap();
+            Self {
+                _watcher: watcher,
+                events,
+            }
         }
     }
     pub async fn until<T>(&mut self, mut read: impl FnMut() -> Option<T>) -> T {
+        let mut notifications = 0;
+        let mut last_event = None;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
+                #[cfg(target_os = "macos")]
+                self.native.refresh();
                 if let Some(value) = read() {
                     return value;
                 }
-                self.events
-                    .recv()
-                    .await
-                    .expect("watcher closed")
-                    .expect("filesystem event");
+                #[cfg(target_os = "macos")]
+                let event = format!("vnode flags: {}", self.native.next().await);
+                #[cfg(not(target_os = "macos"))]
+                let event = format!("{:?}", self.events.recv().await.expect("watcher closed").expect("filesystem event"));
+                last_event = Some(event);
+                notifications += 1;
             }
         })
         .await
-        .expect("expected filesystem state was not published")
+        .unwrap_or_else(|error| {
+            panic!("expected filesystem state was not published: {error}; state present at deadline: {}; notifications: {notifications}; last event: {last_event:?}", read().is_some())
+        })
     }
 }
 
@@ -137,5 +160,63 @@ impl Workspace {
             checkout,
             worktree,
         }
+    }
+}
+
+/// Force the reader to run before the write, so success requires an actual
+/// watcher notification rather than a fortunate first read.
+#[cfg(unix)]
+#[tokio::test]
+async fn changes_observe_a_write_after_waiting_through_a_directory_alias() {
+    let directory = tempfile::tempdir().unwrap();
+    let alias_parent = tempfile::tempdir().unwrap();
+    let alias = alias_parent.path().join("alias");
+    std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+    let mut changes = Changes::new(&alias);
+    let path = directory.path().join("ready");
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn(async move {
+        receive.await.unwrap();
+        std::fs::write(path, "ready").unwrap();
+    });
+    let mut send = Some(send);
+    changes
+        .until(|| {
+            if let Some(send) = send.take() {
+                send.send(()).unwrap();
+                return None;
+            }
+            std::fs::read_to_string(alias.join("ready")).ok()
+        })
+        .await;
+    writer.await.unwrap();
+}
+
+#[tokio::test]
+async fn changes_observe_each_append_to_an_open_file() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let mut changes = Changes::new(directory.path());
+    for length in 1..=20 {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            receive.await.unwrap();
+            file.write_all(b"x").unwrap();
+            file.flush().unwrap();
+            file
+        });
+        let mut send = Some(send);
+        changes
+            .until(|| {
+                if let Some(send) = send.take() {
+                    send.send(()).unwrap();
+                    return None;
+                }
+                (std::fs::read(&path).unwrap().len() == length).then_some(())
+            })
+            .await;
+        file = writer.await.unwrap();
     }
 }

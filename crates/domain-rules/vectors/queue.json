@@ -1,0 +1,551 @@
+{
+  "intents": [
+    {
+      "hasTask": true,
+      "intent": "send",
+      "turnInFlight": false,
+      "waiting": 0
+    },
+    {
+      "hasTask": true,
+      "intent": "queue",
+      "turnInFlight": false,
+      "waiting": 2
+    },
+    {
+      "hasTask": true,
+      "intent": "queue",
+      "turnInFlight": true,
+      "waiting": 0
+    },
+    {
+      "hasTask": true,
+      "intent": "queue",
+      "turnInFlight": true,
+      "waiting": 2
+    },
+    {
+      "hasTask": false,
+      "intent": "send",
+      "turnInFlight": false,
+      "waiting": 0
+    },
+    {
+      "hasTask": false,
+      "intent": "hold",
+      "turnInFlight": false,
+      "waiting": 2
+    },
+    {
+      "hasTask": false,
+      "intent": "hold",
+      "turnInFlight": true,
+      "waiting": 0
+    },
+    {
+      "hasTask": false,
+      "intent": "hold",
+      "turnInFlight": true,
+      "waiting": 2
+    }
+  ],
+  "moves": [
+    {
+      "from": "a",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "a"
+    },
+    {
+      "from": "a",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "b",
+        "a",
+        "c",
+        "d"
+      ],
+      "to": "b"
+    },
+    {
+      "from": "a",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "b",
+        "c",
+        "d",
+        "a"
+      ],
+      "to": "d"
+    },
+    {
+      "from": "a",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "y"
+    },
+    {
+      "from": "c",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "c",
+        "a",
+        "b",
+        "d"
+      ],
+      "to": "a"
+    },
+    {
+      "from": "c",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "a",
+        "c",
+        "b",
+        "d"
+      ],
+      "to": "b"
+    },
+    {
+      "from": "c",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "a",
+        "b",
+        "d",
+        "c"
+      ],
+      "to": "d"
+    },
+    {
+      "from": "c",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "y"
+    },
+    {
+      "from": "d",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "d",
+        "a",
+        "b",
+        "c"
+      ],
+      "to": "a"
+    },
+    {
+      "from": "d",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": [
+        "a",
+        "d",
+        "b",
+        "c"
+      ],
+      "to": "b"
+    },
+    {
+      "from": "d",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "d"
+    },
+    {
+      "from": "d",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "y"
+    },
+    {
+      "from": "x",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "a"
+    },
+    {
+      "from": "x",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "b"
+    },
+    {
+      "from": "x",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "d"
+    },
+    {
+      "from": "x",
+      "ids": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "result": null,
+      "to": "y"
+    }
+  ],
+  "pendingOrders": [
+    {
+      "order": [
+        "b",
+        "a"
+      ],
+      "result": [
+        "b",
+        "a"
+      ],
+      "streamed": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "order": [
+        "a",
+        "b"
+      ],
+      "result": null,
+      "streamed": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "order": [
+        "b",
+        "a"
+      ],
+      "result": null,
+      "streamed": [
+        "a"
+      ]
+    },
+    {
+      "order": [
+        "a",
+        "c"
+      ],
+      "result": null,
+      "streamed": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "order": null,
+      "result": null,
+      "streamed": [
+        "a",
+        "b"
+      ]
+    }
+  ],
+  "previews": [
+    {
+      "images": 0,
+      "prompt": "hello world",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "hello world"
+      },
+      "text": "hello world"
+    },
+    {
+      "images": 0,
+      "prompt": "",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": ""
+      },
+      "text": ""
+    },
+    {
+      "images": 0,
+      "prompt": "<context>\n<directory path=\"docs\" />\n<past_session task_id=\"6b7248a4-d95a-43e6-8206-e3a14daac4d8\" branch=\"feature/x\">\nReferenced session.\n</past_session>\n<file path=\"a&amp;b&lt;c&gt;d&quot;e.ts\" branch=\"main\" />\n</context>\nship it",
+      "references": 3,
+      "rewritten": "<context>\n<directory path=\"docs\" />\n<past_session task_id=\"6b7248a4-d95a-43e6-8206-e3a14daac4d8\" branch=\"feature/x\">\nReferenced session.\n</past_session>\n<file path=\"a&amp;b&lt;c&gt;d&quot;e.ts\" branch=\"main\" />\n</context>\nRewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "<context>\n<directory path=\"docs\" />\n<past_session task_id=\"6b7248a4-d95a-43e6-8206-e3a14daac4d8\" branch=\"feature/x\">\nReferenced session.\n</past_session>\n<file path=\"a&amp;b&lt;c&gt;d&quot;e.ts\" branch=\"main\" />\n</context>\n",
+        "text": "ship it"
+      },
+      "text": "ship it"
+    },
+    {
+      "images": 1,
+      "prompt": "<context>\n<file path=\"src/main.ts\" />\n</context>\n<skills_context>\n<skill id=\"workspace:a&amp;b&quot;c\" name=\"docs &amp; &quot;notes&quot;\" />\n</skills_context>\n![img.png](.chro-context/img.png)\nfix this",
+      "references": 1,
+      "rewritten": "<context>\n<file path=\"src/main.ts\" />\n</context>\n<skills_context>\n<skill id=\"workspace:a&amp;b&quot;c\" name=\"docs &amp; &quot;notes&quot;\" />\n</skills_context>\n![img.png](.chro-context/img.png)\nRewritten",
+      "skills": 1,
+      "split": {
+        "prefix": "<context>\n<file path=\"src/main.ts\" />\n</context>\n<skills_context>\n<skill id=\"workspace:a&amp;b&quot;c\" name=\"docs &amp; &quot;notes&quot;\" />\n</skills_context>\n![img.png](.chro-context/img.png)\n",
+        "text": "fix this"
+      },
+      "text": "fix this"
+    },
+    {
+      "images": 0,
+      "prompt": "<skills_context>\n<skill xid=\"wrong\" id=\"right\" name=\"n\" />\n</skills_context>\nx",
+      "references": 0,
+      "rewritten": "<skills_context>\n<skill xid=\"wrong\" id=\"right\" name=\"n\" />\n</skills_context>\nRewritten",
+      "skills": 1,
+      "split": {
+        "prefix": "<skills_context>\n<skill xid=\"wrong\" id=\"right\" name=\"n\" />\n</skills_context>\n",
+        "text": "x"
+      },
+      "text": "x"
+    },
+    {
+      "images": 0,
+      "prompt": "/review the open PR\n\n<context>\nScheduled run. Do the work again now.\n</context>",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "/review the open PR\n\n<context>\nScheduled run. Do the work again now.\n</context>"
+      },
+      "text": "/review the open PR"
+    },
+    {
+      "images": 0,
+      "prompt": "/review\n\n<context>\n<file path=\"src/a.ts\" />\n</context>\n",
+      "references": 1,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "/review\n\n<context>\n<file path=\"src/a.ts\" />\n</context>\n"
+      },
+      "text": "/review"
+    },
+    {
+      "images": 0,
+      "prompt": "explain\n<context>\nliteral\n</context>\nthis markup",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "explain\n<context>\nliteral\n</context>\nthis markup"
+      },
+      "text": "explain\n<context>\nliteral\n</context>\nthis markup"
+    },
+    {
+      "images": 0,
+      "prompt": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail"
+      },
+      "text": "a\n\n<context>\nx\n</context>\nb\n\n<context>\ny\n</context> tail"
+    },
+    {
+      "images": 0,
+      "prompt": "a\n\n<context>\nx\n</context>\n\n<context>\n<file path=\"t.rs\" />\n</context>",
+      "references": 1,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "a\n\n<context>\nx\n</context>\n\n<context>\n<file path=\"t.rs\" />\n</context>"
+      },
+      "text": "a\n\n<context>\nx\n</context>"
+    },
+    {
+      "images": 0,
+      "prompt": "some text\n<context>\n<file path=\"a.ts\" />\n</context>",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "some text\n<context>\n<file path=\"a.ts\" />\n</context>"
+      },
+      "text": "some text\n<context>\n<file path=\"a.ts\" />\n</context>"
+    },
+    {
+      "images": 2,
+      "prompt": "before ![broken](path\n![one](a.png) middle ![two](b.png)\nafter",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "before ![broken](path\n![one](a.png) middle ![two](b.png)\nafter"
+      },
+      "text": "before  middle \nafter"
+    },
+    {
+      "images": 0,
+      "prompt": "<context>\n<file path=\"a.rs\" />\n</context>",
+      "references": 1,
+      "rewritten": "<context>\n<file path=\"a.rs\" />\n</context>\nRewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "<context>\n<file path=\"a.rs\" />\n</context>",
+        "text": ""
+      },
+      "text": ""
+    },
+    {
+      "images": 0,
+      "prompt": "<context>\n<file path=\"a.rs\" branch=\"\" />\n</context>\n\n\nFix it\n\n",
+      "references": 1,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "<context>\n<file path=\"a.rs\" branch=\"\" />\n</context>\n\n\nFix it\n\n"
+      },
+      "text": "Fix it"
+    },
+    {
+      "images": 0,
+      "prompt": "<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\nLook",
+      "references": 1,
+      "rewritten": "<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\nRewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\n",
+        "text": "Look"
+      },
+      "text": "Look"
+    },
+    {
+      "images": 0,
+      "prompt": "Look\n\n<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\n",
+      "references": 1,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "Look\n\n<context>\n<page_annotations path=\"docs/a&amp;b/page.html\" viewport=\"390x844\">\nComments the user pinned on elements of the rendered page. selector is a CSS selector within that document; rect is x,y,width,height in CSS pixels of the viewport.\n<annotation n=\"1\" selector=\"#hero &gt; h1\" rect=\"-2,4,100,20\">\n<element>h1 &quot;Title&quot;</element>\n<text>Title</text>\n<comment>Bigger &lt;please&gt;</comment>\n</annotation>\n<annotation n=\"2\" selector=\"footer\" rect=\"0,800,390,44\">\n<element></element>\n<comment>Drop it</comment>\n</annotation>\n</page_annotations>\n</context>\n"
+      },
+      "text": "Look"
+    },
+    {
+      "images": 2,
+      "prompt": "<context>\n<file path=\"a.rs\" />\n</context>\n<context>\n<directory path=\"b\" />\n</context>\n<skills_context>\n<skill id=\"s1\" name=\"review\" />\n<skill id=\"s2\" name=\"ship\" />\n</skills_context>\n![red.png](.chro-context/a.png)![blue.png](.chro-context/b.png)\nDescribe the images",
+      "references": 2,
+      "rewritten": "<context>\n<file path=\"a.rs\" />\n</context>\n<context>\n<directory path=\"b\" />\n</context>\n<skills_context>\n<skill id=\"s1\" name=\"review\" />\n<skill id=\"s2\" name=\"ship\" />\n</skills_context>\n![red.png](.chro-context/a.png)![blue.png](.chro-context/b.png)\nRewritten",
+      "skills": 2,
+      "split": {
+        "prefix": "<context>\n<file path=\"a.rs\" />\n</context>\n<context>\n<directory path=\"b\" />\n</context>\n<skills_context>\n<skill id=\"s1\" name=\"review\" />\n<skill id=\"s2\" name=\"ship\" />\n</skills_context>\n![red.png](.chro-context/a.png)![blue.png](.chro-context/b.png)\n",
+        "text": "Describe the images"
+      },
+      "text": "Describe the images"
+    },
+    {
+      "images": 0,
+      "prompt": "<context>\nunclosed\nFix it",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "<context>\nunclosed\nFix it"
+      },
+      "text": "<context>\nunclosed\nFix it"
+    },
+    {
+      "images": 1,
+      "prompt": "Compare ![a.png](x/a.png) with the spec",
+      "references": 0,
+      "rewritten": "Rewritten",
+      "skills": 0,
+      "split": {
+        "prefix": "",
+        "text": "Compare ![a.png](x/a.png) with the spec"
+      },
+      "text": "Compare  with the spec"
+    }
+  ]
+}

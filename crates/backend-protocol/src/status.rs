@@ -94,7 +94,7 @@ impl BackendHandle {
             "identity": snapshot.identity,
             "contract": {
                 "source_commit": server_contract::SOURCE_COMMIT,
-                "server_version": server_contract::SERVER_VERSION,
+                "server_version": snapshot.identity.as_ref().map(|identity| identity.server_version.as_str()).unwrap_or_default(),
                 "revision": server_contract::CONTRACT_REV,
                 "routes": server_contract::catalog().routes.len(),
             },

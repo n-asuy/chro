@@ -1,6 +1,5 @@
-//! Settings and the system screens of the active desktop: what they need,
-//! and the functions that open them (the SwiftUI app's PanelWiring and the
-//! session list's title bar).
+//! Settings and the system screens of the active desktop: what they need, and
+//! the functions that open them.
 pub mod agent_status;
 pub mod feedback;
 pub mod release_notes;

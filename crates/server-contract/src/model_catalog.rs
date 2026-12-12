@@ -296,11 +296,24 @@ mod tests {
             .iter()
             .filter(|m| m.executor == crate::BaseCodingAgent::Codex)
             .collect();
-        assert_eq!(codex.len(), 8);
-        assert_eq!(codex[2].value, "gpt-6.1-terra");
-        assert_eq!(codex[0].default_effort.as_deref(), Some("low"));
-        assert_eq!(codex[1].default_effort.as_deref(), Some("medium"));
-        assert!(!codex[4].effort_levels.contains(&"ultra".into()));
+        assert_eq!(codex.len(), 9);
+        assert_eq!(codex[0].value, "gpt-6.3-astra");
+        assert!(codex[0].effort_levels.contains(&"persistent".into()));
+        assert_eq!(codex[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(codex[1].value, "gpt-6.2-sol");
+        assert_eq!(codex[1].default_effort.as_deref(), Some("low"));
+        assert_eq!(codex[3].value, "gpt-6.1-terra");
+        assert!(!codex[1].effort_levels.contains(&"persistent".into()));
+        assert!(!codex[7].effort_levels.contains(&"ultra".into()));
+
+        let grok: Vec<_> = models
+            .iter()
+            .filter(|m| m.executor == crate::BaseCodingAgent::Grok)
+            .collect();
+        assert_eq!(
+            grok.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(),
+            ["grok-4.7", "grok-4.6", "grok-4.5"]
+        );
     }
 
     #[test]

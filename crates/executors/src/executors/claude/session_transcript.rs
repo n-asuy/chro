@@ -1,6 +1,7 @@
 //! Where Claude Code keeps a session's transcript
 //! (`~/.claude/projects/<project>/<session>.jsonl`).
 
+use crate::agent_spec::AgentExecutionExt;
 use std::path::{Path, PathBuf};
 
 /// The project-dir name Claude Code derives from a working directory: the
@@ -18,10 +19,9 @@ pub(crate) fn project_dir_name(cwd: &Path) -> String {
 /// Where the CLI keeps session transcripts, honoring the same config-dir
 /// override the CLI itself reads.
 pub(crate) fn projects_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+    crate::BaseCodingAgent::ClaudeCode
+        .spec()
+        .config_home()
         .map(|dir| dir.join("projects"))
 }
 

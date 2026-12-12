@@ -100,6 +100,12 @@ impl ::shell::performance_host::PerformanceHost for DesktopPerformanceHost {
         path.exists()
     }
 
+    fn stream_traffic(
+        &self,
+    ) -> std::collections::BTreeMap<String, ui_core::host::traffic::RouteTraffic> {
+        backend_client::traffic::snapshot()
+    }
+
     fn auxiliary_window(&self) -> Option<gpui::AnyWindowHandle> {
         crate::host::edge::window_handle().map(Into::into)
     }

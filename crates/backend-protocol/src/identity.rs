@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityPolicy {
-    StrictBaseline,
+    CompatibleContract,
     UnverifiedTestFixture,
 }
 

@@ -157,23 +157,22 @@ macro_rules! flag {
 }
 
 /// `--agent` names, in `BaseCodingAgent::ALL` order (a test keeps them equal).
-const AGENTS: &[&str] = &[
-    "claude",
-    "codex",
-    "pi",
-    "gemini",
-    "grok",
-    "antigravity",
-    "hermes",
-];
+const AGENTS: &[&str] = &server_contract::BaseCodingAgent::CLI_NAMES;
 
-/// The executor crate's agent named by its `--agent` name.
-fn agent(name: &str) -> Option<executors::BaseCodingAgent> {
-    let wire = server_contract::BaseCodingAgent::from_cli_name(name)?;
-    serde_json::from_value(serde_json::to_value(wire).ok()?).ok()
+fn agent(name: &str) -> Option<server_contract::BaseCodingAgent> {
+    server_contract::BaseCodingAgent::from_cli_name(name)
 }
 
-const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORTS: &[&str] = &[
+    "default",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const THEMES: &[&str] = &["system", "light", "dark"];
 const LANGUAGES: &[&str] = &["en", "ja"];
 const TAB_SIZE_CHOICES: &[&str] = &["2", "4"];
@@ -183,25 +182,19 @@ pub static SETTINGS: &[Setting] = &[
         key: "agent.default",
         kind: Kind::Choice(AGENTS),
         help: "Agent a new session runs with when none is named, as the composer's picker sets it",
-        get: |config| {
-            let wire: Option<server_contract::BaseCodingAgent> =
-                serde_json::to_value(config.executor_profile.executor)
-                    .ok()
-                    .and_then(|value| serde_json::from_value(value).ok());
-            json!(wire.map(server_contract::BaseCodingAgent::cli_name))
-        },
+        get: |config| json!(config.executor_profile.executor.cli_name()),
         set: |config, raw| {
             let executor = match raw {
                 Some(raw) => {
                     let name = raw.to_ascii_lowercase();
                     agent(&name).ok_or_else(|| format!("one of {}", AGENTS.join(", ")))?
                 }
-                None => executors::ExecutorProfileId::default().executor,
+                None => server_contract::ExecutorProfileId::default().executor,
             };
             // Like the composer: a new default agent starts from its default
             // variant, model and effort, since overrides are per agent.
             if config.executor_profile.executor != executor || raw.is_none() {
-                config.executor_profile = executors::ExecutorProfileId::new(executor);
+                config.executor_profile = server_contract::ExecutorProfileId::new(executor);
             } else {
                 config.executor_profile.variant = None;
             }
@@ -568,7 +561,7 @@ mod tests {
         setting.apply(&mut config, Some("Codex")).unwrap();
         assert_eq!(
             config.executor_profile.executor,
-            executors::BaseCodingAgent::Codex
+            server_contract::BaseCodingAgent::Codex
         );
         assert_eq!(config.executor_profile.variant, None);
         assert_eq!(setting.value(&config), json!("codex"));
@@ -591,7 +584,7 @@ mod tests {
         setting.apply(&mut config, Some("antigravity")).unwrap();
         assert_eq!(
             config.executor_profile.executor,
-            executors::BaseCodingAgent::Antigravity
+            server_contract::BaseCodingAgent::Antigravity
         );
         assert_eq!(config.executor_profile.model, None);
         assert_eq!(config.executor_profile.reasoning_effort, None);

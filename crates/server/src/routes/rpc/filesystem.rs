@@ -8,11 +8,16 @@ use axum::{
     Json, Router,
 };
 use filesystem::{
-    DirectoryListResponse, FilesystemError, FilesystemService, WorkspaceEntry,
-    WorkspaceEntryDetail, WorkspaceEntryType, WorkspaceFile,
+    FilesystemError, FilesystemService, WorkspaceEntry, WorkspaceEntryDetail, WorkspaceEntryType,
+    WorkspaceFile,
 };
-use runtime::ProjectFileService;
-use serde::{Deserialize, Serialize};
+use local_runtime::ProjectFileService;
+pub(crate) use server_contract::{
+    CurrentDirectoryResponse, ListDirectoryQuery, WorkspaceEntriesEnvelope, WorkspaceEntriesQuery,
+    WorkspaceEntryResponse, WorkspaceFileEnvelope, WorkspaceFileQuery, WorkspaceFileResponse,
+};
+use server_contract::{DirectoryListResponse, WorkspaceRootQuery, WriteWorkspaceFileRequest};
+
 use std::path::PathBuf;
 
 use super::asset_response::{read_asset, AssetQuery};
@@ -23,22 +28,12 @@ use super::workspace::handle_file_events_ws;
 use crate::asset_roots::AssetRoot;
 use crate::{format_system_time, ApiError, AppState};
 
-#[derive(Debug, Deserialize)]
-pub struct ListDirectoryQuery {
-    path: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CurrentDirectoryResponse {
-    path: String,
-}
-
 async fn list_directory(
     Query(query): Query<ListDirectoryQuery>,
 ) -> Result<Json<DirectoryListResponse>, ApiError> {
     let fs_service = FilesystemService::new();
     let response = fs_service.list_directory(query.path)?;
-    Ok(Json(response))
+    Ok(Json(super::wire::response(response)?))
 }
 
 async fn current_directory() -> Result<Json<CurrentDirectoryResponse>, ApiError> {
@@ -48,95 +43,35 @@ async fn current_directory() -> Result<Json<CurrentDirectoryResponse>, ApiError>
     }))
 }
 
-#[derive(Debug, Deserialize)]
-struct WorkspaceEntriesQuery {
-    /// Absolute path to the workspace root being listed (e.g. an additional
-    /// folder added to the project via "Add Folder to Project").
-    abs_path: String,
-    relative_path: Option<String>,
-    #[serde(default)]
-    recursive: bool,
-    /// Entry payload detail level: "basic" | "full" (default: "full").
-    detail: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceFileQuery {
-    /// Absolute path to the workspace root containing the file.
-    abs_path: String,
-    /// Path to the file relative to `abs_path`.
-    relative_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct WorkspaceEntriesEnvelope {
-    entries: Vec<WorkspaceEntryResponse>,
-}
-
-#[derive(Debug, Serialize)]
-struct WorkspaceFileEnvelope {
-    file: WorkspaceFileResponse,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkspaceEntryResponse {
-    r#type: String,
-    name: String,
-    display_name: String,
-    relative_path: String,
-    extension: Option<String>,
-    has_children: Option<bool>,
-    size: Option<u64>,
-    modified_at: Option<String>,
-    created_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    children: Option<Vec<WorkspaceEntryResponse>>,
-}
-
-#[derive(Debug, Serialize)]
-struct WorkspaceFileResponse {
-    revision: Option<String>,
-    relative_path: String,
-    content: String,
-    size: u64,
-    truncated: bool,
-    modified_at: Option<String>,
-}
-
-impl From<WorkspaceEntry> for WorkspaceEntryResponse {
-    fn from(entry: WorkspaceEntry) -> Self {
-        Self {
-            r#type: match entry.entry_type {
-                WorkspaceEntryType::Directory => "directory".into(),
-                WorkspaceEntryType::File => "file".into(),
-            },
-            name: entry.name,
-            display_name: entry.display_name,
-            relative_path: entry.relative_path,
-            extension: entry.extension,
-            has_children: entry.has_children,
-            size: entry.size,
-            modified_at: format_system_time(entry.modified),
-            created_at: format_system_time(entry.created),
-            children: entry
-                .children
-                .map(|c| c.into_iter().map(WorkspaceEntryResponse::from).collect()),
-        }
+fn workspace_entry(entry: WorkspaceEntry) -> WorkspaceEntryResponse {
+    WorkspaceEntryResponse {
+        r#type: match entry.entry_type {
+            WorkspaceEntryType::Directory => "directory".into(),
+            WorkspaceEntryType::File => "file".into(),
+        },
+        name: entry.name,
+        display_name: entry.display_name,
+        relative_path: entry.relative_path,
+        extension: entry.extension,
+        has_children: entry.has_children,
+        size: entry.size,
+        modified_at: format_system_time(entry.modified),
+        created_at: format_system_time(entry.created),
+        children: entry
+            .children
+            .map(|c| c.into_iter().map(workspace_entry).collect()),
     }
 }
 
-impl From<WorkspaceFile> for WorkspaceFileResponse {
-    fn from(file: WorkspaceFile) -> Self {
-        let revision = super::projects::content_revision(&file.content);
-        Self {
-            revision: Some(revision),
-            relative_path: file.relative_path,
-            content: file.content,
-            size: file.size,
-            truncated: file.truncated,
-            modified_at: format_system_time(file.modified),
-        }
+fn workspace_file(file: WorkspaceFile) -> WorkspaceFileResponse {
+    let revision = file.revision();
+    WorkspaceFileResponse {
+        revision,
+        relative_path: file.relative_path,
+        content: file.content,
+        size: file.size,
+        truncated: file.truncated,
+        modified_at: format_system_time(file.modified),
     }
 }
 
@@ -196,10 +131,7 @@ async fn list_workspace_entries(
     };
 
     Ok(Json(WorkspaceEntriesEnvelope {
-        entries: entries
-            .into_iter()
-            .map(WorkspaceEntryResponse::from)
-            .collect(),
+        entries: entries.into_iter().map(workspace_entry).collect(),
     }))
 }
 
@@ -219,19 +151,8 @@ async fn read_workspace_file(
     let file = read_text_resolving(&service, &query.relative_path, &[root_str.as_str()]).await?;
 
     Ok(Json(WorkspaceFileEnvelope {
-        file: WorkspaceFileResponse::from(file),
+        file: workspace_file(file),
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct WriteWorkspaceFileRequest {
-    /// Absolute path to the workspace root containing the file.
-    abs_path: String,
-    /// Path to the file relative to `abs_path`.
-    relative_path: String,
-    content: String,
-    #[serde(default)]
-    expected_revision: Option<String>,
 }
 
 /// Write a text file under an absolute workspace root.
@@ -255,14 +176,8 @@ async fn write_workspace_file(
         .await?;
 
     Ok(Json(WorkspaceFileEnvelope {
-        file: WorkspaceFileResponse::from(file),
+        file: workspace_file(file),
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceRootQuery {
-    /// Absolute path to the workspace root being watched.
-    abs_path: String,
 }
 
 /// WebSocket stream of file change events under an absolute workspace root.
@@ -344,7 +259,7 @@ mod tests {
 
     #[test]
     fn workspace_reads_include_a_stable_content_revision() {
-        let response = WorkspaceFileResponse::from(WorkspaceFile {
+        let response = workspace_file(WorkspaceFile {
             relative_path: "note.md".into(),
             content: "before".into(),
             size: 6,
@@ -359,6 +274,18 @@ mod tests {
             response.revision.as_deref(),
             Some(super::super::projects::content_revision("after").as_str())
         );
+    }
+
+    #[test]
+    fn previews_do_not_claim_to_be_revisions_of_the_complete_document() {
+        let response = workspace_file(WorkspaceFile {
+            relative_path: "large.md".into(),
+            content: "preview".into(),
+            size: 10_000_000,
+            modified: None,
+            truncated: true,
+        });
+        assert!(response.revision.is_none());
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! The screens pushed above the workspace's left panel (SwiftUI app:
-//! Shell/Router.swift).
+//! The screens pushed above the workspace's left panel.
 
 /// A pushed screen. The root of the stack is the left panel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

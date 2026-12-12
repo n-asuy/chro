@@ -1,6 +1,6 @@
-//! UI- and transport-framework-independent contract for the pinned Chro server.
+//! UI- and transport-framework-independent wire contract for the Chro server.
 //!
-//! The route catalog is generated from `chro-orig`'s exact Git objects. Wire
+//! The route catalog inventories the current mounted server routes. Wire
 //! DTOs live here so the native client, CLI, fixtures, and future server builds
 //! cannot silently invent different JSON shapes.
 //!
@@ -8,7 +8,7 @@
 //! that the `chro` CLI drives.
 
 pub use log_types::DiffScope;
-pub use log_types::SNAPSHOT_PENDING_PATH;
+pub use log_types::{RUN_WINDOW_PATH, SNAPSHOT_PENDING_PATH};
 
 mod approvals;
 mod automations;
@@ -17,15 +17,22 @@ mod cbase;
 mod config;
 mod diagnostics;
 mod directory_map;
+mod feedback;
 mod filesystem;
+pub use feedback::*;
 mod git;
 mod images;
+mod instance;
+mod keyed_stream;
 mod merges;
 pub mod model_catalog;
 pub mod operator;
 mod projects;
+mod rpc;
+pub use rpc::*;
 mod realtime;
 mod remote_hosts;
+mod run_window;
 mod sessions_events;
 mod skills;
 mod stream;
@@ -43,7 +50,6 @@ pub const WEB_PROTOCOL: &str = "1";
 
 pub mod paths {
     pub const APP_EVENTS: &str = "/rpc/events";
-    pub const BROWSER_STREAM: &str = "/streams/browser";
     use crate::{ProjectId, RunId, TaskId};
 
     pub const HEALTH: &str = "/health";
@@ -52,7 +58,6 @@ pub mod paths {
     pub const ENSURE_PROJECT: &str = "/rpc/projects/ensure";
     pub const GENERAL_PROJECT: &str = "/rpc/projects/general";
     pub const TASKS: &str = "/rpc/tasks";
-    pub const TASK_RUNS: &str = "/rpc/task-runs";
     pub const EXECUTIONS_CLAUDE: &str = "/rpc/executions/claude";
     pub const TASKS_REORDER: &str = "/rpc/tasks/reorder";
     pub const APPROVALS: &str = "/rpc/approvals";
@@ -244,30 +249,8 @@ pub mod paths {
         format!("/rpc/task-runs/{run_id}/branches")
     }
 
-    pub fn run_executions(run_id: RunId) -> String {
-        format!("/rpc/task-runs/{run_id}/executions")
-    }
-
-    pub fn run_status(run_id: RunId) -> String {
-        format!("/rpc/task-runs/{run_id}/status")
-    }
-
-    pub fn run_logs(run_id: RunId) -> String {
-        format!("/rpc/task-runs/{run_id}/logs")
-    }
-
     pub fn run_abort_conflicts(run_id: RunId) -> String {
         format!("/rpc/task-runs/{run_id}/conflicts/abort")
-    }
-
-    pub const MERGES: &str = "/rpc/merges";
-
-    pub fn merge_status(merge_id: crate::MergeId) -> String {
-        format!("/rpc/merges/{merge_id}/status")
-    }
-
-    pub fn merge_revert(merge_id: crate::MergeId) -> String {
-        format!("/rpc/merges/{merge_id}/revert")
     }
 
     pub fn task_messages(task_id: TaskId) -> String {
@@ -322,6 +305,18 @@ pub mod paths {
         format!("/rpc/tasks/{task_id}/referenced-by")
     }
 
+    /// The session's references with one edge per counterpart: repeated
+    /// edges of one kind to one session or path (a handoff per delivery,
+    /// say) collapse to the first.
+    pub fn task_context_refs_per_counterpart(task_id: TaskId) -> String {
+        format!("/rpc/tasks/{task_id}/context-refs?per=counterpart")
+    }
+
+    /// [`task_referenced_by`] with one edge per referencing session and kind.
+    pub fn task_referenced_by_per_counterpart(task_id: TaskId) -> String {
+        format!("/rpc/tasks/{task_id}/referenced-by?per=counterpart")
+    }
+
     pub fn task_pending_question(task_id: TaskId) -> String {
         format!("/rpc/tasks/{task_id}/pending-question")
     }
@@ -358,16 +353,42 @@ pub mod paths {
         format!("/rpc/tasks/{task_id}/cancel")
     }
 
-    pub fn task_runs_stream(task_id: TaskId) -> String {
-        format!("/streams/tasks/{task_id}/runs")
+    /// A task's run stream. With a window, the snapshot holds the newest
+    /// `window` runs plus any still running, and says at
+    /// [`crate::RUN_WINDOW_PATH`] whether older runs exist; without one it
+    /// holds every run.
+    pub fn task_runs_stream(task_id: TaskId, window: Option<usize>) -> String {
+        match window {
+            Some(window) => format!("/streams/tasks/{task_id}/runs?window={window}"),
+            None => format!("/streams/tasks/{task_id}/runs"),
+        }
     }
 
     pub fn task_drafts_stream(project_id: ProjectId) -> String {
         format!("{TASK_DRAFT_STREAM}?project_id={project_id}")
     }
 
-    pub fn task_sessions_stream(task_id: TaskId) -> String {
-        format!("/streams/tasks/{task_id}/sessions")
+    /// A task's session stream. With a window, the snapshot holds the
+    /// sessions of the runs the same run-stream window holds.
+    pub fn task_sessions_stream(task_id: TaskId, window: Option<usize>) -> String {
+        match window {
+            Some(window) => format!("/streams/tasks/{task_id}/sessions?window={window}"),
+            None => format!("/streams/tasks/{task_id}/sessions"),
+        }
+    }
+
+    /// One page of a task's turns: its runs, newest first, with the sessions
+    /// that prompted them.
+    pub fn task_turns(task_id: TaskId, start: crate::TurnPageStart, limit: usize) -> String {
+        match start {
+            crate::TurnPageStart::Newest => format!("/rpc/tasks/{task_id}/turns?limit={limit}"),
+            crate::TurnPageStart::Before(run_id) => {
+                format!("/rpc/tasks/{task_id}/turns?limit={limit}&before={run_id}")
+            }
+            crate::TurnPageStart::Through(run_id) => {
+                format!("/rpc/tasks/{task_id}/turns?limit={limit}&through={run_id}")
+            }
+        }
     }
 
     pub fn session_queue_stream(task_id: TaskId) -> String {
@@ -482,7 +503,7 @@ pub use approvals::*;
 pub use automations::*;
 pub use catalog::{
     catalog, typed_binding, ContractCatalog, HttpMethod, RouteSpec, SupportLevel, Transport,
-    TypedRouteBinding, CONTRACT_REV, SERVER_VERSION, SOURCE_COMMIT, TYPED_ROUTE_BINDINGS,
+    TypedRouteBinding, CONTRACT_REV, SOURCE_COMMIT, TYPED_ROUTE_BINDINGS,
 };
 pub use cbase::*;
 pub use config::*;
@@ -491,10 +512,13 @@ pub use directory_map::*;
 pub use filesystem::*;
 pub use git::*;
 pub use images::*;
+pub use instance::*;
+pub use keyed_stream::{KeyedEvent, KeyedPatchReader};
 pub use merges::*;
 pub use projects::*;
 pub use realtime::*;
 pub use remote_hosts::*;
+pub use run_window::{RunWindow, WindowRow};
 pub use sessions_events::*;
 pub use skills::*;
 pub use stream::StreamFrame;
@@ -622,8 +646,25 @@ mod path_tests {
             "/rpc/task-runs/00000000-0000-0000-0000-000000000000/with-task"
         );
         assert_eq!(
-            paths::task_sessions_stream(task_id),
+            paths::task_sessions_stream(task_id, None),
             "/streams/tasks/00000000-0000-0000-0000-000000000000/sessions"
+        );
+        assert_eq!(
+            paths::task_sessions_stream(task_id, Some(50)),
+            "/streams/tasks/00000000-0000-0000-0000-000000000000/sessions?window=50"
+        );
+        assert_eq!(
+            paths::task_runs_stream(task_id, Some(50)),
+            "/streams/tasks/00000000-0000-0000-0000-000000000000/runs?window=50"
+        );
+        let run_id = crate::RunId::from_uuid(uuid::Uuid::nil());
+        assert_eq!(
+            paths::task_turns(task_id, crate::TurnPageStart::Before(run_id), 50),
+            "/rpc/tasks/00000000-0000-0000-0000-000000000000/turns?limit=50&before=00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            paths::task_turns(task_id, crate::TurnPageStart::Through(run_id), 5),
+            "/rpc/tasks/00000000-0000-0000-0000-000000000000/turns?limit=5&through=00000000-0000-0000-0000-000000000000"
         );
         assert_eq!(
             paths::task_drafts_stream(crate::ProjectId::from_uuid(uuid::Uuid::nil())),

@@ -1,5 +1,4 @@
-//! The phone's colours and type: the SwiftUI app's `ColorTokens` and
-//! `Typography` (the desktop's web tokens), light and dark.
+//! The phone's colours and type: the desktop's web tokens, light and dark.
 use gpui::{px, rgb, rgba, App, FontWeight, Global, Hsla, Pixels, SharedString, Styled};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -169,7 +168,7 @@ pub trait TextStyled: Styled + Sized {
 
 impl<T: Styled> TextStyled for T {}
 
-/// Inter's own line height; GPUI's default (1.618) sets text looser than the SwiftUI app.
+/// Inter's own line height; GPUI's default (1.618) sets text looser.
 pub const NATURAL_LINE_HEIGHT: f32 = 1.21;
 
 pub const FAMILY: &str = "Inter";
@@ -202,8 +201,7 @@ impl Theme {
 
     /// Registers the bundled Inter and JetBrains Mono and sets the theme.
     pub fn install(appearance: Appearance, cx: &mut App) {
-        let inter: &'static [u8] =
-            include_bytes!("../ChroMobile/Resources/Fonts/InterVariable.ttf");
+        let inter: &'static [u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
         let mono: &'static [u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
         if let Err(error) = cx.text_system().add_fonts(vec![inter.into(), mono.into()]) {
             tracing::error!(%error, "could not register the bundled fonts");

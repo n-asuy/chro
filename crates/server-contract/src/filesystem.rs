@@ -77,7 +77,7 @@ pub struct WorkspaceEntryResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceFileResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub revision: Option<String>,
     pub relative_path: String,
     pub content: String,

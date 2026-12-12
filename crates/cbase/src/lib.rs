@@ -117,6 +117,10 @@ pub fn query_cached_page(
 pub struct PersistInput {
     /// Relative path of the `.cbase` file to write.
     pub base_path: String,
+    /// Revision returned when the source document was read. Legacy requests
+    /// decode, but cannot overwrite a document without a concurrency guard.
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     /// The structurally updated definition (new columns/sort/filters).
     pub definition: CbaseDefinition,
     /// The effective property schema, used to backfill referenced properties.
@@ -129,6 +133,11 @@ pub struct PersistInput {
 /// Backfill any referenced-but-undeclared properties from the effective schema,
 /// then serialize the definition to `.cbase` YAML ready to write to disk.
 pub fn prepare_persist(input: &PersistInput) -> Result<String, CbaseError> {
+    if input.expected_revision.as_deref().is_none_or(str::is_empty) {
+        return Err(CbaseError::Parse(
+            "expectedRevision is required; reload before saving".into(),
+        ));
+    }
     let definition = ensure_referenced_properties(input.definition.clone(), &input.properties);
     serialize_cbase(&definition)
 }
@@ -155,6 +164,17 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn persist_requires_the_revision_of_the_document_being_edited() {
+        let input: PersistInput = serde_json::from_value(json!({
+            "basePath": "tasks.cbase",
+            "definition": parse_cbase("TABLE title", None).unwrap(),
+            "properties": {}
+        }))
+        .unwrap();
+        assert!(prepare_persist(&input).is_err());
     }
 
     #[test]

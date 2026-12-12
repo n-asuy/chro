@@ -10,6 +10,7 @@ license = "Apache-2.0"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+server-contract = { path = "../../crates/server-contract" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.10", features = ["serde", "v4", "js"] }
@@ -23,3 +24,7 @@ console_panic_hook = ["console_error_panic_hook"]
 [dependencies.console_error_panic_hook]
 version = "0.1"
 optional = true
+
+[build-dependencies]
+# worker-macros parses full function bodies but does not enable syn's AST feature.
+syn = { version = "2", features = ["full"] }

@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use backend_client::{
-    BackendClient, ProjectEntriesQuery, ProjectId, RunId, WorkspaceScope, WriteBinaryFileMultipart,
+    ProjectEntriesQuery, ProjectId, RunId, WorkspaceScope, WriteBinaryFileMultipart,
 };
 use server_contract::{
     CopyEntryRequest, CreateDirectoryRequest, MediaQuery, RenameEntryRequest,
@@ -168,243 +168,261 @@ async fn run_absolute_path(
 
 #[tokio::test]
 async fn workspace_scope_preserves_project_run_boundaries_and_reserved_paths() {
-    let app = Router::new()
-        .route("/rpc/projects/:id/entries", get(project_entries))
-        .route("/rpc/task-runs/:id/entries", get(run_entries))
-        .route("/rpc/projects/:id/file", get(project_file_get))
-        .route("/rpc/task-runs/:id/file", get(run_file_get))
-        .route("/rpc/projects/:id/media", get(media))
-        .route("/rpc/task-runs/:id/media", get(media))
-        .route("/rpc/projects/:id/reveal-in-finder", post(reveal))
-        .route("/rpc/task-runs/:id/reveal-in-finder", post(reveal))
-        .route("/rpc/task-runs/:id/absolute-path", get(run_absolute_path));
-    let (address, _server) = super::support::serve(app).await;
-    let client = BackendClient::new(address);
-    let project = ProjectId::from_uuid(Uuid::from_u128(1));
-    let run = RunId::from_uuid(Uuid::from_u128(2));
-    let query = ProjectEntriesQuery {
-        relative_path: Some("src/日本語 #1".into()),
-        recursive: true,
-        detail: Some("full".into()),
-    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let app = Router::new()
+                .route("/rpc/projects/:id/entries", get(project_entries))
+                .route("/rpc/task-runs/:id/entries", get(run_entries))
+                .route("/rpc/projects/:id/file", get(project_file_get))
+                .route("/rpc/task-runs/:id/file", get(run_file_get))
+                .route("/rpc/projects/:id/media", get(media))
+                .route("/rpc/task-runs/:id/media", get(media))
+                .route("/rpc/projects/:id/reveal-in-finder", post(reveal))
+                .route("/rpc/task-runs/:id/reveal-in-finder", post(reveal))
+                .route("/rpc/task-runs/:id/absolute-path", get(run_absolute_path));
+            let (address, _server) = super::support::serve(app).await;
+            let client = backend_client::native_client(address);
+            let project = ProjectId::from_uuid(Uuid::from_u128(1));
+            let run = RunId::from_uuid(Uuid::from_u128(2));
+            let query = ProjectEntriesQuery {
+                relative_path: Some("src/日本語 #1".into()),
+                recursive: true,
+                detail: Some("full".into()),
+            };
 
-    client
-        .list_workspace_entries(WorkspaceScope::Project(project), &query)
-        .await
-        .unwrap();
-    client
-        .list_workspace_entries(WorkspaceScope::Run(run), &query)
-        .await
-        .unwrap();
-    let path = "src/日本語 #1?a&b.md";
-    assert_eq!(
-        client
-            .read_workspace_file(WorkspaceScope::Project(project), path)
-            .await
-            .unwrap()
-            .file
-            .content,
-        "project"
-    );
-    assert_eq!(
-        client
-            .read_workspace_file(WorkspaceScope::Run(run), path)
-            .await
-            .unwrap()
-            .file
-            .content,
-        "run"
-    );
-    for scope in [WorkspaceScope::Project(project), WorkspaceScope::Run(run)] {
-        assert!(client
-            .list_workspace_media(scope, &MediaQuery { limit: Some(12) })
-            .await
-            .unwrap()
-            .items
-            .is_empty());
-        client
-            .reveal_workspace_file(scope, "src/main.rs")
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        client
-            .resolve_run_absolute_path(run, "src/main.rs")
-            .await
-            .unwrap(),
-        "/tmp/worktree/src/main.rs"
-    );
+            client
+                .list_workspace_entries(WorkspaceScope::Project(project), &query)
+                .await
+                .unwrap();
+            client
+                .list_workspace_entries(WorkspaceScope::Run(run), &query)
+                .await
+                .unwrap();
+            let path = "src/日本語 #1?a&b.md";
+            assert_eq!(
+                client
+                    .read_workspace_file(WorkspaceScope::Project(project), path)
+                    .await
+                    .unwrap()
+                    .file
+                    .content,
+                "project"
+            );
+            assert_eq!(
+                client
+                    .read_workspace_file(WorkspaceScope::Run(run), path)
+                    .await
+                    .unwrap()
+                    .file
+                    .content,
+                "run"
+            );
+            for scope in [WorkspaceScope::Project(project), WorkspaceScope::Run(run)] {
+                assert!(client
+                    .list_workspace_media(scope, &MediaQuery { limit: Some(12) })
+                    .await
+                    .unwrap()
+                    .items
+                    .is_empty());
+                client
+                    .reveal_workspace_file(scope, "src/main.rs")
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                client
+                    .resolve_run_absolute_path(run, "src/main.rs")
+                    .await
+                    .unwrap(),
+                "/tmp/worktree/src/main.rs"
+            );
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn project_mutations_use_exact_methods_and_wire_shapes() {
-    let app = Router::new()
-        .route(
-            "/rpc/projects/:id/file",
-            put(write_file).delete(delete_file),
-        )
-        .route("/rpc/projects/:id/directory", post(directory))
-        .route("/rpc/projects/:id/rename", post(rename))
-        .route("/rpc/projects/:id/copy", post(copy))
-        .route("/rpc/projects/:id/binary-file", post(binary_file));
-    let (address, _server) = super::support::serve(app).await;
-    let client = BackendClient::new(address);
-    let project = ProjectId::from_uuid(Uuid::from_u128(1));
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let app = Router::new()
+                .route(
+                    "/rpc/projects/:id/file",
+                    put(write_file).delete(delete_file),
+                )
+                .route("/rpc/projects/:id/directory", post(directory))
+                .route("/rpc/projects/:id/rename", post(rename))
+                .route("/rpc/projects/:id/copy", post(copy))
+                .route("/rpc/projects/:id/binary-file", post(binary_file));
+            let (address, _server) = super::support::serve(app).await;
+            let client = backend_client::native_client(address);
+            let project = ProjectId::from_uuid(Uuid::from_u128(1));
 
-    client
-        .write_project_file(
-            project,
-            &WriteProjectFileRequest {
-                relative_path: "notes/a.md".into(),
-                content: "saved".into(),
-                expected_revision: Some("sha256:before".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        client
-            .delete_project_file(project, "notes/a.md")
-            .await
-            .unwrap()
-            .deleted_path,
-        "notes/a.md"
-    );
-    assert_eq!(
-        client
-            .create_project_directory(
-                project,
-                &CreateDirectoryRequest {
-                    relative_path: "new".into(),
-                },
-            )
-            .await
-            .unwrap()
-            .entry
-            .relative_path,
-        "new"
-    );
-    assert_eq!(
-        client
-            .rename_project_entry(
-                project,
-                &RenameEntryRequest {
-                    old_relative_path: "old.md".into(),
-                    new_relative_path: "new.md".into(),
-                },
-            )
-            .await
-            .unwrap()
-            .new_relative_path,
-        "new.md"
-    );
-    assert_eq!(
-        client
-            .copy_project_entry(
-                project,
-                &CopyEntryRequest {
-                    source_relative_path: "old.md".into(),
-                    dest_relative_path: "copy.md".into(),
-                },
-            )
-            .await
-            .unwrap()
-            .entry
-            .relative_path,
-        "copy.md"
-    );
-    assert_eq!(
-        client
-            .upload_project_binary_file(
-                project,
-                &WriteBinaryFileMultipart {
-                    relative_path: "screens/preview.png".into(),
-                    file: b"PNGDATA".to_vec(),
-                },
-            )
-            .await
-            .unwrap()
-            .mime_type,
-        "image/png"
-    );
+            client
+                .write_project_file(
+                    project,
+                    &WriteProjectFileRequest {
+                        relative_path: "notes/a.md".into(),
+                        content: "saved".into(),
+                        expected_revision: Some("sha256:before".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .delete_project_file(project, "notes/a.md")
+                    .await
+                    .unwrap()
+                    .deleted_path,
+                "notes/a.md"
+            );
+            assert_eq!(
+                client
+                    .create_project_directory(
+                        project,
+                        &CreateDirectoryRequest {
+                            relative_path: "new".into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .entry
+                    .relative_path,
+                "new"
+            );
+            assert_eq!(
+                client
+                    .rename_project_entry(
+                        project,
+                        &RenameEntryRequest {
+                            old_relative_path: "old.md".into(),
+                            new_relative_path: "new.md".into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .new_relative_path,
+                "new.md"
+            );
+            assert_eq!(
+                client
+                    .copy_project_entry(
+                        project,
+                        &CopyEntryRequest {
+                            source_relative_path: "old.md".into(),
+                            dest_relative_path: "copy.md".into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .entry
+                    .relative_path,
+                "copy.md"
+            );
+            assert_eq!(
+                client
+                    .upload_project_binary_file(
+                        project,
+                        &WriteBinaryFileMultipart {
+                            relative_path: "screens/preview.png".into(),
+                            file: b"PNGDATA".to_vec(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .mime_type,
+                "image/png"
+            );
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn attached_roots_use_absolute_root_endpoints_and_preserve_save_conflicts() {
-    async fn entries(
-        Query(query): Query<server_contract::WorkspaceEntriesQuery>,
-        headers: HeaderMap,
-    ) -> Json<serde_json::Value> {
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
-        assert_eq!(query.abs_path, "/tmp/extra 日本語 #1");
-        assert!(!query.recursive);
-        assert_eq!(query.detail.as_deref(), Some("full"));
-        Json(serde_json::json!({"entries": []}))
-    }
-    async fn read(
-        Query(query): Query<server_contract::WorkspaceFileQuery>,
-    ) -> Json<serde_json::Value> {
-        assert_eq!(query.abs_path, "/tmp/extra 日本語 #1");
-        assert_eq!(query.relative_path, "notes/a.md");
-        Json(file(&query.relative_path, "attached"))
-    }
-    async fn save(Json(request): Json<serde_json::Value>) -> (StatusCode, String) {
-        assert_eq!(request["abs_path"], "/tmp/extra 日本語 #1");
-        assert_eq!(request["relative_path"], "notes/a.md");
-        assert_eq!(request["content"], "saved");
-        assert_eq!(request["expected_revision"], "sha256:before");
-        (
-            StatusCode::CONFLICT,
-            "file revision conflict; reload before saving".into(),
-        )
-    }
-    let app = Router::new()
-        .route("/rpc/filesystem/workspace-entries", get(entries))
-        .route("/rpc/filesystem/workspace-file", get(read).put(save));
-    let (address, server) = super::support::serve(app).await;
-    let client = BackendClient::with_bearer_token(address, "test-token");
-    assert!(client
-        .list_attached_workspace_entries("/tmp/extra 日本語 #1", false)
-        .await
-        .unwrap()
-        .entries
-        .is_empty());
-    let document = client
-        .read_attached_workspace_file("/tmp/extra 日本語 #1", "notes/a.md")
-        .await
-        .unwrap()
-        .file;
-    assert_eq!(document.content, "attached");
-    assert_eq!(document.revision.as_deref(), Some("sha256:test"));
-    let error = client
-        .write_attached_workspace_file(
-            "/tmp/extra 日本語 #1",
-            &WriteProjectFileRequest {
-                relative_path: "notes/a.md".into(),
-                content: "saved".into(),
-                expected_revision: Some("sha256:before".into()),
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("file revision conflict"));
-    server.abort();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            async fn entries(
+                Query(query): Query<server_contract::WorkspaceEntriesQuery>,
+                headers: HeaderMap,
+            ) -> Json<serde_json::Value> {
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
+                assert_eq!(query.abs_path, "/tmp/extra 日本語 #1");
+                assert!(!query.recursive);
+                assert_eq!(query.detail.as_deref(), Some("full"));
+                Json(serde_json::json!({"entries": []}))
+            }
+            async fn read(
+                Query(query): Query<server_contract::WorkspaceFileQuery>,
+            ) -> Json<serde_json::Value> {
+                assert_eq!(query.abs_path, "/tmp/extra 日本語 #1");
+                assert_eq!(query.relative_path, "notes/a.md");
+                Json(file(&query.relative_path, "attached"))
+            }
+            async fn save(Json(request): Json<serde_json::Value>) -> (StatusCode, String) {
+                assert_eq!(request["abs_path"], "/tmp/extra 日本語 #1");
+                assert_eq!(request["relative_path"], "notes/a.md");
+                assert_eq!(request["content"], "saved");
+                assert_eq!(request["expected_revision"], "sha256:before");
+                (
+                    StatusCode::CONFLICT,
+                    "file revision conflict; reload before saving".into(),
+                )
+            }
+            let app = Router::new()
+                .route("/rpc/filesystem/workspace-entries", get(entries))
+                .route("/rpc/filesystem/workspace-file", get(read).put(save));
+            let (address, server) = super::support::serve(app).await;
+            let client = backend_client::native_client_with_bearer(address, "test-token");
+            assert!(client
+                .list_attached_workspace_entries("/tmp/extra 日本語 #1", false)
+                .await
+                .unwrap()
+                .entries
+                .is_empty());
+            let document = client
+                .read_attached_workspace_file("/tmp/extra 日本語 #1", "notes/a.md")
+                .await
+                .unwrap()
+                .file;
+            assert_eq!(document.content, "attached");
+            assert_eq!(document.revision.as_deref(), Some("sha256:test"));
+            let error = client
+                .write_attached_workspace_file(
+                    "/tmp/extra 日本語 #1",
+                    &WriteProjectFileRequest {
+                        relative_path: "notes/a.md".into(),
+                        content: "saved".into(),
+                        expected_revision: Some("sha256:before".into()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("file revision conflict"));
+            server.abort();
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn attached_root_file_events_authenticate_and_resync_before_changes() {
-    async fn root_events(
-        Query(query): Query<std::collections::HashMap<String, String>>,
-        headers: HeaderMap,
-        ws: axum::extract::WebSocketUpgrade,
-    ) -> axum::response::Response {
-        assert_eq!(
-            query.get("abs_path").map(String::as_str),
-            Some("/tmp/extra 日本語 #1")
-        );
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
-        ws.on_upgrade(|mut socket| async move {
-            socket
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            async fn root_events(
+                Query(query): Query<std::collections::HashMap<String, String>>,
+                headers: HeaderMap,
+                ws: axum::extract::WebSocketUpgrade,
+            ) -> axum::response::Response {
+                assert_eq!(
+                    query.get("abs_path").map(String::as_str),
+                    Some("/tmp/extra 日本語 #1")
+                );
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
+                ws.on_upgrade(|mut socket| async move {
+                    socket
                 .send(axum::extract::ws::Message::Text(
                     serde_json::json!({
                         "event_type": "created", "relative_path": "new.md", "is_directory": false,
@@ -413,80 +431,94 @@ async fn attached_root_file_events_authenticate_and_resync_before_changes() {
                 ))
                 .await
                 .unwrap();
+                })
+            }
+            let app =
+                Router::new().route("/rpc/filesystem/workspace-file-events", get(root_events));
+            let (address, server) = super::support::serve(app).await;
+            let client = backend_client::native_client_with_bearer(address, "test-token");
+            let mut changes = client.subscribe_attached_workspace_files("/tmp/extra 日本語 #1");
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+                    .await
+                    .unwrap(),
+                Some(None)
+            );
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+                    .await
+                    .unwrap(),
+                Some(Some("new.md".into()))
+            );
+            drop(changes);
+            server.abort();
         })
-    }
-    let app = Router::new().route("/rpc/filesystem/workspace-file-events", get(root_events));
-    let (address, server) = super::support::serve(app).await;
-    let client = BackendClient::with_bearer_token(address, "test-token");
-    let mut changes = client.subscribe_attached_workspace_files("/tmp/extra 日本語 #1");
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap(),
-        Some(None)
-    );
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap(),
-        Some(Some("new.md".into()))
-    );
-    drop(changes);
-    server.abort();
+        .await;
 }
 
 #[tokio::test]
 async fn run_saves_preserve_revisions_and_conflict_details() {
-    let app = Router::new().route("/rpc/task-runs/:id/file", get(run_file_get).put(write_file));
-    let (address, _server) = super::support::serve(app).await;
-    let client = BackendClient::new(address);
-    let scope = WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(2)));
-    let read = client
-        .read_workspace_file(scope, "notes/a.md")
-        .await
-        .unwrap();
-    assert_eq!(read.file.revision.as_deref(), Some("sha256:test"));
-    let saved = client
-        .write_workspace_file(
-            scope,
-            &WriteProjectFileRequest {
-                relative_path: "notes/a.md".into(),
-                content: "saved".into(),
-                expected_revision: Some("sha256:before".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(saved.file.revision.as_deref(), Some("sha256:test"));
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let app =
+                Router::new().route("/rpc/task-runs/:id/file", get(run_file_get).put(write_file));
+            let (address, _server) = super::support::serve(app).await;
+            let client = backend_client::native_client(address);
+            let scope = WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(2)));
+            let read = client
+                .read_workspace_file(scope, "notes/a.md")
+                .await
+                .unwrap();
+            assert_eq!(read.file.revision.as_deref(), Some("sha256:test"));
+            let saved = client
+                .write_workspace_file(
+                    scope,
+                    &WriteProjectFileRequest {
+                        relative_path: "notes/a.md".into(),
+                        content: "saved".into(),
+                        expected_revision: Some("sha256:before".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.file.revision.as_deref(), Some("sha256:test"));
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn name_resolution_uses_each_scopes_index_and_preserves_a_confirmed_miss() {
-    async fn resolve(
-        Query(query): Query<std::collections::HashMap<String, String>>,
-    ) -> Json<serde_json::Value> {
-        assert_eq!(query.get("name").map(String::as_str), Some("日本語 #1.md"));
-        Json(serde_json::json!({"root":"/fixture", "relative_path":"notes/日本語 #1.md"}))
-    }
-    let app = Router::new()
-        .route("/rpc/projects/:id/resolve-file", get(resolve))
-        .route("/rpc/task-runs/:id/resolve-file", get(resolve));
-    let (address, _server) = super::support::serve(app).await;
-    let client = BackendClient::new(address);
-    for scope in [
-        WorkspaceScope::Project(ProjectId::from_uuid(Uuid::from_u128(1))),
-        WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(2))),
-    ] {
-        let resolved = client
-            .resolve_workspace_file(scope, "日本語 #1.md")
-            .await
-            .unwrap();
-        assert_eq!(
-            resolved.relative_path.as_deref(),
-            Some("notes/日本語 #1.md")
-        );
-        assert_eq!(resolved.root.as_deref(), Some("/fixture"));
-    }
-    let miss: server_contract::ResolveFileResponse = serde_json::from_str("{}").unwrap();
-    assert!(miss.relative_path.is_none());
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            async fn resolve(
+                Query(query): Query<std::collections::HashMap<String, String>>,
+            ) -> Json<serde_json::Value> {
+                assert_eq!(query.get("name").map(String::as_str), Some("日本語 #1.md"));
+                Json(serde_json::json!({"root":"/fixture", "relative_path":"notes/日本語 #1.md"}))
+            }
+            let app = Router::new()
+                .route("/rpc/projects/:id/resolve-file", get(resolve))
+                .route("/rpc/task-runs/:id/resolve-file", get(resolve));
+            let (address, _server) = super::support::serve(app).await;
+            let client = backend_client::native_client(address);
+            for scope in [
+                WorkspaceScope::Project(ProjectId::from_uuid(Uuid::from_u128(1))),
+                WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(2))),
+            ] {
+                let resolved = client
+                    .resolve_workspace_file(scope, "日本語 #1.md")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resolved.relative_path.as_deref(),
+                    Some("notes/日本語 #1.md")
+                );
+                assert_eq!(resolved.root.as_deref(), Some("/fixture"));
+            }
+            let miss: server_contract::ResolveFileResponse = serde_json::from_str("{}").unwrap();
+            assert!(miss.relative_path.is_none());
+        })
+        .await;
 }

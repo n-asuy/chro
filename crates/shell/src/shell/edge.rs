@@ -9,6 +9,19 @@ use crate::edge::{
 };
 use gpui::{point, FontWeight, PaintOrderedParent};
 
+/// How often the edge steps while a timer or transition is pending.
+const EDGE_STEP_INTERVAL: Duration = Duration::from_millis(8);
+
+/// The edge window's event sources and the task that steps it. Dropped
+/// with the shell, which stops them.
+pub(super) struct EdgeDriver {
+    wake: futures::channel::mpsc::UnboundedSender<()>,
+    _pump: Task<()>,
+    _input: Option<Task<()>>,
+    _read_state: Task<()>,
+    _displays: gpui::Subscription,
+}
+
 impl ChroShell {
     pub(crate) fn edge_capture_help(&self) -> &'static str {
         self.text(T::EdgeCaptureHelp)
@@ -63,7 +76,7 @@ impl ChroShell {
     }
 
     pub fn close_edge_panel(&mut self, cx: &mut Context<Self>) {
-        self.reset_edge_side_panel();
+        self.reset_edge_side_panel(cx);
         self.edge.dismiss_panel();
         self.session_cards.active_card = None;
         self.api.set_card_stats_scope("edge", None);
@@ -118,36 +131,93 @@ impl ChroShell {
     /// The backend task an edge id names. Edge ids are the task id's string
     /// form; the id is parsed once and looked up in the feed's index, so a
     /// list resolving each of its rows never scans or formats the feed.
-    pub(super) fn edge_backend_task(&self, id: &str) -> Option<&backend_protocol::Task> {
+    pub(super) fn edge_backend_task<'a>(
+        &self,
+        id: &str,
+        cx: &'a App,
+    ) -> Option<&'a backend_protocol::Task> {
         let task_id = id.parse::<TaskId>().ok()?;
-        self.session_state.backend_task(task_id)
+        self.sessions.read(cx).backend_task(task_id)
     }
 
-    pub fn start_edge_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |shell, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(8))
-                .await;
-            let _profile = crate::metrics::idle::scope("edge.poll");
-            if !shell
-                .update_in(cx, |shell, window, cx| {
-                    if shell.edge_platform().window().is_none() {
-                        return false;
+    /// Starts the edge's event sources: the platform's global input, the
+    /// read watermarks other windows publish, and display changes. The edge
+    /// steps when one of them, a render or a presence change wakes it, and
+    /// keeps stepping only while a timer or transition is pending.
+    pub fn start_edge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (wake, mut wakes) = futures::channel::mpsc::unbounded::<()>();
+        let handle = window.window_handle();
+        let pump = cx.spawn(async move |shell, cx| {
+            while wakes.next().await.is_some() {
+                loop {
+                    while wakes.try_recv().is_ok() {}
+                    let _profile = crate::metrics::idle::scope("edge.step");
+                    let pending = cx.update_window(handle, |_, window, cx| {
+                        shell.update(cx, |shell, cx| shell.edge_step(window, cx))
+                    });
+                    match pending {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => break,
+                        Ok(Err(_)) | Err(_) => return,
                     }
-                    shell.edge_tick(window, cx);
-                    true
-                })
-                .is_ok_and(|alive| alive)
-            {
-                break;
+                    cx.background_executor().timer(EDGE_STEP_INTERVAL).await;
+                }
             }
-        })
-        .detach();
+        });
+        let input = self.edge_platform().input().map(|mut samples| {
+            cx.spawn(async move |shell, cx| {
+                while let Some(sample) = samples.next().await {
+                    let delivered = shell.update(cx, |shell, _| {
+                        shell.edge.input = Some(sample);
+                        shell.wake_edge();
+                    });
+                    if delivered.is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+        let mut published = crate::session_read_state::watch();
+        let read_state = cx.spawn(async move |shell, cx| {
+            while published.next().await.is_some() {
+                if shell
+                    .update(cx, |shell, cx| shell.edge_apply_data(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        // Screens come and go or change size: the edge docks again.
+        let shell = cx.weak_entity();
+        let displays = cx.observe_displays(move |_, cx| {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.dock_edge_panel_frame(window, true, cx)
+                })
+            });
+        });
+        self.edge_driver = Some(EdgeDriver {
+            wake,
+            _pump: pump,
+            _input: input,
+            _read_state: read_state,
+            _displays: displays,
+        });
+        self.wake_edge();
     }
 
-    pub(super) fn edge_dots(&self) -> Vec<Dot> {
-        self.session_state
-            .backend_tasks
+    /// Asks for an edge step; wakes coalesce into one.
+    pub fn wake_edge(&self) {
+        if let Some(driver) = &self.edge_driver {
+            let _ = driver.wake.unbounded_send(());
+        }
+    }
+
+    pub(super) fn edge_dots(&self, cx: &App) -> Vec<Dot> {
+        self.sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .filter(|task| !matches!(task.status, TaskStatus::Cancelled))
             .map(|task| {
@@ -155,29 +225,27 @@ impl ChroShell {
                     &self.draft_ui_state,
                     &task.id.to_string(),
                 );
-                let status = if task.awaiting_input {
-                    Status::Waiting
-                } else if task.active_session_id.is_some() {
-                    Status::Running
-                } else {
-                    match crate::session_read_state::marker(
-                        task,
-                        viewed,
-                        self.automations.store.is_quiet(task.id),
-                    ) {
-                        crate::session_read_state::TaskStatusMarker::FailedUnread => {
-                            Status::Waiting
-                        }
-                        crate::session_read_state::TaskStatusMarker::CompletedUnread => {
-                            Status::Done
-                        }
-                        _ => Status::Idle,
-                    }
+                let activity = self.session_activity(task, cx);
+                // The inbox's attention state: a question or a failure asks
+                // for the user, an unread result is done.
+                let status = match crate::inbox::session_state(
+                    task,
+                    activity,
+                    viewed,
+                    self.automations.store.is_quiet(task.id),
+                ) {
+                    Some(
+                        crate::session_card::SessionCardStatus::Waiting
+                        | crate::session_card::SessionCardStatus::Failed,
+                    ) => Status::Waiting,
+                    Some(crate::session_card::SessionCardStatus::Running) => Status::Running,
+                    Some(crate::session_card::SessionCardStatus::Completed) => Status::Done,
+                    None => Status::Idle,
                 };
                 Dot {
                     id: task.id.to_string(),
                     status,
-                    awaiting_input: task.awaiting_input,
+                    awaiting_input: activity.needs_input(),
                     updated: task.updated_at.timestamp_millis(),
                     viewed: viewed
                         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
@@ -196,7 +264,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let ids = edge::probe::prepare_tasks(
-            std::rc::Rc::make_mut(&mut self.session_state.backend_tasks),
+            std::rc::Rc::make_mut(&mut self.sessions.read(cx).backend_tasks()),
             config,
         );
         edge::probe::apply(&mut self.edge, config, &ids);
@@ -208,21 +276,23 @@ impl ChroShell {
                 .remove(crate::session_read_state::STORAGE_KEY);
             let fixture = edge::probe::fixture();
             let projects = self
-                .session_state
-                .backend_tasks
+                .sessions
+                .read(cx)
+                .backend_tasks()
                 .iter()
                 .filter(|task| ids.contains(&task.id.to_string()))
                 .map(|task| task.project_id)
                 .collect::<HashSet<_>>();
             for project in self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter_mut()
                 .filter(|p| projects.contains(&p.id) && !p.is_general)
             {
                 project.name = fixture.project_name.clone();
                 for tab in self
-                    .session_state
+                    .session_ui
                     .open_project_tabs
                     .iter_mut()
                     .filter(|t| t.id == project.id.to_string())
@@ -231,12 +301,13 @@ impl ChroShell {
                 }
             }
             for task in self
-                .session_state
-                .backend_tasks
+                .sessions
+                .read(cx)
+                .backend_tasks()
                 .iter()
                 .filter(|task| ids.contains(&task.id.to_string()))
             {
-                self.session_state.task_previews.insert(
+                self.sessions.read(cx).task_previews().insert(
                     task.id,
                     crate::services::TaskPreview {
                         updated_at: task.updated_at.to_rfc3339(),
@@ -249,14 +320,14 @@ impl ChroShell {
                     },
                 );
             }
-            let mut entries=self.session_state.backend_tasks.iter().filter(|task|ids.contains(&task.id.to_string())).map(|task| {
+            let mut entries=self.sessions.read(cx).backend_tasks().iter().filter(|task|ids.contains(&task.id.to_string())).map(|task| {
                 let entries=backend_protocol::display_entries_from_log_document(
                     backend_protocol::RunId::from_uuid(Uuid::from_u128(0x20)),
                     &[
                         serde_json::json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"user_message"},"content":fixture.exchange.user}}),
                         serde_json::json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"assistant_message"},"content":fixture.exchange.assistant}}),
                     ]);
-                (task.id,entries)
+                (task.id,std::sync::Arc::new(entries))
             }).collect::<HashMap<_,_>>();
             if !config.surface.starts_with("grow-") {
                 let appended = TaskId::from_uuid(
@@ -266,12 +337,13 @@ impl ChroShell {
                 );
                 // apply_feed merges dirty task snapshots. Explicitly empty
                 // the removed synthetic task rather than retaining its feed.
-                entries.insert(appended, Vec::new());
-                self.session_state.task_previews.remove(&appended);
+                entries.insert(appended, Default::default());
+                self.sessions.read(cx).task_previews().remove(&appended);
             }
             let streams = self
-                .session_state
-                .backend_tasks
+                .sessions
+                .read(cx)
+                .backend_tasks()
                 .iter()
                 .filter(|task| ids.contains(&task.id.to_string()))
                 .map(|task| (task.id, ConversationStreamState::Ready))
@@ -286,8 +358,9 @@ impl ChroShell {
     #[cfg(feature = "edge-parity")]
     fn edge_probe_new_session(&mut self, config: &edge::probe::Config, cx: &mut Context<Self>) {
         let Some(project) = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| !project.is_general)
             .map(|project| project.id)
@@ -306,7 +379,8 @@ impl ChroShell {
             .is_some_and(|menu| menu.tab_id == tab_id && menu.view == ExecutionMenuView::Project);
         if picker_open && !already_open {
             // The same search field a press on the chip builds.
-            let search = Self::build_branch_search(tab_id, cx.entity(), self.text(T::Projects), cx);
+            let search =
+                Self::build_branch_search(tab_id, cx.weak_entity(), self.text(T::Projects), cx);
             self.branch_search_inputs.insert(tab_id, search);
         }
         self.execution_menu = picker_open.then_some(ExecutionMenuState {
@@ -316,24 +390,19 @@ impl ChroShell {
         });
     }
 
-    fn edge_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _profile = crate::metrics::idle::detail("edge.tick");
-        self.apply_codemirror_ipc_messages(cx);
-        self.apply_html_preview_ipc_messages(cx);
-        // Drain every native view; short-circuiting would leave stale Escape
-        // requests behind after the panel closes.
-        let mut escaped = false;
-        for view in self.file_native_views.borrow().values() {
-            escaped |= view.take_escape_request();
+    /// Advances the edge to now: the latest input sample, its timers, its
+    /// presence beside the main windows, and what it asks of the window
+    /// system. Returns whether something still changes with time alone, so
+    /// the edge steps again after [`EDGE_STEP_INTERVAL`].
+    fn edge_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.edge_platform().window().is_none() {
+            return false;
         }
-        for session in self.file_codemirror_sessions.values() {
-            escaped |= session.native_view.take_escape_request();
+        #[cfg(test)]
+        {
+            self.edge.steps += 1;
         }
-        if escaped && self.close_edge_side_panel(cx) {
-            self.focus.focus(window, cx);
-        }
-        self.check_edge_native_failure(cx);
-        self.dock_edge_panel_frame(window, false);
+        self.dock_edge_panel_frame(window, false, cx);
 
         #[cfg(feature = "edge-parity")]
         if let Some(config) = self.edge_platform().parity_config() {
@@ -360,7 +429,7 @@ impl ChroShell {
             }
             self.edge_platform().show(window, true);
             cx.notify();
-            return;
+            return true;
         }
         let now = self.edge.now();
         let flash_count = self.edge.flashes.len();
@@ -374,11 +443,6 @@ impl ChroShell {
             && !self.edge.panel_presence.contains("list")
         {
             self.edge.held_list = None;
-        }
-        let data_changed = self.edge.data_revision != self.feed_revision
-            || self.edge.read_revision != crate::session_read_state::shared_revision();
-        if data_changed {
-            crate::session_read_state::merge_shared(&mut self.draft_ui_state);
         }
         let presence = self
             .edge
@@ -395,27 +459,8 @@ impl ChroShell {
         if self.edge.since_start().as_millis() < 40 {
             self.edge_platform().show(window, self.edge.can_paint());
         }
-        // Re-clamp against screen/Dock changes; open/close transitions dock
-        // immediately above without keeping the idle raster enlarged.
-        if self.edge.now() % 480 < 8 {
-            self.dock_edge_panel_frame(window, true);
-        }
-        let database = {
-            let _profile = crate::metrics::idle::detail("edge.database");
-            self.api.ui_database()
-        };
-        if let Some(database) = database {
-            if !self.edge.database_ready || self.edge.database != database {
-                self.edge.database = database;
-                self.edge.database_ready = true;
-                self.edge.slots = None;
-                self.edge.slots_hydrated = false;
-                self.edge.data_revision = u64::MAX;
-                cx.notify();
-            }
-        }
-        let Some(sample) = self.edge_platform().sample() else {
-            return;
+        let Some(sample) = self.edge.input else {
+            return self.edge.has_timed_work();
         };
         if let Some(kind) = self
             .edge
@@ -470,7 +515,7 @@ impl ChroShell {
             }
             model::DragStep::Drop => {
                 self.edge.prefs.side = self.edge_platform().drop_side(window);
-                self.dock_edge_panel_frame(window, true);
+                self.dock_edge_panel_frame(window, true, cx);
                 self.edge_save_preferences(cx);
                 cx.notify();
             }
@@ -517,6 +562,11 @@ impl ChroShell {
             // Toolbar buttons and tiles fill while the pointer is on them.
             if pointer != self.edge.pointer {
                 cx.notify();
+            }
+            // The usable screen area can change without a display event
+            // (the Dock moved or resized): arriving at the edge docks again.
+            if self.edge.pointer.is_none() && pointer.is_some() {
+                self.dock_edge_panel_frame(window, true, cx);
             }
             self.edge.pointer = pointer.clone();
             if moved && !pointer.as_deref().is_some_and(|id| id.starts_with("row:")) {
@@ -630,16 +680,7 @@ impl ChroShell {
             cx.notify();
         }
         if !self.drafts_hydrated || !self.edge.database_ready {
-            return;
-        }
-        if !self.edge.slots_hydrated {
-            if let Some(database) = &self.edge.database {
-                self.edge.slots = self
-                    .draft_ui_state
-                    .get(&model::slots_key(database))
-                    .and_then(model::Slots::parse);
-            }
-            self.edge.slots_hydrated = true;
+            return self.edge.has_timed_work();
         }
         if !matches!(
             self.edge.panel,
@@ -648,39 +689,8 @@ impl ChroShell {
             self.api.set_card_stats_scope("edge", None);
             self.session_cards.active_card = None;
         }
-        let frozen = self.edge.pointer.is_some() || self.edge.panel != Panel::Closed;
-        if data_changed || frozen != self.edge.last_frozen {
-            let dots = self.edge_dots();
-            let listed = dots.iter().map(|dot| dot.id.clone()).collect::<Vec<_>>();
-            let next = model::Slots::next(self.edge.slots.as_ref(), &dots, frozen, &listed);
-            if self.edge.slots.as_ref() != Some(&next) {
-                if let Some(database) = &self.edge.database {
-                    self.api
-                        .set_ui_value(model::slots_key(database), serde_json::to_value(&next).ok());
-                }
-                self.edge.slots = Some(next);
-                cx.notify();
-            }
-            let waiting = dots
-                .iter()
-                .filter(|dot| matches!(dot.status, Status::Waiting | Status::Done))
-                .map(|dot| dot.id.clone())
-                .collect::<Vec<_>>();
-            if self.edge.panel != Panel::Unread {
-                self.edge.unread = waiting;
-                self.edge.unread_cursor = 0;
-            } else {
-                self.edge.unread.retain(|id| listed.contains(id));
-                for id in waiting {
-                    if !self.edge.unread.contains(&id) {
-                        self.edge.unread.push(id);
-                    }
-                }
-            }
-            self.edge.dots = dots;
-            self.edge.last_frozen = frozen;
-            self.edge.data_revision = self.feed_revision;
-            self.edge.read_revision = crate::session_read_state::shared_revision();
+        if self.edge_frozen() != self.edge.last_frozen {
+            self.edge_refresh_dots(cx);
         }
         let dots = &self.edge.dots;
         let now = self.edge.now();
@@ -695,11 +705,87 @@ impl ChroShell {
         if self.edge.advance_talk(now) {
             cx.notify();
         }
+        self.edge.has_timed_work()
+    }
+
+    /// The edge holds its slots still while the pointer is on it or a
+    /// panel is open.
+    fn edge_frozen(&self) -> bool {
+        self.edge.pointer.is_some() || self.edge.panel != Panel::Closed
+    }
+
+    /// Takes changed session data into the edge: the UI database its slots
+    /// live in, read watermarks other windows published, then its dots,
+    /// slots and unread list. Runs when the window's feed or another
+    /// window's read state changes.
+    pub(super) fn edge_apply_data(&mut self, cx: &mut Context<Self>) {
+        if !self.is_edge() {
+            return;
+        }
+        if let Some(database) = self.api.ui_database() {
+            if !self.edge.database_ready || self.edge.database != database {
+                self.edge.database = database;
+                self.edge.database_ready = true;
+                self.edge.slots = None;
+                self.edge.slots_hydrated = false;
+                cx.notify();
+            }
+        }
+        crate::session_read_state::merge_shared(&mut self.draft_ui_state);
+        if !self.drafts_hydrated || !self.edge.database_ready {
+            return;
+        }
+        if !self.edge.slots_hydrated {
+            if let Some(database) = &self.edge.database {
+                self.edge.slots = self
+                    .draft_ui_state
+                    .get(&model::slots_key(database))
+                    .and_then(model::Slots::parse);
+            }
+            self.edge.slots_hydrated = true;
+        }
+        self.edge_refresh_dots(cx);
+        self.wake_edge();
+    }
+
+    /// Rebuilds the dots from the session list and settles the slots and
+    /// the unread list against them.
+    fn edge_refresh_dots(&mut self, cx: &mut Context<Self>) {
+        let frozen = self.edge_frozen();
+        let dots = self.edge_dots(cx);
+        let listed = dots.iter().map(|dot| dot.id.clone()).collect::<Vec<_>>();
+        let next = model::Slots::next(self.edge.slots.as_ref(), &dots, frozen, &listed);
+        if self.edge.slots.as_ref() != Some(&next) {
+            if let Some(database) = &self.edge.database {
+                self.api
+                    .set_ui_value(model::slots_key(database), serde_json::to_value(&next).ok());
+            }
+            self.edge.slots = Some(next);
+            cx.notify();
+        }
+        let waiting = dots
+            .iter()
+            .filter(|dot| matches!(dot.status, Status::Waiting | Status::Done))
+            .map(|dot| dot.id.clone())
+            .collect::<Vec<_>>();
+        if self.edge.panel != Panel::Unread {
+            self.edge.unread = waiting;
+            self.edge.unread_cursor = 0;
+        } else {
+            self.edge.unread.retain(|id| listed.contains(id));
+            for id in waiting {
+                if !self.edge.unread.contains(&id) {
+                    self.edge.unread.push(id);
+                }
+            }
+        }
+        self.edge.dots = dots;
+        self.edge.last_frozen = frozen;
     }
 
     fn edge_request_preview(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Ok(task_id) = id.parse::<TaskId>() {
-            if let Some(task) = self.task_for_ui(task_id) {
+            if let Some(task) = self.sessions.read(cx).display_task(task_id) {
                 let same = self.edge.preview.as_deref() == Some(id);
                 if !same {
                     self.edge.preview_turn = None;
@@ -707,8 +793,9 @@ impl ChroShell {
                 self.edge.preview = Some(id.into());
                 if same
                     && self
-                        .session_state
-                        .task_previews
+                        .sessions
+                        .read(cx)
+                        .task_previews()
                         .get(&task_id)
                         .is_some_and(|preview| {
                             preview.updated_at == task.updated_at.to_rfc3339()
@@ -760,17 +847,17 @@ impl ChroShell {
 
     pub(super) fn edge_open_session(&mut self, id: String, cx: &mut Context<Self>) {
         if self.edge_current_task().as_deref() != Some(id.as_str()) {
-            self.reset_edge_side_panel();
+            self.reset_edge_side_panel(cx);
         }
         if let Ok(task_id) = id.parse::<TaskId>() {
-            if self.task_for_ui(task_id).is_some() {
+            if self.sessions.read(cx).display_task(task_id).is_some() {
                 self.prepare_session_card(
                     "edge",
                     super::session_cards::SessionCardTarget::Session(task_id),
                     cx,
                 );
                 self.edge.open_panel(Panel::Session(id));
-                self.mark_card_viewed(task_id);
+                self.mark_card_viewed(task_id, cx);
                 self.edge.expanded = true;
                 cx.notify();
             }
@@ -781,7 +868,7 @@ impl ChroShell {
     /// then calls back here with its id, so the card's composer takes focus
     /// on every path.
     pub(super) fn edge_new_session(&mut self, project: Option<String>, cx: &mut Context<Self>) {
-        self.reset_edge_side_panel();
+        self.reset_edge_side_panel(cx);
         if let Some(id) = project.as_ref().and_then(|id| id.parse().ok()) {
             self.begin_project_session_card("edge", id, cx);
         } else {
@@ -837,7 +924,7 @@ impl ChroShell {
 
     /// The Unread card from its first session, with nothing beside it.
     pub(super) fn edge_open_unread(&mut self, cx: &mut Context<Self>) {
-        self.reset_edge_side_panel();
+        self.reset_edge_side_panel(cx);
         self.edge.open_panel(Panel::Unread);
         self.edge_step_unread(0, cx);
     }
@@ -888,7 +975,7 @@ impl ChroShell {
     }
 
     fn edge_open_main(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(task) = self.edge_backend_task(id) else {
+        let Some(task) = self.edge_backend_task(id, cx) else {
             return;
         };
         let target = SessionNotificationTarget {
@@ -916,8 +1003,9 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let id = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .find(|task| {
                 task.slug.as_deref() == Some(&notification.target.task_id)
@@ -1077,13 +1165,21 @@ impl ChroShell {
             cx.notify();
         }
         let now = self.edge.clock.monotonic();
-        if now.saturating_duration_since(self.edge.level_at) >= Duration::from_millis(33) {
+        // Levels play at the pace the meter makes them (one per audio frame),
+        // however often this runs.
+        let elapsed = now
+            .saturating_duration_since(self.edge.level_at)
+            .as_secs_f64();
+        let due = (elapsed / domain_rules::voice_level::FRAME_SECONDS) as usize;
+        if due > 0 {
             self.edge.level_at = now;
-            if let Some(level) = self.edge.pending_levels.pop_front() {
-                self.edge.levels.push(level);
-                if self.edge.levels.len() > 4 {
-                    self.edge.levels.remove(0);
-                }
+            let played = due.min(self.edge.pending_levels.len());
+            self.edge
+                .levels
+                .extend(self.edge.pending_levels.drain(..played));
+            let excess = self.edge.levels.len().saturating_sub(4);
+            self.edge.levels.drain(..excess);
+            if played > 0 {
                 cx.notify();
             }
         }
@@ -1104,7 +1200,9 @@ impl ChroShell {
             return;
         };
         let title = match &target {
-            Target::Session(id) => self.edge_backend_task(id).map(|task| task.title.clone()),
+            Target::Session(id) => self
+                .edge_backend_task(id, cx)
+                .map(|task| task.title.clone()),
             Target::NewSession(_) => None,
         }
         .unwrap_or_else(|| self.text(T::NewChat).to_owned());
@@ -1309,7 +1407,7 @@ impl ChroShell {
                     let composing = shell
                         .composers
                         .values()
-                        .chain(shell.session_state.approval_other_inputs.values())
+                        .chain(shell.session_ui.approval_other_inputs.values())
                         .any(|input| {
                             input.read(cx).focus_handle().is_focused(window)
                                 && input.read(cx).is_composing()
@@ -1478,7 +1576,7 @@ impl ChroShell {
                             .iter()
                             .filter(|id| unfolded || group.preview.contains(id))
                             .filter(|id| {
-                                self.edge_backend_task(id).is_some_and(|task| {
+                                self.edge_backend_task(id, cx).is_some_and(|task| {
                                     task.status != TaskStatus::Cancelled
                                         && task.archived_at.is_none()
                                 })
@@ -1751,8 +1849,10 @@ impl ChroShell {
                     // CSS inset-inline-end places it 8px inside the list's
                     // right edge on either dock side; the list itself stays put.
                     let customize_x = panel_x + panel_width - edge::style::CUSTOMIZE_WIDTH - 8.0;
-                    let customize_height = self
-                        .edge_customize_height(self.edge.customize.and_then(|menu| menu.submenu));
+                    let customize_height = self.edge_customize_height(
+                        self.edge.customize.and_then(|menu| menu.submenu),
+                        cx,
+                    );
                     let customize_y =
                         (panel_y + 38.0).clamp(8.0, (height - customize_height - 8.0).max(8.0));
                     let on = self.edge.customize_presence.on;
@@ -1796,7 +1896,7 @@ impl ChroShell {
                     );
                 }
                 if let Some(id) = self.edge.preview_presence.drawn.clone() {
-                    let rail=id.parse::<TaskId>().ok().and_then(|id|self.session_state.task_previews.get(&id)).is_some_and(|preview|matches!(&preview.state,TaskPreviewState::Ready(content) if content.turns.len()>1));
+                    let rail=id.parse::<TaskId>().ok().and_then(|id|self.sessions.read(cx).task_previews().get(&id)).is_some_and(|preview|matches!(&preview.state,TaskPreviewState::Ready(content) if content.turns.len()>1));
                     let (preview_width, rail_width) = edge::preview::layout(width, rail, true);
                     if preview_width >= 180.0 {
                         let px_left = if left {
@@ -1947,14 +2047,14 @@ impl ChroShell {
                 .unwrap_or(y + 41.5 + capsule_height / 2.0 - 18.0)
                 .clamp(8.0, height - 44.0);
             let title = self
-                .edge_backend_task(&notice.task)
+                .edge_backend_task(&notice.task, cx)
                 .map(|task| task.title.clone())
                 .unwrap_or_default();
             let text = notice
                 .task
                 .parse()
                 .ok()
-                .and_then(|id| self.session_state.task_previews.get(&id))
+                .and_then(|id| self.sessions.read(cx).task_previews().get(&id))
                 .and_then(|preview| match &preview.state {
                     TaskPreviewState::Ready(content) => content.pending_question.clone(),
                     _ => None,
@@ -2054,11 +2154,11 @@ impl ChroShell {
                 animation_snapshot["transitions"]["finite/root/visibility"] = sample;
             }
             let data = serde_json::json!({
-                "projects":self.session_state.backend_projects.iter().map(|p|serde_json::json!({"id":p.id,"name":p.name,"is_general":p.is_general})).collect::<Vec<_>>(),
-                "project_tabs":self.session_state.open_project_tabs.iter().map(|p|serde_json::json!({"id":p.id,"name":p.name})).collect::<Vec<_>>(),
-                "tasks":self.session_state.backend_tasks.iter().map(|task|serde_json::json!({"id":task.id,"title":task.title,"status":task.status,"awaiting_input":task.awaiting_input,"branch":task.branch})).collect::<Vec<_>>(),
-                "preview_exchanges":self.session_state.task_previews.iter().filter_map(|(id,preview)|match &preview.state {TaskPreviewState::Ready(content)=>Some((id.to_string(),&content.exchange)),_=>None}).collect::<std::collections::BTreeMap<_,_>>(),
-                "exchanges":self.session_state.task_previews.values().filter_map(|preview|match &preview.state {TaskPreviewState::Ready(content)=>Some(&content.exchange),_=>None}).collect::<Vec<_>>(),
+                "projects":self.sessions.read(cx).backend_projects().iter().map(|p|serde_json::json!({"id":p.id,"name":p.name,"is_general":p.is_general})).collect::<Vec<_>>(),
+                "project_tabs":self.session_ui.open_project_tabs.iter().map(|p|serde_json::json!({"id":p.id,"name":p.name})).collect::<Vec<_>>(),
+                "tasks":self.sessions.read(cx).backend_tasks().iter().map(|task|serde_json::json!({"id":task.id,"title":task.title,"status":task.status,"awaiting_input":task.awaiting_input,"branch":task.branch})).collect::<Vec<_>>(),
+                "preview_exchanges":self.sessions.read(cx).task_previews().iter().filter_map(|(id,preview)|match &preview.state {TaskPreviewState::Ready(content)=>Some((id.to_string(),&content.exchange)),_=>None}).collect::<std::collections::BTreeMap<_,_>>(),
+                "exchanges":self.sessions.read(cx).task_previews().values().filter_map(|preview|match &preview.state {TaskPreviewState::Ready(content)=>Some(&content.exchange),_=>None}).collect::<Vec<_>>(),
                 "conversation":self.conversation_model.read(cx).all_entries().filter_map(|entry|entry.normalized()).map(|entry|entry.content.clone()).collect::<Vec<_>>(),
                 "dictation":edge::probe::dictation_report(self.dictation.voice.as_ref()),
                 "focused_composer":self.composers.values().any(|input|input.read(cx).focus_handle().is_focused(window)),
@@ -2099,6 +2199,9 @@ impl ChroShell {
         self.sync_edge_panel_native_views();
         self.edge.animate(|a| a.end_frame());
         crate::motion::frame::request(self.edge.frame_demand(), window, cx, true);
+        // What changed for this frame may arm a timer or change what the
+        // edge asks of the window system: a step follows each render.
+        self.wake_edge();
         // The edge document is a compositor paint record. Preserve its static
         // paint chunks on either side of accelerated descendants, including
         // their transparent backing, before blending them into the window.
@@ -2349,7 +2452,7 @@ impl ChroShell {
                     let tab_id = self.prepare_session_card("edge", target, cx);
                     if let SessionCardTarget::Session(id) = target {
                         if self.edge.panel == *panel {
-                            self.mark_card_viewed(id);
+                            self.mark_card_viewed(id, cx);
                         }
                     }
                     let accessory = div()
@@ -2440,7 +2543,7 @@ impl ChroShell {
     ) -> AnyElement {
         let task = id.parse::<TaskId>().ok();
         let content = task
-            .and_then(|task| self.session_state.task_previews.get(&task))
+            .and_then(|task| self.sessions.read(cx).task_previews().get(&task))
             .and_then(|preview| match &preview.state {
                 TaskPreviewState::Ready(content) => Some(content.clone()),
                 _ => None,
@@ -2453,9 +2556,15 @@ impl ChroShell {
                 .into_any_element();
         };
         let selected = self.edge.preview_turn.and_then(|turn| {
-            task.and_then(|task| self.session_state.task_session_previews.get(&(task, turn)))
+            task.and_then(|task| {
+                self.sessions
+                    .read(cx)
+                    .task_session_previews()
+                    .get(&(task, turn))
+                    .cloned()
+            })
         });
-        let exchange = match selected {
+        let exchange = match &selected {
             Some(TaskSessionPreviewState::Ready(exchange)) => exchange,
             _ => &content.exchange,
         };
@@ -2609,25 +2718,27 @@ impl ChroShell {
             root = root.child(rail);
         }
         let detail = root.child(body);
-        let task_record = task.and_then(|id| self.session_state.backend_task(id));
+        let task_record = task.and_then(|id| self.sessions.read(cx).backend_task(id));
         let project = task_record
             .and_then(|task| {
-                self.session_state
-                    .backend_projects
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == task.project_id)
             })
             .map(|project| project.name.clone())
             .unwrap_or_default();
-        let status = self
-            .edge_dots()
+        let (status, asks) = self
+            .edge_dots(cx)
             .iter()
             .find(|dot| dot.id == id)
-            .map(|dot| dot.status)
-            .unwrap_or(Status::Idle);
+            .map_or((Status::Idle, false), |dot| {
+                (dot.status, dot.awaiting_input)
+            });
         let status_label = self.text(match status {
             Status::Waiting => {
-                if task_record.is_some_and(|task| task.awaiting_input) {
+                if asks {
                     T::InboxStatusWaiting
                 } else {
                     T::InboxStatusFailed
@@ -2724,10 +2835,7 @@ impl ChroShell {
                     .line_height(px(20.0))
                     .child(detail),
             );
-        if status == Status::Running
-            || (task_record.is_some_and(|task| task.awaiting_input)
-                && content.pending_question.is_none())
-        {
+        if status == Status::Running || (asks && content.pending_question.is_none()) {
             let mut status_row = div()
                 .pixel_snap_border()
                 .px(px(14.0))
@@ -2822,7 +2930,7 @@ impl ChroShell {
 
     /// The edge list's sections: the left panel's session list, with the
     /// same filters, order, grouping and folding, laid out as sections.
-    fn edge_list_sections(&self) -> Vec<model::ListSection> {
+    fn edge_list_sections(&self, cx: &App) -> Vec<model::ListSection> {
         use super::sidebar::{SessionList, SessionListBody};
         use crate::session_preferences::SidebarSection;
         let section = |key: String,
@@ -2840,7 +2948,7 @@ impl ChroShell {
                 .map(|row| (row.task.id.to_string(), row.nesting))
                 .collect();
             let preview = if folds {
-                self.session_list_preview(&rows)
+                self.session_list_preview(&rows, cx)
                     .visible
                     .iter()
                     .map(|row| row.task.id.to_string())
@@ -2858,7 +2966,7 @@ impl ChroShell {
                 nesting,
             }
         };
-        let SessionList { pinned, body } = self.session_list();
+        let SessionList { pinned, body } = self.session_list(cx);
         let mut sections = Vec::new();
         if !pinned.is_empty() {
             sections.push(section(
@@ -2867,7 +2975,7 @@ impl ChroShell {
                     .into(),
                 model::ListHeader::Caption,
                 None,
-                self.session_list_rows(&pinned, true),
+                self.session_list_rows(&pinned, true, cx),
                 false,
             ));
         }
@@ -2881,7 +2989,7 @@ impl ChroShell {
                             badge_color: group.badge_color,
                         },
                         Some(group.id.to_string()),
-                        self.session_list_rows(&group.tasks, false),
+                        self.session_list_rows(&group.tasks, false, cx),
                         true,
                     ));
                 }
@@ -2892,7 +3000,7 @@ impl ChroShell {
                             .into(),
                         model::ListHeader::Caption,
                         None,
-                        self.session_list_rows(&chats, false),
+                        self.session_list_rows(&chats, false, cx),
                         true,
                     ));
                 }
@@ -2911,7 +3019,7 @@ impl ChroShell {
                         label,
                         model::ListHeader::Caption,
                         None,
-                        self.session_list_rows(&group.tasks, false),
+                        self.session_list_rows(&group.tasks, false, cx),
                         true,
                     ));
                 }
@@ -2922,7 +3030,7 @@ impl ChroShell {
 
     fn edge_list_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.edge.held_list.is_none() {
-            self.edge.held_list = Some(self.edge_list_sections());
+            self.edge.held_list = Some(self.edge_list_sections(cx));
         }
         let groups = self.edge.held_list.clone().unwrap_or_default();
         // The customize button stays centered on the first heading.
@@ -3014,7 +3122,7 @@ impl ChroShell {
                     })),
             );
         }
-        let dots = self.edge_dots();
+        let dots = self.edge_dots(cx);
         let sections = groups
             .into_iter()
             .map(|group| {
@@ -3024,7 +3132,7 @@ impl ChroShell {
                     .iter()
                     .filter(|id| unfolded || group.preview.contains(id))
                     .filter_map(|id| {
-                        self.edge_backend_task(id)
+                        self.edge_backend_task(id, cx)
                             .filter(|task| {
                                 !matches!(task.status, TaskStatus::Cancelled)
                                     && task.archived_at.is_none()
@@ -3038,8 +3146,8 @@ impl ChroShell {
         // The relation line, as on the left panel: one slice per list item
         // (heading, row, fold), each covering the item from the previous
         // item's bottom edge to the next one's top edge.
-        self.sync_relation_refs();
-        let related = self.shown_relation_group(self.edge_hovered_task());
+        self.sync_relation_refs(cx);
+        let related = self.shown_relation_group(self.edge_hovered_task(), cx);
         let mut branches = Vec::new();
         for (group, _, tasks) in &sections {
             branches.push(None);
@@ -3057,8 +3165,10 @@ impl ChroShell {
             }
         }
         let mut slices = crate::relation_connector::connector_rows(&branches).into_iter();
-        let running =
-            crate::session_relations::running_delegation_counts(&self.session_state.backend_tasks);
+        let running = crate::session_relations::running_delegation_counts(
+            self.sessions.read(cx).backend_tasks(),
+            |task| self.session_activity(task, cx),
+        );
         let mut row_index = 0;
         for (group_index, (group, unfolded, tasks)) in sections.into_iter().enumerate() {
             let project = group.project.clone();
@@ -3185,7 +3295,7 @@ impl ChroShell {
                         timing,
                     )
                 });
-                let unread = self.sidebar_task_unread(&task);
+                let unread = self.sidebar_task_unread(&task, cx);
                 let host = show
                     .environment
                     .then(|| self.session_host_name(task.id))
@@ -3194,7 +3304,7 @@ impl ChroShell {
                 // The row's end, as on the left panel: a live session's status,
                 // otherwise the pull request, next run or time. Hovered, it
                 // offers to talk to the session instead.
-                let live = task.awaiting_input || task.active_session_id.is_some() || flashing;
+                let live = self.session_activity(&task, cx).is_busy() || flashing;
                 let trailing = if hovered {
                     div()
                         .pixel_snap_border()
@@ -3412,10 +3522,6 @@ mod list_tests {
             title.into(),
             chrono::Utc::now() - chrono::Duration::minutes(minutes_ago),
         );
-        // Only a session that is working has a run in flight.
-        if status != TaskStatus::InProgress {
-            task.active_session_id = None;
-        }
         task.status = status;
         task
     }
@@ -3427,7 +3533,7 @@ mod list_tests {
         cx.update(|_, cx| {
             let shell = shell.read(cx);
             shell
-                .edge_list_sections()
+                .edge_list_sections(cx)
                 .into_iter()
                 .map(|section| {
                     let titles = section
@@ -3435,7 +3541,7 @@ mod list_tests {
                         .iter()
                         .map(|id| {
                             shell
-                                .edge_backend_task(id)
+                                .edge_backend_task(id, cx)
                                 .map(|task| task.title.clone())
                                 .unwrap_or_default()
                         })
@@ -3455,12 +3561,17 @@ mod list_tests {
         let cx = &mut window_cx;
         let project = open_fixture_project(&shell, cx);
         cx.update(|_, cx| {
-            shell.update(cx, |shell, _| {
-                shell.session_state.set_backend_tasks(vec![
-                    session(project, 11, "finished", 1, TaskStatus::Completed),
-                    session(project, 12, "working", 5, TaskStatus::InProgress),
-                    session(project, 13, "older", 9, TaskStatus::Completed),
-                ]);
+            shell.update(cx, |shell, cx| {
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(
+                        vec![
+                            session(project, 11, "finished", 1, TaskStatus::Completed),
+                            session(project, 12, "working", 5, TaskStatus::InProgress),
+                            session(project, 13, "older", 9, TaskStatus::Completed),
+                        ],
+                        cx,
+                    )
+                });
             })
         });
         assert_eq!(
@@ -3522,19 +3633,19 @@ mod list_tests {
         nested.delegated_from_id = Some(delegated.id);
         let (delegator_id, delegated_id, nested_id) = (delegator.id, delegated.id, nested.id);
         cx.update(|_, cx| {
-            shell.update(cx, |shell, _| {
+            shell.update(cx, |shell, cx| {
                 shell.draft_ui_state.insert(
                     crate::session_preferences::NEST_DELEGATIONS_STORAGE_KEY.into(),
                     true.into(),
                 );
-                shell
-                    .session_state
-                    .set_backend_tasks(vec![delegator, delegated, nested]);
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(vec![delegator, delegated, nested], cx)
+                });
             })
         });
         let nesting = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| {
-                let section = shell.read(cx).edge_list_sections().remove(0);
+                let section = shell.read(cx).edge_list_sections(cx).remove(0);
                 section
                     .ids
                     .iter()
@@ -3574,19 +3685,22 @@ mod list_tests {
         let project = open_fixture_project(&shell, cx);
         cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
-                shell.session_state.set_backend_tasks(
-                    (0..12)
-                        .map(|n| {
-                            session(
-                                project,
-                                100 + n,
-                                &format!("session {n}"),
-                                n as i64,
-                                TaskStatus::Completed,
-                            )
-                        })
-                        .collect(),
-                );
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(
+                        (0..12)
+                            .map(|n| {
+                                session(
+                                    project,
+                                    100 + n,
+                                    &format!("session {n}"),
+                                    n as i64,
+                                    TaskStatus::Completed,
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    )
+                });
                 shell.edge.open_panel(Panel::List { held: true });
                 shell.edge.customize = Some(model::Customize::default());
                 cx.notify();
@@ -3596,7 +3710,7 @@ mod list_tests {
         let (index, submenu) = cx.update(|_, cx| {
             shell
                 .read(cx)
-                .edge_customize_lines(None)
+                .edge_customize_lines(None, cx)
                 .into_iter()
                 .enumerate()
                 .find_map(|(index, line)| match line {
@@ -3643,5 +3757,100 @@ mod list_tests {
                 })
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use std::rc::Rc;
+
+    use super::super::test_host::{open_edge_window_on, TestEdgePlatform};
+    use super::*;
+    use crate::edge::option_tap::KeyState;
+    use crate::shell::host::ManualClock;
+
+    fn sample(cursor: (f32, f32)) -> model::Sample {
+        model::Sample {
+            cursor,
+            keys: KeyState {
+                option: false,
+                other_modifier: false,
+                key_downs: 0,
+            },
+            button: false,
+            escape: false,
+        }
+    }
+
+    /// Lets `by` pass on the edge's clock and the window's timers.
+    fn wait(clock: &ManualClock, by: Duration, cx: &mut gpui::VisualTestContext) {
+        clock.advance(by);
+        cx.executor().advance_clock(by);
+        cx.run_until_parked();
+    }
+
+    fn steps(shell: &Entity<ChroShell>, cx: &mut gpui::VisualTestContext) -> usize {
+        cx.update(|_, cx| shell.read(cx).edge.steps)
+    }
+
+    /// The edge steps for input and while a timer is pending, and takes no
+    /// step at all while nothing happens.
+    #[gpui::test]
+    fn the_edge_steps_only_for_input_and_pending_timers(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(ManualClock::new());
+        let (samples, input) = futures::channel::mpsc::unbounded();
+        let platform = Rc::new(TestEdgePlatform::with_input(input));
+        let (shell, mut window_cx) = open_edge_window_on(platform.clone(), clock.clone(), cx);
+        let cx = &mut window_cx;
+        platform.set_window(
+            cx.window_handle()
+                .downcast::<ChroShell>()
+                .expect("the edge window shows the shell"),
+        );
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.start_edge(window, cx)));
+        wait(&clock, Duration::from_millis(100), cx);
+        wait(&clock, Duration::from_millis(100), cx);
+        let rested = steps(&shell, cx);
+        assert!(rested > 0, "the edge steps once it starts");
+
+        for _ in 0..60 {
+            wait(&clock, Duration::from_secs(1), cx);
+        }
+        assert_eq!(steps(&shell, cx), rested, "an idle edge takes no step");
+
+        samples
+            .unbounded_send(sample((500.0, 10.0)))
+            .expect("the edge listens");
+        cx.run_until_parked();
+        let after_input = steps(&shell, cx);
+        assert!(after_input > rested, "input wakes the edge without a timer");
+        cx.update(|_, cx| assert_eq!(shell.read(cx).edge.input, Some(sample((500.0, 10.0)))));
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| {
+                let now = shell.edge.now();
+                shell.edge.delays.schedule_collapse(now);
+                shell.wake_edge();
+            })
+        });
+        cx.run_until_parked();
+        for _ in 0..3 {
+            wait(&clock, EDGE_STEP_INTERVAL, cx);
+        }
+        assert!(
+            steps(&shell, cx) >= after_input + 3,
+            "a pending delay keeps the edge stepping"
+        );
+        wait(&clock, Duration::from_millis(model::IDLE_COLLAPSE_MS), cx);
+        cx.update(|_, cx| assert!(!shell.read(cx).edge.delays.armed()));
+        let settled = steps(&shell, cx);
+        for _ in 0..10 {
+            wait(&clock, Duration::from_secs(1), cx);
+        }
+        assert_eq!(
+            steps(&shell, cx),
+            settled,
+            "the edge rests once the delay is over"
+        );
     }
 }

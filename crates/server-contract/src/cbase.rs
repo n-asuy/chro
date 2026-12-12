@@ -201,6 +201,8 @@ pub struct CbaseQueryRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     pub base_path: String,
     pub definition: CbaseDefinition,
     pub properties: IndexMap<String, CbaseProperty>,
@@ -211,6 +213,8 @@ pub struct PersistInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CbasePersistResponse {
+    #[serde(default)]
+    pub revision: Option<String>,
     pub content: String,
     pub document: CbaseDocument,
 }
@@ -218,6 +222,8 @@ pub struct CbasePersistResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SetPropertyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     pub file_path: String,
     pub key: String,
     pub value: Value,

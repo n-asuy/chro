@@ -175,7 +175,7 @@ pub fn normalize_logs(msg_store: Arc<MsgStore>) {
     let entry_index = EntryIndexProvider::start_from_history(&history);
     tokio::spawn(async move {
         let mut state = LogState::default();
-        let mut stream = msg_store.history_plus_stream();
+        let mut stream = msg_store.follow();
         while let Some(entry) = stream.next().await {
             for patch in process_entry(&entry, &mut state, &entry_index) {
                 msg_store.push_patch(patch);

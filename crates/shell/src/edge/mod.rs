@@ -4,6 +4,7 @@
 pub mod animation;
 pub mod chrome;
 pub mod glyphs;
+pub mod input;
 pub mod language;
 pub mod model;
 pub mod option_tap;
@@ -205,10 +206,13 @@ pub struct State {
     pub held_list: Option<Vec<model::ListSection>>,
     pub unfolded: std::collections::BTreeSet<String>,
     pub chime: Option<model::AttentionKind>,
-    pub data_revision: u64,
-    pub read_revision: u64,
     pub dots: Vec<model::Dot>,
     pub last_frozen: bool,
+    /// The latest global input sample the platform delivered.
+    pub input: Option<model::Sample>,
+    /// How many steps the edge took, for tests that it rests when idle.
+    #[cfg(test)]
+    pub steps: usize,
 }
 
 impl State {
@@ -282,11 +286,34 @@ impl State {
             held_list: None,
             unfolded: Default::default(),
             chime: None,
-            data_revision: u64::MAX,
-            read_revision: u64::MAX,
             dots: Vec::new(),
             last_frozen: false,
+            input: None,
+            #[cfg(test)]
+            steps: 0,
         }
+    }
+
+    /// Whether something changes with time alone: a delay, a resting
+    /// pointer, a notice, talk feedback, a flash, a presence change or its
+    /// fade, a held Option key, a queued sound or voice event. The edge
+    /// steps until none is left.
+    pub fn has_timed_work(&self) -> bool {
+        #[cfg(feature = "edge-parity")]
+        if self.parity_config.is_some() {
+            return true;
+        }
+        self.since_start() < Duration::from_millis(40)
+            || self.pending_hidden.is_some()
+            || (self.hidden && self.can_paint())
+            || !self.flashes.is_empty()
+            || self.delays.armed()
+            || self.aim.pending()
+            || self.notices.pending()
+            || !matches!(self.talk, model::Talk::Idle)
+            || self.gestures.option_down()
+            || self.chime.is_some()
+            || self.voice.has_events()
     }
 }
 
@@ -735,6 +762,7 @@ mod completion_flash_tests {
     fn task(seed: u128, status: TaskStatus) -> Task {
         let at = chrono::Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
         Task {
+            title_pinned: false,
             id: TaskId::from_uuid(Uuid::from_u128(seed)),
             slug: None,
             project_id: ProjectId::from_uuid(Uuid::from_u128(1)),

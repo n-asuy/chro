@@ -77,22 +77,17 @@ impl TaskDraft {
         self.updated_at = Utc::now();
     }
 
-    /// Fetch a draft by SQLite rowid.
-    pub async fn find_by_rowid(
+    /// The drafts of a project's tasks.
+    pub async fn list_by_project(
         pool: &Pool<Sqlite>,
-        rowid: i64,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>("SELECT * FROM task_drafts WHERE rowid = ?")
-            .bind(rowid)
-            .fetch_optional(pool)
-            .await
-    }
-
-    /// Fetch all drafts.
-    pub async fn list_all(pool: &Pool<Sqlite>) -> Result<Vec<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>("SELECT * FROM task_drafts")
-            .fetch_all(pool)
-            .await
+        project_id: Uuid,
+    ) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>(
+            "SELECT d.* FROM task_drafts d JOIN task_records t ON t.id = d.task_id WHERE t.project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_all(pool)
+        .await
     }
 }
 

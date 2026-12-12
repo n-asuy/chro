@@ -94,6 +94,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-identity"
+version = "0.1.0"
+dependencies = [
+ "schemars 0.8.22",
+ "serde",
+ "strum_macros 0.27.2",
+ "ts-rs",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1829,6 +1839,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-lock",
+ "backend-protocol",
+ "chrono",
+ "event-listener",
+ "futures",
+ "http",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "server-contract",
+ "tracing",
+ "ui-core",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "backend-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1836,6 +1867,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "json-patch 2.0.0",
+ "log-types",
  "serde",
  "serde_json",
  "server-contract",
@@ -2019,7 +2051,6 @@ name = "browser-view"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "fluid-ui",
  "gpui",
  "serde_json",
  "ui-core",
@@ -2656,12 +2687,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "document"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "ropey",
+ "serde_json",
+ "serde_yaml",
+ "similar",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
 dependencies = [
  "litrs",
+]
+
+[[package]]
+name = "domain-rules"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "server-contract",
+ "strum",
+ "strum_macros 0.28.0",
 ]
 
 [[package]]
@@ -2756,6 +2809,7 @@ dependencies = [
 name = "editor-view"
 version = "0.1.0"
 dependencies = [
+ "document",
  "editor-api",
  "editor-native",
  "engine",
@@ -2773,9 +2827,7 @@ dependencies = [
  "ropey",
  "scene",
  "serde_yaml",
- "similar",
  "text",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3493,7 +3545,7 @@ dependencies = [
  "regex",
  "resvg 0.49.0",
  "scheduler",
- "schemars",
+ "schemars 1.2.1",
  "seahash",
  "serde",
  "serde_json",
@@ -3677,7 +3729,7 @@ name = "gpui_shared_string"
 version = "0.1.0"
 source = "git+ssh://git@github.com/n-asuy/vorpal.git?rev=d2059a6a992da715eb8579a565ef1cb1b48b9634#d2059a6a992da715eb8579a565ef1cb1b48b9634"
 dependencies = [
- "schemars",
+ "schemars 1.2.1",
  "serde",
  "smol_str",
 ]
@@ -7008,6 +7060,18 @@ dependencies = [
 
 [[package]]
 name = "schemars"
+version = "0.8.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
+dependencies = [
+ "dyn-clone",
+ "schemars_derive 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2b42f36aa1cd011945615b92222f6bf73c599a102a300334cd7f8dbeec726cc"
@@ -7015,9 +7079,21 @@ dependencies = [
  "dyn-clone",
  "indexmap",
  "ref-cast",
- "schemars_derive",
+ "schemars_derive 1.2.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "0.8.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -7195,6 +7271,7 @@ dependencies = [
 name = "server-contract"
 version = "0.1.0"
 dependencies = [
+ "agent-identity",
  "chrono",
  "indexmap",
  "log-types",
@@ -7249,6 +7326,7 @@ dependencies = [
  "accesskit",
  "anyhow",
  "async-lock",
+ "backend-api",
  "backend-protocol",
  "base64 0.22.1",
  "browser-view",
@@ -7256,6 +7334,7 @@ dependencies = [
  "chat-view",
  "chrono",
  "chrono-tz",
+ "domain-rules",
  "editor-view",
  "event-listener",
  "fluid-ui",
@@ -7573,7 +7652,19 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
 dependencies = [
- "strum_macros",
+ "strum_macros 0.28.0",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7695ce3845ea4b33927c055a39dc438a45b059f7c1b3d91d38d10355fb8cbca7"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -8184,6 +8275,29 @@ checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
 dependencies = [
  "cc",
  "tree-sitter-language",
+]
+
+[[package]]
+name = "ts-rs"
+version = "10.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e640d9b0964e9d39df633548591090ab92f7a4567bc31d3891af23471a3365c6"
+dependencies = [
+ "lazy_static",
+ "thiserror 2.0.21",
+ "ts-rs-macros",
+]
+
+[[package]]
+name = "ts-rs-macros"
+version = "10.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9d8656589772eeec2cf7a8264d9cda40fb28b9bc53118ceb9e8c07f8f38730"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+ "termcolor",
 ]
 
 [[package]]
@@ -9536,6 +9650,7 @@ dependencies = [
 name = "workspace"
 version = "0.1.0"
 dependencies = [
+ "domain-rules",
  "serde",
  "serde_json",
  "server-contract",

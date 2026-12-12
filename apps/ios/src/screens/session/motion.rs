@@ -1,7 +1,5 @@
 //! The conversation's motion: the live label's sweep and the working step's
-//! braille spinner (SwiftUI app: Session/ConversationAnimations.swift,
-//! ConversationText.swift `BrailleSpinner`; desktop: text-shimmer.tsx,
-//! braille-spinner.tsx).
+//! braille spinner (desktop: text-shimmer.tsx, braille-spinner.tsx).
 use super::colors::{alpha, ConversationColors};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use gpui::{

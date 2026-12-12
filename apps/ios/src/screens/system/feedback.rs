@@ -1,6 +1,5 @@
-//! feedback/feedback-popover.tsx as a sheet (the SwiftUI app's
-//! FeedbackSheet.swift): pick a category, then write and send. Feedback goes
-//! to the cloud API, as on the desktop.
+//! feedback/feedback-popover.tsx as a sheet: pick a category, then write and
+//! send. Feedback goes to the cloud API, as on the desktop.
 use super::SystemContext;
 use crate::screens::settings::components::{sheet_header, small_primary_button};
 use crate::services::system::{FeedbackCategory, FeedbackSender};

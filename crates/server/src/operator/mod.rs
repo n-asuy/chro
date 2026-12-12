@@ -294,7 +294,7 @@ impl IntoResponse for V1Error {
 
 impl From<ApiError> for V1Error {
     fn from(err: ApiError) -> Self {
-        use runtime::RuntimeError;
+        use local_runtime::RuntimeError;
         match err {
             ApiError::NotFound => V1Error::new(ErrorCode::NotFound, "not found"),
             ApiError::BadRequest(message) => V1Error::invalid(message),
@@ -345,20 +345,30 @@ impl From<ApiError> for V1Error {
                 ::approvals::ApprovalError::AlreadyCompleted => {
                     V1Error::new(ErrorCode::ApprovalClosed, err.to_string())
                 }
+                ::approvals::ApprovalError::Database(_)
+                | ::approvals::ApprovalError::Malformed(_) => {
+                    V1Error::new(ErrorCode::Internal, err.to_string())
+                }
             },
             other => V1Error::new(ErrorCode::Internal, other.to_string()),
         }
     }
 }
 
-impl From<runtime::RuntimeError> for V1Error {
-    fn from(err: runtime::RuntimeError) -> Self {
+impl From<local_runtime::RuntimeError> for V1Error {
+    fn from(err: local_runtime::RuntimeError) -> Self {
         ApiError::from(err).into()
     }
 }
 
 impl From<sqlx::Error> for V1Error {
     fn from(err: sqlx::Error) -> Self {
+        ApiError::from(err).into()
+    }
+}
+
+impl From<::approvals::ApprovalError> for V1Error {
+    fn from(err: ::approvals::ApprovalError) -> Self {
         ApiError::from(err).into()
     }
 }
@@ -450,7 +460,7 @@ mod tests {
 
     #[test]
     fn busy_sessions_map_to_session_busy() {
-        let err: V1Error = runtime::RuntimeError::SessionBusy.into();
+        let err: V1Error = local_runtime::RuntimeError::SessionBusy.into();
         assert_eq!(err.0.code, ErrorCode::SessionBusy);
     }
 }

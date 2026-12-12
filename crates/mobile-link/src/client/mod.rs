@@ -1,6 +1,6 @@
-//! The phone's link to a paired desktop (feature `client`): E2EE v2 (`mobile-link`) over a
-//! WebSocket, the RPC envelopes of the device dispatcher, router calls through
-//! the `request` RPC, and `/streams/*` subscriptions.
+//! The phone's link to a paired desktop (feature `client`): E2EE (`mobile-link`) over a
+//! WebSocket, the RPC envelopes of the device dispatcher (`crate::wire`), router
+//! calls through the `request` RPC, and `/streams/*` subscriptions.
 mod channel;
 mod connection;
 mod error;
@@ -9,19 +9,17 @@ mod socket;
 mod subscription;
 mod wire;
 
+pub use crate::routes::HttpMethod;
 pub use channel::LinkLimits;
-pub use connection::{
-    Link, LinkHost, LinkState, LinkTiming, LivenessPolicy, ReconnectSchedule, API_GENERATION,
-    MESSAGE_PARTS_CAPABILITY,
-};
-pub use error::{LinkError, RpcError};
+pub use connection::{Link, LinkHost, LinkState, LinkTiming, LivenessPolicy, ReconnectSchedule};
+pub use error::LinkError;
 pub use pairing::{
     proposal_value, MemoryProposalStore, Paired, PairingCoordinator, PairingFailure, PairingPhase,
-    ProposalStore, EXCHANGE_ATTEMPT_TIMEOUT, PAIRING_WINDOW, TICKET_EXCHANGE_CAPABILITY,
+    ProposalStore, EXCHANGE_ATTEMPT_TIMEOUT, PAIRING_WINDOW,
 };
 pub use socket::{Connector, MemorySocket, Message, Socket, SocketClosed, WebSocketConnector};
 pub use subscription::{StreamEvent, Subscription};
-pub use wire::{HttpMethod, RawRequest, RawResponse};
+pub use wire::{RawRequest, RawResponse};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

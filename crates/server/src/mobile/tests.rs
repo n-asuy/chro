@@ -14,20 +14,19 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use db::models::TaskRun;
 use futures::{SinkExt, StreamExt};
-use runtime::Runtime;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use mobile_link::wire::{self, binary};
+use mobile_link::Scope;
+
 use super::{
     allowlist::ALLOWLIST,
-    binary,
     connections::Caps,
-    dispatch,
-    dispatch::Limits,
-    dispatch::{DeviceSession, Outbound, Queued},
+    dispatch::{DeviceSession, Limits, Outbound, Queued},
     fake_link::{FakeLink, FakePhoneChannel},
     link::DeviceLink,
     link::{DeviceGrant, FrameKind, SourceClass},
@@ -42,6 +41,11 @@ use crate::{
 };
 
 pub(super) const WAIT: Duration = Duration::from_secs(15);
+
+/// One binary frame's plaintext with `header`.
+fn frame(header: &Value, chunk: &[u8]) -> Vec<u8> {
+    binary::encode(header.as_object().expect("a header object"), chunk)
+}
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn quiet_config() -> HubConfig {
@@ -63,9 +67,13 @@ struct Device {
 }
 
 async fn device_with(is_ticket: bool) -> Device {
+    device_granted(is_ticket, &Scope::ALL).await
+}
+
+async fn device_granted(is_ticket: bool, scopes: &[Scope]) -> Device {
     let app = test_support::app().await;
     let link = FakeLink::default();
-    let device_id = link.pair(TOKEN, is_ticket);
+    let device_id = link.pair_scoped(TOKEN, is_ticket, scopes);
     let hub = MobileHub::new(app.state.clone(), Arc::new(link.clone()), quiet_config());
     let (tx, outbound) = mpsc::channel(1024);
     let session = hub.dispatcher().session(
@@ -74,6 +82,7 @@ async fn device_with(is_ticket: bool) -> Device {
             token: TOKEN.into(),
             revision: 1,
             is_ticket,
+            scopes: scopes.to_vec(),
         },
         tx,
     );
@@ -109,6 +118,7 @@ async fn device_on(router: axum::Router, limits: Limits) -> Device {
             token: TOKEN.into(),
             revision: 1,
             is_ticket: false,
+            scopes: Scope::ALL.to_vec(),
         },
         tx,
     );
@@ -1071,12 +1081,12 @@ async fn images_upload_in_chunks_and_download_as_binary() {
     });
     let dispatcher = device.hub.dispatcher().clone();
     dispatcher
-        .on_binary(&device.session, &binary::encode(&header, first))
+        .on_binary(&device.session, &frame(&header, first))
         .await;
     dispatcher
         .on_binary(
             &device.session,
-            &binary::encode(&json!({"id": id, "seq": 1, "final": true}), second),
+            &frame(&json!({"id": id, "seq": 1, "final": true}), second),
         )
         .await;
     let reply = device.next_text().await;
@@ -1101,6 +1111,44 @@ async fn images_upload_in_chunks_and_download_as_binary() {
     assert_eq!(body, image);
 }
 
+/// Pushing, landing a session's work and answering an approval each need
+/// the scope granted at pairing; the rest of the phone's API does not.
+#[tokio::test]
+async fn scoped_endpoints_need_the_scope_granted_at_pairing() {
+    let mut device = device_granted(false, &[Scope::Push]).await;
+    device.declare().await;
+    for (path, scope) in [
+        ("/rpc/task-runs/r1/merge", "git.integrate"),
+        ("/rpc/tasks/t1/rebase", "git.integrate"),
+        ("/rpc/approvals/a1/respond", "approvals.respond"),
+        ("/v1/approvals/a1/respond", "approvals.respond"),
+    ] {
+        let reply = device
+            .call(
+                "request",
+                json!({"method": "POST", "path": path, "body": {}}),
+            )
+            .await;
+        assert_eq!(reply["error"]["code"], "forbidden", "{path}: {reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            format!("this device was not granted {scope} when it was paired"),
+            "{path}"
+        );
+    }
+    // Granted: the call reaches its handler, which answers for the missing run.
+    let pushed = device
+        .call(
+            "request",
+            json!({"method": "POST", "path": "/rpc/task-runs/00000000-0000-4000-8000-000000000000/git/push", "body": {}}),
+        )
+        .await;
+    assert_eq!(pushed["ok"], true, "{pushed}");
+    assert_ne!(pushed["result"]["status"], 403, "{pushed}");
+    let listed = device.request("GET", "/rpc/projects", json!({})).await;
+    assert_eq!(listed["status"], 200);
+}
+
 #[tokio::test]
 async fn malformed_uploads_are_refused_with_their_id() {
     let mut device = declared_device().await;
@@ -1109,7 +1157,7 @@ async fn malformed_uploads_are_refused_with_their_id() {
     dispatcher
         .on_binary(
             &device.session,
-            &binary::encode(&json!({"id": "u", "seq": 3, "final": true}), b"x"),
+            &frame(&json!({"id": "u", "seq": 3, "final": true}), b"x"),
         )
         .await;
     let reply = device.next_text().await;
@@ -1122,7 +1170,7 @@ async fn malformed_uploads_are_refused_with_their_id() {
                    "upload": {"field": "image", "fileName": "a.png", "contentType": "image/png"}},
     });
     dispatcher
-        .on_binary(&device.session, &binary::encode(&wrong_token, b"x"))
+        .on_binary(&device.session, &frame(&wrong_token, b"x"))
         .await;
     assert_eq!(device.next_text().await["error"]["code"], "unauthorized");
 
@@ -1262,34 +1310,13 @@ async fn a_task_snapshot_is_identical_over_websocket_and_subscribe() {
 /// text and characters JSON escapes, so parts must split on character boundaries.
 async fn oversized_task_snapshot(app: &TestApp) -> db::models::ProjectRecord {
     let project = app.project("repo").await;
-    let mut published = app.state.runtime().events().msg_store().subscribe();
     let line = "説明 \"quoted\" \\ tab\t newline\n ".repeat(20_000);
     for index in 0..8 {
+        // A fixture write publishes nothing, so no stale patch can reach the
+        // streams the test opens next.
         let task =
             db::models::TaskRecord::new(project.id, format!("Big {index}"), Some(line.clone()));
         task.insert(app.pool()).await.unwrap();
-        // A committed insert only queues its event. Wait for the dispatcher's
-        // acknowledgement before opening the snapshot streams, otherwise an
-        // old fixture patch can arrive where the test expects "Small one".
-        // WAIT bounds a broken dispatcher; elapsed time never signals readiness.
-        tokio::time::timeout(WAIT, async {
-            let path = format!("/tasks/{}", task.id);
-            loop {
-                let entry = published
-                    .recv()
-                    .await
-                    .expect("fixture event stream is open");
-                if let log_types::LogEntry::JsonPatch(patch) = entry {
-                    if patch[0]["path"] == path {
-                        assert_eq!(patch[0]["op"], "add");
-                        assert_eq!(patch[0]["value"]["title"], task.title);
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("fixture insert is published before the snapshot");
     }
     project
 }
@@ -1300,14 +1327,14 @@ async fn an_oversized_stream_message_reaches_a_device_that_takes_parts() {
     let declared = device
         .call(
             "runtime.clientCapabilities.update",
-            json!({"clientCapabilities": [dispatch::MESSAGE_PARTS_CAPABILITY], "apiGeneration": 1}),
+            json!({"clientCapabilities": [wire::MESSAGE_PARTS_CAPABILITY], "apiGeneration": 1}),
         )
         .await;
     assert_eq!(declared["ok"], true, "{declared}");
     assert!(declared["result"]["capabilities"]
         .as_array()
         .unwrap()
-        .contains(&json!(dispatch::MESSAGE_PARTS_CAPABILITY)));
+        .contains(&json!(wire::MESSAGE_PARTS_CAPABILITY)));
     let project = oversized_task_snapshot(&device.app).await;
     let port = serve_http(&device.app).await;
 
@@ -1321,7 +1348,7 @@ async fn an_oversized_stream_message_reaches_a_device_that_takes_parts() {
         panic!("a text snapshot")
     };
     assert!(
-        over_ws.len() > dispatch::MAX_JSON_REPLY_BYTES,
+        over_ws.len() > wire::MAX_JSON_REPLY_BYTES,
         "{}",
         over_ws.len()
     );
@@ -1336,7 +1363,7 @@ async fn an_oversized_stream_message_reaches_a_device_that_takes_parts() {
     let mut parts = 0;
     loop {
         let reply = device.next_text().await;
-        assert!(reply.to_string().len() <= dispatch::MAX_JSON_REPLY_BYTES);
+        assert!(reply.to_string().len() <= wire::MAX_JSON_REPLY_BYTES);
         assert_eq!(reply["id"], request);
         let result = &reply["result"];
         assert_eq!(result["type"], "part", "{}", &result.to_string()[..200]);
@@ -1564,7 +1591,7 @@ async fn unsubscribing_stops_the_stream() {
 async fn subscribing_to_unknown_or_malformed_streams_fails() {
     let mut device = declared_device().await;
     let unknown = device
-        .call("subscribe", json!({"stream": "/streams/browser"}))
+        .call("subscribe", json!({"stream": "/streams/unknown"}))
         .await;
     assert_eq!(unknown["error"]["code"], "not_found");
     let missing_param = device
@@ -2075,6 +2102,7 @@ async fn requests_over_the_server_cap_are_busy_across_connections() {
             token: TOKEN.into(),
             revision: 1,
             is_ticket: false,
+            scopes: Scope::ALL.to_vec(),
         },
         tx,
     );
@@ -2150,6 +2178,7 @@ async fn closing_a_connection_cancels_its_blocked_requests() {
             token: TOKEN.into(),
             revision: 1,
             is_ticket: false,
+            scopes: Scope::ALL.to_vec(),
         },
         tx,
     );
@@ -2552,6 +2581,50 @@ async fn a_loopback_offer_keeps_the_listener_on_loopback() {
     assert!(body["expiresAt"].is_u64(), "epoch milliseconds");
     assert_eq!(server.hub.scope(), Some(BindScope::Loopback));
     assert_eq!(server.link.offers(), vec![(endpoint, false)]);
+}
+
+/// An offer grants the scopes the desktop names, every scope when it names
+/// none, and refuses names it does not know.
+#[tokio::test]
+async fn an_offer_grants_the_scopes_it_names() {
+    let server = listening(Caps::default(), Timing::default()).await;
+    let offer = |body: Value| {
+        rpc(
+            &server.app,
+            Method::POST,
+            "/rpc/mobile/pairing-offer",
+            Some(body),
+        )
+    };
+    let (status, body) = offer(json!({"address": "127.0.0.1", "scopes": ["git.push"]})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = offer(json!({"address": "127.0.0.1", "scopes": []})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = offer(json!({"address": "127.0.0.1"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.link.offer_scopes(),
+        vec![vec![Scope::Push], vec![], Scope::ALL.to_vec()]
+    );
+    let (status, body) =
+        offer(json!({"address": "127.0.0.1", "scopes": ["sessions.delete"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_scope");
+    assert_eq!(
+        server.link.offer_scopes().len(),
+        3,
+        "a refused offer issues nothing"
+    );
+
+    let listed = server.link.pair_scoped("listed", false, &[Scope::Approve]);
+    let (_, devices) = rpc(&server.app, Method::GET, "/rpc/mobile/devices", None).await;
+    let device = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == listed.to_string())
+        .unwrap();
+    assert_eq!(device["scopes"], json!(["approvals.respond"]));
 }
 
 #[tokio::test]

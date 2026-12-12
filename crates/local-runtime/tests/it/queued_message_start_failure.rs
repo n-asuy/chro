@@ -1,5 +1,5 @@
 use db::models::{ProjectRecord, SessionQueueItem, TaskRecord};
-use runtime::{Runtime, SendTaskMessageParams, TaskService, WhenBusy};
+use local_runtime::{SendTaskMessageParams, TaskService, WhenBusy};
 
 #[tokio::test]
 async fn adding_to_an_idle_backlog_acknowledges_the_item_when_the_head_cannot_start() {
@@ -27,7 +27,10 @@ async fn adding_to_an_idle_backlog_acknowledges_the_item_when_the_head_cannot_st
         )
         .await;
     assert!(
-        matches!(outcome, Ok(runtime::SendOutcome::Queued { position: 2 })),
+        matches!(
+            outcome,
+            Ok(local_runtime::SendOutcome::Queued { position: 2 })
+        ),
         "{outcome:?}"
     );
     let waiting = SessionQueueItem::list_by_task(pool, task.id).await.unwrap();

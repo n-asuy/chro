@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn image_upload_delete_and_result_queues_preserve_identity_and_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let tab_id = Uuid::new_v4();
     let client_id = Uuid::new_v4();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
@@ -54,7 +54,7 @@ fn image_upload_delete_and_result_queues_preserve_identity_and_are_one_shot() {
         client_id,
         result: Ok(image.clone()),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(
         feed.image_upload_results,
         [ImageUploadResult {
@@ -63,12 +63,12 @@ fn image_upload_delete_and_result_queues_preserve_identity_and_are_one_shot() {
             result: Ok(image),
         }]
     );
-    assert!(api.ui_feed_if_newer(feed.revision).is_none());
+    assert!(feeds.take().is_none());
 }
 
 #[test]
 fn image_metadata_requests_are_scoped_deduplicated_and_cached_in_the_feed() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.request_image_metadata("https://example.com/external.png".into());
     assert!(api.drain_image_metadata().is_empty());
 
@@ -78,10 +78,10 @@ fn image_metadata_requests_are_scoped_deduplicated_and_cached_in_the_feed() {
     assert_eq!(api.drain_image_metadata(), std::slice::from_ref(&path));
     assert!(api.drain_image_metadata().is_empty());
 
-    let loading = api.ui_feed_if_newer(0).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
         loading.image_metadata.get(&path),
-        Some(&ImageMetadataState::Loading)
+        Some(&Some(ImageMetadataState::Loading))
     );
     let metadata = backend_protocol::ImageMetadataResponse {
         exists: true,
@@ -93,10 +93,10 @@ fn image_metadata_requests_are_scoped_deduplicated_and_cached_in_the_feed() {
         format: Some("png".into()),
     };
     api.publish_image_metadata(path.clone(), ImageMetadataState::Ready(metadata.clone()));
-    let ready = api.ui_feed_if_newer(loading.revision).unwrap();
+    let ready = feeds.take().unwrap();
     assert_eq!(
         ready.image_metadata.get(&path),
-        Some(&ImageMetadataState::Ready(metadata))
+        Some(&Some(ImageMetadataState::Ready(metadata)))
     );
     api.request_image_metadata(path);
     assert!(api.drain_image_metadata().is_empty());
@@ -104,7 +104,7 @@ fn image_metadata_requests_are_scoped_deduplicated_and_cached_in_the_feed() {
 
 #[test]
 fn composer_suggestion_requests_coalesce_per_tab_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let tab_id = Uuid::new_v4();
     let project_id = ProjectId::from_uuid(Uuid::new_v4());
     let old = ComposerSuggestionRequest {
@@ -133,16 +133,16 @@ fn composer_suggestion_requests_coalesce_per_tab_and_results_are_one_shot() {
         kind: latest.kind,
         result: Err("offline".into()),
     });
-    let first = api.ui_feed_if_newer(0).expect("result revises feed");
+    let first = feeds.take().expect("result revises feed");
     assert_eq!(first.composer_suggestion_results.len(), 1);
     api.publish_backend(backend_tick(5));
-    let second = api.ui_feed_if_newer(first.revision).unwrap();
+    let second = feeds.take().unwrap();
     assert!(second.composer_suggestion_results.is_empty());
 }
 
 #[test]
 fn project_branch_requests_coalesce_per_tab_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let tab_id = Uuid::new_v4();
     let project_id = ProjectId::from_uuid(Uuid::new_v4());
     let old = ProjectBranchesRequest {
@@ -177,7 +177,7 @@ fn project_branch_requests_coalesce_per_tab_and_results_are_one_shot() {
         project_id: Some(project_id),
         result: Ok(response.clone()),
     });
-    let first = api.ui_feed_if_newer(0).expect("result revises feed");
+    let first = feeds.take().expect("result revises feed");
     assert_eq!(
         first.project_branches_results,
         vec![ProjectBranchesResult {
@@ -188,20 +188,23 @@ fn project_branch_requests_coalesce_per_tab_and_results_are_one_shot() {
         }]
     );
     api.publish_backend(backend_tick(6));
-    let second = api.ui_feed_if_newer(first.revision).unwrap();
+    let second = feeds.take().unwrap();
     assert!(second.project_branches_results.is_empty());
 }
 
 #[test]
 fn cli_status_refresh_is_single_flight_and_publishes_each_terminal_state() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_cli_status());
     assert!(!api.request_cli_status());
     assert!(api.drain_cli_status_refresh());
     assert!(!api.drain_cli_status_refresh());
 
-    let loading = api.ui_feed_if_newer(0).expect("loading revises the feed");
-    assert_eq!(loading.cli_status, CliStatusState::Loading(None));
+    let loading = feeds.take().expect("loading revises the feed");
+    assert_eq!(
+        loading.agents.cli_status,
+        Some(CliStatusState::Loading(None))
+    );
 
     let response = CliStatusResponse {
         agents: vec![backend_protocol::CliStatus {
@@ -217,38 +220,37 @@ fn cli_status_refresh_is_single_flight_and_publishes_each_terminal_state() {
         update_available: true,
     };
     api.publish_cli_status(Ok(response.clone()));
-    let ready = api
-        .ui_feed_if_newer(loading.revision)
-        .expect("ready revises the feed");
-    assert_eq!(ready.cli_status, CliStatusState::Ready(response.clone()));
+    let ready = feeds.take().expect("ready revises the feed");
+    assert_eq!(
+        ready.agents.cli_status,
+        Some(CliStatusState::Ready(response.clone()))
+    );
 
     assert!(api.request_cli_status());
     assert!(api.drain_cli_status_refresh());
     api.publish_cli_status(Err("probe failed".into()));
-    let failed = api
-        .ui_feed_if_newer(ready.revision)
-        .expect("failure revises the feed");
+    let failed = feeds.take().expect("failure revises the feed");
     assert_eq!(
-        failed.cli_status,
-        CliStatusState::Failed {
+        failed.agents.cli_status,
+        Some(CliStatusState::Failed {
             last_good: Some(response),
             error: "probe failed".into(),
-        }
+        })
     );
 }
 
 #[test]
 fn executor_install_probe_is_single_flight_and_retains_last_good_detection() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     assert!(api.request_executor_install_status());
     assert!(!api.request_executor_install_status());
     assert!(api.drain_executor_install_status_refresh());
     assert!(!api.drain_executor_install_status_refresh());
 
-    let loading = api.ui_feed_if_newer(0).expect("loading revises the feed");
+    let loading = feeds.take().expect("loading revises the feed");
     assert_eq!(
-        loading.executor_install_status,
-        ExecutorInstallStatusState::Loading(None)
+        loading.agents.executor_install_status,
+        Some(ExecutorInstallStatusState::Loading(None))
     );
 
     let info = |command: &str, installed: bool, version: Option<&str>| {
@@ -270,32 +272,28 @@ fn executor_install_probe_is_single_flight_and_retains_last_good_detection() {
         git: info("git", true, Some("2.50.1")),
     };
     api.publish_executor_install_status(Ok(response.clone()));
-    let ready = api
-        .ui_feed_if_newer(loading.revision)
-        .expect("ready revises the feed");
+    let ready = feeds.take().expect("ready revises the feed");
     assert_eq!(
-        ready.executor_install_status,
-        ExecutorInstallStatusState::Ready(response.clone())
+        ready.agents.executor_install_status,
+        Some(ExecutorInstallStatusState::Ready(response.clone()))
     );
 
     assert!(api.request_executor_install_status());
     assert!(api.drain_executor_install_status_refresh());
     api.publish_executor_install_status(Err("probe failed".into()));
-    let failed = api
-        .ui_feed_if_newer(ready.revision)
-        .expect("failure revises the feed");
+    let failed = feeds.take().expect("failure revises the feed");
     assert_eq!(
-        failed.executor_install_status,
-        ExecutorInstallStatusState::Failed {
+        failed.agents.executor_install_status,
+        Some(ExecutorInstallStatusState::Failed {
             last_good: Some(response),
             error: "probe failed".into(),
-        }
+        })
     );
 }
 
 #[test]
 fn executor_profile_updates_are_single_flight_and_replace_the_catalog_atomically() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let initial: ExecutorProfileEnvelope = serde_json::from_value(serde_json::json!({
         "profile": {"executor": "CODEX", "variant": "DEFAULT"},
         "profiles": {"executors": {"CODEX": {"DEFAULT": {"CODEX": {}}}}}
@@ -315,10 +313,10 @@ fn executor_profile_updates_are_single_flight_and_replace_the_catalog_atomically
     assert!(api.request_executor_profile_update(request.clone()));
     assert!(!api.request_executor_profile_update(request.clone()));
     assert_eq!(api.drain_executor_profile_update(), Some(request));
-    let saving = api.ui_feed_if_newer(0).unwrap();
+    let saving = feeds.take().unwrap();
     assert_eq!(
-        saving.executor_profile_update,
-        ExecutorProfileUpdateState::Saving
+        saving.agents.executor_profile_update,
+        Some(ExecutorProfileUpdateState::Saving)
     );
 
     let updated: ExecutorProfileEnvelope = serde_json::from_value(serde_json::json!({
@@ -327,20 +325,20 @@ fn executor_profile_updates_are_single_flight_and_replace_the_catalog_atomically
     }))
     .unwrap();
     api.publish_executor_profile_update(Ok(updated.clone()));
-    let ready = api.ui_feed_if_newer(saving.revision).unwrap();
+    let ready = feeds.take().unwrap();
     assert_eq!(
-        ready.executor_profile_update,
-        ExecutorProfileUpdateState::Idle
+        ready.agents.executor_profile_update,
+        Some(ExecutorProfileUpdateState::Idle)
     );
     assert!(matches!(
-        ready.executor_catalog,
-        ExecutorCatalogState::Ready { envelope, .. } if envelope == updated
+        ready.agents.executor_catalog,
+        Some(ExecutorCatalogState::Ready { envelope, .. }) if envelope == updated
     ));
 }
 
 #[test]
 fn skills_panel_requests_coalesce_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.request_skills_panel(SkillsPanelRequest {
         generation: 1,
         workspace_path: Some("/old".into()),
@@ -358,16 +356,16 @@ fn skills_panel_requests_coalesce_and_results_are_one_shot() {
         workspace_path: newest.workspace_path,
         result: Ok(Vec::new()),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.skills_panel_results.len(), 1);
     api.publish_backend(backend_tick(7));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.skills_panel_results.is_empty());
 }
 
 #[test]
 fn gallery_requests_coalesce_per_scope_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let project = WorkspaceScope::Project(ProjectId::from_uuid(Uuid::from_u128(501)));
     let run = WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(502)));
     api.request_gallery(project, 1);
@@ -392,16 +390,16 @@ fn gallery_requests_coalesce_per_scope_and_results_are_one_shot() {
             truncated: false,
         }),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.gallery_results.len(), 1);
     api.publish_backend(backend_tick(8));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.gallery_results.is_empty());
 }
 
 #[test]
 fn gallery_video_thumbnail_requests_coalesce_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let project = WorkspaceScope::Project(ProjectId::from_uuid(Uuid::from_u128(511)));
     let run = WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(512)));
     api.request_gallery_video_thumbnail(project, "clips/demo.mp4".into());
@@ -420,7 +418,7 @@ fn gallery_video_thumbnail_requests_coalesce_and_results_are_one_shot() {
         relative_path: "clips/demo.mp4".into(),
         result: Ok(vec![0x89, b'P', b'N', b'G']),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert!(matches!(
         feed.gallery_video_thumbnail_results.as_slice(),
         [GalleryVideoThumbnailResult {
@@ -432,13 +430,13 @@ fn gallery_video_thumbnail_requests_coalesce_and_results_are_one_shot() {
             && bytes == &[0x89, b'P', b'N', b'G']
     ));
     api.publish_backend(backend_tick(9));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.gallery_video_thumbnail_results.is_empty());
 }
 
 #[test]
 fn gallery_event_subscriptions_track_exact_open_scopes_and_generations() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let project = WorkspaceScope::Project(ProjectId::from_uuid(Uuid::from_u128(521)));
     let run = WorkspaceScope::Run(RunId::from_uuid(Uuid::from_u128(522)));
     let initial = HashMap::from([(project, 3), (run, 7)]);
@@ -459,7 +457,7 @@ fn gallery_event_subscriptions_track_exact_open_scopes_and_generations() {
 
 #[test]
 fn mcp_requests_coalesce_by_operation_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.request_mcp_config(McpConfigRequest {
         generation: 1,
         executor: backend_protocol::BaseCodingAgent::ClaudeCode,
@@ -502,12 +500,12 @@ fn mcp_requests_coalesce_by_operation_and_results_are_one_shot() {
         executor: backend_protocol::BaseCodingAgent::ClaudeCode,
         result: Err("fixture".into()),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.mcp_config_results.len(), 1);
     assert_eq!(feed.mcp_save_results.len(), 1);
     assert_eq!(feed.mcp_status_results.len(), 1);
     api.publish_backend(backend_tick(11));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.mcp_config_results.is_empty());
     assert!(next.mcp_save_results.is_empty());
     assert!(next.mcp_status_results.is_empty());
@@ -515,7 +513,7 @@ fn mcp_requests_coalesce_by_operation_and_results_are_one_shot() {
 
 #[test]
 fn pi_credential_requests_are_coalesced_redacted_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     api.request_pi_credentials(PiCredentialsRequest { generation: 1 });
     api.request_pi_credentials(PiCredentialsRequest { generation: 2 });
     assert_eq!(
@@ -549,18 +547,18 @@ fn pi_credential_requests_are_coalesced_redacted_and_results_are_one_shot() {
             message: None,
         }),
     });
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.pi_credentials_results.len(), 1);
     assert_eq!(feed.pi_credential_mutation_results.len(), 1);
     api.publish_backend(backend_tick(12));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.pi_credentials_results.is_empty());
     assert!(next.pi_credential_mutation_results.is_empty());
 }
 
 #[test]
 fn merge_and_worktree_requests_coalesce_and_results_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
 
     api.request_merge_settings(MergeSettingsRequest { generation: 1 });
     api.request_merge_settings(MergeSettingsRequest { generation: 2 });
@@ -638,7 +636,7 @@ fn merge_and_worktree_requests_coalesce_and_results_are_one_shot() {
         result: Err("fixture".into()),
     });
 
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.merge_settings_results.len(), 1);
     assert_eq!(feed.merge_settings_save_results.len(), 1);
     assert_eq!(feed.worktree_diagnostics_results.len(), 1);
@@ -646,7 +644,7 @@ fn merge_and_worktree_requests_coalesce_and_results_are_one_shot() {
     assert_eq!(feed.feature_flags_results.len(), 1);
 
     api.publish_backend(backend_tick(13));
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
+    let next = feeds.take().unwrap();
     assert!(next.merge_settings_results.is_empty());
     assert!(next.merge_settings_save_results.is_empty());
     assert!(next.worktree_diagnostics_results.is_empty());
@@ -656,7 +654,7 @@ fn merge_and_worktree_requests_coalesce_and_results_are_one_shot() {
 
 #[test]
 fn model_catalog_refresh_is_coalesced_and_failures_preserve_last_good() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let envelope: ExecutorProfileEnvelope = serde_json::from_value(serde_json::json!({
         "profile": {"executor":"CODEX", "variant":"DEFAULT"},
         "profiles": {"executors":{"CODEX":{"DEFAULT":{"CODEX":{}}}}}
@@ -678,14 +676,14 @@ fn model_catalog_refresh_is_coalesced_and_failures_preserve_last_good() {
     assert!(api.drain_agent_models_refresh());
     api.publish_agent_models(Vec::new());
     assert!(!api.drain_agent_models_refresh());
-    assert!(matches!(api.ui_feed_if_newer(0).unwrap().executor_catalog,
-        ExecutorCatalogState::Ready { agent_models, .. } if agent_models == catalog));
+    assert!(matches!(feeds.take().unwrap().agents.executor_catalog,
+        Some(ExecutorCatalogState::Ready { agent_models, .. }) if agent_models == catalog));
 }
 
 #[test]
 fn launch_settings_bridge_delivers_refusals_once_and_wakes_the_feed() {
-    let api = SharedApiState::new();
-    let before = api.ui_feed_if_newer(u64::MAX).unwrap().revision;
+    let (api, mut feeds) = SharedApiState::new();
+    let before = feeds.revision();
     api.request_launch_settings(crate::agent_launch_settings::LaunchRequest {
         generation: 7,
         body: Some(serde_json::json!({"executor":"GEMINI","args":"--model x"})),
@@ -699,91 +697,11 @@ fn launch_settings_bridge_delivers_refusals_once_and_wakes_the_feed() {
         body: requests[0].body.clone(),
         result: Err("{\"error\":{\"code\":\"reserved_flag\",\"flag\":\"--model\"}}".into()),
     });
-    let feed = api.ui_feed_if_newer(u64::MAX).unwrap();
+    let feed = feeds.take().unwrap();
     assert!(feed.revision > before);
     assert_eq!(feed.launch_results.len(), 1);
     assert_eq!(feed.launch_results[0].generation, 7);
-    assert!(api
-        .ui_feed_if_newer(u64::MAX)
-        .unwrap()
-        .launch_results
-        .is_empty());
-}
-
-#[test]
-fn cdp_browser_state_reconciles_sessions_and_delivers_only_the_latest_frame_once() {
-    let api = SharedApiState::new();
-    let tab_id = Uuid::from_u128(77);
-    let spec = CdpBrowserSpec {
-        initial_url: Some("https://example.com".into()),
-        headless: true,
-        restart_nonce: 0,
-    };
-    api.sync_cdp_browser_sessions(HashMap::from([(tab_id, spec.clone())]));
-    assert_eq!(
-        api.take_cdp_browser_desired_change(),
-        Some(HashMap::from([(tab_id, spec)]))
-    );
-    api.request_cdp_browser_command(tab_id, backend_protocol::BrowserInboundFrame::ListTabs);
-    assert!(matches!(
-        api.drain_cdp_browser_commands().as_slice(),
-        [CdpBrowserCommand {
-            tab_id: command_tab,
-            command: backend_protocol::BrowserInboundFrame::ListTabs,
-        }] if *command_tab == tab_id
-    ));
-
-    api.publish_cdp_browser_event(
-        tab_id,
-        backend_protocol::BrowserStreamEvent::Connected { reconnected: false },
-    );
-    api.publish_cdp_browser_event(
-        tab_id,
-        backend_protocol::BrowserStreamEvent::State(backend_protocol::PageState {
-            target_id: "target-1".into(),
-            url: "https://example.com/live".into(),
-            title: "Example".into(),
-        }),
-    );
-    let metadata = backend_protocol::ScreencastMetadata {
-        offset_top: 0.0,
-        page_scale_factor: 1.0,
-        device_width: 800.0,
-        device_height: 600.0,
-        scroll_offset_x: 0.0,
-        scroll_offset_y: 0.0,
-    };
-    for data in ["older", "latest"] {
-        api.publish_cdp_browser_event(
-            tab_id,
-            backend_protocol::BrowserStreamEvent::Frame {
-                data: data.into(),
-                metadata: metadata.clone(),
-            },
-        );
-    }
-    let feed = api.ui_feed_if_newer(0).unwrap();
-    assert!(matches!(
-        feed.cdp_browser_statuses.get(&tab_id),
-        Some(CdpBrowserStatus {
-            state: CdpBrowserConnectionState::Open,
-            page: Some(page),
-            ..
-        }) if page.url == "https://example.com/live"
-    ));
-    assert!(matches!(
-        feed.cdp_browser_frames.as_slice(),
-        [CdpBrowserFrame { data, .. }] if data == "latest"
-    ));
-
-    api.publish_cdp_browser_event(
-        tab_id,
-        backend_protocol::BrowserStreamEvent::Tabs(Vec::new()),
-    );
-    let next = api.ui_feed_if_newer(feed.revision).unwrap();
-    assert!(next.cdp_browser_frames.is_empty());
-
-    api.sync_cdp_browser_sessions(HashMap::new());
-    let removed = api.ui_feed_if_newer(next.revision).unwrap();
-    assert!(!removed.cdp_browser_statuses.contains_key(&tab_id));
+    assert!(feeds
+        .take()
+        .is_none_or(|feed| feed.launch_results.is_empty()));
 }

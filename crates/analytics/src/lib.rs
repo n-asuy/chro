@@ -1,3 +1,2 @@
-//! Local development events and code-defined feature flags.
+//! Local development events.
 pub mod dev;
-pub mod flags;

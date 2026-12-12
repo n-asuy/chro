@@ -1,7 +1,6 @@
-//! The cards under the conversation that answer a waiting turn (SwiftUI app:
-//! Session/ApprovalCards.swift; desktop: ask-user-questions.tsx,
-//! mcp-tool-approval.tsx): the agent's questions one at a time, and a tool
-//! call's approval as one non-skippable choice.
+//! The cards under the conversation that answer a waiting turn (desktop:
+//! ask-user-questions.tsx, mcp-tool-approval.tsx): the agent's questions one at
+//! a time, and a tool call's approval as one non-skippable choice.
 use super::colors::alpha;
 use super::question_flow::QuestionFlow;
 use super::SessionScreen;
@@ -131,7 +130,7 @@ fn option_row(
         .when(selected, |row| row.bg(p.bg80))
         .active(|s| s.bg(p.muted))
         .child({
-            // The label and its detail run on as one text, as the SwiftUI text concatenation does.
+            // The label and its detail run on as one text.
             let text = match detail {
                 Some(detail) => format!("{label} {detail}"),
                 None => label.to_owned(),

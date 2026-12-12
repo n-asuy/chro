@@ -19,8 +19,8 @@ use ::workspace::{
 };
 use backend_protocol::{
     BaseCodingAgent, BranchInfo, DecorationStatus, ExecutorProfileId, ImageResponse,
-    ImageUploadMultipart, NavProject, ProjectSearchResult, ReasoningEffort, SkillSummary,
-    SpeedMode, TaskId, TaskStatus, UpdateEditorConfigRequest, UpdateNotificationConfigRequest,
+    ImageUploadMultipart, ProjectSearchResult, ReasoningEffort, SkillSummary, SpeedMode, TaskId,
+    TaskStatus, UpdateEditorConfigRequest, UpdateNotificationConfigRequest,
 };
 use fluid_ui::{Badge, BadgeColor, TextInput};
 use futures::StreamExt as _;
@@ -32,7 +32,7 @@ use gpui::{
     Image as GpuiImage, ImageFormat, KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions,
     Pixels, Point, ScrollEvent, ScrollHandle, SharedString, StrikethroughStyle, StyledImage,
-    StyledText, Subscription, Task, Transformation, Window, WindowAppearance,
+    StyledText, Subscription, Task, Transformation, WeakEntity, Window, WindowAppearance,
 };
 use ui_core::host::Tick;
 use ui_core::i18n::{Locale, MessageKey as M, TranslationKey as T};
@@ -42,10 +42,11 @@ use self::host::ShellHost;
 use self::session_menu::{
     SessionMenu, SessionMenuAnchor, SessionMenuCommand, SessionMenuItem, SessionSubmenu,
 };
+use self::workspace::{WorkspaceChanges, WorkspaceStore};
 use crate::approval_ui::{
     approved_response, denied_response, mcp_response, pending_prompt as pending_approval_prompt,
-    question_tool_presentation, ApprovalPrompt, GuardedRequest, McpDecision, QuestionFlow,
-    QuestionToolPresentation, QUESTIONS_SKIPPED_MESSAGE,
+    question_tool_presentation, ApprovalPrompt, GuardedRequest, McpDecision, QuestionAction,
+    QuestionFlow, QuestionToolPresentation, QUESTIONS_SKIPPED_MESSAGE,
 };
 use crate::deep_link::DeepLinkTarget;
 use crate::document_selection::{DocumentParent as _, DocumentScope};
@@ -72,28 +73,26 @@ use crate::persistence;
 use crate::prompt_input::{PromptInlineAtom, PromptInput};
 use crate::review_state::{ReviewLiveDiffState, ReviewLoadState, ReviewOperation, ReviewStore};
 use crate::runtime_options::{self, ModelOption};
-use crate::search_suggestions::{FolderSuggestions, SearchSuggestion};
+use crate::search_suggestions::SearchSuggestion;
 use crate::services::{
     ApiCommand, ApiSnapshot, AppearanceConfigState, BackendState, CbaseInvalidation,
     CbasePersistLoadRequest, CbasePersistResult, CbasePropertyMutationResult,
-    CbaseQueryLoadRequest, CbaseQueryResult, CdpBrowserConnectionState, CdpBrowserSpec,
-    CdpBrowserStatus, CliStatusState, ComposerSuggestionKind, ComposerSuggestionRequest,
-    ConversationStreamState, EditorConfigState, EditorLinkSearchResult, ExecutorCatalogState,
-    ExecutorInstallStatusState, ExecutorProfileUpdateState, ExternalImportFile,
-    FeatureFlagsRequest, FeatureFlagsResult, GalleryResult, GalleryVideoThumbnailResult,
-    ImageMetadataState, ImageUploadTarget, McpConfigRequest, McpConfigResult, McpSaveRequest,
-    McpSaveResult, McpStatusRequest, McpStatusResult, MergeSettingsRequest, MergeSettingsResult,
-    MergeSettingsSaveRequest, MergeSettingsSaveResult, NotificationConfigState,
-    OpenDocumentInvalidation, PendingApprovalResponse, PendingImageUpload,
+    CbaseQueryLoadRequest, CbaseQueryResult, CliStatusState, ComposerSuggestionKind,
+    ComposerSuggestionRequest, ConversationStreamState, EditorConfigState, EditorLinkSearchResult,
+    ExecutorCatalogState, ExecutorInstallStatusState, ExecutorProfileUpdateState,
+    ExternalImportFile, FeatureFlagsRequest, FeatureFlagsResult, GalleryResult,
+    GalleryVideoThumbnailResult, ImageMetadataState, ImageUploadTarget, McpConfigRequest,
+    McpConfigResult, McpSaveRequest, McpSaveResult, McpStatusRequest, McpStatusResult,
+    MergeSettingsRequest, MergeSettingsResult, MergeSettingsSaveRequest, MergeSettingsSaveResult,
+    NotificationConfigState, OpenDocumentInvalidation, PendingApprovalResponse, PendingImageUpload,
     PiCredentialMutationKind, PiCredentialMutationRequest, PiCredentialMutationResult,
     PiCredentialsRequest, PiCredentialsResult, PreferencesState, ProjectBranchesRequest,
     ProjectBranchesResult, PromptCancelRequest, PromptDispatchResult, PromptDispatchStatus,
     QueuedPrompt, ReviewAction, SessionQueueAction, SharedApiState, SkillsPanelRequest,
-    SkillsPanelResult, TaskDraftsState, TaskPreview, TaskPreviewKey, TaskPreviewState,
-    TaskReferencesState, TaskRunsState, TaskSessionPreviewState, UiFeedSnapshot,
-    WorkspaceFileOperation, WorkspaceFileOperationProgress, WorkspaceFileOperationResult,
-    WorktreeCleanupRequest, WorktreeCleanupResult, WorktreeDiagnosticsPayload,
-    WorktreeDiagnosticsRequest, WorktreeDiagnosticsResult,
+    SkillsPanelResult, TaskPreview, TaskPreviewKey, TaskPreviewState, TaskReferencesState,
+    TaskRunsState, TaskSessionPreviewState, UiFeedSnapshot, WorkspaceFileOperation,
+    WorkspaceFileOperationResult, WorktreeCleanupRequest, WorktreeCleanupResult,
+    WorktreeDiagnosticsPayload, WorktreeDiagnosticsRequest, WorktreeDiagnosticsResult,
 };
 use crate::session_dnd::{
     parse_session_drag_payload, serialize_session_drag_payload, SessionDragPayload,
@@ -101,12 +100,11 @@ use crate::session_dnd::{
 };
 use crate::session_read_state::TaskStatusMarker;
 use crate::session_run_state::{
-    derive_session_run_state, resolve_cancel_action, select_target_run_id,
-    selected_worktree_cleaned, session_error_text, CancelAction, PendingSubmission,
-    SessionRunState,
+    select_target_run_id, selected_worktree_cleaned, session_error_text, CancelAction,
+    SessionActivity, SessionOutcome, SessionProjection,
 };
 use crate::task_notifications::{SessionNotificationTarget, ShellRoute, TaskNotificationTracker};
-use crate::user_content::{parse_context_from_content, ContextEntry, ParsedUserContent};
+use domain_rules::prompt_markup::{parse_context_from_content, ContextEntry, ParsedUserContent};
 
 /// The right-dock search prompt in the desktop baseline. The overview action
 /// intentionally keeps the longer localized file-search label.
@@ -420,12 +418,18 @@ struct FileTreeDrag {
     position: Point<Pixels>,
 }
 
+/// The editor of one document: its input view over the document's session,
+/// which holds the text and its saving and outlives the editor until saved.
 struct FileEditorSession {
     input: Entity<PromptInput>,
-    buffer: editor_view::TextBuffer,
-    autosave: editor_view::AutosaveCoordinator,
-    active_save: Option<Uuid>,
-    last_external_revision: Option<String>,
+    document: crate::services::DocumentSession,
+}
+
+impl FileEditorSession {
+    /// The document's text and saving state; see [`crate::services::DocumentSession::lock`].
+    fn doc(&self) -> std::sync::MutexGuard<'_, crate::services::DocumentState> {
+        self.document.lock()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -690,28 +694,18 @@ fn cbase_session_rows(session: &CbasePaneSession) -> Vec<backend_protocol::Cbase
     rows
 }
 
+/// A browser tab's web view and address bar. The web view owns the page's
+/// history; the address bar shows the address it reports.
 struct BrowserPaneSession {
     address_input: Entity<TextInput>,
     native_view: crate::surface_slot::SurfaceSlot,
-    history: Vec<String>,
-    cursor: usize,
-    last_error: Option<String>,
-}
-
-struct CdpBrowserPaneSession {
-    address_input: Entity<TextInput>,
-    address_editing: Rc<Cell<bool>>,
-    address_syncing: Rc<Cell<bool>>,
-    launch_url: Option<String>,
-    headless: bool,
-    restart_nonce: u64,
-    status: CdpBrowserStatus,
-    frame: Option<Arc<GpuiImage>>,
-    frame_dimensions: Option<(u32, u32)>,
-    frame_metadata: Option<backend_protocol::ScreencastMetadata>,
-    bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
-    last_viewport: Rc<RefCell<Option<(u32, u32)>>>,
-    focus: FocusHandle,
+    /// The address the web view was created with or last told to open, so a
+    /// page that moves on by itself keeps its web view.
+    surface_url: String,
+    /// Why the page failed to load, until the next navigation.
+    error: Option<String>,
+    /// The page's zoom, 1.0 at the page's own size.
+    page_scale: f32,
 }
 
 struct FileExcalidrawSession {
@@ -754,23 +748,6 @@ struct ExcalidrawAssetUpload {
     relative_path: String,
     mime_type: String,
     bytes: Vec<u8>,
-}
-
-impl BrowserPaneSession {
-    fn current_url(&self) -> &str {
-        self.history
-            .get(self.cursor)
-            .map(String::as_str)
-            .unwrap_or("about:blank")
-    }
-
-    fn can_go_back(&self) -> bool {
-        self.cursor > 0
-    }
-
-    fn can_go_forward(&self) -> bool {
-        self.cursor + 1 < self.history.len()
-    }
 }
 
 #[derive(Clone)]
@@ -1543,6 +1520,17 @@ impl PendingPromptPhase {
     fn is_stopping(&self) -> bool {
         matches!(self, Self::CancellingCreate | Self::Stopping { .. })
     }
+
+    /// The run the backend accepted for the send, once it has.
+    fn run_id(&self) -> Option<backend_protocol::RunId> {
+        match self {
+            Self::Running { run_id }
+            | Self::Stopping {
+                run_id: Some(run_id),
+            } => Some(*run_id),
+            Self::Creating | Self::CancellingCreate | Self::Stopping { run_id: None } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1570,16 +1558,28 @@ struct SidebarVisibleInputs {
     scratch_ids: HashSet<backend_protocol::ProjectId>,
 }
 
+/// A sent prompt's effect on the session list until the backend's own rows
+/// reflect it.
 #[derive(Clone, PartialEq)]
 struct PendingTaskOverlay {
+    /// The row the submission shows: a provisional row for a new session, a
+    /// copy of the task's row for a follow-up.
     task: backend_protocol::Task,
-    known_task_ids: HashSet<TaskId>,
-    started_without_task: bool,
-    /// When the prompt was sent; a task row updated after it, with no active
-    /// session, has been settled by the backend.
+    /// The backend task the submission belongs to. A follow-up names it from
+    /// the start; a new session learns it only from its own create result,
+    /// and shows as its provisional row until then.
+    target: Option<TaskId>,
+    /// When the prompt was sent; a task row updated after it with no run
+    /// active has settled the send.
     submitted_at: chrono::DateTime<chrono::Utc>,
-    /// The run the backend accepted for this prompt, once it has.
-    run_id: Option<backend_protocol::RunId>,
+}
+
+impl PendingTaskOverlay {
+    /// The row the overlay applies to: its backend task once known,
+    /// otherwise its own provisional row.
+    fn row_id(&self) -> TaskId {
+        self.target.unwrap_or(self.task.id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2187,8 +2187,11 @@ pub struct ChroShell {
     clock: Rc<dyn ui_core::host::Clock>,
     region_views: RefCell<HashMap<regions::Region, Entity<regions::RegionView<ChroShell>>>>,
     root_work: regions::RootWork,
-    applied_feed_ui_state: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) edge: crate::edge::State,
+    /// The edge window's event sources, once [`ChroShell::start_edge`] ran.
+    edge_driver: Option<edge::EdgeDriver>,
+    /// This shell, held weakly, for callbacks its own children keep.
+    this: gpui::WeakEntity<ChroShell>,
     surfaces: SurfaceStore,
     pub workspace: WorkspaceState,
     pub hydration: HydrationState,
@@ -2208,8 +2211,6 @@ pub struct ChroShell {
     backend_ready: bool,
     /// The window's backend drivers, while the backend is ready.
     backend_drivers: Option<crate::services::rt::JoinHandle<()>>,
-    /// Set by the host for a window whose drivers outlive it.
-    keep_backend_drivers: bool,
     pending_deep_links: VecDeque<PendingDeepLink>,
     updater: crate::updater::UpdaterState,
     settings_state: settings::SettingsState,
@@ -2248,21 +2249,23 @@ pub struct ChroShell {
     gallery_tile_focus_handles:
         RefCell<HashMap<(backend_protocol::WorkspaceScope, String), FocusHandle>>,
     image_uploads: HashMap<TabId, Vec<ImageUploadItem>>,
-    image_metadata: HashMap<String, ImageMetadataState>,
-    review_store: ReviewStore,
+    /// The window's workspace data, which the workspace views subscribe to.
+    workspace_store: Entity<WorkspaceStore>,
     review_commit_inputs: HashMap<backend_protocol::GitScope, Entity<PromptInput>>,
-    review_commit_focus_subscriptions: HashMap<backend_protocol::GitScope, Subscription>,
+    /// The AI commit message request in flight for each repository; dropping
+    /// the task cancels it.
+    commit_message_generations: HashMap<backend_protocol::GitScope, Task<()>>,
     source_control_all_scopes: HashMap<backend_protocol::GitScope, bool>,
     source_control_tree_mode: bool,
     /// Each repository's change list: what is folded, where it is scrolled
     /// and the rows derived for its current state. Rendering derives rows
     /// on a miss, hence the cell.
     source_control_lists: RefCell<HashMap<backend_protocol::GitScope, right_dock::ChangeListState>>,
-    workspace_trees: HashMap<backend_protocol::WorkspaceScope, WorkspaceTreeState>,
     changed_file_trees: file::ChangedFileTrees,
-    workspace_tree_epochs: HashMap<backend_protocol::WorkspaceScope, u64>,
     file_tree_rows_cache: file::FileTreeRows,
-    file_documents: HashMap<FileResourceKey, FileDocumentState>,
+    /// The files the window has open as the disk holds them, which the file
+    /// views subscribe to.
+    documents: Entity<DocumentStore>,
     file_editor_sessions: HashMap<FileResourceKey, FileEditorSession>,
     file_editor_preview: HashSet<FileResourceKey>,
     file_html_initialized: HashSet<FileResourceKey>,
@@ -2287,13 +2290,10 @@ pub struct ChroShell {
     file_excalidraw_sessions: HashMap<FileResourceKey, FileExcalidrawSession>,
     pending_excalidraw_asset_uploads: HashMap<Uuid, ExcalidrawAssetUpload>,
     browser_sessions: HashMap<TabId, BrowserPaneSession>,
-    cdp_browser_sessions: HashMap<TabId, CdpBrowserPaneSession>,
     terminal_sessions: HashMap<Uuid, Entity<terminal_view::TerminalSession>>,
     pending_codemirror_find_requests: HashSet<FileResourceKey>,
     current_dark: bool,
     file_document_list_states: RefCell<HashMap<FileResourceKey, ListState>>,
-    project_searches: HashMap<backend_protocol::ProjectId, ProjectSearchState>,
-    project_folder_suggestions: HashMap<backend_protocol::ProjectId, FolderSuggestions>,
     file_search_input: Entity<TextInput>,
     file_search_match_case: bool,
     file_search_sort: SearchSort,
@@ -2345,7 +2345,6 @@ pub struct ChroShell {
     file_tree_active_file: Option<FileResourceKey>,
     file_tree_drag_hover: Option<(backend_protocol::WorkspaceScope, String, Tick)>,
     pending_workspace_file_operations: HashMap<Uuid, WorkspaceFileOperation>,
-    workspace_file_operation_progress: HashMap<Uuid, WorkspaceFileOperationProgress>,
     expanded_diff_files: HashSet<(backend_protocol::GitScope, String)>,
     unified_diff_scopes: HashSet<backend_protocol::GitScope>,
     diff_render_cache: RefCell<crate::diff_model::DiffCache>,
@@ -2374,14 +2373,11 @@ pub struct ChroShell {
     /// Sessions whose conflict tray lists the conflicted files.
     conflict_files_expanded: HashSet<TabId>,
     references_popover: Option<TabId>,
-    executor_catalog: ExecutorCatalogState,
-    executor_profile_update: ExecutorProfileUpdateState,
     cli_status_menu_open: bool,
     cli_status_anchor: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     cli_registration: crate::agent_status::NativeState<crate::cli_registration::CliInstallStatus>,
     agent_skill: crate::agent_status::NativeState<crate::agent_status::SkillReport>,
     cli_install_copied_until: Option<Tick>,
-    cli_status: CliStatusState,
     release_notes_open: bool,
     /// The title bar's overflow menu (release notes, feedback).
     title_bar_more_open: bool,
@@ -2397,12 +2393,10 @@ pub struct ChroShell {
     feedback_sending: bool,
     feedback_error: Option<String>,
     feedback_include_diagnostics: bool,
-    executor_install_status: ExecutorInstallStatusState,
     /// Composer picks that replace, for the next turn only, the profile a
     /// session tab would otherwise take from its task.
     session_profile_overrides: HashMap<TabId, ExecutorProfileId>,
     /// The profile each task last ran with, as of the latest feed.
-    applied_task_executor_profiles: HashMap<TaskId, ExecutorProfileId>,
     runtime_menu: Option<RuntimeMenuState>,
     runtime_model_queries: HashMap<TabId, String>,
     composer_setting_search_inputs: HashMap<TabId, Entity<PromptInput>>,
@@ -2421,9 +2415,6 @@ pub struct ChroShell {
     archive_search_input: Entity<TextInput>,
     overview_project_search_input: Entity<TextInput>,
     conversation_model: Entity<conversation::ConversationModel>,
-    task_context_refs: HashMap<TaskId, Vec<backend_protocol::TaskContextRef>>,
-    task_references: HashMap<TaskId, TaskReferencesState>,
-    task_last_messages: HashMap<TaskId, backend_protocol::TaskLastMessageResponse>,
     conversation_views: conversation::ConversationViewState,
     /// Virtualized left-dock history. The row snapshot is keyed by structural
     /// identity so task metadata updates do not discard measured geometry.
@@ -2438,7 +2429,16 @@ pub struct ChroShell {
     sidebar_row_ancestry: RefCell<Rc<Vec<Vec<sidebar::SidebarGroupKey>>>>,
     sidebar_visible_tasks: session::TaskListMemo<SidebarVisibleInputs>,
     sidebar_sorted_tasks: session::TaskListMemo<(u64, crate::session_preferences::ProjectSortMode)>,
-    session_state: session::SessionState,
+    /// The window's session data, which the session views subscribe to.
+    sessions: Entity<session::SessionStore>,
+    /// The backend settings, which the views showing them subscribe to.
+    settings: Entity<settings::SettingsStore>,
+    /// What the window knows about the coding agents, which the views
+    /// showing agents subscribe to.
+    agents: Entity<settings::AgentStore>,
+    /// The language every view draws in, as the settings store last said.
+    locale: Locale,
+    session_ui: session::SessionUi,
     session_cards: session_cards::SessionCards,
     inbox_panel: session_cards::InboxPanelState,
     automations: automations::AutomationsUi,
@@ -2457,7 +2457,8 @@ pub struct ChroShell {
     settings_document: crate::stored_document::StoredDocument<::settings::AppSettings>,
     original_workspace_ui_migration_pending: bool,
     project_persistence_key: String,
-    feed_revision: u64,
+    /// This window's feed; the window is its only reader.
+    feed: crate::services::UiFeedReceiver,
     #[cfg(feature = "parity-probe")]
     parity: parity::ParityState,
     startup_metadata_applied: bool,
@@ -2622,10 +2623,11 @@ mod settings;
 mod settings_state;
 mod sidebar;
 mod sidebar_customize;
+mod surface_events;
 mod text_util;
 pub(crate) mod window_frame;
 mod workspace;
-use browser::*;
+mod zoom;
 use file::*;
 use helpers::*;
 use sidebar::*;

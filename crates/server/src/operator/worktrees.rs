@@ -106,7 +106,22 @@ pub(crate) async fn clean(
     Json(body): Json<CleanWorktrees>,
 ) -> V1Result<WorktreesCleaned> {
     let info = developer::worktree_entries(&state).await?;
-    let (removable, skipped) = select(&info.entries, &body.paths);
+    let (candidates, mut skipped) = select(&info.entries, &body.paths);
+    let mut removable = Vec::new();
+    for path in candidates {
+        match state
+            .runtime()
+            .worktree()
+            .check_removal_safety(std::path::Path::new(&path))
+            .await
+        {
+            Ok(()) => removable.push(path),
+            Err(error) => skipped.push(SkippedWorktree {
+                path,
+                reason: error.to_string(),
+            }),
+        }
+    }
     if body.dry_run {
         let sizes = developer::worktree_sizes(&state).await?;
         let freed_bytes = removable
@@ -122,7 +137,6 @@ pub(crate) async fn clean(
     }
     let outcome =
         developer::remove_worktrees(&state, removable.iter().map(PathBuf::from).collect()).await?;
-    let mut skipped = skipped;
     skipped.extend(
         removable
             .iter()
@@ -143,7 +157,6 @@ pub(crate) async fn clean(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use runtime::Runtime;
 
     fn entry(path: &str, activity: WorktreeActivity) -> WorktreeEntryInfo {
         WorktreeEntryInfo {
@@ -199,10 +212,15 @@ mod tests {
             .state
             .runtime()
             .worktree()
-            .base_dir()
-            .join("ch")
-            .join(format!("dry-run-{}", finished.id.simple()));
-        std::fs::create_dir_all(&worktree).unwrap();
+            .ensure_worktree(
+                &project.git_repo_path,
+                worktree::EnsureOptions::new(format!("ch/dry-run-{}", finished.id.simple()))
+                    .with_owner(finished.id)
+                    .create_branch(),
+            )
+            .await
+            .unwrap()
+            .path;
         db::models::TaskRecord::update_worktree_state(
             app.pool(),
             finished.id,

@@ -10,11 +10,10 @@ use db::{
     models::{SessionQueueItem, TaskContextRef, TaskContextRefInput, TaskRecord, TaskRun},
     types::TaskStatus,
 };
-use executors::{ExecutorProfileId, ReasoningEffort};
 use git::DiffTarget;
-use runtime::{
-    ForkWorkspace, MessageOptions, Runtime, RuntimeError, SendOutcome, SendTaskMessageParams,
-    TaskService, WhenBusy,
+use local_runtime::{
+    ForkWorkspace, MessageOptions, RuntimeError, SendOutcome, SendTaskMessageParams, TaskService,
+    WhenBusy,
 };
 use serde::Deserialize;
 use server_contract::operator::{
@@ -26,6 +25,7 @@ use server_contract::operator::{
     },
     ErrorCode,
 };
+use server_contract::{ExecutorProfileId, ReasoningEffort};
 use uuid::Uuid;
 
 use super::{
@@ -60,7 +60,7 @@ pub(crate) async fn executor_profile(
     }
     let current = state.runtime().current_config().await.executor_profile;
     let executor = match choice.agent.as_deref() {
-        Some(name) => super::agents::executor(super::agents::parse(name)?),
+        Some(name) => super::agents::parse(name)?,
         None => current.executor,
     };
     let same_agent = executor == current.executor;
@@ -250,6 +250,9 @@ pub(crate) async fn update(
         }
         TaskRecord::set_icon(state.pool(), task.id, (!icon.is_empty()).then_some(icon)).await?;
     }
+    if body.note.is_some() || body.icon.is_some() {
+        state.runtime().events().task_changed(task.id).await;
+    }
     Ok(V1(fresh_session_view(&state, task.id).await?))
 }
 
@@ -387,8 +390,9 @@ fn when_busy(wire: server_contract::operator::api::WhenBusy) -> WhenBusy {
     }
 }
 
-/// Stop the session: discard queued messages, then cancel the turn in flight.
-/// Queue first, so finishing the cancelled turn cannot start the next one.
+/// Stop the session: discard queued messages, then stop the turn in flight
+/// and answer once its process is gone, so the view is idle. Queue first, so
+/// finishing the stopped turn cannot start the next one.
 pub(crate) async fn cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -399,7 +403,7 @@ pub(crate) async fn cancel(
     service.clear_session_queue(task.id).await?;
     for run in TaskRun::list_by_task_id(state.pool(), task.id).await? {
         if views::is_in_flight(&run) {
-            state.runtime().cancel_execution(run.id).await?;
+            state.runtime().stop_run(run.id).await?.await;
         }
     }
     Ok(V1(fresh_session_view(&state, task.id).await?))

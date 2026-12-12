@@ -5,9 +5,10 @@ use super::sessions::SessionsService;
 use super::ui_state::{keys, UiStateService};
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::{HttpMethod, RawRequest};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Whether the desktop found a tool, and the version it reported.
@@ -91,7 +92,7 @@ impl OnboardingService {
     pub async fn install_status(&self) -> Result<InstallStatus, ApiError> {
         let mut status: HashMap<String, Value> = self
             .client
-            .json(RawRequest::get("/rpc/executor/install-status"))
+            .json(RawRequest::route(&routes::EXECUTOR_INSTALL_STATUS, &[]))
             .await?;
         let mut take = |key: &str| {
             status
@@ -121,12 +122,20 @@ impl OnboardingService {
     /// The agent new sessions start with; null resets the variant, as
     /// onboarding-flow.tsx sends.
     pub async fn set_default_agent(&self, agent: &AgentKind) -> Result<(), ApiError> {
+        /// `UpdateExecutorProfileRequest` with the agent under the desktop's
+        /// own name, so an agent a newer desktop added can be chosen.
+        #[derive(serde::Serialize)]
+        struct DefaultAgent<'a> {
+            executor: &'a str,
+            variant: Option<String>,
+        }
+        let body = DefaultAgent {
+            executor: agent.raw(),
+            variant: None,
+        };
         let _: Value = self
             .client
-            .json(
-                RawRequest::new(HttpMethod::Put, "/rpc/executor/profile")
-                    .body(json!({"executor": agent.raw(), "variant": null})),
-            )
+            .json(RawRequest::route(&routes::EXECUTOR_PROFILE_UPDATE, &[]).body(&body))
             .await?;
         self.sessions.set_profile_agent(agent.clone());
         Ok(())
@@ -152,6 +161,7 @@ mod tests {
     use crate::services::projects::ProjectsService;
     use crate::services::ui_state::tests::{client, reply, router, ui_state_desk};
     use mobile_link::client::testing::FakeDesk;
+    use serde_json::json;
 
     #[tokio::test(start_paused = true)]
     async fn detects_tools_sets_the_default_agent_and_shares_the_completion_flag() {
@@ -180,11 +190,12 @@ mod tests {
                 }),
             ),
             Some(("PUT", "/rpc/executor/profile")) => {
+                let executor = r.params["body"]["executor"].clone();
                 assert_eq!(
                     r.params["body"],
-                    json!({"executor": "CODEX", "variant": null})
+                    json!({"executor": executor, "variant": null})
                 );
-                reply(r, 200, json!({"profile": {"executor": "CODEX"}}))
+                reply(r, 200, json!({"profile": {"executor": executor}}))
             }
             _ => mobile_link::client::testing::default_answer(r),
         });
@@ -220,5 +231,17 @@ mod tests {
             .set_default_agent(&AgentKind("CODEX".into()))
             .await
             .unwrap();
+        // An agent a newer desktop added keeps its name on the way back.
+        onboarding
+            .set_default_agent(&AgentKind("FUTURE_AGENT".into()))
+            .await
+            .unwrap();
+        let sent: Vec<Value> = inner
+            .received("request")
+            .into_iter()
+            .filter(|r| r.params["method"] == "PUT")
+            .map(|r| r.params["body"]["executor"].clone())
+            .collect();
+        assert_eq!(sent, [json!("CODEX"), json!("FUTURE_AGENT")]);
     }
 }

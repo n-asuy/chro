@@ -24,7 +24,6 @@ mod ui_events;
 mod updater;
 mod window_state;
 mod windowing;
-mod worktree_watchers;
 
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
 
@@ -329,7 +328,7 @@ fn main() {
         }
 
         // Phase 2 — start background services now the shell is visible.
-        windowing::start_window_services("primary", window, cx);
+        windowing::start_window_services(window, cx);
 
         // Deterministic native-window E2E hook. It exercises the same typed
         // action and registry as the desktop bridge while remaining inert in

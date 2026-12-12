@@ -350,6 +350,7 @@ pub(crate) fn create_request_from_draft(
         return None;
     }
     Some(CreateAutomationRequest {
+        missed_run_grace_minutes: None,
         project_id,
         prompt: prompt.to_owned(),
         schedule,

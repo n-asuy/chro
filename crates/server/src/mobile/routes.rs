@@ -5,11 +5,13 @@
 //! | `GET /rpc/mobile/interfaces` | | `{addresses: [{address, kind, label}]}`, best pairing address first, never loopback |
 //! | `GET /rpc/mobile/address-preference` | | `{customAddresses, selectedCustomAddress}` |
 //! | `PUT /rpc/mobile/address-preference` | `{customAddresses, selectedCustomAddress}` | the saved preference |
-//! | `POST /rpc/mobile/pairing-offer` | `{address?, rotate?}` | `{pairingUrl, qrSvg, endpoint, expiresAt}` |
-//! | `GET /rpc/mobile/devices` | | `{devices: [{id, name, pairedAt, lastSeenAt?}]}` |
+//! | `POST /rpc/mobile/pairing-offer` | `{address?, rotate?, scopes?}` | `{pairingUrl, qrSvg, endpoint, expiresAt}` |
+//! | `GET /rpc/mobile/devices` | | `{devices: [{id, name, pairedAt, lastSeenAt?, scopes}]}` |
 //! | `DELETE /rpc/mobile/devices/:id` | | `{}` once removed on disk and disconnected |
 //!
-//! Times are epoch milliseconds.
+//! Times are epoch milliseconds. `scopes` name what the paired phone may do
+//! beyond reading and working in its sessions (`git.push`, `git.integrate`,
+//! `approvals.respond`); an offer without `scopes` grants all of them.
 //!
 //! The address preference lives in the desktop config, so it survives
 //! restarts. Every custom address must pass [`network::pairing_endpoint`]
@@ -17,7 +19,7 @@
 //! address, else the best detected one; with neither it is refused.
 //!
 //! Failures answer `{error: {code, message}}` with an HTTP status:
-//! `mobile_unavailable` (503), `invalid_address` (400), `invalid_device_id`
+//! `mobile_unavailable` (503), `invalid_address` (400), `invalid_scope` (400), `invalid_device_id`
 //! (400), `device_not_found` (404), `registry_error` (500),
 //! `listener_error` (500), `config_error` (500).
 
@@ -33,6 +35,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+
+use mobile_link::Scope;
 
 use super::{
     link::LinkError,
@@ -216,6 +220,30 @@ pub(crate) struct PairingOfferRequest {
     pub address: Option<String>,
     #[serde(default)]
     pub rotate: bool,
+    /// What the paired phone may do beyond reading and working in its
+    /// sessions; all scopes when absent.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl PairingOfferRequest {
+    fn scopes(&self) -> Result<Vec<Scope>, MobileApiError> {
+        let Some(names) = &self.scopes else {
+            return Ok(Scope::ALL.to_vec());
+        };
+        names
+            .iter()
+            .map(|name| {
+                Scope::parse(name).ok_or_else(|| {
+                    MobileApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_scope",
+                        format!("{name:?} is not a device scope"),
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -231,6 +259,7 @@ async fn pairing_offer(
     State(state): State<AppState>,
     Json(request): Json<PairingOfferRequest>,
 ) -> MobileResult<PairingOfferResponse> {
+    let scopes = request.scopes()?;
     let hub = hub(&state).await?;
     let port = hub.port().ok_or_else(|| {
         MobileApiError::new(
@@ -264,7 +293,7 @@ async fn pairing_offer(
     }
     let link = hub.link();
     let offer_endpoint = endpoint.clone();
-    let offer = blocking(move || link.issue_offer(&offer_endpoint, request.rotate))
+    let offer = blocking(move || link.issue_offer(&offer_endpoint, &scopes, request.rotate))
         .await?
         .map_err(MobileApiError::registry)?;
     Ok(Json(PairingOfferResponse {
@@ -306,6 +335,7 @@ pub(crate) struct DeviceView {
     pub paired_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
+    pub scopes: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -327,6 +357,7 @@ async fn devices(State(state): State<AppState>) -> MobileResult<DevicesResponse>
                 name: device.name,
                 paired_at: device.paired_at,
                 last_seen_at: device.last_seen_at,
+                scopes: device.scopes.iter().map(|scope| scope.as_str()).collect(),
             })
             .collect(),
     }))

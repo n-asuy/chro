@@ -1,7 +1,6 @@
 //! settings/settings-panel.tsx as a tall sheet: the pane list, then a pane in
-//! the same sheet (the SwiftUI app's SettingsSheet.swift). An option list or
-//! the accent picker replaces the sheet; going back returns to the same pane
-//! with the same state.
+//! the same sheet. An option list or the accent picker replaces the sheet;
+//! going back returns to the same pane with the same state.
 mod agents;
 mod beta;
 pub mod components;

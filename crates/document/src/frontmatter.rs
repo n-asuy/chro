@@ -14,10 +14,8 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::OnceLock;
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde_json::Value as JsonValue;
 
 /// Top-level frontmatter entries, in document order.
@@ -28,22 +26,19 @@ pub type Properties = IndexMap<String, JsonValue>;
 /// with `---` and never closes it from being read into memory.
 const MAX_FRONTMATTER_BYTES: usize = 1 << 20;
 
-fn frontmatter_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n|$)").unwrap())
-}
-
-/// Split a document into its raw frontmatter YAML and the body that follows.
-/// Returns `None` when the document has no valid leading block, in which case
-/// the whole document is body.
+/// Split a leading YAML block on complete delimiter lines. The body is borrowed.
 pub fn split(content: &str) -> Option<(&str, &str)> {
-    let matched = frontmatter_regex().find(content)?;
-    let raw_yaml = frontmatter_regex()
-        .captures(content)
-        .and_then(|captures| captures.get(1))
-        .map(|group| group.as_str())
-        .unwrap_or("");
-    Some((raw_yaml, &content[matched.end()..]))
+    let rest = content
+        .strip_prefix("---\r\n")
+        .or_else(|| content.strip_prefix("---\n"))?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if trim_line_end(line) == "---" {
+            return Some((trim_line_end(&rest[..offset]), &rest[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Parse raw frontmatter YAML into a mapping. `None` when the block is not a

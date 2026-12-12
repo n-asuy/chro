@@ -10,9 +10,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use executors::{BaseCodingAgent, ExecutorProfileId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use server_contract::{BaseCodingAgent, ExecutorProfileId};
 use thiserror::Error;
 
 const CURRENT_VERSION: u32 = 20;
@@ -640,7 +640,7 @@ fn migrate_config(json: &mut Value) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use executors::BaseCodingAgent;
+    use server_contract::BaseCodingAgent;
     use tempfile::tempdir;
 
     #[test]

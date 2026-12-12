@@ -5,14 +5,15 @@ use crate::services::{CloudAnswer, CloudOperation, CloudRequest};
 use backend_protocol::CloudResultChoice;
 
 impl ChroShell {
-    pub(super) fn cloud_new_session_eligible(&self, tab: TabId) -> bool {
+    pub(super) fn cloud_new_session_eligible(&self, tab: TabId, cx: &App) -> bool {
         self.task_id_for_tab(tab).is_none()
             && self.execution_options.get(&tab).is_some_and(|state| {
                 state.is_repository
                     && !state.loading
                     && state.project_id.is_some_and(|id| {
-                        self.session_state
-                            .backend_projects
+                        self.sessions
+                            .read(cx)
+                            .backend_projects()
                             .iter()
                             .any(|project| project.id == id && !project.is_general)
                     })
@@ -22,13 +23,17 @@ impl ChroShell {
     /// Where a new session on this tab starts: the location chosen in the
     /// picker while the picker still offers it, else this computer. `None`
     /// for a started session.
-    pub(super) fn cloud_submission_location(&self, tab: TabId) -> Option<ExecutionLocation> {
+    pub(super) fn cloud_submission_location(
+        &self,
+        tab: TabId,
+        cx: &App,
+    ) -> Option<ExecutionLocation> {
         if self.task_id_for_tab(tab).is_some() {
             return None;
         }
         let chosen = self.cloud.locations.get(&tab).copied().unwrap_or_default();
         let offered = self
-            .new_session_location_options(tab)
+            .new_session_location_options(tab, cx)
             .iter()
             .any(|option| option.location == chosen && !option.disabled);
         Some(if offered {
@@ -39,25 +44,26 @@ impl ChroShell {
     }
 
     /// A new session on this tab is set to start in Cloud.
-    pub(super) fn cloud_chosen(&self, tab: TabId) -> bool {
-        self.cloud_submission_location(tab) == Some(ExecutionLocation::Cloud)
+    pub(super) fn cloud_chosen(&self, tab: TabId, cx: &App) -> bool {
+        self.cloud_submission_location(tab, cx) == Some(ExecutionLocation::Cloud)
     }
 
     /// The tab's agent label when that agent cannot run in Cloud. A host's
     /// fixed agent does not count: it applies only while the host is chosen.
-    pub(super) fn local_only_agent(&self, tab: TabId) -> Option<&'static str> {
-        self.chosen_profile_for_tab(tab)
+    pub(super) fn local_only_agent(&self, tab: TabId, cx: &App) -> Option<&'static str> {
+        self.chosen_profile_for_tab(tab, cx)
             .and_then(crate::runtime_options::local_only_agent_label)
     }
 
-    fn session_turn_running(&self, tab: TabId, task: TaskId) -> bool {
-        self.tab_is_sending(tab)
+    fn session_turn_running(&self, tab: TabId, task: TaskId, cx: &App) -> bool {
+        self.tab_is_sending(tab, cx)
             || self
-                .session_state
-                .task_runs
+                .sessions
+                .read(cx)
+                .task_runs()
                 .get(&task)
                 .is_some_and(|state| {
-                    state.runs.iter().any(|run| {
+                    state.runs().iter().any(|run| {
                         matches!(
                             run.status,
                             backend_protocol::RunStatus::Running
@@ -67,13 +73,17 @@ impl ChroShell {
                 })
     }
 
-    fn task_in_general_project(&self, task: TaskId) -> bool {
-        self.task_for_ui(task).is_some_and(|task| {
-            self.session_state
-                .backend_projects
-                .iter()
-                .any(|project| project.id == task.project_id && project.is_general)
-        })
+    fn task_in_general_project(&self, task: TaskId, cx: &App) -> bool {
+        self.sessions
+            .read(cx)
+            .display_task(task)
+            .is_some_and(|task| {
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
+                    .iter()
+                    .any(|project| project.id == task.project_id && project.is_general)
+            })
     }
 
     pub(super) fn cloud_request(&self, revision: u64, operation: CloudOperation) {
@@ -162,18 +172,20 @@ impl ChroShell {
             // A cloud result can wait only after a turn ends, so look again
             // whenever a turn of the session starts or ends.
             let Some(runs) = self
-                .session_state
-                .task_runs
+                .sessions
+                .read(cx)
+                .task_runs()
                 .get(&task)
                 .filter(|state| watch_results && !state.loading)
             else {
                 continue;
             };
-            if self.task_in_general_project(task) {
+            if self.task_in_general_project(task, cx) {
                 continue;
             }
-            let key =
-                crate::cloud_sessions::turns_key(runs.runs.iter().map(|run| (run.id, &run.status)));
+            let key = crate::cloud_sessions::turns_key(
+                runs.runs().iter().map(|run| (run.id, &run.status)),
+            );
             if let Some(revision) = self
                 .cloud
                 .notices
@@ -386,17 +398,18 @@ impl ChroShell {
                     self.cloud.codes.entry(key)
                 {
                     let input = PromptInput::build(cx, placeholder);
-                    let owner = cx.entity();
+                    let owner = cx.weak_entity();
                     let changes = owner.clone();
                     input.update(cx, |input, _| {
-                        input
-                            .set_on_change(move |_, _, cx| changes.update(cx, |_, cx| cx.notify()));
+                        input.set_on_change(move |_, _, cx| {
+                            let _ = changes.update(cx, |_, cx| cx.notify());
+                        });
                         input.set_single_line(true);
                         input.set_submit_on_plain_enter(true);
                         input.set_on_submit(move |_, _, cx| {
                             let owner = owner.clone();
                             cx.defer(move |cx| {
-                                owner.update(cx, |shell, cx| {
+                                let _ = owner.update(cx, |shell, cx| {
                                     shell.cloud_agent_action(task, agent.into(), "code", cx)
                                 });
                             });
@@ -543,12 +556,15 @@ impl ChroShell {
             .id(id.into())
             .focusable()
             .tab_stop(true)
-            .rounded(px(5.0))
+            .h(px(crate::settings_view::SETTINGS_BUTTON_HEIGHT))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .rounded(px(6.0))
             .border_1()
             .border_color(p::card_border())
-            .px(px(8.0))
-            .py(px(4.0))
-            .text_size(px(12.0))
+            .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
+            .font_weight(gpui::FontWeight::MEDIUM)
             .child(self.text(key))
             .when(disabled, |button| button.opacity(0.5))
             .when(!disabled, |button| {
@@ -567,8 +583,8 @@ impl ChroShell {
         to: ExecutionLocation,
         cx: &mut Context<Self>,
     ) {
-        let running = self.session_turn_running(tab, task);
-        let local_only = self.local_only_agent(tab).is_some();
+        let running = self.session_turn_running(tab, task, cx);
+        let local_only = self.local_only_agent(tab, cx).is_some();
         let Some(machine) = self.cloud.machines.get_mut(&task) else {
             return;
         };
@@ -605,8 +621,8 @@ impl ChroShell {
         else {
             return div().into_any_element();
         };
-        let running = self.session_turn_running(tab, task);
-        let local_only = self.local_only_agent(tab);
+        let running = self.session_turn_running(tab, task, cx);
+        let local_only = self.local_only_agent(tab, cx);
         let (icon_name, label) = match location {
             ExecutionLocation::Cloud => ("cloud", T::CloudLocationCloud),
             ExecutionLocation::Computer | ExecutionLocation::RemoteHost(_) => {

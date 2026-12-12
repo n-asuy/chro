@@ -1,15 +1,27 @@
-use super::support::{create_project, setup as setup_event_service_with_hook};
+//! The per-project and per-task streams: each opens with a snapshot read from
+//! the database, then turns the changes writers publish after their writes
+//! commit into patches.
+
+use std::collections::HashSet;
+
+use super::support::{
+    added, apply, create_project, create_task, next_patch, replaced, setup, snapshot_document,
+    Messages,
+};
 use db::{
-    models::{AgentProfile, ProjectRecord, TaskDraft, TaskRecord, TaskRun, TaskSession},
+    models::{AgentProfile, TaskDraft, TaskRecord, TaskRun, TaskSession},
+    types::{RunPhase, RunStatus},
     DBService,
 };
-use events::{EventResources, EventService};
-use futures::StreamExt;
-use json_patch::Patch;
-use log_types::LogEntry;
+use events::{EventService, RunTransition};
+use json_patch::PatchOperation;
+use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-/// Insert a task draft using raw SQL (model lacks insert method)
+/// The capacity of each event topic: a subscriber further behind has lagged.
+const TOPIC_CAPACITY: usize = 1024;
+
+/// Insert a task draft using raw SQL (the model has no insert).
 async fn insert_draft(db: &DBService, draft: &TaskDraft) {
     sqlx::query(
         "INSERT INTO task_drafts (id, task_id, retry_task_run_id, draft_type, prompt, image_ids, queued, sending, version, variant, created_at, updated_at)
@@ -32,959 +44,578 @@ async fn insert_draft(db: &DBService, draft: &TaskDraft) {
     .unwrap();
 }
 
-async fn insert_session(db: &DBService, session: &TaskSession) {
-    sqlx::query(
-        "INSERT INTO task_sessions (id, task_id, task_run_id, agent_profile_id, external_session_id, prompt, summary, handoff_from_session_id, worktree_commit, state_snapshot, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(session.id)
-    .bind(session.task_id)
-    .bind(session.task_run_id)
-    .bind(session.agent_profile_id)
-    .bind(&session.external_session_id)
-    .bind(&session.prompt)
-    .bind(&session.summary)
-    .bind(session.handoff_from_session_id)
-    .bind(&session.worktree_commit)
-    .bind(&session.state_snapshot)
-    .bind(session.created_at)
-    .bind(session.updated_at)
-    .execute(db.pool())
-    .await
-    .unwrap();
+async fn insert_run(db: &DBService, task_id: Uuid) -> TaskRun {
+    let run = TaskRun::new_local(task_id, Some("test run".to_string()));
+    run.insert(db.pool()).await.unwrap();
+    run
 }
 
-/// Create a fresh test database in a temp directory
-/// Returns the DBService and TempDir (kept alive to prevent cleanup)
-async fn setup_test_db() -> (DBService, tempfile::TempDir) {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let db_path = temp_dir.path().join("test.db");
-    let db = DBService::new_with_path(&db_path).await.unwrap();
-    (db, temp_dir)
+async fn insert_session(db: &DBService, task_id: Uuid, run_id: Uuid, prompt: &str) -> TaskSession {
+    let agent_id = AgentProfile::ensure_default_desktop_profile(db.pool())
+        .await
+        .unwrap();
+    let mut session = TaskSession::new(task_id, agent_id, Some(prompt.to_string()));
+    session.task_run_id = Some(run_id);
+    session.insert(db.pool()).await.unwrap();
+    session
 }
 
-/// Create an EventService with a test database
-async fn setup_event_service() -> (EventService, DBService, tempfile::TempDir) {
-    let (db, temp_dir) = setup_test_db().await;
-    let resources = EventResources::new();
-    let event_service = EventService::new(db.clone(), resources);
-    (event_service, db, temp_dir)
+/// Moves a run between lifecycle phases as the runner does: the status write
+/// commits, then the transition is published.
+async fn transition_run(
+    events: &EventService,
+    db: &DBService,
+    run_id: Uuid,
+    from: RunPhase,
+    to: RunPhase,
+) {
+    sqlx::query("UPDATE task_runs SET status = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(to.status())
+        .bind(run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    events
+        .run_transitioned(run_id, RunTransition { from, to })
+        .await;
 }
 
-/// Create a test project
-/// Create a test task
-async fn create_task(db: &DBService, project_id: Uuid, title: &str) -> TaskRecord {
-    let task = TaskRecord::new(project_id, title, None);
-    task.insert(db.pool()).await.unwrap();
-    task
+/// The members of a snapshot sent as one `replace` of `path`.
+async fn snapshot_members(stream: &mut Messages, path: &str) -> Map<String, Value> {
+    let operations = next_patch(stream).await;
+    let (snapshot, members) = replaced(&operations);
+    assert_eq!(snapshot, path);
+    members.as_object().unwrap().clone()
 }
+
+// --- Snapshots ---------------------------------------------------------------
 
 #[tokio::test]
 async fn stream_tasks_returns_initial_snapshot() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "test-project").await;
     let task1 = create_task(&db, project.id, "Task 1").await;
     let task2 = create_task(&db, project.id, "Task 2").await;
 
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        let op = &patch.0[0];
-        match op {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, "/tasks");
-
-                let tasks_obj = replace_op.value.as_object().unwrap();
-                assert!(tasks_obj.contains_key(&task1.id.to_string()));
-                assert!(tasks_obj.contains_key(&task2.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    let tasks = snapshot_members(&mut stream, "/tasks").await;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.contains_key(&task1.id.to_string()));
+    assert!(tasks.contains_key(&task2.id.to_string()));
 }
 
 #[tokio::test]
 async fn stream_tasks_filters_by_project() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
+    let (events, db, _dir) = setup().await;
     let project_a = create_project(&db, "project-a").await;
     let project_b = create_project(&db, "project-b").await;
-
     let task_a = create_task(&db, project_a.id, "Task A").await;
-    let _task_b = create_task(&db, project_b.id, "Task B").await;
+    create_task(&db, project_b.id, "Task B").await;
 
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_tasks_raw(project_a.id).await.unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        let op = &patch.0[0];
-
-        match op {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                let tasks_obj = replace_op.value.as_object().unwrap();
-                assert_eq!(tasks_obj.len(), 1);
-                assert!(tasks_obj.contains_key(&task_a.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_runs_returns_initial_snapshot() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "runs-project").await;
-    let task = create_task(&db, project.id, "Task with Runs").await;
-
-    let run = TaskRun::new_local(task.id, Some("test run".to_string()));
-    run.insert(db.pool()).await.unwrap();
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_task_runs_raw(task.id).await.unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, "/task_runs");
-                let runs_obj = replace_op.value.as_object().unwrap();
-                assert!(runs_obj.contains_key(&run.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_runs_filters_by_task() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "multi-task-project").await;
-    let task_a = create_task(&db, project.id, "Task A").await;
-    let task_b = create_task(&db, project.id, "Task B").await;
-
-    let run_a = TaskRun::new_local(task_a.id, Some("run A".to_string()));
-    run_a.insert(db.pool()).await.unwrap();
-
-    let run_b = TaskRun::new_local(task_b.id, Some("run B".to_string()));
-    run_b.insert(db.pool()).await.unwrap();
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_task_runs_raw(task_a.id).await.unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                let runs_obj = replace_op.value.as_object().unwrap();
-                assert_eq!(runs_obj.len(), 1);
-                assert!(runs_obj.contains_key(&run_a.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_sessions_returns_initial_snapshot() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "sessions-project").await;
-    let task = create_task(&db, project.id, "Task with Sessions").await;
-    let run = TaskRun::new_local(task.id, Some("test run".to_string()));
-    run.insert(db.pool()).await.unwrap();
-
-    let agent_id = AgentProfile::ensure_default_desktop_profile(db.pool())
-        .await
-        .unwrap();
-    let session = TaskSession::new(task.id, agent_id, Some("Follow up".to_string()));
-    let mut session = session;
-    session.task_run_id = Some(run.id);
-    insert_session(&db, &session).await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_sessions_raw(task.id)
-        .await
-        .unwrap();
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, "/task_sessions");
-                let sessions_obj = replace_op.value.as_object().unwrap();
-                assert!(sessions_obj.contains_key(&session.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_sessions_filters_by_task() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "multi-session-project").await;
-    let task_a = create_task(&db, project.id, "Task A").await;
-    let task_b = create_task(&db, project.id, "Task B").await;
-
-    let run_a = TaskRun::new_local(task_a.id, Some("run A".to_string()));
-    run_a.insert(db.pool()).await.unwrap();
-    let run_b = TaskRun::new_local(task_b.id, Some("run B".to_string()));
-    run_b.insert(db.pool()).await.unwrap();
-
-    let agent_id = AgentProfile::ensure_default_desktop_profile(db.pool())
-        .await
-        .unwrap();
-
-    let mut session_a = TaskSession::new(task_a.id, agent_id, Some("Prompt A".to_string()));
-    session_a.task_run_id = Some(run_a.id);
-    insert_session(&db, &session_a).await;
-
-    let mut session_b = TaskSession::new(task_b.id, agent_id, Some("Prompt B".to_string()));
-    session_b.task_run_id = Some(run_b.id);
-    insert_session(&db, &session_b).await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_sessions_raw(task_a.id)
-        .await
-        .unwrap();
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                let sessions_obj = replace_op.value.as_object().unwrap();
-                assert_eq!(sessions_obj.len(), 1);
-                assert!(sessions_obj.contains_key(&session_a.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_drafts_returns_initial_snapshot() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "drafts-project").await;
-    let task = create_task(&db, project.id, "Task with Drafts").await;
-
-    let draft = TaskDraft::new_initial(task.id, Some("Draft content".to_string()));
-    insert_draft(&db, &draft).await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_drafts_raw(project.id)
-        .await
-        .unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, "/task_drafts");
-                let drafts_obj = replace_op.value.as_object().unwrap();
-                assert!(drafts_obj.contains_key(&draft.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
-}
-
-#[tokio::test]
-async fn stream_task_drafts_filters_by_project() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project_a = create_project(&db, "drafts-project-a").await;
-    let project_b = create_project(&db, "drafts-project-b").await;
-
-    let task_a = create_task(&db, project_a.id, "Task A").await;
-    let task_b = create_task(&db, project_b.id, "Task B").await;
-
-    let draft_a = TaskDraft::new_initial(task_a.id, Some("Draft A".to_string()));
-    insert_draft(&db, &draft_a).await;
-
-    let draft_b = TaskDraft::new_initial(task_b.id, Some("Draft B".to_string()));
-    insert_draft(&db, &draft_b).await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_drafts_raw(project_a.id)
-        .await
-        .unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                let drafts_obj = replace_op.value.as_object().unwrap();
-                assert_eq!(drafts_obj.len(), 1);
-                assert!(drafts_obj.contains_key(&draft_a.id.to_string()));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
+    let mut stream = events.stream_tasks_raw(project_a.id).await.unwrap();
+    let tasks = snapshot_members(&mut stream, "/tasks").await;
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks.contains_key(&task_a.id.to_string()));
 }
 
 #[tokio::test]
 async fn stream_tasks_empty_project_returns_empty_snapshot() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "empty-project").await;
 
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let first_msg = stream.next().await.expect("expected initial snapshot");
-    let msg = first_msg.unwrap();
-
-    if let LogEntry::JsonPatch(patch_value) = msg {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                let tasks_obj = replace_op.value.as_object().unwrap();
-                assert!(tasks_obj.is_empty());
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected JsonPatch message");
-    }
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    assert!(snapshot_members(&mut stream, "/tasks").await.is_empty());
 }
 
 #[tokio::test]
-async fn stream_tasks_passes_remove_operations() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
+async fn stream_task_runs_returns_initial_snapshot() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "runs-project").await;
+    let task = create_task(&db, project.id, "Task with Runs").await;
+    let run = insert_run(&db, task.id).await;
 
+    let mut stream = events.stream_task_runs_raw(task.id, None).await.unwrap();
+    let runs = snapshot_members(&mut stream, "/task_runs").await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[&run.id.to_string()]["project_id"],
+        project.id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn stream_task_runs_filters_by_task() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "multi-task-project").await;
+    let task_a = create_task(&db, project.id, "Task A").await;
+    let task_b = create_task(&db, project.id, "Task B").await;
+    let run_a = insert_run(&db, task_a.id).await;
+    insert_run(&db, task_b.id).await;
+
+    let mut stream = events.stream_task_runs_raw(task_a.id, None).await.unwrap();
+    let runs = snapshot_members(&mut stream, "/task_runs").await;
+    assert_eq!(runs.len(), 1);
+    assert!(runs.contains_key(&run_a.id.to_string()));
+}
+
+#[tokio::test]
+async fn stream_task_sessions_returns_initial_snapshot() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "sessions-project").await;
+    let task = create_task(&db, project.id, "Task with Sessions").await;
+    let run = insert_run(&db, task.id).await;
+    let session = insert_session(&db, task.id, run.id, "Follow up").await;
+
+    let mut stream = events
+        .stream_task_sessions_raw(task.id, None)
+        .await
+        .unwrap();
+    let sessions = snapshot_members(&mut stream, "/task_sessions").await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions.contains_key(&session.id.to_string()));
+}
+
+#[tokio::test]
+async fn stream_task_sessions_filters_by_task() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "multi-session-project").await;
+    let task_a = create_task(&db, project.id, "Task A").await;
+    let task_b = create_task(&db, project.id, "Task B").await;
+    let run_a = insert_run(&db, task_a.id).await;
+    let run_b = insert_run(&db, task_b.id).await;
+    let session_a = insert_session(&db, task_a.id, run_a.id, "Prompt A").await;
+    insert_session(&db, task_b.id, run_b.id, "Prompt B").await;
+
+    let mut stream = events
+        .stream_task_sessions_raw(task_a.id, None)
+        .await
+        .unwrap();
+    let sessions = snapshot_members(&mut stream, "/task_sessions").await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions.contains_key(&session_a.id.to_string()));
+}
+
+#[tokio::test]
+async fn stream_task_drafts_returns_initial_snapshot() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "drafts-project").await;
+    let task = create_task(&db, project.id, "Task with Drafts").await;
+    let draft = TaskDraft::new_initial(task.id, Some("Draft content".to_string()));
+    insert_draft(&db, &draft).await;
+
+    let mut stream = events.stream_task_drafts_raw(project.id).await.unwrap();
+    let drafts = snapshot_members(&mut stream, "/task_drafts").await;
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(
+        drafts[&draft.id.to_string()]["project_id"],
+        project.id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn stream_task_drafts_filters_by_project() {
+    let (events, db, _dir) = setup().await;
+    let project_a = create_project(&db, "drafts-project-a").await;
+    let project_b = create_project(&db, "drafts-project-b").await;
+    let task_a = create_task(&db, project_a.id, "Task A").await;
+    let task_b = create_task(&db, project_b.id, "Task B").await;
+    let draft_a = TaskDraft::new_initial(task_a.id, Some("Draft A".to_string()));
+    insert_draft(&db, &draft_a).await;
+    insert_draft(
+        &db,
+        &TaskDraft::new_initial(task_b.id, Some("Draft B".to_string())),
+    )
+    .await;
+
+    let mut stream = events.stream_task_drafts_raw(project_a.id).await.unwrap();
+    let drafts = snapshot_members(&mut stream, "/task_drafts").await;
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts.contains_key(&draft_a.id.to_string()));
+}
+
+#[tokio::test]
+async fn a_windowed_run_stream_opens_with_the_newest_runs_and_their_sessions() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "window-project").await;
+    let task = create_task(&db, project.id, "Long session").await;
+    let mut runs = Vec::new();
+    for minute in 0..5u32 {
+        let mut run = TaskRun::new_local(task.id, None);
+        run.status = RunStatus::Completed;
+        run.created_at = format!("2026-12-01T10:{minute:02}:00Z").parse().unwrap();
+        run.insert(db.pool()).await.unwrap();
+        insert_session(&db, task.id, run.id, &format!("prompt {minute}")).await;
+        runs.push(run);
+    }
+
+    let mut stream = events.stream_task_runs_raw(task.id, Some(2)).await.unwrap();
+    let document = snapshot_document(&mut stream, json!({ "task_runs": {} })).await;
+    let held = document["task_runs"].as_object().unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(held.contains_key(&runs[4].id.to_string()));
+    assert!(held.contains_key(&runs[3].id.to_string()));
+    assert_eq!(document["run_window"], json!({ "has_older": true }));
+
+    let mut sessions = events
+        .stream_task_sessions_raw(task.id, Some(2))
+        .await
+        .unwrap();
+    let document = snapshot_document(&mut sessions, json!({ "task_sessions": {} })).await;
+    let mut prompts = document["task_sessions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|session| session["prompt"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    prompts.sort();
+    assert_eq!(prompts, ["prompt 3", "prompt 4"]);
+
+    let mut whole = events.stream_task_runs_raw(task.id, Some(5)).await.unwrap();
+    let document = snapshot_document(&mut whole, json!({ "task_runs": {} })).await;
+    assert_eq!(document["task_runs"].as_object().unwrap().len(), 5);
+    assert_eq!(document["run_window"], json!({ "has_older": false }));
+}
+
+// --- Live tasks --------------------------------------------------------------
+
+#[tokio::test]
+async fn stream_tasks_receives_a_created_task_as_an_add() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "live-insert-project").await;
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    snapshot_members(&mut stream, "/tasks").await;
+
+    let task = create_task(&db, project.id, "Live Task").await;
+    events.task_created(task.id).await;
+
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = added(&operations);
+    assert_eq!(path, format!("/tasks/{}", task.id));
+    assert_eq!(value["title"], "Live Task");
+}
+
+#[tokio::test]
+async fn stream_tasks_receives_a_changed_task_as_a_replace() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "live-update-project").await;
+    let task = create_task(&db, project.id, "Task to Update").await;
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    snapshot_members(&mut stream, "/tasks").await;
+
+    TaskRecord::update_title(db.pool(), task.id, "Updated Title".to_string(), None)
+        .await
+        .unwrap();
+    events.task_changed(task.id).await;
+
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = replaced(&operations);
+    assert_eq!(path, format!("/tasks/{}", task.id));
+    assert_eq!(value["title"], "Updated Title");
+}
+
+#[tokio::test]
+async fn stream_tasks_receives_a_removed_task_as_a_remove() {
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "remove-test-project").await;
     let task = create_task(&db, project.id, "Task to Remove").await;
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    snapshot_members(&mut stream, "/tasks").await;
 
-    event_service.hydrate().await.unwrap();
+    TaskRecord::delete(db.pool(), task.id).await.unwrap();
+    events.task_removed(task.id, project.id);
 
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let _ = stream.next().await;
-
-    let remove_patch = json_patch::Patch(vec![json_patch::PatchOperation::Remove(
-        json_patch::RemoveOperation {
-            path: format!("/tasks/{}", task.id),
-        },
-    )]);
-    event_service.msg_store().push_patch(remove_patch);
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Remove(remove_op) => {
-                assert_eq!(remove_op.path, format!("/tasks/{}", task.id));
-            }
-            _ => panic!("expected Remove operation"),
-        }
-    } else {
-        panic!("expected to receive remove patch");
-    }
+    let operations = next_patch(&mut stream).await;
+    let path = format!("/tasks/{}", task.id);
+    assert!(
+        matches!(operations.as_slice(), [PatchOperation::Remove(remove)] if remove.path == path),
+        "{operations:?}"
+    );
 }
 
+/// Another project's changes never reach the stream. The task topic is
+/// ordered, so this project's change, published after them, is the next
+/// message only if they were dropped.
 #[tokio::test]
-async fn stream_filters_add_operations_by_project() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
+async fn stream_tasks_ignores_other_projects_changes() {
+    let (events, db, _dir) = setup().await;
     let project_a = create_project(&db, "filter-project-a").await;
     let project_b = create_project(&db, "filter-project-b").await;
+    let mut stream = events.stream_tasks_raw(project_a.id).await.unwrap();
+    snapshot_members(&mut stream, "/tasks").await;
 
     let task_b = create_task(&db, project_b.id, "Task B").await;
+    events.task_created(task_b.id).await;
+    events.task_changed(task_b.id).await;
+    TaskRecord::delete(db.pool(), task_b.id).await.unwrap();
+    events.task_removed(task_b.id, project_b.id);
+    let task_a = create_task(&db, project_a.id, "Task A").await;
+    events.task_created(task_a.id).await;
 
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_tasks_raw(project_a.id).await.unwrap();
-
-    let _ = stream.next().await;
-
-    let add_patch = json_patch::Patch(vec![json_patch::PatchOperation::Add(
-        json_patch::AddOperation {
-            path: format!("/tasks/{}", task_b.id),
-            value: serde_json::to_value(&task_b).unwrap(),
-        },
-    )]);
-    event_service.msg_store().push_patch(add_patch);
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(200), stream.next()).await;
-
-    assert!(
-        received.is_err(),
-        "should not receive patches for other projects"
-    );
+    let operations = next_patch(&mut stream).await;
+    assert_eq!(added(&operations).0, format!("/tasks/{}", task_a.id));
 }
 
 #[tokio::test]
 async fn multiple_streams_receive_same_updates() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "multi-stream-project").await;
     let task = create_task(&db, project.id, "Shared Task").await;
+    let mut first = events.stream_tasks_raw(project.id).await.unwrap();
+    let mut second = events.stream_tasks_raw(project.id).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        assert!(snapshot_members(stream, "/tasks")
+            .await
+            .contains_key(&task.id.to_string()));
+    }
 
-    event_service.hydrate().await.unwrap();
+    TaskRecord::update_title(db.pool(), task.id, "Renamed".to_string(), None)
+        .await
+        .unwrap();
+    events.task_changed(task.id).await;
 
-    let mut stream1 = event_service.stream_tasks_raw(project.id).await.unwrap();
-    let mut stream2 = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let msg1 = stream1.next().await.unwrap().unwrap();
-    let msg2 = stream2.next().await.unwrap().unwrap();
-
-    if let (LogEntry::JsonPatch(p1), LogEntry::JsonPatch(p2)) = (msg1, msg2) {
-        let patch1: Patch = serde_json::from_value(p1).unwrap();
-        let patch2: Patch = serde_json::from_value(p2).unwrap();
-
-        match (&patch1.0[0], &patch2.0[0]) {
-            (json_patch::PatchOperation::Replace(r1), json_patch::PatchOperation::Replace(r2)) => {
-                assert!(r1
-                    .value
-                    .as_object()
-                    .unwrap()
-                    .contains_key(&task.id.to_string()));
-                assert!(r2
-                    .value
-                    .as_object()
-                    .unwrap()
-                    .contains_key(&task.id.to_string()));
-            }
-            _ => panic!("expected Replace operations"),
-        }
-    } else {
-        panic!("expected JsonPatch messages");
+    for stream in [&mut first, &mut second] {
+        let operations = next_patch(stream).await;
+        let (path, value) = replaced(&operations);
+        assert_eq!(path, format!("/tasks/{}", task.id));
+        assert_eq!(value["title"], "Renamed");
     }
 }
 
-#[tokio::test]
-async fn stream_task_runs_passes_remove_operations() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
+/// Writers publish concurrently (several `chro task create` at once); every
+/// insert reaches the open stream as its own add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_tasks_receives_concurrent_inserts() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "concurrent-insert-project").await;
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    snapshot_members(&mut stream, "/tasks").await;
 
-    let project = create_project(&db, "runs-remove-project").await;
-    let task = create_task(&db, project.id, "Task with Runs").await;
-
-    let run = TaskRun::new_local(task.id, Some("test run".to_string()));
-    run.insert(db.pool()).await.unwrap();
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_task_runs_raw(task.id).await.unwrap();
-
-    let _ = stream.next().await;
-
-    let remove_patch = json_patch::Patch(vec![json_patch::PatchOperation::Remove(
-        json_patch::RemoveOperation {
-            path: format!("/task_runs/{}", run.id),
-        },
-    )]);
-    event_service.msg_store().push_patch(remove_patch);
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Remove(remove_op) => {
-                assert_eq!(remove_op.path, format!("/task_runs/{}", run.id));
-            }
-            _ => panic!("expected Remove operation"),
-        }
-    } else {
-        panic!("expected to receive remove patch");
+    let tasks = ["Hi", "Hi2", "Hi3"].map(|title| TaskRecord::new(project.id, title, None));
+    let expected: HashSet<String> = tasks
+        .iter()
+        .map(|task| format!("/tasks/{}", task.id))
+        .collect();
+    let writers = tasks
+        .into_iter()
+        .map(|task| {
+            let (events, pool) = (events.clone(), db.pool().clone());
+            tokio::spawn(async move {
+                task.insert(&pool).await.unwrap();
+                events.task_created(task.id).await;
+            })
+        })
+        .collect::<Vec<_>>();
+    for writer in writers {
+        writer.await.unwrap();
     }
-}
 
-#[tokio::test]
-async fn stream_task_drafts_passes_remove_operations() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-
-    let project = create_project(&db, "drafts-remove-project").await;
-    let task = create_task(&db, project.id, "Task with Drafts").await;
-
-    let draft = TaskDraft::new_initial(task.id, Some("Draft content".to_string()));
-    insert_draft(&db, &draft).await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_drafts_raw(project.id)
-        .await
-        .unwrap();
-
-    let _ = stream.next().await;
-
-    let remove_patch = json_patch::Patch(vec![json_patch::PatchOperation::Remove(
-        json_patch::RemoveOperation {
-            path: format!("/task_drafts/{}", draft.id),
-        },
-    )]);
-    event_service.msg_store().push_patch(remove_patch);
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        match &patch.0[0] {
-            json_patch::PatchOperation::Remove(remove_op) => {
-                assert_eq!(remove_op.path, format!("/task_drafts/{}", draft.id));
-            }
-            _ => panic!("expected Remove operation"),
-        }
-    } else {
-        panic!("expected to receive remove patch");
+    let mut received = HashSet::new();
+    for _ in 0..expected.len() {
+        let operations = next_patch(&mut stream).await;
+        received.insert(added(&operations).0.to_string());
     }
+    assert_eq!(received, expected);
 }
 
-/// Create an EventService with SQLite hook wired up for live updates
-///
-/// Note: The hook needs a separate DBService for reading because the update hook
-/// is called during the write transaction. With WAL mode and read_uncommitted,
-/// the hook should be able to see uncommitted changes.
-/// Test that msg_store directly receives pushes (bypassing hook to verify broadcast works)
+/// A subscriber that falls more than a topic's capacity behind has lost
+/// events it cannot name. The stream resends its snapshot, which holds what
+/// the lost events said, and the document converges on the database.
 #[tokio::test]
-async fn msg_store_broadcast_works() {
-    use events::EventResources;
+async fn stream_tasks_resyncs_with_full_snapshot_after_topic_lag() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "lag-project").await;
+    let elsewhere = create_project(&db, "lag-elsewhere").await;
+    let before = create_task(&db, project.id, "Task before lag").await;
+    let mut stream = events.stream_tasks_raw(project.id).await.unwrap();
+    let mut document = json!({});
+    apply(&mut document, next_patch(&mut stream).await);
 
-    let resources = EventResources::new();
-    let msg_store = resources.msg_store();
-
-    let mut receiver = tokio_stream::wrappers::BroadcastStream::new(msg_store.subscribe());
-
-    let test_patch = json_patch::Patch(vec![json_patch::PatchOperation::Add(
-        json_patch::AddOperation {
-            path: "/test".to_string(),
-            value: serde_json::json!({"hello": "world"}),
-        },
-    )]);
-    msg_store.push_patch(test_patch);
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(100), receiver.next()).await;
-
-    assert!(received.is_ok(), "Should receive broadcast message");
-    assert!(received.unwrap().is_some(), "Should have a message");
-}
-
-/// Test that SQLite update hook fires through EventService::create_hook using process_update_hook
-#[tokio::test]
-async fn event_service_hook_pushes_to_msg_store() {
-    use events::EventResources;
-
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_test_writer()
-        .try_init();
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let db_path = temp_dir.path().join("test.db");
-
-    let event_resources = EventResources::new();
-    let msg_store = event_resources.msg_store();
-
-    let hook_service = DBService::new_with_path(&db_path).await.unwrap();
-
-    let hook = EventService::create_hook(&event_resources, hook_service.clone());
-
-    let db = DBService::new_with_path_and_hook(&db_path, hook)
+    // Published while the subscriber is not polling, then pushed out of the
+    // topic by more events than it holds. The rename is the last event.
+    let during = create_task(&db, project.id, "Task during lag").await;
+    events.task_created(during.id).await;
+    for _ in 0..2 * TOPIC_CAPACITY {
+        events.task_removed(Uuid::new_v4(), elsewhere.id);
+    }
+    TaskRecord::update_title(db.pool(), before.id, "Renamed".to_string(), None)
         .await
         .unwrap();
+    events.task_changed(before.id).await;
 
-    let event_service = EventService::new(db.clone(), event_resources);
-    event_service.hydrate().await.unwrap();
-
-    let mut receiver = tokio_stream::wrappers::BroadcastStream::new(msg_store.subscribe());
-
-    let project = ProjectRecord::new("hook-test-project", "/tmp/test");
-    sqlx::query(
-        "INSERT INTO project_records (id, name, git_repo_path, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(project.id)
-    .bind(&project.name)
-    .bind(&project.git_repo_path)
-    .bind(project.created_at)
-    .bind(project.updated_at)
-    .execute(db.pool())
-    .await
-    .unwrap();
-
-    let task = TaskRecord::new(project.id, "Test Task", None);
-    task.insert(db.pool()).await.unwrap();
-
-    let found = sqlx::query_as::<_, (Uuid,)>("SELECT id FROM task_records WHERE id = ?")
-        .bind(task.id)
-        .fetch_optional(hook_service.pool())
-        .await
-        .unwrap();
+    let resync = next_patch(&mut stream).await;
+    let (path, tasks) = replaced(&resync);
+    assert_eq!(path, "/tasks", "the resync is the full snapshot");
     assert!(
-        found.is_some(),
-        "Task should be visible in hook_service pool"
+        tasks.get(during.id.to_string()).is_some(),
+        "the resync carries the task whose event was lost"
     );
+    apply(&mut document, resync);
 
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
-        loop {
-            let entry = receiver.next().await.unwrap().unwrap();
-            if let LogEntry::JsonPatch(value) = entry {
-                let patch: Patch = serde_json::from_value(value).unwrap();
-                if patch.0.iter().any(|operation| matches!(operation,
-                    json_patch::PatchOperation::Add(add) if add.path == format!("/tasks/{}", task.id)
-                )) {
-                    break;
-                }
-            }
-        }
-    }).await.expect("hook publishes the inserted task to msg_store");
+    // The events still retained follow; of them only the rename is this
+    // project's.
+    let operations = next_patch(&mut stream).await;
+    assert_eq!(replaced(&operations).0, format!("/tasks/{}", before.id));
+    apply(&mut document, operations);
+
+    let mut fresh = events.stream_tasks_raw(project.id).await.unwrap();
+    let current = snapshot_members(&mut fresh, "/tasks").await;
+    assert_eq!(document["tasks"], Value::Object(current));
 }
 
+// --- Live runs ---------------------------------------------------------------
+
+/// A run's transition is published once its write has committed, so the patch
+/// carries the run as committed. The composer's Send/Stop button follows this
+/// status, and a stale `running` would be the last word it gets.
 #[tokio::test]
-async fn stream_tasks_receives_live_insert_via_hook() {
-    let (event_service, db, _temp_dir) = setup_event_service_with_hook().await;
-
-    let project = create_project(&db, "live-insert-project").await;
-
-    event_service.hydrate().await.unwrap();
-
-    let mut receiver = event_service.msg_store().subscribe();
-
-    let task = TaskRecord::new(project.id, "Live Task", None);
-    task.insert(db.pool()).await.unwrap();
-
-    super::support::inserted(&mut receiver, &format!("/tasks/{}", task.id)).await;
-
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let _ = stream.next().await;
-
-    let task2 = TaskRecord::new(project.id, "Live Task 2", None);
-    task2.insert(db.pool()).await.unwrap();
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-        assert_eq!(patch.0.len(), 1);
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Add(add_op) => {
-                assert_eq!(add_op.path, format!("/tasks/{}", task2.id));
-            }
-            _ => panic!("expected Add operation, got {:?}", patch.0[0]),
-        }
-    } else {
-        panic!(
-            "expected to receive add patch for live insert, got {:?}",
-            received
-        );
-    }
-}
-
-#[tokio::test]
-async fn stream_tasks_receives_live_update_via_hook() {
-    let (event_service, db, _temp_dir) = setup_event_service_with_hook().await;
-    let mut inserted = event_service.msg_store().subscribe();
-
-    let project = create_project(&db, "live-update-project").await;
-    let task = create_task(&db, project.id, "Task to Update").await;
-
-    super::support::inserted(&mut inserted, &format!("/tasks/{}", task.id)).await;
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-
-    let _ = stream.next().await;
-
-    sqlx::query("UPDATE task_records SET title = ? WHERE id = ?")
-        .bind("Updated Title")
-        .bind(task.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, format!("/tasks/{}", task.id));
-            }
-            _ => panic!("expected Replace operation, got: {:?}", patch.0[0]),
-        }
-    } else {
-        panic!(
-            "expected to receive replace patch for live update, got: {:?}",
-            received
-        );
-    }
-}
-
-#[tokio::test]
-async fn stream_task_runs_receives_live_status_update_via_hook() {
-    let (event_service, db, _temp_dir) = setup_event_service_with_hook().await;
-    let mut inserted = event_service.msg_store().subscribe();
-
+async fn a_run_transition_carries_the_committed_run() {
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "run-status-project").await;
     let task = create_task(&db, project.id, "Task with Run").await;
-    let run = TaskRun::new_local(task.id, Some("test run".to_string()));
-    run.insert(db.pool()).await.unwrap();
+    let mut stream = events.stream_task_runs_raw(task.id, None).await.unwrap();
+    snapshot_members(&mut stream, "/task_runs").await;
 
-    super::support::inserted(&mut inserted, &format!("/task_runs/{}", run.id)).await;
-    event_service.hydrate().await.unwrap();
+    let run = insert_run(&db, task.id).await;
+    events.run_created(run.id).await;
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = added(&operations);
+    assert_eq!(path, format!("/task_runs/{}", run.id));
+    assert_eq!(value["status"], "pending");
+    assert_eq!(value["project_id"], project.id.to_string());
 
-    let mut stream = event_service.stream_task_runs_raw(task.id).await.unwrap();
+    for (from, to, status) in [
+        (RunPhase::Pending, RunPhase::Running, "running"),
+        (RunPhase::Running, RunPhase::Completed, "completed"),
+    ] {
+        transition_run(&events, &db, run.id, from, to).await;
+        let operations = next_patch(&mut stream).await;
+        let (path, value) = replaced(&operations);
+        assert_eq!(path, format!("/task_runs/{}", run.id));
+        assert_eq!(value["status"], status);
+    }
+}
 
-    let _ = stream.next().await;
+/// A run stream follows its own task's runs: another task's run moving
+/// through its lifecycle never reaches it. The run topic is ordered, so this
+/// task's change, published after the other transition, is the next message
+/// only if the transition was dropped.
+#[tokio::test]
+async fn another_tasks_run_transition_does_not_reach_this_tasks_run_stream() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "two-tasks-project").await;
+    let mine = create_task(&db, project.id, "Mine").await;
+    let other = create_task(&db, project.id, "Other").await;
+    let my_run = insert_run(&db, mine.id).await;
+    let other_run = insert_run(&db, other.id).await;
+    let mut stream = events.stream_task_runs_raw(mine.id, None).await.unwrap();
+    snapshot_members(&mut stream, "/task_runs").await;
+    let mut others = events.stream_task_runs_raw(other.id, None).await.unwrap();
+    snapshot_members(&mut others, "/task_runs").await;
 
-    sqlx::query("UPDATE task_runs SET status = ? WHERE id = ?")
-        .bind("completed")
-        .bind(run.id)
+    transition_run(
+        &events,
+        &db,
+        other_run.id,
+        RunPhase::Pending,
+        RunPhase::Running,
+    )
+    .await;
+    sqlx::query("UPDATE task_runs SET branch_name = ? WHERE id = ?")
+        .bind("feature")
+        .bind(my_run.id)
         .execute(db.pool())
         .await
         .unwrap();
+    events.run_changed(my_run.id).await;
 
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = replaced(&operations);
+    assert_eq!(path, format!("/task_runs/{}", my_run.id));
+    assert_eq!(value["branch_name"], "feature");
 
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Replace(replace_op) => {
-                assert_eq!(replace_op.path, format!("/task_runs/{}", run.id));
-            }
-            _ => panic!("expected Replace operation"),
-        }
-    } else {
-        panic!("expected to receive replace patch for run status update");
-    }
+    let operations = next_patch(&mut others).await;
+    let (path, value) = replaced(&operations);
+    assert_eq!(path, format!("/task_runs/{}", other_run.id));
+    assert_eq!(value["status"], "running");
 }
 
+/// A deleted task takes its runs with it, so its run stream empties.
 #[tokio::test]
-async fn stream_task_sessions_receives_live_insert_via_hook() {
-    let (event_service, db, _temp_dir) = setup_event_service_with_hook().await;
+async fn a_removed_task_empties_its_run_stream() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "runs-remove-project").await;
+    let task = create_task(&db, project.id, "Task with Runs").await;
+    let run = insert_run(&db, task.id).await;
+    let mut stream = events.stream_task_runs_raw(task.id, None).await.unwrap();
+    let mut document = snapshot_document(&mut stream, json!({})).await;
+    assert!(document["task_runs"].get(run.id.to_string()).is_some());
 
+    TaskRecord::delete(db.pool(), task.id).await.unwrap();
+    events.task_removed(task.id, project.id);
+
+    let operations = next_patch(&mut stream).await;
+    let (path, runs) = replaced(&operations);
+    assert_eq!(path, "/task_runs");
+    assert_eq!(runs, &json!({}));
+    apply(&mut document, operations);
+    assert_eq!(document["task_runs"], json!({}));
+}
+
+// --- Live sessions and drafts ------------------------------------------------
+
+#[tokio::test]
+async fn stream_task_sessions_receives_a_created_and_a_changed_session() {
+    let (events, db, _dir) = setup().await;
     let project = create_project(&db, "session-live-project").await;
     let task = create_task(&db, project.id, "Task with Session Updates").await;
-    let run = TaskRun::new_local(task.id, Some("session run".to_string()));
-    run.insert(db.pool()).await.unwrap();
-
-    event_service.hydrate().await.unwrap();
-
-    let mut stream = event_service
-        .stream_task_sessions_raw(task.id)
+    let run = insert_run(&db, task.id).await;
+    let mut stream = events
+        .stream_task_sessions_raw(task.id, None)
         .await
         .unwrap();
+    snapshot_members(&mut stream, "/task_sessions").await;
 
-    let _ = stream.next().await;
+    let session = insert_session(&db, task.id, run.id, "Live follow-up prompt").await;
+    events.session_created(session.id).await;
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = added(&operations);
+    assert_eq!(path, format!("/task_sessions/{}", session.id));
+    assert_eq!(value["prompt"], "Live follow-up prompt");
 
-    let agent_id = AgentProfile::ensure_default_desktop_profile(db.pool())
+    TaskSession::set_summary_by_run_id(db.pool(), run.id, "Answered")
         .await
         .unwrap();
-    let mut session =
-        TaskSession::new(task.id, agent_id, Some("Live follow-up prompt".to_string()));
-    session.task_run_id = Some(run.id);
-    insert_session(&db, &session).await;
-
-    let received =
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), stream.next()).await;
-
-    if let Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) = received {
-        let patch: Patch = serde_json::from_value(patch_value).unwrap();
-
-        match &patch.0[0] {
-            json_patch::PatchOperation::Add(add_op) => {
-                assert_eq!(add_op.path, format!("/task_sessions/{}", session.id));
-            }
-            _ => panic!("expected Add operation, got {:?}", patch.0[0]),
-        }
-    } else {
-        panic!("expected to receive add patch for session insert");
-    }
+    events.session_changed(session.id).await;
+    let operations = next_patch(&mut stream).await;
+    let (path, value) = replaced(&operations);
+    assert_eq!(path, format!("/task_sessions/{}", session.id));
+    assert_eq!(value["summary"], "Answered");
 }
 
-/// Reproduce the scenario: Kanban stream is open, then 3 tasks are inserted
-/// concurrently (simulating `cargo run task create "Hi" & ... & wait`).
-/// All 3 live add patches must arrive on the filtered stream.
+/// A draft goes away with its task; the drafts stream answers the removal of
+/// one of its project's tasks with its snapshot, which no longer holds it.
 #[tokio::test]
-async fn stream_tasks_receives_concurrent_inserts_via_hook() {
-    let (event_service, db, _temp_dir) = setup_event_service_with_hook().await;
+async fn stream_task_drafts_resends_its_snapshot_when_a_task_is_removed() {
+    let (events, db, _dir) = setup().await;
+    let project = create_project(&db, "drafts-remove-project").await;
+    let kept = create_task(&db, project.id, "Kept").await;
+    let doomed = create_task(&db, project.id, "Doomed").await;
+    let kept_draft = TaskDraft::new_initial(kept.id, Some("Kept draft".to_string()));
+    insert_draft(&db, &kept_draft).await;
+    insert_draft(
+        &db,
+        &TaskDraft::new_initial(doomed.id, Some("Doomed draft".to_string())),
+    )
+    .await;
+    let mut stream = events.stream_task_drafts_raw(project.id).await.unwrap();
+    assert_eq!(snapshot_members(&mut stream, "/task_drafts").await.len(), 2);
 
-    let project = create_project(&db, "concurrent-insert-project").await;
+    TaskRecord::delete(db.pool(), doomed.id).await.unwrap();
+    events.task_removed(doomed.id, project.id);
 
-    event_service.hydrate().await.unwrap();
-
-    // Simulate: Kanban board opens WebSocket and gets initial snapshot
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-    let _ = stream.next().await; // consume initial snapshot
-
-    // Simulate: 3 concurrent CLI task creates
-    let pool = db.pool().clone();
-    let tasks: Vec<TaskRecord> = vec![
-        TaskRecord::new(project.id, "Hi", None),
-        TaskRecord::new(project.id, "Hi2", None),
-        TaskRecord::new(project.id, "Hi3", None),
-    ];
-    let expected_ids: std::collections::HashSet<Uuid> = tasks.iter().map(|t| t.id).collect();
-
-    let mut handles = Vec::new();
-    for task in &tasks {
-        let pool = pool.clone();
-        let task = task.clone();
-        handles.push(tokio::spawn(async move {
-            task.insert(&pool).await.unwrap();
-        }));
-    }
-    for h in handles {
-        h.await.unwrap();
-    }
-
-    // Collect all 3 live patches
-    let mut received_ids = std::collections::HashSet::new();
-    for _ in 0..3 {
-        let received =
-            tokio::time::timeout(tokio::time::Duration::from_secs(2), stream.next()).await;
-        match received {
-            Ok(Some(Ok(LogEntry::JsonPatch(patch_value)))) => {
-                let patch: Patch = serde_json::from_value(patch_value).unwrap();
-                match &patch.0[0] {
-                    json_patch::PatchOperation::Add(add_op) => {
-                        let uuid_str = add_op.path.strip_prefix("/tasks/").unwrap();
-                        let task_id = Uuid::parse_str(uuid_str).unwrap();
-                        received_ids.insert(task_id);
-                    }
-                    other => panic!("expected Add operation, got {:?}", other),
-                }
-            }
-            other => panic!("expected add patch for concurrent insert, got {:?}", other),
-        }
-    }
-
+    let drafts = snapshot_members(&mut stream, "/task_drafts").await;
     assert_eq!(
-        received_ids, expected_ids,
-        "all 3 concurrently inserted tasks must arrive via filtered stream"
+        drafts.keys().cloned().collect::<Vec<_>>(),
+        vec![kept_draft.id.to_string()]
     );
-}
-
-/// A subscriber that falls behind the broadcast buffer loses events with no
-/// way to know what they were. The stream must detect the lag and emit a
-/// fresh full snapshot instead of silently desyncing until reconnect.
-#[tokio::test]
-async fn stream_tasks_resyncs_with_full_snapshot_after_broadcast_lag() {
-    let (event_service, db, _temp_dir) = setup_event_service().await;
-    let project = create_project(&db, "lag-project").await;
-    create_task(&db, project.id, "Task before lag").await;
-
-    let mut stream = event_service.stream_tasks_raw(project.id).await.unwrap();
-    stream.next().await.expect("initial snapshot").unwrap();
-
-    // Created while the subscriber is not polling; no hook is wired in this
-    // setup, so only a snapshot re-read can ever surface it.
-    let task_during_lag = create_task(&db, project.id, "Task during lag").await;
-
-    // Overflow the hub (bounded broadcast buffer) without polling the stream.
-    for i in 0..2048 {
-        event_service
-            .msg_store()
-            .push_patch(Patch(vec![json_patch::PatchOperation::Replace(
-                json_patch::ReplaceOperation {
-                    path: format!("/noise/{i}"),
-                    value: serde_json::json!(i),
-                },
-            )]));
-    }
-
-    let received = tokio::time::timeout(tokio::time::Duration::from_secs(2), stream.next())
-        .await
-        .expect("stream should yield after lag")
-        .expect("stream should not end")
-        .expect("stream should not error");
-
-    let LogEntry::JsonPatch(patch_value) = received else {
-        panic!("expected a json patch resync, got {:?}", received);
-    };
-    let patch: Patch = serde_json::from_value(patch_value).unwrap();
-    match &patch.0[0] {
-        json_patch::PatchOperation::Replace(op) => {
-            assert_eq!(op.path, "/tasks", "resync must be a full snapshot");
-            let tasks = op.value.as_object().unwrap();
-            assert!(
-                tasks.contains_key(&task_during_lag.id.to_string()),
-                "resync snapshot must contain the task whose patch was lost"
-            );
-        }
-        other => panic!("expected full-snapshot replace, got {:?}", other),
-    }
 }

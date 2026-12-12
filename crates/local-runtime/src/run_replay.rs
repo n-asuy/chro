@@ -6,8 +6,9 @@
 use std::path::Path;
 
 use db::models::TaskRun;
-use executors::{BaseCodingAgent, ExecutorConfigs, ExecutorProfileId, StandardCodingAgentExecutor};
+use executors::{ExecutorConfigs, StandardCodingAgentExecutor};
 use log_types::{fold_conversation_patches, run_failure_patch, LogEntry, NormalizedEntryType};
+use server_contract::{BaseCodingAgent, ExecutorProfileId};
 
 /// The conversation patches of a finished run, ending with `Finished`. A run
 /// chro failed itself ends with the reason it recorded.
@@ -46,56 +47,35 @@ pub(crate) fn final_reply(run: Option<&TaskRun>, raw: &[LogEntry]) -> Option<Str
         .map(|entry| entry.content.trim().to_string())
 }
 
-/// The agent that wrote the log: the run's recorded profile, else what its
-/// label or its lines say, else Claude Code (the oldest runs carry no label).
-fn profile_of(run: Option<&TaskRun>, raw: &[LogEntry]) -> ExecutorProfileId {
-    let label = run.and_then(|run| run.executor_label.as_deref());
-    let recorded = label.and_then(|label| serde_json::from_str::<ExecutorProfileId>(label).ok());
-    let mut kind = recorded
-        .as_ref()
-        .map(|profile| profile.executor)
-        .or_else(|| kind_from_label(label))
-        .unwrap_or(BaseCodingAgent::ClaudeCode);
-    if written_by_codex(raw) {
-        kind = BaseCodingAgent::Codex;
-    }
-    recorded
-        .filter(|profile| profile.executor == kind)
-        .unwrap_or_else(|| ExecutorProfileId::new(kind))
+/// The agent session id a run's log reports last, as its agent's normalizer
+/// reads it.
+pub(crate) fn session_id(run: Option<&TaskRun>, raw: &[LogEntry]) -> Option<String> {
+    let worktree = run
+        .and_then(|run| run.workspace_path.clone())
+        .unwrap_or_else(|| ".".to_string());
+    let executor = ExecutorConfigs::get_cached().get_coding_agent_or_default(&profile_of(run, raw));
+    executor
+        .replay_log_entries(raw, Path::new(&worktree))
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry {
+            LogEntry::SessionId(id) => Some(id),
+            _ => None,
+        })
 }
 
-fn kind_from_label(label: Option<&str>) -> Option<BaseCodingAgent> {
-    let raw = label?.trim();
-    let decoded = if raw.starts_with('"') {
-        serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string())
+/// The agent that wrote the log: the run's recorded agent. A run that
+/// records none predates recording it; such a log is Codex's when it carries
+/// Codex's event names, and Claude Code's otherwise (the oldest runs).
+fn profile_of(run: Option<&TaskRun>, raw: &[LogEntry]) -> ExecutorProfileId {
+    if let Some(profile) = run.and_then(|run| run.executor.as_ref()).cloned() {
+        return profile;
+    }
+    ExecutorProfileId::new(if written_by_codex(raw) {
+        BaseCodingAgent::Codex
     } else {
-        raw.to_string()
-    };
-    let label = decoded.trim();
-    if label.is_empty() {
-        return None;
-    }
-    if label.starts_with('{') {
-        if let Ok(profile) = serde_json::from_str::<ExecutorProfileId>(label) {
-            return Some(profile.executor);
-        }
-    }
-    let base = label
-        .split(':')
-        .next()
-        .unwrap_or(label)
-        .replace('-', "_")
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "claude" | "claude_code" => Some(BaseCodingAgent::ClaudeCode),
-        "codex" => Some(BaseCodingAgent::Codex),
-        "pi" => Some(BaseCodingAgent::Pi),
-        "gemini" => Some(BaseCodingAgent::Gemini),
-        "grok" => Some(BaseCodingAgent::Grok),
-        "antigravity" | "agy" => Some(BaseCodingAgent::Antigravity),
-        "hermes" => Some(BaseCodingAgent::Hermes),
-        _ => None,
-    }
+        BaseCodingAgent::ClaudeCode
+    })
 }
 
 fn written_by_codex(raw: &[LogEntry]) -> bool {
@@ -108,9 +88,9 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    fn run_by(label: &str) -> TaskRun {
+    fn run_by(agent: BaseCodingAgent) -> TaskRun {
         let mut run = TaskRun::new_local(Uuid::new_v4(), None);
-        run.executor_label = Some(label.to_string());
+        run.executor = Some(ExecutorProfileId::new(agent));
         run
     }
 
@@ -140,7 +120,7 @@ mod tests {
 
     #[test]
     fn the_last_reply_is_read_for_every_agent() {
-        let hermes = run_by(r#"{"executor":"HERMES"}"#);
+        let hermes = run_by(BaseCodingAgent::Hermes);
         let raw = [
             LogEntry::UserPrompt("check".into()),
             hermes_chunk("tokio "),
@@ -163,22 +143,26 @@ mod tests {
         );
     }
 
+    /// The recorded agent decides; a log's content never overrides it.
     #[test]
-    fn the_agent_comes_from_the_profile_the_label_or_the_lines() {
-        assert_eq!(
-            profile_of(Some(&run_by("hermes")), &[]).executor,
-            BaseCodingAgent::Hermes
-        );
-        assert_eq!(
-            profile_of(Some(&run_by("\"pi:default\"")), &[]).executor,
-            BaseCodingAgent::Pi
-        );
-        for (label, agent) in [
-            ("gemini", BaseCodingAgent::Gemini),
-            ("grok", BaseCodingAgent::Grok),
+    fn the_agent_is_the_recorded_one() {
+        let codex_line = LogEntry::Stdout("{\"method\":\"codex/event\"}".into());
+        for agent in [
+            BaseCodingAgent::Hermes,
+            BaseCodingAgent::Pi,
+            BaseCodingAgent::Gemini,
+            BaseCodingAgent::Grok,
         ] {
-            assert_eq!(profile_of(Some(&run_by(label)), &[]).executor, agent);
+            assert_eq!(
+                profile_of(Some(&run_by(agent)), std::slice::from_ref(&codex_line)).executor,
+                agent
+            );
         }
+    }
+
+    /// A run older than recorded agents is read by what its lines are.
+    #[test]
+    fn a_run_without_a_recorded_agent_is_read_by_its_lines() {
         assert_eq!(profile_of(None, &[]).executor, BaseCodingAgent::ClaudeCode);
         let codex_line = LogEntry::Stdout("{\"method\":\"codex/event\"}".into());
         assert_eq!(

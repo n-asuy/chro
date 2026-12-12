@@ -1,7 +1,6 @@
-//! The dock's Search files panel (SwiftUI app: Files/SearchPanel.swift;
-//! search-panel.tsx): full-text search over the project's main checkout with
-//! the content grammar, the operator list and history while the field is
-//! empty, and `path:` / `file:` completion.
+//! The dock's Search files panel (search-panel.tsx): full-text search over the
+//! project's main checkout with the content grammar, the operator list and
+//! history while the field is empty, and `path:` / `file:` completion.
 use crate::screens::dock::{sheet_hint, DockContext, Panels, SearchState};
 use crate::services::checkout::CheckoutScope;
 use crate::services::files::{

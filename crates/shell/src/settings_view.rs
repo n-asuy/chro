@@ -16,6 +16,55 @@ use crate::icons::icon;
 use crate::palette as p;
 use crate::services::{EditorConfigState, NotificationConfigState, PreferencesState};
 
+/// Shared settings typography and density tokens, anchored to the sidebar and
+/// session chrome (13px rows, 12px descriptions/controls, 11px metadata/code).
+pub(crate) const SETTINGS_PAGE_TITLE_SIZE: f32 = 16.0;
+pub(crate) const SETTINGS_PAGE_TITLE_LINE_HEIGHT: f32 = 22.0;
+pub(crate) const SETTINGS_SECTION_TITLE_SIZE: f32 = 13.0;
+pub(crate) const SETTINGS_SECTION_TITLE_LINE_HEIGHT: f32 = 18.0;
+pub(crate) const SETTINGS_ROW_TITLE_SIZE: f32 = 13.0;
+pub(crate) const SETTINGS_ROW_TITLE_LINE_HEIGHT: f32 = 18.0;
+pub(crate) const SETTINGS_DESCRIPTION_SIZE: f32 = 12.0;
+pub(crate) const SETTINGS_DESCRIPTION_LINE_HEIGHT: f32 = 17.0;
+pub(crate) const SETTINGS_CONTROL_TEXT_SIZE: f32 = 12.0;
+pub(crate) const SETTINGS_META_SIZE: f32 = 11.0;
+pub(crate) const SETTINGS_META_LINE_HEIGHT: f32 = 16.0;
+
+pub(crate) const SETTINGS_SECTION_GAP: f32 = 20.0;
+pub(crate) const SETTINGS_CARD_RADIUS: f32 = 12.0;
+pub(crate) const SETTINGS_ROW_PADDING_X: f32 = 16.0;
+pub(crate) const SETTINGS_ROW_PADDING_Y: f32 = 13.0;
+pub(crate) const SETTINGS_CONTROL_HEIGHT: f32 = 32.0;
+pub(crate) const SETTINGS_BUTTON_HEIGHT: f32 = 28.0;
+pub(crate) const SETTINGS_MENU_TOP: f32 = 50.0;
+
+pub(crate) fn settings_page_header(
+    title: impl Into<gpui::SharedString>,
+    description: Option<gpui::SharedString>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .document_child(
+            div()
+                .text_size(px(SETTINGS_PAGE_TITLE_SIZE))
+                .line_height(px(SETTINGS_PAGE_TITLE_LINE_HEIGHT))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p::text())
+                .document_child(title.into()),
+        )
+        .when_some(description, |header, description| {
+            header.document_child(
+                div()
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                    .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
+                    .text_color(p::muted())
+                    .document_child(description),
+            )
+        })
+}
+
 type SettingsClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>;
 type SettingsFontSizeClick = Rc<dyn Fn(u8, &ClickEvent, &mut Window, &mut gpui::App)>;
 type SettingsLineHeightClick = Rc<dyn Fn(f32, &ClickEvent, &mut Window, &mut gpui::App)>;
@@ -237,9 +286,9 @@ pub fn settings_pane(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(24.0))
-        .px(px(32.0))
-        .py(px(24.0))
+        .gap(px(SETTINGS_SECTION_GAP))
+        .px(px(28.0))
+        .py(px(22.0))
         .when(
             matches!(
                 active_section,
@@ -250,18 +299,15 @@ pub fn settings_pane(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(24.0))
-                        .document_child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(p::text())
-                                .document_child(if active_section == SettingsSection::General {
-                                    locale.original_text(T::SettingsTabsGeneral)
-                                } else {
-                                    locale.original_text(T::SettingsTabsWorkspace)
-                                }),
-                        )
+                        .gap(px(SETTINGS_SECTION_GAP))
+                        .document_child(settings_page_header(
+                            if active_section == SettingsSection::General {
+                                locale.original_text(T::SettingsTabsGeneral)
+                            } else {
+                                locale.original_text(T::SettingsTabsWorkspace)
+                            },
+                            None,
+                        ))
                         .when_some(preferences_error, |section, error| {
                             section.document_child(
                                 div()
@@ -274,10 +320,10 @@ pub fn settings_pane(
                                     .border_color(p::error_alpha(0.3))
                                     .bg(p::error_bg())
                                     .px(px(14.0))
-                                    .py(px(11.0))
+                                    .py(px(10.0))
                                     .document_child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(p::error_text())
                                             .document_child(locale.original_text(
@@ -286,7 +332,8 @@ pub fn settings_pane(
                                     )
                                     .document_child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(SETTINGS_META_SIZE))
+                                            .line_height(px(SETTINGS_META_LINE_HEIGHT))
                                             .text_color(p::error_text())
                                             .document_child(error),
                                     ),
@@ -298,21 +345,20 @@ pub fn settings_pane(
                                 .relative()
                                 .flex()
                                 .flex_col()
-                                .rounded(px(16.0))
+                                .rounded(px(SETTINGS_CARD_RADIUS))
                                 .border_1()
-                                .border_color(p::card_border_alpha(0.3))
+                                .border_color(p::card_border_alpha(0.35))
                                 .bg(p::card_bg())
-
                                 .when(active_section == SettingsSection::General, |card| {
                                     card.document_child(
                                         div()
                                             .w_full()
-                                            .px(px(20.0))
-                                            .py(px(16.0))
+                                            .px(px(SETTINGS_ROW_PADDING_X))
+                                            .py(px(SETTINGS_ROW_PADDING_Y))
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(24.0))
+                                            .gap(px(20.0))
                                             .when(preferences_loading, |row| row.opacity(0.6))
                                             .document_child(
                                                 div()
@@ -320,7 +366,8 @@ pub fn settings_pane(
                                                     .flex_1()
                                                     .document_child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(p::text())
                                                             .document_child(locale.original_text(
@@ -330,29 +377,30 @@ pub fn settings_pane(
                                                     .document_child(
                                                         div()
                                                             .mt(px(2.0))
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                                             .text_color(p::muted())
                                                             .document_child(locale.original_text(
                                                                 T::LanguageCardDescription,
                                                             )),
                                                     ),
                                             )
-                                            .document_child(laid("settings.language-menu", 
+                                            .document_child(laid("settings.language-menu",
                                                 div()
                                                     .id("display-language")
-                                                    .w(px(160.0))
-                                                    .h(px(36.0))
+                                                    .w(px(156.0))
+                                                    .h(px(SETTINGS_CONTROL_HEIGHT))
                                                     .flex_none()
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(12.0))
-                                                    .px(px(12.0))
-                                                    .rounded(px(8.0))
+                                                    .gap(px(10.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(6.0))
                                                     .border_1()
                                                     .border_color(p::card_border_alpha(0.4))
                                                     .bg(p::canvas())
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
                                                     .text_color(p::text())
                                                     .when(!preferences_loading, |control| {
                                                         control
@@ -382,8 +430,8 @@ pub fn settings_pane(
                                                         } else {
                                                             "chevron-down"
                                                         },
-                                                        14.0,
-                                                        p::text(),
+                                                        13.0,
+                                                        p::muted(),
                                                     )),
                                             )),
                                     )
@@ -396,7 +444,7 @@ pub fn settings_pane(
                                         preferences_value
                                             .is_some_and(|value| value.show_hidden_entries),
                                         preferences_loading || preferences_value.is_none(),
-                                        true,
+                                        false,
                                         on_show_hidden_entries,
                                     )))
                                 })
@@ -423,8 +471,8 @@ pub fn settings_pane(
                                     card.document_child(
                                         div()
                                             .w_full()
-                                            .px(px(20.0))
-                                            .py(px(14.0))
+                                            .px(px(SETTINGS_ROW_PADDING_X))
+                                            .py(px(SETTINGS_ROW_PADDING_Y))
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -436,7 +484,8 @@ pub fn settings_pane(
                                                     .flex_1()
                                                     .document_child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                                            .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(p::text())
                                                             .document_child(locale.original_text(
@@ -446,7 +495,8 @@ pub fn settings_pane(
                                                     .document_child(
                                                         div()
                                                             .mt(px(2.0))
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                                                            .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                                                             .text_color(p::muted())
                                                             .document_child(locale.original_text(
                                                                 T::AppVersionCardDescription,
@@ -456,8 +506,9 @@ pub fn settings_pane(
                                             .document_child(
                                                 div()
                                                     .font_family(p::MONO_FONT)
-                                                    .text_size(px(11.5))
-                                                    .text_color(p::text())
+                                                    .text_size(px(SETTINGS_META_SIZE))
+                                                    .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                                    .text_color(p::muted())
                                                     .document_child(format!(
                                                         "v{}",
                                                         crate::product::version()
@@ -476,9 +527,9 @@ pub fn settings_pane(
                                                 div()
                                                 .id("language-menu")
                                                 .absolute()
-                                                .right(px(20.0))
-                                                .top(px(58.0))
-                                                .w(px(192.0))
+                                                .right(px(SETTINGS_ROW_PADDING_X))
+                                                .top(px(SETTINGS_MENU_TOP))
+                                                .w(px(188.0))
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(2.0))
@@ -493,8 +544,8 @@ pub fn settings_pane(
                                                     div()
                                                         .px(px(8.0))
                                                         .py(px(4.0))
-                                                        .text_size(px(10.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_size(px(SETTINGS_META_SIZE))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(p::muted())
                                                         .document_child(locale.original_text(T::LanguageFieldLabel)),
                                                 )
@@ -524,7 +575,7 @@ pub fn settings_pane(
                 )
             },
         )
-        .when(preferences_loading && matches!(active_section, SettingsSection::General | SettingsSection::Workspace), |root| root.document_child(div().text_size(px(12.0)).text_color(p::muted()).document_child(locale.original_text(T::LoadingMessage))))
+        .when(preferences_loading && matches!(active_section, SettingsSection::General | SettingsSection::Workspace), |root| root.document_child(div().text_size(px(SETTINGS_DESCRIPTION_SIZE)).text_color(p::muted()).document_child(locale.original_text(T::LoadingMessage))))
         .when(active_section == SettingsSection::General, |root| root.document_child(feature_flags).document_child(dictation))
         .when(active_section == SettingsSection::Workspace, |root| {
             root.document_child(merge)
@@ -543,23 +594,10 @@ pub fn settings_pane(
             root.when_some(connections, |root, connections| root.document_child(connections))
         })
         .when(active_section == SettingsSection::Developer, |root| {
-            root.document_child(
-                div()
-                    .document_child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p::text())
-                            .document_child(locale.original_text(T::SettingsTabsDeveloper)),
-                    )
-                    .document_child(
-                        div()
-                            .mt(px(4.0))
-                            .text_size(px(13.0))
-                            .text_color(p::muted())
-                            .document_child(locale.original_text(T::DeveloperTabDescription)),
-                    ),
-            )
+            root.document_child(settings_page_header(
+                locale.original_text(T::SettingsTabsDeveloper),
+                Some(locale.original_text(T::DeveloperTabDescription).into()),
+            ))
             .document_child(developer_flags)
         })
         .when(active_section == SettingsSection::Developer, |root| {
@@ -570,34 +608,19 @@ pub fn settings_pane(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
-                    .document_child(
-                        div()
-                            .document_child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p::text())
-                                    .document_child(locale.original_text(T::NotificationsSettingsTitle)),
-                            )
-                            .document_child(
-                                div()
-                                    .mt(px(4.0))
-                                    .text_size(px(13.0))
-                                    .text_color(p::muted())
-                                    .document_child(
-                                        locale.original_text(T::NotificationsSettingsDescription),
-                                    ),
-                            ),
-                    )
+                    .gap(px(SETTINGS_SECTION_GAP))
+                    .document_child(settings_page_header(
+                        locale.original_text(T::NotificationsSettingsTitle),
+                        Some(locale.original_text(T::NotificationsSettingsDescription).into()),
+                    ))
                     .document_child(
                         div()
                             .w_full()
                             .flex()
                             .flex_col()
-                            .rounded(px(16.0))
+                            .rounded(px(SETTINGS_CARD_RADIUS))
                             .border_1()
-                            .border_color(p::card_border_alpha(0.3))
+                            .border_color(p::card_border_alpha(0.35))
                             .bg(p::card_bg())
                             .overflow_hidden()
                             .document_child(laid("settings.notification:enabled", settings_toggle_row(
@@ -632,7 +655,7 @@ pub fn settings_pane(
                         section.document_child(
                             div()
                                 .max_w(px(420.0))
-                                .text_size(px(11.0))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                 .text_color(p::error_text())
                                 .document_child(
                                     locale.format(M::SaveNotificationsError, &[("error", &error)]),
@@ -646,37 +669,21 @@ pub fn settings_pane(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
-                    .document_child(
-                        div()
-                            .document_child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p::text())
-                                    .document_child(locale.original_text(T::AppearanceSettingsTitle)),
-                            )
-                            .document_child(
-                                div()
-                                    .mt(px(4.0))
-                                    .text_size(px(13.0))
-                                    .text_color(p::muted())
-                                    .document_child(locale.original_text(
-                                        T::AppearanceSettingsDescription,
-                                    )),
-                            ),
-                    )
+                    .gap(px(SETTINGS_SECTION_GAP))
+                    .document_child(settings_page_header(
+                        locale.original_text(T::AppearanceSettingsTitle),
+                        Some(locale.original_text(T::AppearanceSettingsDescription).into()),
+                    ))
                     .document_child(
                         div()
                             .w_full()
                             .relative()
                             .flex()
                             .flex_col()
-                            .rounded(px(16.0))
+                            .rounded(px(SETTINGS_CARD_RADIUS))
                             .border_1()
-                            .border_color(p::card_border_alpha(0.3))
+                            .border_color(p::card_border_alpha(0.35))
                             .bg(p::card_bg())
-
                             .document_child(laid("settings.theme-menu", settings_value_row(
                                 "appearance-theme",
                                 locale.original_text(T::AppearanceThemeTitle),
@@ -709,8 +716,8 @@ pub fn settings_pane(
                                         gpui::deferred(laid(format!("{CONTENT}.theme.menu"), settings_dropdown_menu(
                                             "theme-menu",
                                             locale.original_text(T::AppearanceThemeTitle),
-                                            58.0,
-                                            220.0,
+                                            SETTINGS_MENU_TOP,
+                                            212.0,
                                             vec![
                                                 laid("settings.theme:system", settings_menu_row(
                                                     "theme-system".into(),
@@ -744,123 +751,118 @@ pub fn settings_pane(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
-                    .document_child(
-                        div()
-                            .document_child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p::text())
-                                    .document_child(locale.original_text(T::EditorSettingsTitle)),
-                            )
-                            .document_child(
-                                div()
-                                    .mt(px(4.0))
-                                    .text_size(px(13.0))
-                                    .text_color(p::muted())
-                                    .document_child(locale.original_text(T::EditorSettingsDescription)),
-                            ),
-                    )
+                    .gap(px(SETTINGS_SECTION_GAP))
+                    .document_child(settings_page_header(
+                        locale.original_text(T::EditorSettingsTitle),
+                        Some(locale.original_text(T::EditorSettingsDescription).into()),
+                    ))
                     .document_child(
                         div()
                             .w_full()
-                            .relative()
                             .flex()
                             .flex_col()
-                            .rounded(px(16.0))
+                            .rounded(px(SETTINGS_CARD_RADIUS))
                             .border_1()
-                            .border_color(p::card_border_alpha(0.3))
+                            .border_color(p::card_border_alpha(0.35))
                             .bg(p::card_bg())
-
-                            .document_child(laid("settings.editor.font-size:menu", settings_value_row(
-                                "editor-font-size",
-                                locale.original_text(T::EditorFontSizeTitle),
-                                locale.original_text(T::EditorFontSizeDescription),
-                                format!("{}px", config.font_size),
-                                SettingsValueRowState {
-                                    expanded: font_size_menu_open,
-                                    disabled: editor_loading,
-                                    border_top: false,
-                                },
-                                on_font_size_menu_toggle,
-                            )))
-                            .document_child(laid("settings.editor.line-height:menu", settings_value_row(
-                                "editor-line-height",
-                                locale.original_text(T::EditorLineHeightTitle),
-                                locale.original_text(T::EditorLineHeightDescription),
-                                format!("{:.1}", config.line_height),
-                                SettingsValueRowState {
-                                    expanded: line_height_menu_open,
-                                    disabled: editor_loading,
-                                    border_top: true,
-                                },
-                                on_line_height_menu_toggle,
-                            )))
-                            .children(
-                                surfaces.render(
-                                    "settings-font-size",
-                                    (font_size_menu_open).then_some(()),
-                                    POPUP_DURATION,
-                                    |()| {
-                                        let rows = [12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32]
-                                            .into_iter()
-                                            .map(|size| {
-                                                let on_font_size = Rc::clone(&on_font_size);
-                                                laid(format!("settings.editor.font-size:{size}"), settings_menu_row(
-                                                    format!("editor-font-size-{size}").into(),
-                                                    format!("{size}px").into(),
-                                                    config.font_size == size,
-                                                    move |event, window, cx| on_font_size(size, event, window, cx),
-                                                ))
-                                            })
-                                            .collect();
-                                        gpui::deferred(laid(format!("{CONTENT}.font-size.menu"), settings_dropdown_menu(
-                                            "editor-font-size-menu",
-                                            locale.original_text(T::EditorFontSizeTitle),
-                                            58.0,
-                                            120.0,
-                                            rows,
+                            .document_child(
+                                div()
+                                    .w_full()
+                                    .relative()
+                                    .document_child(laid("settings.editor.font-size:menu", settings_value_row(
+                                        "editor-font-size",
+                                        locale.original_text(T::EditorFontSizeTitle),
+                                        locale.original_text(T::EditorFontSizeDescription),
+                                        format!("{}px", config.font_size),
+                                        SettingsValueRowState {
+                                            expanded: font_size_menu_open,
+                                            disabled: editor_loading,
+                                            border_top: false,
+                                        },
+                                        on_font_size_menu_toggle,
+                                    )))
+                                    .children(
+                                        surfaces.render(
+                                            "settings-font-size",
+                                            (font_size_menu_open).then_some(()),
+                                            POPUP_DURATION,
+                                            |()| {
+                                                let rows = [12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32]
+                                                    .into_iter()
+                                                    .map(|size| {
+                                                        let on_font_size = Rc::clone(&on_font_size);
+                                                        laid(format!("settings.editor.font-size:{size}"), settings_menu_row(
+                                                            format!("editor-font-size-{size}").into(),
+                                                            format!("{size}px").into(),
+                                                            config.font_size == size,
+                                                            move |event, window, cx| on_font_size(size, event, window, cx),
+                                                        ))
+                                                    })
+                                                    .collect();
+                                                gpui::deferred(laid(format!("{CONTENT}.font-size.menu"), settings_dropdown_menu(
+                                                    "editor-font-size-menu",
+                                                    locale.original_text(T::EditorFontSizeTitle),
+                                                    SETTINGS_MENU_TOP,
+                                                    124.0,
+                                                    rows,
+                                                )
+                                                .popup_motion(PopupSide::Bottom))).with_priority(50).into_any_element()
+                                            },
                                         )
-                                        .popup_motion(PopupSide::Bottom))).with_priority(50).into_any_element()
-                                    },
-                                )
+                                    ),
                             )
-                            .children(
-                                surfaces.render(
-                                    "settings-line-height",
-                                    (line_height_menu_open).then_some(()),
-                                    POPUP_DURATION,
-                                    |()| {
-                                        let rows = [1.0_f32, 1.2, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.5]
-                                            .into_iter()
-                                            .map(|line_height| {
-                                                let on_line_height = Rc::clone(&on_line_height);
-                                                laid(format!("settings.editor.line-height:{line_height:.1}"), settings_menu_row(
-                                                    format!("editor-line-height-{line_height:.1}").into(),
-                                                    format!("{line_height:.1}").into(),
-                                                    (config.line_height - line_height).abs() < f32::EPSILON,
-                                                    move |event, window, cx| on_line_height(line_height, event, window, cx),
-                                                ))
-                                            })
-                                            .collect();
-                                        gpui::deferred(laid(format!("{CONTENT}.line-height.menu"), settings_dropdown_menu(
-                                            "editor-line-height-menu",
-                                            locale.original_text(T::EditorLineHeightTitle),
-                                            126.0,
-                                            120.0,
-                                            rows,
+                            .document_child(
+                                div()
+                                    .w_full()
+                                    .relative()
+                                    .document_child(laid("settings.editor.line-height:menu", settings_value_row(
+                                        "editor-line-height",
+                                        locale.original_text(T::EditorLineHeightTitle),
+                                        locale.original_text(T::EditorLineHeightDescription),
+                                        format!("{:.1}", config.line_height),
+                                        SettingsValueRowState {
+                                            expanded: line_height_menu_open,
+                                            disabled: editor_loading,
+                                            border_top: true,
+                                        },
+                                        on_line_height_menu_toggle,
+                                    )))
+                                    .children(
+                                        surfaces.render(
+                                            "settings-line-height",
+                                            (line_height_menu_open).then_some(()),
+                                            POPUP_DURATION,
+                                            |()| {
+                                                let rows = [1.0_f32, 1.2, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.5]
+                                                    .into_iter()
+                                                    .map(|line_height| {
+                                                        let on_line_height = Rc::clone(&on_line_height);
+                                                        laid(format!("settings.editor.line-height:{line_height:.1}"), settings_menu_row(
+                                                            format!("editor-line-height-{line_height:.1}").into(),
+                                                            format!("{line_height:.1}").into(),
+                                                            (config.line_height - line_height).abs() < f32::EPSILON,
+                                                            move |event, window, cx| on_line_height(line_height, event, window, cx),
+                                                        ))
+                                                    })
+                                                    .collect();
+                                                gpui::deferred(laid(format!("{CONTENT}.line-height.menu"), settings_dropdown_menu(
+                                                    "editor-line-height-menu",
+                                                    locale.original_text(T::EditorLineHeightTitle),
+                                                    SETTINGS_MENU_TOP,
+                                                    124.0,
+                                                    rows,
+                                                )
+                                                .popup_motion(PopupSide::Bottom))).with_priority(50).into_any_element()
+                                            },
                                         )
-                                        .popup_motion(PopupSide::Bottom))).with_priority(50).into_any_element()
-                                    },
-                                )
+                                    ),
                             ),
                     )
                     .when_some(editor_error, |section, error| {
                         section.document_child(
                             div()
                                 .max_w(px(420.0))
-                                .text_size(px(11.0))
+                                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                                 .text_color(p::error_text())
                                 .document_child(format!("{}: {error}", locale.original_text(if matches!(editor_config, EditorConfigState::Failed { saving: true, .. }) { T::EditorSaveError } else { T::EditorLoadError }))),
                         )
@@ -892,20 +894,22 @@ pub fn settings_pane(
         .flex()
         .overflow_hidden()
         .font(p::workspace_font())
+        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+        .text_color(p::text())
         .document_child(
             div()
                 .id("settings-navigation-scroll")
                 .overflow_y_scroll()
-                .when(!narrow, |rail| rail.w(px(220.0)).h_full())
-                .when(narrow, |rail| rail.w_full().h(px(56.0)).overflow_x_scroll())
+                .when(!narrow, |rail| rail.w(px(212.0)).h_full())
+                .when(narrow, |rail| rail.w_full().h(px(52.0)).overflow_x_scroll())
                 .flex_none()
                 .flex()
                 .when(!narrow, |rail| rail.flex_col())
-                .gap(px(3.0))
+                .gap(px(2.0))
                 .border_r_1()
                 .border_color(p::card_border_alpha(0.6))
                 .bg(p::card_bg())
-                .p(px(if narrow { 8.0 } else { 12.0 }))
+                .p(px(if narrow { 8.0 } else { 10.0 }))
                 .children({
                     let mut callbacks = std::collections::HashMap::from([
                         (SettingsSection::General, on_general),
@@ -964,7 +968,7 @@ fn settings_dropdown_menu(
     div()
         .id(id)
         .absolute()
-        .right(px(20.0))
+        .right(px(SETTINGS_ROW_PADDING_X))
         .top(px(top))
         .w(px(width))
         .flex()
@@ -981,8 +985,8 @@ fn settings_dropdown_menu(
             div()
                 .px(px(8.0))
                 .py(px(4.0))
-                .text_size(px(10.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(SETTINGS_META_SIZE))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(p::muted())
                 .document_child(heading),
         )
@@ -1001,14 +1005,14 @@ fn settings_menu_row(
         .focusable()
         .tab_stop(true)
         .focus_visible(p::focus_ring_style)
-        .h(px(30.0))
+        .h(px(28.0))
         .w_full()
         .flex()
         .items_center()
         .justify_between()
         .px(px(8.0))
-        .rounded(px(4.0))
-        .text_size(px(13.0))
+        .rounded(px(5.0))
+        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
         .text_color(p::text())
         .cursor_pointer()
         .hover(|style| style.bg(p::hover()))
@@ -1016,7 +1020,7 @@ fn settings_menu_row(
         .on_click(on_click)
         .document_child(label)
         .when(selected, |row| {
-            row.document_child(icon("check", 14.0, p::text()))
+            row.document_child(icon("check", 13.0, p::text()))
         })
         .into_any_element()
 }
@@ -1033,13 +1037,16 @@ fn settings_nav_row(
         .tab_stop(true)
         .focus_visible(p::focus_ring_style)
         .flex_none()
-        .min_h(px(31.0))
+        .min_h(px(30.0))
         .px(px(10.0))
         .flex()
         .items_center()
-        .rounded(px(4.0))
-        .when(selected, |row| row.bg(p::canvas()))
-        .text_size(px(13.0))
+        .rounded(px(6.0))
+        .when(selected, |row| {
+            row.bg(p::canvas()).font_weight(gpui::FontWeight::MEDIUM)
+        })
+        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+        .line_height(px(20.0))
         .text_color(if selected { p::text() } else { p::tree_text() })
         .cursor_pointer()
         .hover(|style| style.bg(p::canvas()))
@@ -1059,12 +1066,12 @@ fn settings_toggle_row(
 ) -> AnyElement {
     div()
         .w_full()
-        .px(px(20.0))
-        .py(px(16.0))
+        .px(px(SETTINGS_ROW_PADDING_X))
+        .py(px(SETTINGS_ROW_PADDING_Y))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(24.0))
+        .gap(px(20.0))
         .when(border_top, |row| {
             row.border_t_1().border_color(p::card_border_alpha(0.3))
         })
@@ -1077,15 +1084,16 @@ fn settings_toggle_row(
                 .gap(px(2.0))
                 .document_child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p::text())
                         .document_child(title),
                 )
                 .document_child(
                     div()
-                        .mt(px(2.0))
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                         .text_color(p::muted())
                         .document_child(description),
                 ),
@@ -1161,12 +1169,12 @@ fn settings_value_row(
 ) -> AnyElement {
     div()
         .w_full()
-        .px(px(20.0))
-        .py(px(16.0))
+        .px(px(SETTINGS_ROW_PADDING_X))
+        .py(px(SETTINGS_ROW_PADDING_Y))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(24.0))
+        .gap(px(20.0))
         .when(state.border_top, |row| {
             row.border_t_1().border_color(p::card_border_alpha(0.3))
         })
@@ -1180,15 +1188,16 @@ fn settings_value_row(
                 .gap(px(2.0))
                 .document_child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                        .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p::text())
                         .document_child(title),
                 )
                 .document_child(
                     div()
-                        .mt(px(2.0))
-                        .text_size(px(12.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT))
                         .text_color(p::muted())
                         .document_child(description),
                 ),
@@ -1199,19 +1208,19 @@ fn settings_value_row(
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(p::focus_ring_style)
-                .w(px(180.0))
-                .h(px(36.0))
+                .w(px(172.0))
+                .h(px(SETTINGS_CONTROL_HEIGHT))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
-                .px(px(12.0))
-                .rounded(px(8.0))
+                .gap(px(10.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
                 .border_1()
                 .border_color(p::card_border_alpha(0.4))
                 .bg(p::canvas())
-                .text_size(px(13.0))
+                .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
                 .text_color(p::text())
                 .when(!state.disabled, |button| {
                     button
@@ -1227,8 +1236,8 @@ fn settings_value_row(
                     } else {
                         "chevron-down"
                     },
-                    14.0,
-                    p::text(),
+                    13.0,
+                    p::muted(),
                 )),
         )
         .into_any_element()

@@ -23,7 +23,7 @@ pub struct LaunchConfig {
     /// Profile directory. Created if absent; reused across launches so logins
     /// the user establishes in the automation browser persist.
     pub user_data_dir: PathBuf,
-    /// Run without a visible window. The screencast still streams frames.
+    /// Run without a visible window.
     pub headless: bool,
     /// Optional first navigation, opened as a positional argument.
     pub start_url: Option<String>,

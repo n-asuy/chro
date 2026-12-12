@@ -7,7 +7,8 @@
 //! (turning `AskUserQuestion` into a chro question), and mirrors the rest of
 //! stdout into the log stream [`ClaudeLogProcessor`] reads.
 
-mod control;
+use crate::agent_spec::AgentExecutionExt;
+pub(crate) mod control;
 mod processor;
 mod session_transcript;
 pub(crate) use session_transcript::{project_dir_name, projects_dir, transcript_path_in};
@@ -35,25 +36,20 @@ use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
-        AppendPrompt, AvailabilityInfo, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
-        codex::ReasoningEffort,
+        AppendPrompt, AvailabilityInfo, ExecutorError, OutcomeSender, SpawnedChild,
+        StandardCodingAgentExecutor, TurnReport, codex::ReasoningEffort,
     },
     session_title,
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
     stdout_dup::{LogWriter, create_stdout_pipe_writer},
 };
 
 /// Output speed for the underlying model. `Fast` maps to Claude Code's fast
 /// mode (Anthropic `speed: "fast"`), gated by the installed CLI/model;
 /// `Standard` is the default and needs no CLI opt-in.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, TS, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum SpeedMode {
-    Standard,
-    Fast,
-}
+pub use agent_identity::SpeedMode;
 
 /// Claude Code agent configuration.
 #[derive(Derivative, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
@@ -183,36 +179,14 @@ impl ClaudeCode {
             builder.build_initial()?
         };
 
-        let Invocation {
-            program: program_path,
-            args,
-        } = command_parts.into_resolved().await?;
-
-        // The prompt is delivered over stdin, as a stream-json user message,
-        // rather than as a positional argument: keeping free-form text out of
-        // argv is what lets the Windows batch-shim wrapper (`prepare_invocation`)
-        // forward a fixed, metacharacter-free argument list.
         let prompt = self.append_prompt.combine_prompt(prompt);
-
-        tracing::info!(
-            program = %program_path.display(),
-            args = ?args,
-            current_dir = %current_dir.display(),
-            is_follow_up = follow_up_args.is_some(),
-            "[ClaudeCode::spawn_internal] spawning headless claude --print"
-        );
-
-        let mut process = process::tokio_command(&program_path);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args);
-        apply_environment(&mut process, env);
-
-        let mut child = process::group(&mut process).spawn()?;
+        let mut child = spawn_agent(
+            command_parts,
+            Some(current_dir),
+            claude_policy(EnvPolicy::session(env)),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         let child_stdin = child.inner().stdin.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("claude process missing stdin"))
@@ -224,6 +198,7 @@ impl ClaudeCode {
         // with everything the CLI prints except control traffic.
         let log = LogWriter::new(create_stdout_pipe_writer(&mut child)?);
         let cancel = CancellationToken::new();
+        let (outcome, outcome_rx) = OutcomeSender::channel();
         control::ControlChannel::start(
             child_stdin,
             child_stdout,
@@ -231,11 +206,12 @@ impl ClaudeCode {
             self.approvals_service.clone(),
             cancel.clone(),
             &prompt,
+            outcome,
         );
 
         Ok(SpawnedChild {
             child: child.into(),
-            exit_signal: None,
+            report: TurnReport::Protocol(outcome_rx),
             cancel: Some(cancel),
             stop_grace: None,
         })
@@ -325,7 +301,7 @@ impl StandardCodingAgentExecutor for ClaudeCode {
     }
 
     fn default_mcp_config_path(&self) -> Option<std::path::PathBuf> {
-        dirs::home_dir().map(|home| home.join(".claude.json"))
+        crate::BaseCodingAgent::ClaudeCode.spec().mcp_config_path()
     }
 
     async fn generate_session_name(
@@ -333,18 +309,31 @@ impl StandardCodingAgentExecutor for ClaudeCode {
         request: &str,
         env: &ExecutionEnv,
     ) -> Result<Option<session_title::SessionName>, ExecutorError> {
-        let Invocation { program, args } = CommandBuilder::for_manifest(&cli_manifest::CLAUDE)
+        let command = CommandBuilder::for_manifest(&cli_manifest::CLAUDE)
             .extend_params(TITLE_PARAMS)
-            .build_initial()?
-            .into_resolved()
-            .await?;
+            .build_initial()?;
+        session_title::generate(
+            command,
+            claude_policy(EnvPolicy::shared(&env.clone().with_profile(&self.cmd))),
+            request,
+        )
+        .await
+    }
 
-        let mut process = process::tokio_command(program);
-        // A directory that belongs to no project, so the call reads nothing
-        // of the workspace.
-        process.current_dir(std::env::temp_dir()).args(&args);
-        apply_environment(&mut process, &env.clone().with_profile(&self.cmd));
-        session_title::generate(process, request).await
+    async fn generate_commit_message(
+        &self,
+        request: &str,
+        env: &ExecutionEnv,
+    ) -> Result<Option<String>, ExecutorError> {
+        let command = CommandBuilder::for_manifest(&cli_manifest::CLAUDE)
+            .extend_params(TITLE_PARAMS)
+            .build_initial()?;
+        crate::commit_message::generate(
+            command,
+            claude_policy(EnvPolicy::shared(&env.clone().with_profile(&self.cmd))),
+            request,
+        )
+        .await
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {
@@ -432,26 +421,15 @@ const TITLE_PARAMS: [&str; 8] = [
 /// The environment every Claude process chro starts runs in: the parent's
 /// minus the nesting markers, the headless settings, then the run's own
 /// variables so an explicit profile override wins.
-fn apply_environment(process: &mut tokio::process::Command, env: &ExecutionEnv) {
-    process.env_clear();
-    for (key, value) in claude_environment() {
-        process.env(key, value);
-    }
-    for (key, value) in headless_harness_env() {
-        process.env(key, value);
-    }
-    env.apply_to_command(process);
+fn claude_policy(policy: EnvPolicy) -> EnvPolicy {
+    let mut policy = policy
+        .without_inherited("CLAUDECODE")
+        .without_inherited_prefix("CLAUDE_CODE_")
+        .defaults(headless_harness_env());
     if let Some(path) = build_claude_path_env() {
-        process.env("PATH", path);
+        policy = policy.set("PATH", path);
     }
-}
-
-/// Parent environment minus Claude Code's own nesting markers.
-///
-/// When chro itself runs inside a Claude session, the inherited
-/// `CLAUDECODE`/`CLAUDE_CODE_*` variables make the spawned CLI reject nesting.
-fn claude_environment() -> impl Iterator<Item = (String, String)> {
-    std::env::vars().filter(|(key, _)| key != "CLAUDECODE" && !key.starts_with("CLAUDE_CODE_"))
+    policy
 }
 
 /// Fixed environment for headless (`--print`) execution, applied on every
@@ -484,26 +462,29 @@ fn headless_harness_env() -> &'static [(&'static str, &'static str)] {
 /// bare `claude` name — which `CreateProcessW` cannot launch and which bypasses
 /// the resolver's PATH discovery.
 async fn check_claude_auth_status() -> Option<bool> {
-    let resolved = crate::cli_resolver::resolve_cli(&cli_manifest::CLAUDE).await?;
-    let invocation = crate::spawn::prepare_invocation(
-        resolved.path,
-        vec!["auth".to_string(), "status".to_string()],
-    )
-    .ok()?;
-
-    let mut cmd = process::tokio_command(&invocation.program);
-    cmd.args(&invocation.args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .stdin(std::process::Stdio::null());
+    let mut policy = EnvPolicy::helper();
     if let Some(path) = build_claude_path_env() {
-        cmd.env("PATH", path);
+        policy = policy.set("PATH", path);
     }
-
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+    let query = async {
+        spawn_agent(
+            CommandBuilder::for_manifest(&cli_manifest::CLAUDE)
+                .extend_params(["auth", "status"])
+                .build_initial()
+                .ok()?,
+            None,
+            policy,
+            StdioPlan::output(),
+        )
         .await
-        .ok()? // timed out
-        .ok()?; // spawn / io failure
+        .ok()?
+        .wait_with_output()
+        .await
+        .ok()
+    };
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+        .await
+        .ok()??;
 
     if !output.status.success() {
         return Some(false);
@@ -613,24 +594,18 @@ mod tests {
     }
 
     #[test]
-    fn claude_environment_strips_nesting_markers() {
-        // SAFETY: test-only env mutation; tests in this module do not race on
-        // these specific keys.
-        unsafe {
-            std::env::set_var("CLAUDECODE", "1");
-            std::env::set_var("CLAUDE_CODE_ENTRYPOINT", "cli");
-            std::env::set_var("CHRO_CLAUDE_ENV_PROBE", "keep");
-        }
-        let env: std::collections::HashMap<String, String> = claude_environment().collect();
-        assert!(!env.contains_key("CLAUDECODE"));
-        assert!(!env.contains_key("CLAUDE_CODE_ENTRYPOINT"));
+    fn claude_policy_strips_nesting_markers_and_keeps_profile_overrides() {
+        let mut env = ExecutionEnv::new(crate::env::RepoContext::default(), false, String::new());
+        env.insert("NO_COLOR", "0");
+        let policy = claude_policy(EnvPolicy::session(&env));
+        let mut command = process::tokio_command("claude");
+        policy.apply(&mut command);
+        let vars: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(vars.get(std::ffi::OsStr::new("CLAUDECODE")), Some(&None));
         assert_eq!(
-            env.get("CHRO_CLAUDE_ENV_PROBE").map(String::as_str),
-            Some("keep")
+            vars.get(std::ffi::OsStr::new("NO_COLOR")),
+            Some(&Some(std::ffi::OsStr::new("0")))
         );
-        unsafe {
-            std::env::remove_var("CHRO_CLAUDE_ENV_PROBE");
-        }
     }
 
     #[test]

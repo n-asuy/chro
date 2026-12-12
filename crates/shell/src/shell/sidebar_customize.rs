@@ -189,7 +189,7 @@ impl ChroShell {
             None => Some(SidebarCustomizeMenu {
                 anchor,
                 submenu: None,
-                focus: first_item(&self.customize_main_lines()),
+                focus: first_item(&self.customize_main_lines(cx)),
                 sub_focus: 0,
                 in_submenu: false,
             }),
@@ -209,13 +209,13 @@ impl ChroShell {
     /// Every place a session can run that the list holds, this computer
     /// first; a location still picked in the filter stays listed so it can be
     /// cleared.
-    fn customize_environments(&self) -> Vec<(String, LocationLabel)> {
+    fn customize_environments(&self, cx: &App) -> Vec<(String, LocationLabel)> {
         let mut seen = std::collections::BTreeMap::<String, LocationLabel>::new();
         seen.insert(
             crate::sidebar_view::environment_key(&LocationLabel::Computer),
             LocationLabel::Computer,
         );
-        for task in self.sidebar_visible_tasks().iter() {
+        for task in self.sidebar_visible_tasks(cx).iter() {
             let location = self.session_environment(task.id);
             seen.insert(crate::sidebar_view::environment_key(&location), location);
         }
@@ -248,7 +248,7 @@ impl ChroShell {
         })
     }
 
-    pub(super) fn customize_main_lines(&self) -> Vec<Line> {
+    pub(super) fn customize_main_lines(&self, cx: &App) -> Vec<Line> {
         let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
         let group_mode = crate::session_grouping::read_group_mode(&self.draft_ui_state);
         let opener = |label: &'static str,
@@ -309,7 +309,7 @@ impl ChroShell {
         ];
         // Where sessions run only narrows anything once there is more than one
         // place.
-        if self.customize_environments().len() > 1 {
+        if self.customize_environments(cx).len() > 1 {
             lines.push(opener(
                 self.text(T::SidebarFilterEnvironment),
                 "server",
@@ -336,7 +336,7 @@ impl ChroShell {
         lines
     }
 
-    pub(super) fn customize_submenu_lines(&self, submenu: CustomizeSubmenu) -> Vec<Line> {
+    pub(super) fn customize_submenu_lines(&self, submenu: CustomizeSubmenu, cx: &App) -> Vec<Line> {
         let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
         match submenu {
             CustomizeSubmenu::Grouping => {
@@ -464,7 +464,7 @@ impl ChroShell {
                 })
                 .collect(),
             CustomizeSubmenu::Environment => self
-                .customize_environments()
+                .customize_environments(cx)
                 .into_iter()
                 .map(|(key, location)| {
                     item(
@@ -493,12 +493,13 @@ impl ChroShell {
     }
 
     /// Mark every unread session read, as opening each one would.
-    fn mark_all_sessions_read(&mut self) {
+    fn mark_all_sessions_read(&mut self, cx: &App) {
         let unread = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
-            .filter(|task| self.sidebar_task_unread(task))
+            .filter(|task| self.sidebar_task_unread(task, cx))
             .map(|task| task.id.to_string())
             .collect::<Vec<_>>();
         if unread.is_empty() {
@@ -566,7 +567,7 @@ impl ChroShell {
                 crate::sidebar_view::SidebarFilters::default().to_value(),
             ),
             CustomizeAction::MarkAllRead => {
-                self.mark_all_sessions_read();
+                self.mark_all_sessions_read(cx);
                 self.sidebar_customize = None;
             }
             CustomizeAction::CollapseAll => {
@@ -587,10 +588,10 @@ impl ChroShell {
         let Some(mut menu) = self.sidebar_customize else {
             return false;
         };
-        let main = self.customize_main_lines();
+        let main = self.customize_main_lines(cx);
         let sub = menu
             .submenu
-            .map(|submenu| self.customize_submenu_lines(submenu))
+            .map(|submenu| self.customize_submenu_lines(submenu, cx))
             .unwrap_or_default();
         let activate = |menu: &mut SidebarCustomizeMenu, lines: &[Line], index: usize| {
             lines
@@ -637,7 +638,7 @@ impl ChroShell {
                 {
                     menu.submenu = Some(submenu);
                     menu.in_submenu = true;
-                    menu.sub_focus = first_item(&self.customize_submenu_lines(submenu));
+                    menu.sub_focus = first_item(&self.customize_submenu_lines(submenu, cx));
                 }
             }
             "left" | "arrowleft" if menu.in_submenu => menu.in_submenu = false,
@@ -650,7 +651,7 @@ impl ChroShell {
                     let opened = activate(&mut menu, &main, index);
                     match opened {
                         Some(CustomizeAction::Open(submenu)) => {
-                            menu.sub_focus = first_item(&self.customize_submenu_lines(submenu));
+                            menu.sub_focus = first_item(&self.customize_submenu_lines(submenu, cx));
                         }
                         other => action = other,
                     }
@@ -837,7 +838,7 @@ impl ChroShell {
         let Some(menu) = self.sidebar_customize else {
             return div().into_any_element();
         };
-        let main = self.customize_main_lines();
+        let main = self.customize_main_lines(cx);
         let height = main.iter().map(Line::height).sum::<f32>() + PANEL_PADDING * 2.0 + 2.0;
         let viewport = window.viewport_size();
         // Beside the left panel, level with the button that opened it.
@@ -850,7 +851,7 @@ impl ChroShell {
             height,
         );
         let submenu = menu.submenu.map(|submenu| {
-            let lines = self.customize_submenu_lines(submenu);
+            let lines = self.customize_submenu_lines(submenu, cx);
             let opener = main
                 .iter()
                 .position(|line| {

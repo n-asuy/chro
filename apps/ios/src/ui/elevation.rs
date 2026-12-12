@@ -1,5 +1,4 @@
-//! The design system's elevations as GPUI shadows (SwiftUI app:
-//! DesignSystem/Elevation.swift, globals.css `--color-shadow-*`).
+//! The design system's elevations as GPUI shadows.
 use crate::theme::{Appearance, Theme};
 use gpui::{px, App, BoxShadow};
 

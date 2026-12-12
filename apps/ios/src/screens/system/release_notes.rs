@@ -1,6 +1,5 @@
-//! system/release-notes-modal.tsx as a pushed screen (the SwiftUI app's
-//! ReleaseNotesScreen.swift): every release this build carries, newest
-//! first, with the running build's marked Current.
+//! system/release-notes-modal.tsx as a pushed screen: every release this build
+//! carries, newest first, with the running build's marked Current.
 use crate::services::system::{
     bundled_releases, current_version, is_current, split_inline_code, version_label, Release,
 };

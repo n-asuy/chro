@@ -7,59 +7,7 @@ use worker::{wasm_bindgen::JsValue, D1Database};
 /// limits and to blunt abusive payloads. Messages are truncated, not rejected.
 const MESSAGE_MAX_LEN: usize = 5000;
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FeedbackCategory {
-    #[default]
-    Feedback,
-    Bug,
-    Feature,
-}
-
-impl FeedbackCategory {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Feedback => "feedback",
-            Self::Bug => "bug",
-            Self::Feature => "feature",
-        }
-    }
-
-    /// Human-facing label used in the Slack notification.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Feedback => "feedback",
-            Self::Bug => "bug report",
-            Self::Feature => "feature request",
-        }
-    }
-
-    fn from_db(value: &str) -> Self {
-        match value {
-            "bug" => Self::Bug,
-            "feature" => Self::Feature,
-            _ => Self::Feedback,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedbackInput {
-    #[serde(default)]
-    pub category: FeedbackCategory,
-    pub message: String,
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub user_id: Option<String>,
-    #[serde(default)]
-    pub app_version: Option<String>,
-    #[serde(default)]
-    pub platform: Option<String>,
-}
+pub use server_contract::{FeedbackCategory, FeedbackRequest};
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -90,7 +38,7 @@ struct FeedbackRow {
 
 pub async fn store_feedback(
     db: &D1Database,
-    input: FeedbackInput,
+    input: FeedbackRequest,
     user_agent: Option<&str>,
 ) -> ApiResult<StoredFeedback> {
     let message = normalize_message(&input.message)?;
@@ -127,7 +75,7 @@ pub async fn store_feedback(
     Ok(StoredFeedback {
         record: FeedbackRecord {
             id: row.id,
-            category: FeedbackCategory::from_db(&row.category),
+            category: FeedbackCategory::from(row.category),
             message: row.message,
             created_at: row.created_at,
         },

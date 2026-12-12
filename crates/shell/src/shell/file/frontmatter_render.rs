@@ -28,7 +28,7 @@ impl ChroShell {
         let body_input = frontmatter.body_input.clone();
         let new_property_input = frontmatter.new_property_input.clone();
         let parse_error = frontmatter.document.parse_error.clone();
-        let save_error = editor.autosave.last_error().map(str::to_string);
+        let save_error = editor.doc().last_error().map(str::to_string);
         let source_mode = self.file_views.frontmatter_source.contains(resource);
         let expanded = !self.file_views.frontmatter_collapsed.contains(resource);
         let adding_property = self.file_views.frontmatter_adding.contains(resource);

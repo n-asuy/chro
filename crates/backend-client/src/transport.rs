@@ -21,12 +21,11 @@ use ui_core::host::{
     Response, Transport,
 };
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+use crate::traffic::Socket;
 type SocketSink = Rc<futures::lock::Mutex<SplitSink<Socket, Message>>>;
 
 /// The fixed feedback endpoint. Feedback never carries backend credentials.
-const FEEDBACK_ENDPOINT: &str = "https://api.chro-ai.com/feedback";
+use server_contract::{FeedbackRequest, FEEDBACK_ENDPOINT};
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct HttpTransport {
@@ -113,7 +112,7 @@ impl HttpTransport {
                     value,
                 );
             }
-            let (socket, _response) = tokio_tungstenite::connect_async(request)
+            let (socket, _response) = crate::traffic::connect_async(request)
                 .await
                 .map_err(|error| HostError::Io(format!("connect {url}: {error}")))?;
             Ok(socket)
@@ -121,7 +120,7 @@ impl HttpTransport {
     }
 }
 
-fn reqwest_method(method: Method) -> reqwest::Method {
+pub(crate) fn reqwest_method(method: Method) -> reqwest::Method {
     match method {
         Method::Get => reqwest::Method::GET,
         Method::Post => reqwest::Method::POST,
@@ -131,7 +130,7 @@ fn reqwest_method(method: Method) -> reqwest::Method {
     }
 }
 
-async fn read_response(response: reqwest::Response) -> Result<Response, HostError> {
+pub(crate) async fn read_response(response: reqwest::Response) -> Result<Response, HostError> {
     let header = |name| {
         response
             .headers()
@@ -218,7 +217,9 @@ impl Transport for HttpTransport {
                 .send()
                 .await
                 .map_err(|error| HostError::Io(error.to_string()))?;
-            read_response(response).await
+            let response = read_response(response).await?;
+            crate::traffic::record_response(&request.path_and_query, response.body.len());
+            Ok(response)
         })
     }
 
@@ -275,6 +276,8 @@ impl Transport for HttpTransport {
     fn submit_feedback(&self, payload: serde_json::Value) -> HostFuture<Response> {
         let endpoint = self.feedback_endpoint.clone();
         Box::pin(async move {
+            let payload: FeedbackRequest = serde_json::from_value(payload)
+                .map_err(|error| HostError::InvalidInput(error.to_string()))?;
             // A separate client: the default one carries the sidecar bearer.
             let response = reqwest::Client::new()
                 .post(endpoint)

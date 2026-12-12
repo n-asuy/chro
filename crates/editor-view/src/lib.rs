@@ -2,27 +2,26 @@
 //! The native surface owns interactive text state; the host coordinates saves
 //! and external reconciliation with the document models exported here.
 //!
-//! The document, merge, save, conflict and large-file models are portable. The
-//! native editor (its engine, parser, layout and GPUI renderer) is compiled
+//! Editable buffers, merge and save scheduling are owned by `document` and
+//! exposed through this surface's public API. The native editor (its engine,
+//! parser, layout and GPUI renderer) is compiled
 //! only with the default `native-editor` feature.
 
 use std::{ops::Range, sync::Arc};
 
 use indexmap::IndexMap;
-use ropey::Rope;
-use thiserror::Error;
 
 #[cfg(feature = "native-editor")]
 pub mod native;
-mod text_merge;
 
+pub use document::{
+    merge_text_changes, AutosaveCoordinator, BufferError, ExternalChange, SaveRequest, TextBuffer,
+    TextSelection, AUTOSAVE_DELAY_MS,
+};
 #[cfg(feature = "native-editor")]
 pub use native::{EditorPane, EditorPaneKind};
-pub use text_merge::merge_text_changes;
 
 pub const LARGE_TEXT_SAFE_MODE_BYTES: u64 = 512 * 1024;
-/// Delay between the first unsaved edit and the automatic save.
-pub const AUTOSAVE_DELAY_MS: u64 = 2_000;
 
 pub const fn is_large_text_safe_mode(size_in_bytes: Option<u64>) -> bool {
     match size_in_bytes {
@@ -142,6 +141,17 @@ pub const PDF_ZOOM: ZoomPolicy = ZoomPolicy {
     min: 0.5,
     max: 3.0,
     step: ZoomStep::Add(0.25),
+};
+
+pub const BROWSER_ZOOM: ZoomPolicy = ZoomPolicy {
+    min: 0.5,
+    max: 3.0,
+    step: ZoomStep::Add(0.1),
+};
+pub const DIAGRAM_ZOOM: ZoomPolicy = ZoomPolicy {
+    min: 0.25,
+    max: 4.0,
+    step: ZoomStep::Multiply(1.25),
 };
 
 impl MediaViewerTransform {
@@ -278,356 +288,6 @@ pub fn detect_document_kind(path: &str, binary: bool) -> DocumentKind {
         "cbase" => DocumentKind::Cbase,
         _ if binary => DocumentKind::UnsupportedBinary,
         _ => DocumentKind::Text,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TextSelection {
-    pub anchor: usize,
-    pub head: usize,
-}
-
-impl TextSelection {
-    pub fn range(self) -> Range<usize> {
-        self.anchor.min(self.head)..self.anchor.max(self.head)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct BufferSnapshot {
-    text: Rope,
-    selection: TextSelection,
-}
-
-/// What a disk read did to an open document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExternalChange {
-    /// The text on screen did not change.
-    Unchanged,
-    /// The document had no unsaved edits and now shows the disk text.
-    Replaced,
-    /// Unsaved edits were replayed onto the disk text and still need saving.
-    Merged,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum BufferError {
-    #[error("edit range {start}..{end} is outside the {len}-character document")]
-    RangeOutOfBounds {
-        start: usize,
-        end: usize,
-        len: usize,
-    },
-}
-
-/// Source-of-truth editable document. Rope indices are Unicode scalar indices,
-/// keeping native selection and mutation independent from UTF-8 byte width.
-#[derive(Clone, Debug)]
-pub struct TextBuffer {
-    text: Rope,
-    saved_text: Rope,
-    revision: u64,
-    saved_revision: u64,
-    selection: TextSelection,
-    undo: Vec<BufferSnapshot>,
-    redo: Vec<BufferSnapshot>,
-    external_revision: Option<String>,
-}
-
-impl TextBuffer {
-    pub fn new(content: &str, external_revision: Option<String>) -> Self {
-        let text = Rope::from_str(content);
-        Self {
-            saved_text: text.clone(),
-            text,
-            revision: 0,
-            saved_revision: 0,
-            selection: TextSelection::default(),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            external_revision,
-        }
-    }
-
-    pub fn content(&self) -> String {
-        self.text.to_string()
-    }
-
-    pub fn len_chars(&self) -> usize {
-        self.text.len_chars()
-    }
-
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub const fn saved_revision(&self) -> u64 {
-        self.saved_revision
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.text != self.saved_text
-    }
-
-    pub const fn selection(&self) -> TextSelection {
-        self.selection
-    }
-
-    pub fn set_selection(&mut self, selection: TextSelection) -> Result<(), BufferError> {
-        let len = self.len_chars();
-        if selection.anchor > len || selection.head > len {
-            return Err(BufferError::RangeOutOfBounds {
-                start: selection.anchor,
-                end: selection.head,
-                len,
-            });
-        }
-        self.selection = selection;
-        Ok(())
-    }
-
-    pub fn replace_chars(
-        &mut self,
-        range: Range<usize>,
-        replacement: &str,
-    ) -> Result<(), BufferError> {
-        let len = self.len_chars();
-        if range.start > range.end || range.end > len {
-            return Err(BufferError::RangeOutOfBounds {
-                start: range.start,
-                end: range.end,
-                len,
-            });
-        }
-        self.push_undo_snapshot();
-        self.text.remove(range.clone());
-        self.text.insert(range.start, replacement);
-        let caret = range.start + replacement.chars().count();
-        self.selection = TextSelection {
-            anchor: caret,
-            head: caret,
-        };
-        self.revision = self.revision.wrapping_add(1);
-        self.redo.clear();
-        Ok(())
-    }
-
-    pub fn replace_all(&mut self, content: &str) {
-        if self.text == Rope::from_str(content) {
-            return;
-        }
-        self.push_undo_snapshot();
-        self.text = Rope::from_str(content);
-        let caret = self.text.len_chars();
-        self.selection = TextSelection {
-            anchor: caret,
-            head: caret,
-        };
-        self.revision = self.revision.wrapping_add(1);
-        self.redo.clear();
-    }
-
-    /// Update durability state from an editor that owns its own undo history.
-    /// The native engine already determined that the document changed. Adopt
-    /// its persistent rope without rebuilding text or duplicating undo history.
-    pub fn adopt_native_snapshot(&mut self, snapshot: Rope) {
-        self.text = snapshot;
-        self.revision = self.revision.wrapping_add(1);
-        self.undo.clear();
-        self.redo.clear();
-        let len = self.text.len_chars();
-        self.selection.anchor = self.selection.anchor.min(len);
-        self.selection.head = self.selection.head.min(len);
-    }
-
-    pub fn adopt_native_text(&mut self, content: &str) {
-        let next = Rope::from_str(content);
-        if self.text == next {
-            return;
-        }
-        self.text = next;
-        self.revision = self.revision.wrapping_add(1);
-        self.undo.clear();
-        self.redo.clear();
-        let len = self.text.len_chars();
-        self.selection.anchor = self.selection.anchor.min(len);
-        self.selection.head = self.selection.head.min(len);
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.undo.pop() else {
-            return false;
-        };
-        self.redo.push(BufferSnapshot {
-            text: self.text.clone(),
-            selection: self.selection,
-        });
-        self.text = snapshot.text;
-        self.selection = snapshot.selection;
-        self.revision = self.revision.wrapping_add(1);
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = self.redo.pop() else {
-            return false;
-        };
-        self.undo.push(BufferSnapshot {
-            text: self.text.clone(),
-            selection: self.selection,
-        });
-        self.text = snapshot.text;
-        self.selection = snapshot.selection;
-        self.revision = self.revision.wrapping_add(1);
-        true
-    }
-
-    pub fn mark_saved(&mut self, revision: u64, content: &str, external_revision: Option<String>) {
-        self.saved_revision = self.saved_revision.max(revision.min(self.revision));
-        self.saved_text = Rope::from_str(content);
-        self.external_revision = external_revision;
-    }
-
-    /// Reconciles the document with freshly read disk text: a read matching
-    /// what was last saved changes nothing, clean text is replaced, and unsaved
-    /// edits are merged so an external change never overwrites them.
-    pub fn apply_external_change(
-        &mut self,
-        content: &str,
-        external_revision: Option<String>,
-    ) -> ExternalChange {
-        self.external_revision = external_revision;
-        let disk = Rope::from_str(content);
-        if disk == self.saved_text {
-            return ExternalChange::Unchanged;
-        }
-        let base = std::mem::replace(&mut self.saved_text, disk);
-        if self.text == self.saved_text {
-            self.saved_revision = self.revision;
-            return ExternalChange::Unchanged;
-        }
-        self.revision = self.revision.wrapping_add(1);
-        let change = if self.text == base {
-            self.text = self.saved_text.clone();
-            self.saved_revision = self.revision;
-            self.undo.clear();
-            self.redo.clear();
-            ExternalChange::Replaced
-        } else {
-            self.push_undo_snapshot();
-            self.text = Rope::from_str(&merge_text_changes(
-                &base.to_string(),
-                &self.text.to_string(),
-                content,
-            ));
-            self.redo.clear();
-            ExternalChange::Merged
-        };
-        let len = self.len_chars();
-        self.selection = TextSelection {
-            anchor: self.selection.anchor.min(len),
-            head: self.selection.head.min(len),
-        };
-        change
-    }
-
-    fn push_undo_snapshot(&mut self) {
-        self.undo.push(BufferSnapshot {
-            text: self.text.clone(),
-            selection: self.selection,
-        });
-        if self.undo.len() > 256 {
-            self.undo.remove(0);
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SaveRequest {
-    pub revision: u64,
-    pub content: String,
-}
-
-/// Save scheduling for one open document.
-///
-/// - The first unsaved edit schedules a save [`AUTOSAVE_DELAY_MS`] later. Further
-///   edits do not push it back, so continuous typing still saves regularly.
-/// - Only one write is in flight; a save due during a write queues exactly one
-///   follow-up with the latest text.
-/// - A failed write leaves the text unsaved and reports the error. The next edit
-///   schedules the next attempt.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AutosaveCoordinator {
-    save_due_ms: Option<u64>,
-    in_flight: Option<SaveRequest>,
-    save_again: bool,
-    last_error: Option<String>,
-}
-
-impl AutosaveCoordinator {
-    /// Records an edit. Returns the deadline when this edit scheduled the
-    /// save, so the host arms one timer per scheduled save.
-    pub fn on_edit(&mut self, now_ms: u64) -> Option<u64> {
-        if self.save_due_ms.is_some() {
-            return None;
-        }
-        let due = now_ms.saturating_add(AUTOSAVE_DELAY_MS);
-        self.save_due_ms = Some(due);
-        Some(due)
-    }
-
-    pub fn save_now(&mut self, buffer: &TextBuffer) -> Option<SaveRequest> {
-        self.save_due_ms = None;
-        if self.in_flight.is_some() {
-            self.save_again = true;
-            return None;
-        }
-        if !buffer.is_dirty() {
-            return None;
-        }
-        let request = SaveRequest {
-            revision: buffer.revision(),
-            content: buffer.content(),
-        };
-        self.in_flight = Some(request.clone());
-        Some(request)
-    }
-
-    pub fn poll(&mut self, now_ms: u64, buffer: &TextBuffer) -> Option<SaveRequest> {
-        if self.save_due_ms.is_none_or(|due| now_ms < due) {
-            return None;
-        }
-        self.save_now(buffer)
-    }
-
-    pub fn finish(
-        &mut self,
-        now_ms: u64,
-        result: Result<Option<String>, String>,
-        buffer: &mut TextBuffer,
-    ) -> bool {
-        let Some(request) = self.in_flight.take() else {
-            return false;
-        };
-        match result {
-            Ok(external_revision) => {
-                buffer.mark_saved(request.revision, &request.content, external_revision);
-                self.last_error = None;
-            }
-            Err(error) => self.last_error = Some(error),
-        }
-        if std::mem::take(&mut self.save_again) {
-            self.save_due_ms = Some(now_ms);
-        }
-        true
-    }
-
-    pub fn in_flight(&self) -> Option<&SaveRequest> {
-        self.in_flight.as_ref()
-    }
-
-    pub fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
     }
 }
 
@@ -862,7 +522,7 @@ impl FrontmatterDocument {
     }
 
     pub fn parse(content: &str) -> Self {
-        let Some((raw_yaml, body)) = split_frontmatter(content) else {
+        let Some((raw_yaml, body)) = document::frontmatter::split(content) else {
             return Self {
                 properties: IndexMap::new(),
                 body: content.into(),
@@ -873,7 +533,7 @@ impl FrontmatterDocument {
                 original_properties: IndexMap::new(),
             };
         };
-        let parsed = serde_yaml::from_str::<serde_yaml::Value>(&raw_yaml);
+        let parsed = serde_yaml::from_str::<serde_yaml::Value>(raw_yaml);
         let (properties, parse_error) = match parsed {
             Ok(serde_yaml::Value::Mapping(mapping)) => {
                 let mut properties = IndexMap::new();
@@ -894,7 +554,7 @@ impl FrontmatterDocument {
         Self {
             properties,
             body: body.into(),
-            raw_yaml,
+            raw_yaml: raw_yaml.to_owned(),
             had_frontmatter: true,
             parse_error,
             properties_dirty: false,
@@ -1113,41 +773,7 @@ fn patch_frontmatter_yaml(
 
 /// Byte boundary of the body, without YAML parsing or a body allocation.
 pub fn frontmatter_body_start(content: &str) -> usize {
-    let Some(rest) = content
-        .strip_prefix("---\r\n")
-        .or_else(|| content.strip_prefix("---\n"))
-    else {
-        return 0;
-    };
-    let mut offset = content.len() - rest.len();
-    for line in rest.split_inclusive('\n') {
-        offset += line.len();
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return offset;
-        }
-    }
-    0
-}
-
-fn split_frontmatter(content: &str) -> Option<(String, String)> {
-    let normalized_start = content
-        .strip_prefix("---\r\n")
-        .or_else(|| content.strip_prefix("---\n"))?;
-    let mut offset = content.len() - normalized_start.len();
-    for line in normalized_start.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
-            let yaml_end = offset - (content.len() - normalized_start.len());
-            let yaml = &normalized_start[..yaml_end];
-            offset += line.len();
-            return Some((
-                yaml.trim_end_matches(['\r', '\n']).to_string(),
-                content[offset..].to_string(),
-            ));
-        }
-        offset += line.len();
-    }
-    None
+    document::frontmatter::split(content).map_or(0, |(_, body)| content.len() - body.len())
 }
 
 fn yaml_value_text(value: &serde_yaml::Value) -> String {
@@ -1487,6 +1113,26 @@ pub fn apply_markdown_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frontmatter_delimiters_match_the_document_contract() {
+        for content in [
+            "---\n---\nBody",
+            "---\r\n---\r\nBody",
+            "---\ntitle: Test\n---suffix\nBody",
+        ] {
+            let expected = if content.contains("suffix") {
+                None
+            } else {
+                Some(("", "Body"))
+            };
+            let document = super::FrontmatterDocument::parse(content);
+            let body = document.body.to_string();
+            let actual = document
+                .had_frontmatter
+                .then_some((document.raw_yaml.as_str(), body.as_str()));
+            assert_eq!(actual, expected, "{content:?}");
+        }
+    }
     use super::*;
 
     #[test]
@@ -1596,6 +1242,31 @@ mod tests {
     }
 
     #[test]
+    fn browser_and_diagram_zoom_follow_their_steps_and_limits() {
+        for (policy, first_step) in [(BROWSER_ZOOM, 1.1), (DIAGRAM_ZOOM, 1.25)] {
+            let mut transform = MediaViewerTransform::default();
+            transform.zoom_in(policy);
+            assert!((transform.scale - first_step).abs() < 1e-6);
+            transform.zoom_out(policy);
+            assert!((transform.scale - 1.0).abs() < 1e-6);
+            for _ in 0..100 {
+                transform.zoom_in(policy);
+            }
+            assert_eq!(transform.scale, policy.max);
+            for _ in 0..100 {
+                transform.zoom_out(policy);
+            }
+            assert_eq!(transform.scale, policy.min);
+            transform.reset();
+            assert_eq!(transform.scale, 1.0);
+            transform.zoom_to(policy, 100.0);
+            assert_eq!(transform.scale, policy.max);
+            transform.zoom_to(policy, 0.01);
+            assert_eq!(transform.scale, policy.min);
+        }
+    }
+
+    #[test]
     fn pinch_zoom_grows_on_negative_deltas_and_is_symmetric() {
         assert!(pinch_zoom_factor(-10.0) > 1.0);
         assert!(pinch_zoom_factor(10.0) < 1.0);
@@ -1661,123 +1332,6 @@ mod tests {
 
         assert!(!DocumentKind::Html.editable(false, false, 1));
         assert!(DocumentKind::Html.editable(true, false, 1));
-    }
-
-    #[test]
-    fn rope_buffer_tracks_unicode_selection_undo_and_dirty() {
-        let mut buffer = TextBuffer::new("a日本語z", Some("r1".into()));
-        buffer.replace_chars(1..4, "B").unwrap();
-        assert_eq!(buffer.content(), "aBz");
-        assert!(buffer.is_dirty());
-        assert!(buffer.undo());
-        assert_eq!(buffer.content(), "a日本語z");
-        assert!(!buffer.is_dirty(), "undoing to the saved snapshot is clean");
-        assert!(buffer.redo());
-        assert_eq!(buffer.content(), "aBz");
-    }
-
-    #[test]
-    fn clean_text_follows_the_disk() {
-        let mut buffer = TextBuffer::new("one\n", None);
-        assert_eq!(
-            buffer.apply_external_change("two\n", Some("r2".into())),
-            ExternalChange::Replaced
-        );
-        assert_eq!(buffer.content(), "two\n");
-        assert!(!buffer.is_dirty());
-    }
-
-    #[test]
-    fn a_read_of_what_was_saved_changes_nothing() {
-        let mut buffer = TextBuffer::new("a", None);
-        buffer.replace_all("ab");
-        buffer.mark_saved(buffer.revision(), "ab", None);
-        assert_eq!(
-            buffer.apply_external_change("ab", None),
-            ExternalChange::Unchanged
-        );
-        assert_eq!(buffer.content(), "ab");
-    }
-
-    #[test]
-    fn an_external_change_merges_into_unsaved_edits() {
-        let mut buffer = TextBuffer::new("alpha\nbeta\ngamma\n", None);
-        buffer.replace_all("alpha\nbeta\ngamma\nmine\n");
-        assert_eq!(
-            buffer.apply_external_change("theirs\nalpha\nbeta\ngamma\n", None),
-            ExternalChange::Merged
-        );
-        assert_eq!(buffer.content(), "theirs\nalpha\nbeta\ngamma\nmine\n");
-        assert!(buffer.is_dirty(), "the merged text still has to be written");
-    }
-
-    #[test]
-    fn an_external_change_identical_to_the_unsaved_edit_counts_as_saved() {
-        let mut buffer = TextBuffer::new("a", None);
-        buffer.replace_all("ab");
-        assert_eq!(
-            buffer.apply_external_change("ab", None),
-            ExternalChange::Unchanged
-        );
-        assert!(!buffer.is_dirty());
-    }
-
-    #[test]
-    fn autosave_fires_after_the_first_edit_not_the_last() {
-        let mut buffer = TextBuffer::new("a", None);
-        let mut autosave = AutosaveCoordinator::default();
-        buffer.replace_all("ab");
-        assert_eq!(autosave.on_edit(100), Some(2_100));
-        buffer.replace_all("abc");
-        assert_eq!(autosave.on_edit(1_600), None, "later edits keep the timer");
-        assert_eq!(autosave.poll(2_099, &buffer), None);
-        assert_eq!(autosave.poll(2_100, &buffer).unwrap().content, "abc");
-        autosave.finish(2_150, Ok(None), &mut buffer);
-        assert!(!buffer.is_dirty());
-    }
-
-    #[test]
-    fn autosave_writes_only_when_the_text_differs_from_the_saved_text() {
-        let mut buffer = TextBuffer::new("a", None);
-        let mut autosave = AutosaveCoordinator::default();
-        buffer.replace_all("ab");
-        autosave.on_edit(0);
-        buffer.replace_all("a");
-        assert_eq!(autosave.poll(2_000, &buffer), None);
-    }
-
-    #[test]
-    fn a_save_during_a_write_queues_one_follow_up_with_the_latest_text() {
-        let mut buffer = TextBuffer::new("a", None);
-        let mut autosave = AutosaveCoordinator::default();
-        buffer.replace_all("ab");
-        assert_eq!(autosave.save_now(&buffer).unwrap().content, "ab");
-
-        buffer.replace_all("abc");
-        assert_eq!(autosave.save_now(&buffer), None);
-        assert!(autosave.finish(300, Ok(None), &mut buffer));
-        assert!(buffer.is_dirty());
-        assert_eq!(autosave.poll(300, &buffer).unwrap().content, "abc");
-        autosave.finish(400, Ok(None), &mut buffer);
-        assert!(!buffer.is_dirty());
-    }
-
-    #[test]
-    fn a_failed_write_stays_unsaved_until_the_next_edit_retries_it() {
-        let mut buffer = TextBuffer::new("a", None);
-        let mut autosave = AutosaveCoordinator::default();
-        buffer.replace_all("ab");
-        autosave.save_now(&buffer).unwrap();
-        autosave.finish(100, Err("disk full".into()), &mut buffer);
-        assert_eq!(autosave.last_error(), Some("disk full"));
-        assert!(buffer.is_dirty());
-        assert_eq!(autosave.poll(100_000, &buffer), None, "no silent retry");
-
-        buffer.replace_all("abc");
-        let due = autosave.on_edit(200).unwrap();
-        assert_eq!(autosave.poll(due, &buffer).unwrap().content, "abc");
-        autosave.finish(due, Ok(None), &mut buffer);
-        assert_eq!(autosave.last_error(), None);
     }
 
     #[test]

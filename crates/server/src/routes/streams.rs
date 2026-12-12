@@ -12,7 +12,7 @@ use axum::{
     routing::get,
     Router,
 };
-use serde::Deserialize;
+use server_contract::{RunWindowQuery, StreamProjectQuery, StreamTasksQuery};
 
 use super::stream_sources::{serve_ws, StreamSource};
 use crate::{ApiError, AppState};
@@ -46,17 +46,6 @@ pub(crate) fn upgrade(
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct StreamTasksQuery {
-    /// When omitted, the stream spans every project (the cross-project inbox).
-    project_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamProjectQuery {
-    project_id: String,
-}
-
 async fn stream_tasks(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -79,8 +68,9 @@ async fn stream_task_runs(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    Query(query): Query<RunWindowQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let source = StreamSource::task_runs(&state, &task_id).await?;
+    let source = StreamSource::task_runs(&state, &task_id, query.window.as_deref()).await?;
     Ok(upgrade(ws, state, source))
 }
 
@@ -88,8 +78,9 @@ async fn stream_task_sessions(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    Query(query): Query<RunWindowQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let source = StreamSource::task_sessions(&state, &task_id).await?;
+    let source = StreamSource::task_sessions(&state, &task_id, query.window.as_deref()).await?;
     Ok(upgrade(ws, state, source))
 }
 

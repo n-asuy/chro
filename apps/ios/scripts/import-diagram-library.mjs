@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Copies the root's direct diagram dependency into ChroKit, at the version
+// Copies the root's direct diagram dependency into the phone app's assets, at the version
 // bun.lock resolves, with the licence of everything its browser build contains
 // (read from the build's own source map). The copy is committed, so building the app
 // needs no node_modules.
@@ -17,10 +17,7 @@ const modules =
   option > 0
     ? path.resolve(process.argv[option + 1])
     : path.join(repo, "node_modules");
-const resources = path.join(
-  repo,
-  "apps/ios/ChroKit/Sources/ChroDiagrams/Resources",
-);
+const resources = path.join(repo, "apps/ios/assets/diagram");
 const bundledLicences = fileURLToPath(new URL("assets/bundled-licenses/", import.meta.url));
 
 const library = path.join(modules, "mermaid");

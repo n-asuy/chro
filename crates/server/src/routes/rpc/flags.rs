@@ -4,7 +4,7 @@
 //! rollout metadata remain server-internal.
 
 use axum::{routing::get, Json, Router};
-use serde::Serialize;
+pub(crate) use server_contract::{FlagRegistryResponse, FlagView};
 
 use crate::AppState;
 
@@ -12,21 +12,10 @@ pub(super) fn router() -> Router<AppState> {
     Router::new().route("/flags/registry", get(get_flag_registry))
 }
 
-#[derive(Debug, Serialize)]
-struct FlagView {
-    key: &'static str,
-    enabled: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct FlagRegistryResponse {
-    flags: Vec<FlagView>,
-}
-
 async fn get_flag_registry() -> Json<FlagRegistryResponse> {
-    let resolved = analytics::flags::resolve_all().await;
+    let resolved = domain_rules::flags::resolve_all();
 
-    let flags = analytics::flags::registry()
+    let flags = domain_rules::flags::registry()
         .into_iter()
         .map(|meta| {
             let enabled = resolved
@@ -34,7 +23,7 @@ async fn get_flag_registry() -> Json<FlagRegistryResponse> {
                 .copied()
                 .unwrap_or(meta.default_enabled);
             FlagView {
-                key: meta.key,
+                key: meta.key.into(),
                 enabled,
             }
         })

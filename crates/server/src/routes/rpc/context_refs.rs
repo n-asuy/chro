@@ -1,25 +1,11 @@
+pub(crate) use server_contract::ContextRefRequest;
 use std::collections::HashSet;
 
 use db::models::TaskContextRefInput;
-use serde::Deserialize;
-use serde_json::Value as JsonValue;
+
 use sqlx::{Pool, Sqlite};
 
 use crate::{identifiers::resolve_task_id, ApiError};
-
-#[derive(Debug, Clone, Deserialize)]
-pub(super) struct ContextRefRequest {
-    pub kind: String,
-    pub task_id: Option<String>,
-    pub target_task_id: Option<String>,
-    pub session_id: Option<String>,
-    pub target_session_id: Option<String>,
-    pub path: Option<String>,
-    pub branch: Option<String>,
-    pub mode: Option<String>,
-    pub label: Option<String>,
-    pub metadata: Option<JsonValue>,
-}
 
 pub(super) async fn resolve_context_refs(
     pool: &Pool<Sqlite>,

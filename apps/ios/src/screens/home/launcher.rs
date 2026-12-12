@@ -1,7 +1,6 @@
 //! Home and New session render the same body (the desktop's
 //! SingleAgentSessionView with forceNewSession): the branch chip, the project
-//! overview and the composer; only the title differs (SwiftUI app:
-//! Home/ProjectLauncherScreen.swift).
+//! overview and the composer; only the title differs.
 use super::composer::{ComposerModel, ComposerView};
 use crate::screens::sessions::layout::relative_time;
 use crate::screens::sessions::store::{self, Workspace};

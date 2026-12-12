@@ -176,7 +176,6 @@ mod tests {
             paths::EXECUTOR_PROFILE,
             paths::EXECUTOR_MODELS,
             paths::TASKS,
-            paths::TASK_RUNS,
             paths::ENSURE_PROJECT,
             paths::TASK_DRAFT_STREAM,
             "/rpc/projects/",

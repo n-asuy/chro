@@ -24,23 +24,28 @@ struct TaggedFrame {
 
 impl StreamFrame {
     pub fn decode(text: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(text).ok()?;
+        Some(Self::from_value(serde_json::from_str(text).ok()?))
+    }
+
+    /// A frame already parsed as JSON (the phone's link hands messages over
+    /// parsed).
+    pub fn from_value(value: Value) -> Self {
         if let Some(error) = value.get("error").and_then(Value::as_str) {
-            return Some(Self::Error(error.to_string()));
+            return Self::Error(error.to_string());
         }
         if value.get("finished").and_then(Value::as_bool) == Some(true) {
-            return Some(Self::Finished);
+            return Self::Finished;
         }
         if let Ok(tagged) = serde_json::from_value::<TaggedFrame>(value.clone()) {
-            return Some(Self::from_variant(&tagged.tag, tagged.payload, value));
+            return Self::from_variant(&tagged.tag, tagged.payload, value);
         }
         if let Some(object) = value.as_object() {
             if object.len() == 1 {
                 let (name, payload) = object.iter().next().expect("single entry");
-                return Some(Self::from_variant(name, payload.clone(), value.clone()));
+                return Self::from_variant(name, payload.clone(), value.clone());
             }
         }
-        Some(Self::Unknown(value))
+        Self::Unknown(value)
     }
 
     fn from_variant(name: &str, payload: Value, original: Value) -> Self {

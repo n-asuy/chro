@@ -33,7 +33,7 @@ use crate::events::EventHub;
 use crate::js::{self, Timeout, ready};
 
 /// The fixed endpoint feedback is posted to, without credentials.
-const FEEDBACK_ENDPOINT: &str = "https://api.chro-ai.com/feedback";
+use server_contract::{FEEDBACK_ENDPOINT, FeedbackRequest};
 const FEEDBACK_TIMEOUT_MILLISECONDS: i32 = 15_000;
 
 /// Most bytes a socket may hold unsent. A send that would take the browser's
@@ -170,6 +170,10 @@ impl Transport for WebTransport {
     }
 
     fn submit_feedback(&self, payload: serde_json::Value) -> HostFuture<Response> {
+        let payload: FeedbackRequest = match serde_json::from_value(payload) {
+            Ok(payload) => payload,
+            Err(error) => return ready(Err(HostError::InvalidInput(error.to_string()))),
+        };
         let body = match serde_json::to_vec(&payload) {
             Ok(body) => body,
             Err(error) => return ready(Err(HostError::InvalidInput(error.to_string()))),

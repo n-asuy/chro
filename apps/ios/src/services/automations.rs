@@ -18,11 +18,12 @@ use super::Client;
 use crate::api::ApiError;
 use chrono::{DateTime, Utc};
 use futures::channel::mpsc;
-use mobile_link::client::{HttpMethod, RawRequest};
-use serde_json::{json, Value};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
+use serde_json::Value;
 use server_contract::{
     Automation, AutomationDetail, AutomationId, AutomationList, AutomationOutcome, AutomationRun,
-    AutomationTrigger, TaskId,
+    AutomationTrigger, TaskId, UpdateAutomationRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -222,19 +223,11 @@ impl AutomationsService {
         Self { client }
     }
 
-    fn path(id: Option<AutomationId>, action: Option<&str>) -> String {
-        let id = id.map(|id| id.to_string());
-        let mut segments = vec!["rpc", "automations"];
-        segments.extend(id.as_deref());
-        segments.extend(action);
-        RawRequest::path(&segments)
-    }
-
     /// `None` when the desktop has no automations to offer (an older host refuses the routes).
     pub async fn list(&self) -> Result<Option<AutomationList>, ApiError> {
         let response = match self
             .client
-            .send(RawRequest::get(Self::path(None, None)))
+            .send(RawRequest::route(&routes::AUTOMATIONS, &[]))
             .await
         {
             Err(error) if error.code.as_str() == "forbidden" => return Ok(None),
@@ -249,7 +242,7 @@ impl AutomationsService {
     /// The automation with its runs, newest first.
     pub async fn detail(&self, id: AutomationId) -> Result<AutomationDetail, ApiError> {
         self.client
-            .json(RawRequest::get(Self::path(Some(id), None)))
+            .json(RawRequest::route(&routes::AUTOMATION, &[&id.to_string()]))
             .await
     }
 
@@ -260,8 +253,12 @@ impl AutomationsService {
     ) -> Result<Automation, ApiError> {
         self.client
             .json(
-                RawRequest::new(HttpMethod::Patch, Self::path(Some(id), None))
-                    .body(json!({"enabled": enabled})),
+                RawRequest::route(&routes::AUTOMATION_UPDATE, &[&id.to_string()]).body(
+                    &UpdateAutomationRequest {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    },
+                ),
             )
             .await
     }
@@ -269,9 +266,9 @@ impl AutomationsService {
     /// Runs it now, skipping the precheck.
     pub async fn run_now(&self, id: AutomationId) -> Result<AutomationRun, ApiError> {
         self.client
-            .json(RawRequest::new(
-                HttpMethod::Post,
-                Self::path(Some(id), Some("run")),
+            .json(RawRequest::route(
+                &routes::AUTOMATION_RUN,
+                &[&id.to_string()],
             ))
             .await
     }
@@ -279,9 +276,9 @@ impl AutomationsService {
     /// Marks every run of the automation read.
     pub async fn mark_read(&self, id: AutomationId) -> Result<Value, ApiError> {
         self.client
-            .json(RawRequest::new(
-                HttpMethod::Post,
-                Self::path(Some(id), Some("read")),
+            .json(RawRequest::route(
+                &routes::AUTOMATION_READ,
+                &[&id.to_string()],
             ))
             .await
     }
@@ -740,6 +737,7 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use mobile_link::client::testing::{default_answer, ok, Answer, FakeDesk, Received};
+    use serde_json::json;
     use uuid::Uuid;
 
     async fn client(desk: &FakeDesk) -> Client {

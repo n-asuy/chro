@@ -5,38 +5,29 @@ use std::time::Duration;
 use super::backend::Backend;
 use backend_protocol::{ProjectId, RunId, StreamEvent, Task, TaskId, WorkspaceScope};
 use futures::FutureExt as _;
-use serde_json::Map;
-use uuid::Uuid;
 
 pub(super) use super::conversation_driver::extract_pending_question;
 use super::conversation_driver::{
     apply_session_queue_command, create_prompt, ensure_task_follower, load_task_references,
-    publish_prompt_failed, replay_historic_run_logs, run_prompt, sync_task_draft_followers,
-    target_project,
+    publish_prompt_failed, release_task_followers, replay_historic_run_logs, run_prompt,
+    sync_task_draft_followers, target_project,
 };
 #[cfg(test)]
 pub(super) use super::conversation_driver::{
     consume_run_log_stream, prompt_message_request, task_drafts_from_document,
 };
 use super::repo_followers::{
-    follow_cbase_repo_events, follow_cdp_browser, follow_gallery_repo_events,
-    follow_open_document_repo_events, follow_review_repo_events, follow_run_diff_stream,
-    ReviewEventFollower,
+    follow_cbase_repo_events, follow_gallery_repo_events, follow_open_document_repo_events,
+    follow_review_repo_events, follow_run_diff_stream, ReviewEventFollower,
 };
 use super::request_handlers::{
     drain_integration_requests, drain_review_requests, drain_workspace_requests,
 };
 use super::{
-    rt, ApprovalResponseResult, CdpBrowserSpec, ExecutorCatalogState, ProjectOpenResult,
-    PromptDispatchResult, PromptDispatchStatus, QueuedPrompt, RunPromptRequest,
-    SessionQueueCommandResult, SharedApiState, TaskForkResult, TaskPreviewContent, TaskTitleResult,
+    rt, ApprovalResponseResult, ExecutorCatalogState, ProjectOpenResult, PromptDispatchResult,
+    PromptDispatchStatus, QueuedPrompt, RunPromptRequest, SessionQueueCommandResult,
+    SharedApiState, TaskForkResult, TaskPreviewContent, TaskTitleResult,
 };
-
-pub(super) struct CdpBrowserFollower {
-    pub(super) spec: CdpBrowserSpec,
-    pub(super) commands: rt::sync::mpsc::UnboundedSender<backend_protocol::BrowserInboundFrame>,
-    pub(super) handle: rt::JoinHandle<()>,
-}
 
 struct GalleryEventFollower {
     generation: u64,
@@ -62,7 +53,12 @@ pub(super) async fn drive_session_list(
     host: super::backend_drivers::DriverHost,
     api: SharedApiState,
 ) {
-    rt::run_scoped(drive_session_list_tracked(client, host, api)).await;
+    rt::run_scoped(async move {
+        let _writer = super::ui_state_writer::start(client.clone(), api.clone());
+        rt::spawn(drive_task_feed(client.clone(), api.clone()));
+        drive_session_list_tracked(client, host, api).await;
+    })
+    .await;
 }
 
 async fn drive_session_list_tracked(
@@ -109,38 +105,8 @@ async fn drive_session_list_tracked(
             }
         });
     }
-    // These independent reads both gate task following. Start them together,
-    // but keep UI-state publication before projects so persisted preferences
-    // are available when the shell starts restoring a project.
-    let ui_state = async {
-        match client.get_ui_state_envelope().await {
-            Ok(ui_state) => api.publish_ui_state_envelope(ui_state),
-            Err(err) => {
-                tracing::warn!(target: "backend", %err, "ui-state load failed; starting with an empty draft cache");
-                api.publish_ui_state(Map::new());
-            }
-        }
-    };
-    api.mark_launch("projects_requested_ms");
-    let ((), projects) = futures::join!(ui_state, client.list_projects());
-    let projects_received = projects.is_ok();
-    let mut projects = match projects {
-        Ok(projects) => projects,
-        Err(err) => {
-            tracing::warn!(target: "backend", %err, "project list fetch failed");
-            Vec::new()
-        }
-    };
-    api.publish_projects(projects.clone());
-    if projects_received {
-        api.mark_launch("projects_received_ms");
-    }
     let mut task_draft_followers: HashMap<ProjectId, rt::JoinHandle<()>> = HashMap::new();
-    sync_task_draft_followers(&projects, &client, &api, &mut task_draft_followers);
-    let mut stream = client.subscribe_tasks(None);
-    let mut tasks: Vec<Task> = Vec::new();
-    let mut known_missing: HashSet<ProjectId> = HashSet::new();
-    let mut followers: HashMap<TaskId, rt::JoinHandle<()>> = HashMap::new();
+    let mut followers: HashMap<TaskId, rt::ScopeHandle> = HashMap::new();
     let mut review_followers: HashMap<backend_protocol::GitScope, ReviewEventFollower> =
         HashMap::new();
     let mut desired_review_scope = None;
@@ -149,82 +115,23 @@ async fn drive_session_list_tracked(
     let mut panel_diff_follower: Option<((RunId, server_contract::DiffScope), rt::JoinHandle<()>)> =
         None;
     let mut card_stats_followers: HashMap<RunId, rt::JoinHandle<()>> = HashMap::new();
-    let mut cdp_browser_followers: HashMap<Uuid, CdpBrowserFollower> = HashMap::new();
     let mut gallery_event_followers: HashMap<WorkspaceScope, GalleryEventFollower> = HashMap::new();
     let mut cbase_event_followers: HashMap<ProjectId, CbaseEventFollower> = HashMap::new();
     let mut open_document_followers: HashMap<WorkspaceScope, rt::JoinHandle<()>> = HashMap::new();
     let mut workspace_tree_follower: Option<rt::JoinHandle<()>> = None;
     let mut attached_workspace_followers: HashMap<(WorkspaceScope, String), rt::JoinHandle<()>> =
         HashMap::new();
-    let mut navigation = super::nav_projection::NavProjection::default();
     // Fast tick so a composer submission turns into a task without noticeable
     // lag; the created task then arrives back over the stream.
     let mut drain = rt::time::interval(Duration::from_millis(200));
     drain.set_missed_tick_behavior(rt::time::MissedTickBehavior::Delay);
-    let mut ui_flush = rt::time::interval(Duration::from_millis(500));
-    let mut ui_refresh = rt::time::interval(Duration::from_secs(2));
-    ui_refresh.set_missed_tick_behavior(rt::time::MissedTickBehavior::Delay);
-    ui_flush.set_missed_tick_behavior(rt::time::MissedTickBehavior::Delay);
-    let ui_flush_notify = api.ui_flush_notify.clone();
+    let ui_flush_notify = api.command_flush_notify.clone();
 
     loop {
         futures::select! {
-            event = stream.recv().fuse() => {
-                let Some(event) = event else { break };
-                let document = match event {
-                    StreamEvent::Snapshot(doc) => { api.begin_task_stream_epoch();doc },
-                    StreamEvent::Update(doc) => doc,
-                    // Non-patch frames and disconnects don't change the list;
-                    // reconnection is handled inside the stream.
-                    _ => continue,
-                };
-                tasks = document.collection_as("tasks");
-                navigation.invalidate();
-                api.publish_tasks(tasks.clone());
-
-                let unknown: Vec<ProjectId> = tasks
-                    .iter()
-                    .map(|task| task.project_id)
-                    .filter(|id| {
-                        !projects.iter().any(|p| &p.id == id) && !known_missing.contains(id)
-                    })
-                    .collect();
-                if !unknown.is_empty() {
-                    match client.list_projects().await {
-                        Ok(refreshed) => {
-                            projects = refreshed;
-                            api.publish_projects(projects.clone());
-                            sync_task_draft_followers(
-                                &projects,
-                                &client,
-                                &api,
-                                &mut task_draft_followers,
-                            );
-                            for id in unknown {
-                                if !projects.iter().any(|p| p.id == id) {
-                                    known_missing.insert(id);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(target: "backend", %err, "project list refresh failed")
-                        }
-                    }
-                }
-            }
-            _ = ui_refresh.tick().fuse() => {
-                flush_pending_ui_state(&client, &api).await;
-                if let Ok(ui_state) = client.get_ui_state_envelope().await {
-                    api.publish_ui_state_envelope(ui_state);
-                }
-            }
-            _ = ui_flush.tick().fuse() => {
-                flush_pending_ui_state(&client, &api).await;
-            }
             // A flush request also starts queued file saves at once instead
             // of on the next drain tick: a closing window waits on both.
             () = ui_flush_notify.notified().fuse() => {
-                flush_pending_ui_state(&client, &api).await;
                 let wanted_panel = api.panel_diff_scope();
                 if panel_diff_follower.as_ref().map(|(key,_)| *key) != wanted_panel {
                     if let Some((_,handle)) = panel_diff_follower.take() { handle.abort(); }
@@ -342,27 +249,6 @@ async fn drive_session_list_tracked(
                         });
                     }
                 }
-                if let Some(desired) = api.take_cdp_browser_desired_change() {
-                    cdp_browser_followers.retain(|tab_id, follower| {
-                        let keep = desired.get(tab_id) == Some(&follower.spec);
-                        if !keep {
-                            follower.handle.abort();
-                        }
-                        keep
-                    });
-                    for (tab_id, spec) in desired {
-                        cdp_browser_followers.entry(tab_id).or_insert_with(|| {
-                            follow_cdp_browser(client.clone(), api.clone(), tab_id, spec)
-                        });
-                    }
-                }
-                for command in api.drain_cdp_browser_commands() {
-                    if let Some(follower) = cdp_browser_followers.get(&command.tab_id) {
-                        if follower.commands.send(command.command).is_err() {
-                            tracing::warn!(target: "browser", tab_id = %command.tab_id, "CDP browser command channel closed");
-                        }
-                    }
-                }
                 if let Some(desired) = api.take_review_subscription_change() {
                     desired_review_scope = desired;
                     let release_at = rt::time::now().saturating_add(Duration::from_secs(5));
@@ -478,6 +364,10 @@ async fn drive_session_list_tracked(
                         api.clone(),
                     );
                 }
+                release_task_followers(&mut followers, api.drain_released_tasks(), &api);
+                if let Some(projects) = api.take_task_draft_projects_change() {
+                    sync_task_draft_followers(&projects, &client, &api, &mut task_draft_followers);
+                }
                 let checks = api.drain_session_checks();
                 for asked in checks.chunks(SESSION_CHECK_BATCH) {
                     let asked = asked.to_vec();
@@ -517,6 +407,17 @@ async fn drive_session_list_tracked(
                                 "deep-link run lookup failed"
                             ),
                         }
+                    });
+                }
+                for (task_id, start) in api.drain_turn_page_requests() {
+                    let client = client.clone();
+                    let api = api.clone();
+                    rt::spawn(async move {
+                        let page = client
+                            .task_turns(task_id, start)
+                            .await
+                            .map_err(|error| format!("{error:#}"));
+                        api.publish_turn_page(task_id, start, page);
                     });
                 }
                 for task_id in api.drain_task_reference_refreshes() {
@@ -767,129 +668,211 @@ async fn drive_session_list_tracked(
                 // Composer submissions: a follow-up when a session is open,
                 // otherwise a new task.
                 for queued in api.drain_prompts() {
-                    let QueuedPrompt {
-                        origin_tab,
-                        task_id,
-                        project_id,
-                        project_path,
-                        title: _,
-                        prompt,
-                        context_refs,
-                        selected_skill_ids,
-                        image_ids,
-                        mode,
-                        executor_profile_id,
-                        use_worktree,
-                        target_branch,
-                        execution_location,
-                    } = queued;
-                    // A first turn must be recorded even when Stop was clicked
-                    // before this queue drained. Creation consumes that intent
-                    // only after its response identifies the run to cancel.
-                    // Follow-ups handle pre-send cancellation in run_prompt.
-                    match task_id {
-                        Some(task_id) => {
-                            ensure_task_follower(
-                                &mut followers,
-                                task_id,
-                                client.clone(),
-                                api.clone(),
-                            );
-                            let _submission = run_prompt(
-                                client.clone(),
-                                api.clone(),
-                                origin_tab,
-                                task_id,
-                                RunPromptRequest {
-                                    prompt,
-                                    context_refs,
-                                    selected_skill_ids,
-                                    image_ids,
-                                    mode,
-                                    executor_profile_id,
-                                    use_worktree,
-                                    target_branch,
-                                    execution_location,
-                                },
-                            );
-                        }
-                        None => {
-                            let project_id = match (project_id, project_path) {
-                                (Some(project_id), _) => project_id,
-                                (None, Some(path)) => match client.ensure_project(path).await {
-                                    Ok(project) => {
-                                        let project_id = project.id;
-                                        if let Some(existing) = projects
-                                            .iter_mut()
-                                            .find(|existing| existing.id == project_id)
-                                        {
-                                            *existing = project;
-                                        } else {
-                                            projects.push(project);
-                                        }
-                                        api.publish_projects(projects.clone());
-                                        navigation.invalidate();
-                                        project_id
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(target: "backend", %error, "failed to ensure prompt project");
-                                        publish_prompt_failed(&api, origin_tab, error.to_string());
-                                        continue;
-                                    }
-                                },
-                                (None, None) => {
-                                    match target_project(&client, &mut projects).await {
-                                        Some(project_id) => {
-                                            api.publish_projects(projects.clone());
-                                            navigation.invalidate();
-                                            project_id
-                                        }
-                                        None => {
-                                            tracing::warn!(target: "backend", "no project to create task in; prompt dropped");
-                                            publish_prompt_failed(
-                                                &api,
-                                                origin_tab,
-                                                "No project is available for this prompt".into(),
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                            };
-                            let Some(workspace_path) = projects.iter().find(|project| project.id == project_id).map(|project| project.git_repo_path.clone()) else {
-                                publish_prompt_failed(&api, origin_tab, "Project workspace is unavailable".into());
-                                continue;
-                            };
-                            let _submission = create_prompt(client.clone(), api.clone(), origin_tab, workspace_path, RunPromptRequest {
-                                prompt, context_refs, selected_skill_ids, image_ids, mode,
-                                executor_profile_id, use_worktree, target_branch, execution_location,
-                            });
-                        }
+                    if let Some(task_id) = queued.task_id {
+                        ensure_task_follower(&mut followers, task_id, client.clone(), api.clone());
                     }
+                    rt::spawn(dispatch_prompt(client.clone(), api.clone(), queued));
                 }
             }
-        }
-        // The existing 200 ms drain still bounds label latency. Rebuild only
-        // when an input or the actual next label value changes, not on every
-        // unrelated persistence/command event.
-        let now = rt::time::utc_now();
-        if navigation.due(now) {
-            api.publish_nav(backend_protocol::build_nav(&projects, &tasks, now));
-            navigation.projected(now, tasks.iter().map(|task| task.updated_at));
         }
     }
 }
 
-async fn flush_pending_ui_state(client: &Backend, api: &SharedApiState) {
-    let patch = api.drain_ui_writes();
-    if !patch.is_empty() {
-        match client.update_ui_state_envelope(&patch).await {
-            Ok(ui_state) => api.publish_ui_state_envelope(ui_state),
-            Err(err) => {
-                tracing::warn!(target: "backend", %err, "ui-state update failed; retrying coalesced draft writes");
-                api.requeue_ui_writes(patch);
+async fn dispatch_prompt(client: Backend, api: SharedApiState, queued: QueuedPrompt) {
+    let QueuedPrompt {
+        origin_tab,
+        task_id,
+        project_id,
+        project_path,
+        title: _,
+        prompt,
+        context_refs,
+        selected_skill_ids,
+        image_ids,
+        mode,
+        executor_profile_id,
+        use_worktree,
+        target_branch,
+        execution_location,
+    } = queued;
+    let request = RunPromptRequest {
+        prompt,
+        context_refs,
+        selected_skill_ids,
+        image_ids,
+        mode,
+        executor_profile_id,
+        use_worktree,
+        target_branch,
+        execution_location,
+    };
+    if let Some(task_id) = task_id {
+        let _ = run_prompt(client, api, origin_tab, task_id, request).await;
+        return;
+    }
+    let mut projects = api.projects();
+    if project_id.is_none() && project_path.is_none() && projects.is_empty() {
+        if let Ok(rows) = client.list_projects().await {
+            for project in &rows {
+                api.publish_project_record(project.clone());
+            }
+            projects = rows;
+        }
+    }
+    let project_id = match (project_id, project_path) {
+        (Some(id), _) => id,
+        (None, Some(path)) => match client.ensure_project(path).await {
+            Ok(project) => {
+                let id = project.id;
+                api.publish_project_record(project.clone());
+                projects.push(project);
+                id
+            }
+            Err(error) => {
+                publish_prompt_failed(&api, origin_tab, error.to_string());
+                return;
+            }
+        },
+        (None, None) => match target_project(&client, &mut projects).await {
+            Some(id) => {
+                if let Some(project) = projects.iter().find(|project| project.id == id) {
+                    api.publish_project_record(project.clone());
+                }
+                id
+            }
+            None => {
+                publish_prompt_failed(
+                    &api,
+                    origin_tab,
+                    "No project is available for this prompt".into(),
+                );
+                return;
+            }
+        },
+    };
+    if !projects.iter().any(|project| project.id == project_id) {
+        // A submission may arrive before the independent project feed's
+        // initial response. Resolve its destination in this submission task.
+        match client.list_projects().await {
+            Ok(rows) => {
+                for project in &rows {
+                    api.publish_project_record(project.clone());
+                }
+                projects = rows;
+            }
+            Err(error) => {
+                publish_prompt_failed(&api, origin_tab, error.to_string());
+                return;
             }
         }
     }
-    api.ui_state_flushed();
+    let Some(workspace_path) = projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| project.git_repo_path.clone())
+    else {
+        publish_prompt_failed(&api, origin_tab, "Project workspace is unavailable".into());
+        return;
+    };
+    let _ = create_prompt(client, api, origin_tab, workspace_path, request).await;
+}
+
+/// Task snapshots and relative-time refreshes have no dependency on command
+/// dispatch or UI-state HTTP. A project refresh never holds either consumer.
+async fn drive_task_feed(client: Backend, api: SharedApiState) {
+    let (projects_tx, mut project_results) = rt::sync::mpsc::unbounded_channel();
+    let refresh_projects = |missing: Vec<ProjectId>| {
+        let client = client.clone();
+        let sender = projects_tx.clone();
+        rt::spawn(async move {
+            let _ = sender.send((missing, client.list_projects().await));
+        });
+    };
+    api.mark_launch("projects_requested_ms");
+    refresh_projects(Vec::new());
+    let mut fetching = true;
+    let mut known_missing = HashSet::new();
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut labels = super::relative_time_clock::RelativeTimeClock::default();
+    let mut tick = rt::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(rt::time::MissedTickBehavior::Delay);
+    let mut stream = client.subscribe_tasks(None);
+    loop {
+        futures::select! {
+            event = stream.recv().fuse() => {
+                match event {
+                    Some(StreamEvent::Snapshot(document)) => {
+                        api.begin_task_stream_epoch();
+                        tasks = document.collection_as("tasks");
+                        api.publish_tasks(tasks.clone());
+                        // The new list is drawn with fresh labels.
+                        labels.schedule(rt::time::utc_now(), tasks.iter().map(|task| task.updated_at));
+                    }
+                    Some(StreamEvent::Update(document)) => {
+                        tasks = document.collection_as("tasks");
+                        api.publish_tasks(tasks.clone());
+                        labels.schedule(rt::time::utc_now(), tasks.iter().map(|task| task.updated_at));
+                    }
+                    None | Some(StreamEvent::Finished) => {
+                        rt::time::sleep(Duration::from_millis(100)).await;
+                        stream = client.subscribe_tasks(None);
+                    }
+                    _ => {},
+                }
+            }
+            result = project_results.recv().fuse() => {
+                if let Some((missing, result)) = result {
+                    fetching = false;
+                    match result {
+                        Ok(rows) => {
+                            for id in missing {
+                                if !rows.iter().any(|project| project.id == id) { known_missing.insert(id); }
+                            }
+                            api.publish_projects(rows);
+                            api.mark_launch("projects_received_ms");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "backend", %error, "project list fetch failed");
+                            api.publish_projects(api.projects());
+                        }
+                    }
+                }
+            }
+            _ = tick.tick().fuse() => {},
+        }
+        if !fetching {
+            // Read the list the services hold: another path (a project
+            // record, a badge colour) can update it too.
+            let projects = api.projects();
+            let unknown = tasks
+                .iter()
+                .map(|task| task.project_id)
+                .filter(|id| {
+                    !projects.iter().any(|project| project.id == *id) && !known_missing.contains(id)
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                refresh_projects(unknown);
+                fetching = true;
+            }
+        }
+        let now = rt::time::utc_now();
+        if labels.elapsed(now) {
+            api.publish_relative_times_elapsed();
+            labels.schedule(now, tasks.iter().map(|task| task.updated_at));
+        }
+    }
+}
+
+/// Reads the UI-state document when it changed since the revision this
+/// window mirrors; an unchanged document costs a 304 without a body.
+pub(super) async fn refresh_ui_state(client: &Backend, api: &SharedApiState) {
+    let known_revision = api.ui_state_known_revision();
+    match client.read_ui_state(known_revision.as_deref()).await {
+        Ok(Some(ui_state)) => api.publish_ui_state_envelope(ui_state),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(target: "backend", %err, "ui-state refresh failed"),
+    }
 }

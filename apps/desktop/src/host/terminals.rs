@@ -204,6 +204,169 @@ impl Terminals for DesktopTerminals {
     }
 }
 
+// All transcript filesystem operations share one worker. Pending checkpoints
+// coalesce per path, so a slow disk retains at most one transcript per tab.
+// Discards replace queued checkpoints and follow any write already in flight.
+struct PendingTranscript {
+    transcript: Option<terminal_core::TerminalTranscript>,
+    replies: Vec<oneshot::Sender<std::io::Result<()>>>,
+}
+
+enum TranscriptRequest {
+    Load(
+        PathBuf,
+        oneshot::Sender<std::io::Result<terminal_core::TerminalTranscript>>,
+    ),
+    Apply(PathBuf),
+    Flush(oneshot::Sender<()>),
+}
+
+pub(crate) struct TranscriptWorker {
+    requests: std::sync::mpsc::Sender<TranscriptRequest>,
+    pending: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, PendingTranscript>>>,
+}
+
+impl TranscriptWorker {
+    pub(crate) fn install(cx: &mut gpui::App) {
+        match Self::new() {
+            Ok(worker) => {
+                let worker = std::sync::Arc::new(worker);
+                let on_quit = worker.clone();
+                // Views already dropped by the last window's close have no
+                // quit callback left. Drain their queued checkpoints as well.
+                cx.on_app_quit(move |_| {
+                    let worker = on_quit.clone();
+                    async move {
+                        let _ = worker.flush().await;
+                    }
+                })
+                .detach();
+                cx.set_global(terminal_view::TranscriptPersistence(worker));
+            }
+            Err(error) => tracing::error!(%error, "terminal persistence worker could not start"),
+        }
+    }
+
+    fn new() -> std::io::Result<Self> {
+        let (requests, incoming) = std::sync::mpsc::channel();
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
+            PathBuf,
+            PendingTranscript,
+        >::new()));
+        let updates = pending.clone();
+        std::thread::Builder::new().name("chro-terminal-snapshots".into()).spawn(move || {
+            while let Ok(request) = incoming.recv() {
+                match request {
+                    TranscriptRequest::Load(path, reply) => {
+                        let result = terminal_core::TerminalTranscript::load(&path, terminal_core::DEFAULT_MAX_TRANSCRIPT_BYTES);
+                        if let Err(error) = &result {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                tracing::warn!(?path, %error, "terminal snapshot could not be restored");
+                            }
+                        }
+                        let _ = reply.send(result);
+                    }
+                    TranscriptRequest::Apply(path) => {
+                        let update = updates.lock().unwrap().remove(&path);
+                        let Some(update) = update else { continue; };
+                        let result = match update.transcript {
+                            Some(transcript) => transcript.save_atomic(&path),
+                            None => match std::fs::remove_file(&path) {
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                result => result,
+                            },
+                        };
+                        if let Err(error) = &result {
+                            tracing::warn!(?path, %error, "terminal snapshot persistence failed");
+                        }
+                        for reply in update.replies {
+                            let result = result.as_ref().map(|_| ()).map_err(|error| std::io::Error::new(error.kind(), error.to_string()));
+                            let _ = reply.send(result);
+                        }
+                    }
+                    TranscriptRequest::Flush(reply) => {
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        })?;
+        Ok(Self { requests, pending })
+    }
+
+    fn flush(&self) -> terminal_core::transcript::TranscriptFuture<()> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.requests.send(TranscriptRequest::Flush(reply));
+        Box::pin(async move {
+            result
+                .await
+                .map_err(|_| std::io::Error::other("terminal snapshot worker stopped"))
+        })
+    }
+
+    fn enqueue(
+        &self,
+        path: PathBuf,
+        transcript: Option<terminal_core::TerminalTranscript>,
+    ) -> terminal_core::transcript::TranscriptFuture<()> {
+        let (reply, result) = oneshot::channel();
+        let mut pending = self.pending.lock().unwrap();
+        let mut update = PendingTranscript {
+            transcript,
+            replies: vec![reply],
+        };
+        let needs_wake = if let Some(previous) = pending.remove(&path) {
+            update.replies.extend(
+                previous
+                    .replies
+                    .into_iter()
+                    .filter(|reply| !reply.is_canceled()),
+            );
+            false
+        } else {
+            true
+        };
+        pending.insert(path.clone(), update);
+        if needs_wake
+            && self
+                .requests
+                .send(TranscriptRequest::Apply(path.clone()))
+                .is_err()
+        {
+            pending.remove(&path);
+        }
+        Box::pin(async move {
+            result
+                .await
+                .map_err(|_| std::io::Error::other("terminal snapshot worker stopped"))?
+        })
+    }
+}
+
+impl terminal_core::transcript::TranscriptStore for TranscriptWorker {
+    fn load(
+        &self,
+        path: PathBuf,
+    ) -> terminal_core::transcript::TranscriptFuture<terminal_core::TerminalTranscript> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.requests.send(TranscriptRequest::Load(path, reply));
+        Box::pin(async move {
+            result
+                .await
+                .map_err(|_| std::io::Error::other("terminal snapshot worker stopped"))?
+        })
+    }
+    fn checkpoint(
+        &self,
+        path: PathBuf,
+        transcript: terminal_core::TerminalTranscript,
+    ) -> terminal_core::transcript::TranscriptFuture<()> {
+        self.enqueue(path, Some(transcript))
+    }
+    fn discard(&self, path: PathBuf) -> terminal_core::transcript::TranscriptFuture<()> {
+        self.enqueue(path, None)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use futures::executor::block_on;
@@ -212,6 +375,42 @@ mod tests {
     use ui_core::host::{contract_tests, Capability};
 
     use super::*;
+
+    #[test]
+    fn snapshot_worker_orders_checkpoints_and_discard_even_when_futures_are_dropped() {
+        use terminal_core::{
+            transcript::TranscriptStore, TerminalTranscript, DEFAULT_MAX_TRANSCRIPT_BYTES,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.term");
+        let worker = TranscriptWorker::new().unwrap();
+        let mut transcript = TerminalTranscript::new(100, 30, DEFAULT_MAX_TRANSCRIPT_BYTES);
+        transcript.record(b"first");
+        drop(worker.checkpoint(path.clone(), transcript.clone()));
+        transcript.record(b" second");
+        block_on(worker.checkpoint(path.clone(), transcript.clone())).unwrap();
+        assert_eq!(block_on(worker.load(path.clone())).unwrap(), transcript);
+        drop(worker.checkpoint(path.clone(), transcript));
+        block_on(worker.discard(path.clone())).unwrap();
+        assert!(
+            !path.exists(),
+            "a queued checkpoint cannot resurrect a closed tab"
+        );
+        assert_eq!(
+            block_on(worker.load(path)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let path = dir.path().join("closed-window.term");
+        let mut final_snapshot = TerminalTranscript::new(80, 24, DEFAULT_MAX_TRANSCRIPT_BYTES);
+        final_snapshot.record(b"last window output");
+        drop(worker.checkpoint(path.clone(), final_snapshot.clone()));
+        block_on(worker.flush()).unwrap();
+        assert_eq!(
+            TerminalTranscript::load(&path, DEFAULT_MAX_TRANSCRIPT_BYTES).unwrap(),
+            final_snapshot
+        );
+    }
 
     /// A child that runs no startup files and inherits only this test
     /// process's environment.

@@ -1,5 +1,4 @@
-//! The app's root: pairing, host choice, connecting, or the workspace
-//! (SwiftUI app: Shell/AppModel.swift and RootView.swift).
+//! The app's root: pairing, host choice, connecting, or the workspace.
 use crate::bridge::camera::{camera_access, CameraAccess, CameraPermission, QrScanner};
 use crate::launch::{LaunchOptions, Screen};
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
@@ -578,7 +577,7 @@ impl AppRoot {
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let insets = window.insets().safe_area;
+        let insets = window.insets().effective();
         if self.phase() == Phase::Workspace && self.connection == HostConnection::Connected {
             self.apply_launch_screen(window, cx);
         }
@@ -772,7 +771,7 @@ pub fn relative_time(at: std::time::SystemTime) -> String {
     }
 }
 
-/// What the pairing screen shows (SwiftUI app: `PairingModel.Phase`).
+/// What the pairing screen shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PairingPhase {
     Scanning,
@@ -803,8 +802,7 @@ impl PairingPhase {
 }
 
 /// Pairing a desktop: scan the QR from Settings → Mobile, or paste its code.
-/// Shows the pairing log while connecting and the failure with a retry
-/// (SwiftUI app: Pairing/PairingScreen.swift).
+/// Shows the pairing log while connecting and the failure with a retry.
 pub struct PairingScreen {
     pairing: crate::services::pairing::Pairing,
     input: Entity<TextInput>,
@@ -1340,8 +1338,7 @@ fn instruction(number: u8, content: &'static str, cx: &App) -> impl IntoElement 
 /// The workspace's left panel, the root of its navigation stack: the session
 /// list (or the first-launch page when no project is open), onboarding while
 /// the desktop is not set up, and the refusal banner over a desktop that will
-/// not talk to this phone (SwiftUI app: Shell/RootView.swift `WorkspaceShell`,
-/// `FirstLaunchView`, AppModel.checkOnboarding).
+/// not talk to this phone.
 pub struct WorkspaceRoot {
     root: Entity<AppRoot>,
     workspace: Entity<Workspace>,

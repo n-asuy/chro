@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::backend::Backend;
+use super::feeds::KeyedFeedEvent;
 use backend_protocol::{ProjectId, RunId, SendTaskMessageRequest, StreamEvent, TaskId};
 use futures::FutureExt as _;
 use uuid::Uuid;
@@ -39,7 +40,7 @@ pub(super) fn extract_pending_question(
 /// Ensure one long-lived task-runs follower. Prompt dispatches never replace
 /// it: the stream remains the single run-state source across every turn.
 pub(super) fn ensure_task_follower(
-    followers: &mut HashMap<TaskId, rt::JoinHandle<()>>,
+    followers: &mut HashMap<TaskId, rt::ScopeHandle>,
     task_id: TaskId,
     client: Backend,
     api: SharedApiState,
@@ -50,7 +51,24 @@ pub(super) fn ensure_task_follower(
     {
         return;
     }
+    tracing::debug!(target: "backend", task = %task_id, "following session");
     followers.insert(task_id, open_task(client, api, task_id));
+}
+
+/// Stops the followers of sessions the window no longer shows, with every
+/// feed they opened, and forgets what they followed.
+pub(super) fn release_task_followers(
+    followers: &mut HashMap<TaskId, rt::ScopeHandle>,
+    released: impl IntoIterator<Item = TaskId>,
+    api: &SharedApiState,
+) {
+    for task_id in released {
+        if let Some(follower) = followers.remove(&task_id) {
+            follower.abort();
+            tracing::debug!(target: "backend", task = %task_id, "released session follower");
+        }
+        api.forget_task(task_id);
+    }
 }
 
 /// Send a prompt to a task. The long-lived task follower discovers the new run
@@ -270,7 +288,9 @@ pub(super) fn new_session_request(
     request: RunPromptRequest,
 ) -> backend_protocol::StartExecutionSessionRequest {
     backend_protocol::StartExecutionSessionRequest {
-        execution_location: request.execution_location,
+        execution_location: request
+            .execution_location
+            .map(|location| location.to_string()),
         prompt: request.prompt,
         workspace_path,
         resume_session_id: None,
@@ -298,7 +318,7 @@ pub(super) fn prompt_message_request(request: RunPromptRequest) -> SendTaskMessa
         execution_location,
     } = request;
     let mut body = SendTaskMessageRequest::auto(prompt);
-    body.execution_location = execution_location;
+    body.execution_location = execution_location.map(|location| location.to_string());
     body.mode = mode;
     body.context_refs = context_refs;
     body.selected_skill_ids = selected_skill_ids;
@@ -376,16 +396,13 @@ pub(super) async fn load_task_references(client: Backend, api: SharedApiState, t
     }
 }
 
+/// Keeps one draft feed per project the window reads, and no other.
 pub(super) fn sync_task_draft_followers(
-    projects: &[backend_protocol::Project],
+    live: &HashSet<ProjectId>,
     client: &Backend,
     api: &SharedApiState,
     followers: &mut HashMap<ProjectId, rt::JoinHandle<()>>,
 ) {
-    let live = projects
-        .iter()
-        .map(|project| project.id)
-        .collect::<HashSet<_>>();
     followers.retain(|project_id, follower| {
         if live.contains(project_id) && !follower.is_finished() {
             true
@@ -394,7 +411,7 @@ pub(super) fn sync_task_draft_followers(
             false
         }
     });
-    for project_id in live {
+    for &project_id in live {
         followers
             .entry(project_id)
             .or_insert_with(|| follow_task_drafts(client.clone(), api.clone(), project_id));
@@ -450,36 +467,35 @@ pub(super) fn task_drafts_from_document(
 /// Keep a task's authoritative run/session snapshots live and retain one log
 /// follower per run. Completed history remains mounted while a newer run is
 /// streaming, so follow-ups can never replace the earlier transcript.
-fn open_task(client: Backend, api: SharedApiState, task_id: TaskId) -> rt::JoinHandle<()> {
-    rt::spawn(async move {
+/// One session's follower. Everything it spawns (the sessions and queue
+/// feeds, run logs, history replays) belongs to its scope and stops with it.
+fn open_task(client: Backend, api: SharedApiState, task_id: TaskId) -> rt::ScopeHandle {
+    rt::spawn_scope(async move {
         api.publish_conversation_stream(task_id, ConversationStreamState::Loading);
         rt::spawn(load_task_references(client.clone(), api.clone(), task_id));
         api.publish_task_runs_loading(task_id);
         let mut runs = client.subscribe_task_runs(task_id);
         let sessions_client = client.clone();
         let sessions_api = api.clone();
-        let sessions_follower = rt::spawn(async move {
+        rt::spawn(async move {
             let mut sessions = sessions_client.subscribe_task_sessions(task_id);
             while let Some(event) = sessions.recv().await {
                 match event {
-                    StreamEvent::Snapshot(document) | StreamEvent::Update(document) => {
-                        sessions_api.publish_task_sessions(
-                            task_id,
-                            document.collection_as("task_sessions"),
-                        );
+                    KeyedFeedEvent::Changes(changes) => {
+                        sessions_api.publish_task_session_changes(task_id, changes);
                     }
-                    StreamEvent::Finished => break,
-                    StreamEvent::Disconnected(error) => sessions_api.publish_conversation_stream(
-                        task_id,
-                        ConversationStreamState::Error(error),
-                    ),
-                    StreamEvent::Frame(_) => {}
+                    KeyedFeedEvent::Finished => break,
+                    KeyedFeedEvent::Disconnected(error) => sessions_api
+                        .publish_conversation_stream(
+                            task_id,
+                            ConversationStreamState::Reconnecting(error),
+                        ),
                 }
             }
         });
         let queue_client = client.clone();
         let queue_api = api.clone();
-        let queue_follower = rt::spawn(async move {
+        rt::spawn(async move {
             let mut queue = queue_client.subscribe_session_queue(task_id);
             while let Some(event) = queue.recv().await {
                 match event {
@@ -494,23 +510,60 @@ fn open_task(client: Backend, api: SharedApiState, task_id: TaskId) -> rt::JoinH
                 }
             }
         });
-        let mut log_follower: Option<(RunId, rt::JoinHandle<()>)> = None;
-        while let Some(event) = runs.recv().await {
-            let document = match event {
-                StreamEvent::Snapshot(doc) | StreamEvent::Update(doc) => {
+        let mut log_followers: HashMap<RunId, rt::JoinHandle<()>> = HashMap::new();
+        loop {
+            match runs.recv().await {
+                Some(KeyedFeedEvent::Changes(changes)) => {
                     api.publish_conversation_stream(task_id, ConversationStreamState::Ready);
-                    doc
+                    api.publish_task_run_changes(task_id, changes);
                 }
-                StreamEvent::Finished => break,
-                StreamEvent::Disconnected(error) => {
-                    api.publish_conversation_stream(task_id, ConversationStreamState::Error(error));
+                Some(KeyedFeedEvent::Finished) | None => {
+                    api.publish_conversation_stream(
+                        task_id,
+                        ConversationStreamState::Reconnecting("Task run feed ended".into()),
+                    );
+                    rt::time::sleep(std::time::Duration::from_millis(500)).await;
+                    runs = client.subscribe_task_runs(task_id);
                     continue;
                 }
-                StreamEvent::Frame(_) => continue,
-            };
-            let list: Vec<backend_protocol::Run> = document.collection_as("task_runs");
-            api.publish_task_runs(task_id, list.clone());
-            let newest_live = list
+                Some(KeyedFeedEvent::Disconnected(error)) => {
+                    api.publish_conversation_stream(
+                        task_id,
+                        ConversationStreamState::Reconnecting(error),
+                    );
+                    continue;
+                }
+            }
+            let window = api.task_run_window(task_id);
+            let list = window.rows();
+            log_followers.retain(|run_id, follower| {
+                !follower.is_finished()
+                    || list.iter().any(|run| {
+                        run.id == *run_id
+                            && matches!(
+                                run.status,
+                                backend_protocol::RunStatus::Pending
+                                    | backend_protocol::RunStatus::Running
+                            )
+                    })
+            });
+            for run in list.iter().filter(|run| {
+                matches!(
+                    run.status,
+                    backend_protocol::RunStatus::Pending | backend_protocol::RunStatus::Running
+                )
+            }) {
+                log_followers.entry(run.id).or_insert_with(|| {
+                    rt::spawn(follow_run_logs(
+                        client.clone(),
+                        api.clone(),
+                        task_id,
+                        run.id,
+                        run.created_at,
+                    ))
+                });
+            }
+            if let Some(run) = list
                 .iter()
                 .filter(|run| {
                     matches!(
@@ -518,36 +571,13 @@ fn open_task(client: Backend, api: SharedApiState, task_id: TaskId) -> rt::JoinH
                         backend_protocol::RunStatus::Pending | backend_protocol::RunStatus::Running
                     )
                 })
-                .max_by_key(|run| run.created_at);
-
-            if log_follower
-                .as_ref()
-                .is_some_and(|(_, follower)| follower.is_finished())
+                .max_by_key(|run| run.created_at)
             {
-                log_follower = None;
-            }
-
-            // A terminal DB patch is not a turn boundary. Keep the established
-            // socket until it says `finished`/ends. A genuinely newer live run
-            // is the sole DB-side event allowed to replace it.
-            if let Some(run) = newest_live {
-                let current_run_id = log_follower.as_ref().map(|(run_id, _)| *run_id);
-                if current_run_id != Some(run.id) {
-                    if let Some((old_run_id, old_follower)) = log_follower.take() {
-                        old_follower.abort();
-                        api.finish_streaming_run(task_id, old_run_id);
-                    }
+                if log_followers
+                    .get(&run.id)
+                    .is_some_and(|follower| !follower.is_finished())
+                {
                     api.publish_streaming_run(task_id, run.id);
-                    log_follower = Some((
-                        run.id,
-                        rt::spawn(follow_run_logs(
-                            client.clone(),
-                            api.clone(),
-                            task_id,
-                            run.id,
-                            run.created_at,
-                        )),
-                    ));
                 }
             }
             for run in api.reserve_conversation_history(task_id) {
@@ -559,20 +589,13 @@ fn open_task(client: Backend, api: SharedApiState, task_id: TaskId) -> rt::JoinH
                     run.created_at,
                 ));
             }
-            if let Some(profile) = backend_protocol::latest_run(&list)
+            if let Some(profile) = backend_protocol::latest_run(list)
                 .and_then(|run| run.executor_label.as_deref())
                 .and_then(|value| serde_json::from_str(value).ok())
             {
                 api.publish_task_executor_profile(task_id, profile);
             }
         }
-        sessions_follower.abort();
-        queue_follower.abort();
-        if let Some((run_id, follower)) = log_follower {
-            follower.abort();
-            api.finish_streaming_run(task_id, run_id);
-        }
-        tracing::warn!(target: "backend", task = %task_id, "task-runs follower ended");
     })
 }
 
@@ -586,8 +609,13 @@ async fn follow_run_logs(
     run_id: RunId,
     created_at: chrono::DateTime<chrono::Utc>,
 ) {
-    let stream = client.subscribe_run_logs(run_id);
-    consume_run_log_stream(stream, api.clone(), task_id, run_id, created_at).await;
+    loop {
+        let stream = client.subscribe_run_logs(run_id);
+        if consume_run_log_stream(stream, api.clone(), task_id, run_id, created_at).await {
+            break;
+        }
+        rt::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
     if api.reserve_final_history_replay(run_id) {
         rt::spawn(replay_historic_run_logs(
             client, api, task_id, run_id, created_at,
@@ -601,7 +629,7 @@ pub(super) async fn consume_run_log_stream(
     task_id: TaskId,
     run_id: RunId,
     created_at: chrono::DateTime<chrono::Utc>,
-) {
+) -> bool {
     enum Wake {
         Event(Option<StreamEvent>),
         Commit,
@@ -638,28 +666,34 @@ pub(super) async fn consume_run_log_stream(
                 }
                 api.publish_conversation_stream(task_id, ConversationStreamState::Ready);
                 tracing::info!(target: "backend", run = %run_id, "run finished");
-                break;
+                api.finish_streaming_run(task_id, run_id);
+                return true;
             }
             Wake::Event(Some(StreamEvent::Disconnected(error))) => {
                 if let Some(document) = pending_document.take() {
                     publish_run_log_document(&api, task_id, run_id, created_at, document);
                 }
-                api.publish_conversation_stream(task_id, ConversationStreamState::Error(error));
-                // Unlike shared event streams, a run log has one live owner.
-                // A socket end is therefore a terminal boundary for this
-                // follower even if the server never emitted `finished`.
-                break;
+                api.publish_conversation_stream(
+                    task_id,
+                    ConversationStreamState::Reconnecting(error),
+                );
+                commit_deadline = None;
             }
             Wake::Event(Some(StreamEvent::Frame(_))) => {}
             Wake::Event(None) => {
                 if let Some(document) = pending_document.take() {
                     publish_run_log_document(&api, task_id, run_id, created_at, document);
                 }
-                break;
+                api.publish_conversation_stream(
+                    task_id,
+                    ConversationStreamState::Reconnecting(
+                        "Run stream ended before completion".into(),
+                    ),
+                );
+                return false;
             }
         }
     }
-    api.finish_streaming_run(task_id, run_id);
 }
 
 fn publish_run_log_document(

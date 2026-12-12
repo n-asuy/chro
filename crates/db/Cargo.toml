@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+settings = { workspace = true, features = ["native"] }
 sqlx = { version = "=0.8.6", features = [
     "runtime-tokio-rustls",
     "sqlite",
@@ -25,10 +26,8 @@ tracing = "0.1"
 
 nanoid = "0.4"
 server-contract = { path = "../server-contract" }
+domain-rules = { path = "../domain-rules" }
 rand = "0.8"
-
-[dependencies.dirs]
-version = "5.0"
 
 [dev-dependencies]
 tokio-test = "0.4"

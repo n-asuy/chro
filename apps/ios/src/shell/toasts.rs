@@ -1,6 +1,5 @@
-//! The desktop's toast: a title, an optional description and action on a
-//! dark card above the composer, gone after a few seconds (SwiftUI app:
-//! DesignSystem/Toast.swift).
+//! The desktop's toast: a title, an optional description and action on a dark
+//! card above the composer, gone after a few seconds.
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use gpui::{div, prelude::*, px, App, Context, IntoElement, SharedString, Task, Window};
 use std::rc::Rc;

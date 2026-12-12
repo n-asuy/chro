@@ -9,13 +9,12 @@
 //! the arguments (`--disallowedTools AskUserQuestion`) is refused as well:
 //! one setting, one place.
 
+use crate::agent_spec::AgentExecutionExt;
 use thiserror::Error;
 
 use crate::{
     command::split_command_line,
-    executors::{
-        BaseCodingAgent, CodingAgent, antigravity, claude, codex, gemini, grok, hermes, pi,
-    },
+    executors::{BaseCodingAgent, CodingAgent, claude},
 };
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -30,7 +29,7 @@ pub enum LaunchArgsError {
 
 /// Whether the agent has a question tool chro can turn off.
 pub fn supports_question_tool(agent: BaseCodingAgent) -> bool {
-    matches!(agent, BaseCodingAgent::ClaudeCode)
+    agent.spec().supports_question_tool
 }
 
 /// Claude flags whose values name tools to disable.
@@ -70,15 +69,7 @@ fn disables_question_tool(tokens: &[String]) -> bool {
 
 /// Flags chro sets on the agent's command line itself.
 pub fn reserved_launch_flags(agent: BaseCodingAgent) -> &'static [&'static str] {
-    match agent {
-        BaseCodingAgent::ClaudeCode => claude::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Codex => codex::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Pi => pi::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Gemini => gemini::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Grok => grok::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Antigravity => antigravity::RESERVED_LAUNCH_FLAGS,
-        BaseCodingAgent::Hermes => hermes::RESERVED_LAUNCH_FLAGS,
-    }
+    agent.spec().reserved_launch_flags
 }
 
 /// Validate a user's launch arguments and return the string to store.
@@ -144,6 +135,7 @@ impl CodingAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executors::{gemini, grok};
     use crate::{
         ClaudeCode,
         command::{CmdOverrides, CommandBuilder, apply_overrides},

@@ -1,13 +1,16 @@
+pub mod agent_spec;
 pub mod approvals;
 pub mod cli_manifest;
 pub mod cli_resolver;
 pub mod cli_status;
 pub mod command;
+pub mod commit_message;
 pub mod env;
 pub mod executors;
 pub mod launch_args;
 pub mod logs;
 pub mod mcp_config;
+pub mod normalization;
 pub mod process;
 pub mod profile;
 pub mod session_files;
@@ -18,8 +21,8 @@ pub mod stdout_dup;
 
 pub use executors::{
     AppendPrompt, AvailabilityInfo, BaseAgentCapability, BaseCodingAgent, CodingAgent,
-    CodingAgentKind, ExecutorError, ExecutorExitResult, ExecutorExitSignal, SpawnedChild,
-    StandardCodingAgentExecutor,
+    CodingAgentKind, ExecutorError, OutcomeReceiver, OutcomeSender, RunOutcome, SpawnedChild,
+    StandardCodingAgentExecutor, TurnReport,
 };
 
 pub use command::{CmdOverrides, CommandBuildError, CommandBuilder, CommandParts, apply_overrides};
@@ -60,3 +63,5 @@ pub use profile::{
 pub use approvals::{
     ExecutorApprovalError, ExecutorApprovalService, NoopExecutorApprovalService, QuestionStatus,
 };
+
+pub use agent_spec::AgentExecutionExt;

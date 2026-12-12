@@ -28,29 +28,9 @@ use super::normalize_logs::PiError;
 use super::protocol::{InboundFrame, PiEvent};
 use crate::{
     approvals::ExecutorApprovalService,
-    executors::{ExecutorError, ExecutorExitResult},
+    executors::{ExecutorError, OutcomeSender, RunOutcome},
     stdout_dup::LogWriter,
 };
-
-/// Sends the run's terminal exit result exactly once.
-#[derive(Clone)]
-pub struct ExitSignalSender {
-    inner: Arc<Mutex<Option<oneshot::Sender<ExecutorExitResult>>>>,
-}
-
-impl ExitSignalSender {
-    pub fn new(sender: oneshot::Sender<ExecutorExitResult>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Some(sender))),
-        }
-    }
-
-    pub async fn send(&self, result: ExecutorExitResult) {
-        if let Some(sender) = self.inner.lock().await.take() {
-            let _ = sender.send(result);
-        }
-    }
-}
 
 /// Result delivered to a pending command: the response `data` or an error string.
 type ResponseResult = Result<Value, String>;
@@ -85,7 +65,10 @@ impl PiClient {
     }
 
     /// Spawn the reader task that drains pi's stdout until EOF or `agent_end`.
-    pub fn spawn_reader(self: &Arc<Self>, stdout: ChildStdout, exit_tx: ExitSignalSender) {
+    ///
+    /// The final `agent_end` reports the turn's outcome. Output that ends
+    /// before it reports nothing: pi stopped without finishing the turn.
+    pub fn spawn_reader(self: &Arc<Self>, stdout: ChildStdout, outcome: OutcomeSender) {
         let client = self.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -102,9 +85,8 @@ impl PiClient {
                         // Mirror every line into the normalizer's input stream.
                         let _ = client.log_writer.log_raw(trimmed).await;
 
-                        if client.route_line(trimmed).await {
-                            // Terminal `agent_end` observed.
-                            exit_tx.send(ExecutorExitResult::Success).await;
+                        if let Some(ended) = client.route_line(trimmed).await {
+                            outcome.report(ended);
                             break;
                         }
                     }
@@ -114,15 +96,14 @@ impl PiClient {
                     }
                 }
             }
-            // EOF without an explicit terminal event still completes the run.
-            exit_tx.send(ExecutorExitResult::Success).await;
+            drop(outcome);
             client.fail_pending("pi process exited").await;
         });
     }
 
-    /// Route one inbound line. Returns true when the run has terminally
-    /// completed (`agent_end` with `willRetry == false`).
-    async fn route_line(self: &Arc<Self>, line: &str) -> bool {
+    /// Route one inbound line. Returns the turn's outcome once it has ended
+    /// (`agent_end` with `willRetry == false`).
+    async fn route_line(self: &Arc<Self>, line: &str) -> Option<RunOutcome> {
         match serde_json::from_str::<InboundFrame>(line) {
             Ok(InboundFrame::Response {
                 id,
@@ -139,7 +120,7 @@ impl PiClient {
                     };
                     self.resolve(&id, result).await;
                 }
-                false
+                None
             }
             Ok(InboundFrame::ExtensionUiRequest { id, method, .. }) => {
                 // Handle out-of-band so a blocking approval never stalls the
@@ -148,11 +129,14 @@ impl PiClient {
                 tokio::spawn(async move {
                     client.handle_ui_request(id, &method).await;
                 });
-                false
+                None
             }
             Ok(InboundFrame::Event) | Err(_) => match serde_json::from_str::<PiEvent>(line) {
-                Ok(PiEvent::AgentEnd { will_retry }) => !will_retry,
-                _ => false,
+                Ok(PiEvent::AgentEnd {
+                    will_retry: false,
+                    messages,
+                }) => Some(agent_end_outcome(&messages)),
+                _ => None,
             },
         }
     }
@@ -267,5 +251,28 @@ impl PiClient {
                 false
             }
         }
+    }
+}
+
+/// How a turn that pi ended went: its last assistant message's stop reason
+/// says whether it failed (`error`, with pi's message) or was aborted.
+fn agent_end_outcome(messages: &[Value]) -> RunOutcome {
+    let last_reply = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
+    match last_reply
+        .and_then(|message| message.get("stopReason"))
+        .and_then(Value::as_str)
+    {
+        Some("error") => RunOutcome::Failed {
+            reason: last_reply
+                .and_then(|message| message.get("errorMessage"))
+                .and_then(Value::as_str)
+                .unwrap_or("pi reported an error.")
+                .to_string(),
+        },
+        Some("aborted") => RunOutcome::Cancelled,
+        _ => RunOutcome::Succeeded,
     }
 }

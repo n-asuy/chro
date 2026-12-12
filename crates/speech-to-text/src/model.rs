@@ -3,6 +3,13 @@
 //! digest. A file downloads as `<name>.part`, resumes from where it stopped,
 //! and takes its name only once its digest matches, so a file under its own
 //! name is complete.
+//!
+//! Models are non-executable GGUF data pinned here to a source commit, size and
+//! SHA-256. Download admission verifies that digest; the installed/readiness
+//! probe only checks size to avoid hashing 2.5 GB on every status request. Local
+//! profile storage is trusted after admission. Native engines execute code and
+//! additionally require a signed inventory, a verified held file, matching ABI
+//! and the macOS publisher signature on every load (`native-packs`).
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -44,10 +51,10 @@ pub struct Model {
     files: Vec<ModelFile>,
 }
 
-/// Cache of the signed speech engine pack, beside the model it runs: one
-/// opt-in download, one place to remove.
+/// Content-addressed native engines, isolated from the retired per-release
+/// cache. Older applications prune every sibling under `speech-engine`.
 pub fn engine_directory(user_data: &Path) -> PathBuf {
-    user_data.join("speech-models").join("speech-engine")
+    user_data.join("speech-models").join("native-engines")
 }
 
 impl Model {
@@ -239,6 +246,14 @@ fn free_bytes(_dir: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn engine_cache_is_outside_the_legacy_release_pruning_root() {
+        let profile = std::path::Path::new("/profile");
+        assert_ne!(
+            engine_directory(profile),
+            profile.join("speech-models/speech-engine")
+        );
+    }
     use std::sync::{Arc, Mutex};
 
     use tokio::net::TcpListener;

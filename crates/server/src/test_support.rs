@@ -8,7 +8,7 @@ use std::{
 
 use db::models::{ProjectRecord, TaskRecord};
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, RuntimeOptions};
+use local_runtime::RuntimeOptions;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -113,7 +113,6 @@ pub(crate) async fn app() -> TestApp {
     let dir = tempfile::tempdir().expect("test dir");
     let db_path = dir.path().join("chro.sqlite");
     let runtime = LocalRuntime::bootstrap(RuntimeOptions {
-        user_id: "test".to_string(),
         db_path: Some(db_path.clone()),
     })
     .await
@@ -148,9 +147,11 @@ impl TestApp {
             .expect("project")
     }
 
+    /// A task created the way the app creates one: stored, then published.
     pub(crate) async fn task(&self, project: &ProjectRecord, title: &str) -> TaskRecord {
         let task = TaskRecord::new(project.id, title, None);
         task.insert(self.state.pool()).await.expect("task");
+        self.state.runtime().events().task_created(task.id).await;
         task
     }
 

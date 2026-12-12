@@ -1,5 +1,4 @@
-//! Media the platform draws and plays (the SwiftUI app's MediaViewers.swift
-//! `PDFPagesView` and `VideoPlayer`, and MediaTile.swift's first frame).
+//! Media the platform draws and plays.
 //!
 //! # API
 //!

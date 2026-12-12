@@ -464,6 +464,14 @@ pub struct QuestionAnswer {
     pub skipped: bool,
 }
 
+/// The one button on a question's answer row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionAction {
+    Skip,
+    Next,
+    Submit,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionFlow {
     pub approval_id: String,
@@ -535,6 +543,21 @@ impl QuestionFlow {
         self.index = index;
         self.active_row = None;
         self.focused_row = None;
+    }
+
+    /// What the single button on the answer row does for the current
+    /// question: skip while nothing counts as an answer, otherwise move on.
+    pub fn action(&self, question_count: usize) -> QuestionAction {
+        let answered = self.answers.get(&self.index).is_some_and(|answer| {
+            !answer.skipped && (!answer.selected.is_empty() || !answer.other.trim().is_empty())
+        });
+        if !answered {
+            QuestionAction::Skip
+        } else if self.index + 1 < question_count {
+            QuestionAction::Next
+        } else {
+            QuestionAction::Submit
+        }
     }
 
     pub fn can_submit_other(&self) -> bool {
@@ -1008,6 +1031,33 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_row_button_skips_until_answered_then_advances_or_submits() {
+        let mut flow = QuestionFlow::new("approval");
+        assert_eq!(flow.action(2), QuestionAction::Skip);
+        flow.set_other("   ");
+        assert_eq!(flow.action(2), QuestionAction::Skip);
+        flow.set_other("Use the staging data");
+        assert_eq!(flow.action(2), QuestionAction::Next);
+        flow.change_question(1);
+        assert_eq!(flow.action(2), QuestionAction::Skip);
+        let question = UserQuestion {
+            question: "Which?".into(),
+            header: String::new(),
+            options: vec![QuestionOption {
+                label: "A".into(),
+                description: String::new(),
+            }],
+            multi_select: true,
+        };
+        flow.select(&question, "A");
+        assert_eq!(flow.action(2), QuestionAction::Submit);
+        // A skipped snapshot is omitted from the answers, so the button
+        // keeps saying what pressing it would do: skip again.
+        flow.skip();
+        assert_eq!(flow.action(2), QuestionAction::Skip);
+    }
+
+    #[test]
     fn skip_preserves_the_answer_snapshot_for_back_navigation() {
         let mut flow = QuestionFlow::new("approval");
         flow.answers.insert(
@@ -1119,8 +1169,8 @@ mod shortcut_tests {
             Some("approval:one:row:2")
         );
         assert_eq!(
-            approval_native_focus("one", Some("continue"), false).as_deref(),
-            Some("approval:one:continue")
+            approval_native_focus("one", Some("action"), false).as_deref(),
+            Some("approval:one:action")
         );
         assert_eq!(
             approval_native_focus("one", None, true).as_deref(),

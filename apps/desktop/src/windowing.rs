@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use gpui::{px, size, AnyWindowHandle, App, Entity, WindowOptions};
 
+use ::shell::services::SharedApiState;
 use ::shell::workspace_shell::{
     normalize_route_path, normalize_workspace_path_for_key, OpenProjectWindow,
 };
@@ -59,10 +60,23 @@ enum OpenDisposition {
     OpenNew,
 }
 
-pub fn register(id: String, handle: AnyWindowHandle, workspace_path: Option<String>) {
+/// Records a workspace window and makes it reachable by the local operator
+/// API through `api`. Auxiliary windows (the edge) are left out: they have
+/// no workspace, pane layout or window actions to operate.
+pub fn register(
+    id: String,
+    handle: AnyWindowHandle,
+    workspace_path: Option<String>,
+    api: SharedApiState,
+    cx: &App,
+) {
     if ::shell::edge::is_auxiliary(&id) {
         return;
     }
+    crate::host::DesktopServices::global(cx)
+        .process
+        .operator_windows
+        .register(&id, api);
     let workspace_key = workspace_path
         .as_deref()
         .and_then(normalize_workspace_path_for_key);
@@ -83,17 +97,21 @@ pub fn register(id: String, handle: AnyWindowHandle, workspace_path: Option<Stri
     });
 }
 
-pub fn unregister(id: &str) {
+/// Forgets a window that is gone; the operator API no longer reaches it.
+pub fn unregister(id: &str, cx: &App) {
+    crate::host::DesktopServices::global(cx)
+        .process
+        .operator_windows
+        .unregister(id);
     WINDOWS.with(|windows| windows.borrow_mut().retain(|record| record.id != id));
-    WINDOW_SERVICES.with(|windows| windows.borrow_mut().remove(id));
     refresh_native_tray();
 }
 
 /// Remove a closed GPUI window from the live registry. The native
 /// accessibility adapter is detached before this is called, so AppKit cannot
 /// retain a content view whose GPUI handle has already been destroyed.
-pub fn unregister_on_close(id: &str) {
-    unregister(id);
+pub fn unregister_on_close(id: &str, cx: &App) {
+    unregister(id, cx);
 }
 
 /// Ask the platform window manager to close the window on its next event-loop
@@ -190,34 +208,6 @@ pub fn set_workspace(id: &str, workspace_path: Option<String>) {
     });
 }
 
-/// Points window `id`'s worktree watcher at `workspace_path`, the root of
-/// the project it now shows. A window whose services have not started yet
-/// attaches its workspace when they start.
-pub fn attach_workspace_watcher(
-    id: &str,
-    workspace_path: Option<&str>,
-    metrics: &::shell::metrics::LaunchMetrics,
-) {
-    let selection = workspace_path.map_or_else(file_index::FileIndexSelection::default, |path| {
-        file_index::FileIndexSelection::single(path)
-    });
-    WINDOW_SERVICES.with(|windows| {
-        let mut windows = windows.borrow_mut();
-        let Some(services) = windows.get_mut(id) else {
-            return;
-        };
-        if metrics.is_enabled() {
-            metrics.mark("project_watcher_attach_started_ms");
-        }
-        if let Err(error) = services.indexer.attach(selection) {
-            tracing::warn!(target: "watcher", %error, "project switch watcher attach failed");
-        }
-        if metrics.is_enabled() {
-            metrics.mark("project_watcher_attach_finished_ms");
-        }
-    });
-}
-
 pub fn update_runtime(id: &str, status: crate::tray::TrayStatus, task_count: u32) {
     WINDOWS.with(|windows| {
         if let Some(record) = windows
@@ -270,7 +260,7 @@ pub fn focus_first_window(cx: &mut App) -> bool {
             return true;
         }
         // Discard a stale record before the caller creates a replacement.
-        unregister(&id);
+        unregister(&id, cx);
     }
     false
 }
@@ -295,7 +285,7 @@ pub fn focus_from_tray(cx: &mut App) -> bool {
     if focus_window(&id, cx) {
         true
     } else {
-        unregister(&id);
+        unregister(&id, cx);
         false
     }
 }
@@ -548,7 +538,7 @@ pub fn open_project_window(
             } else {
                 // Match the pinned command's fallthrough: a stale pool entry
                 // is discarded, then an empty source may still be reused.
-                unregister(&window_id);
+                unregister(&window_id, cx);
                 open_project_window(source_window_id, request, cx)
             }
         }
@@ -589,7 +579,7 @@ pub fn reopen_primary_window(cx: &mut App) -> Result<(), String> {
     let _ = window.update(cx, |_shell, window, _cx| {
         ::shell::activation::window(window)
     });
-    start_window_services("primary", window, cx);
+    start_window_services(window, cx);
     refresh_native_tray();
     Ok(())
 }
@@ -615,7 +605,7 @@ fn open_new_window(
     let _ = window.update(cx, |_shell, window, _cx| {
         ::shell::activation::window(window)
     });
-    start_window_services(&window_id, window, cx);
+    start_window_services(window, cx);
     tracing::debug!(%route_path, %workspace_path, %window_id, "opened project window");
     Ok(OpenProjectWindowResult {
         action: OpenProjectWindowAction::Opened,
@@ -670,13 +660,6 @@ pub struct ShellWindow {
     pub workspace_path: Option<String>,
     pub route_path: Option<String>,
     pub previous_panic_report: Option<String>,
-}
-
-thread_local! {
-    /// Each open window's attachment to the backend; dropping it detaches
-    /// the window's drivers.
-    static WINDOW_SERVICES: RefCell<std::collections::HashMap<String, crate::host::services::RuntimeServices>> =
-        RefCell::default();
 }
 
 /// The host view's options for a window built in `open_window`'s closure.
@@ -808,8 +791,14 @@ pub fn open_shell_window(
                 })
                 .detach()
             });
-            register(id.clone(), window.window_handle(), workspace_path.clone());
             let api = shell.read(cx).api();
+            register(
+                id.clone(),
+                window.window_handle(),
+                workspace_path.clone(),
+                api.clone(),
+                cx,
+            );
             let close_shell = shell.downgrade();
             let closing_id = id.clone();
             window.on_window_should_close(cx, move |window, cx| {
@@ -824,7 +813,7 @@ pub fn open_shell_window(
                 }
                 crate::window_state::flush(window.window_bounds());
                 host.runtime().detach_accessibility();
-                unregister_on_close(&closing_id);
+                unregister_on_close(&closing_id, cx);
                 true
             });
             shell
@@ -833,37 +822,19 @@ pub fn open_shell_window(
     Ok(window)
 }
 
-/// Attaches a visible window to the process backend, detects the agent
-/// tools on this machine for it, and starts its shell's loops.
-pub fn start_window_services(id: &str, window: gpui::WindowHandle<ChroShell>, cx: &mut App) {
+/// Attaches a visible window to the process backend and starts its shell's
+/// loops; the first visible window also starts the process's local operator
+/// API.
+pub fn start_window_services(window: gpui::WindowHandle<ChroShell>, cx: &mut App) {
     let services = crate::host::DesktopServices::global(cx);
-    let Ok((api, indexer)) = window.update(cx, |shell, _window, cx| {
-        shell.start_services(cx);
-        (
-            shell.api(),
-            crate::worktree_watchers::attach(&shell.workspace),
-        )
-    }) else {
+    if window
+        .update(cx, |shell, _window, cx| shell.start_services(cx))
+        .is_err()
+    {
         return;
-    };
-    let attached = crate::host::services::RuntimeServices::spawn_after_window_visible(
-        services.process.metrics.clone(),
-        indexer,
-        api,
-        services.process.broker.clone(),
-    );
-    if attached.serves_host_api {
-        let _ = window.update(cx, |shell, _window, _cx| shell.keep_backend_drivers());
     }
-    WINDOW_SERVICES.with(|windows| windows.borrow_mut().insert(id.to_owned(), attached));
-    let detection = cx
-        .background_executor()
-        .spawn(async { settings::ToolStatusCache::detect() });
-    cx.spawn(async move |cx| {
-        let tools = detection.await;
-        let _ = window.update(cx, |shell, _window, cx| shell.set_tool_status(tools, cx));
-    })
-    .detach();
+    services.process.start_operator_api();
+    services.process.metrics.mark("services_started_ms");
 }
 
 fn workspace_basename(workspace_path: &str) -> Option<String> {

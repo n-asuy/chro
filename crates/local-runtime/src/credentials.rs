@@ -47,7 +47,7 @@ impl CredentialIdentity {
     }
 
     /// The identity for this process: its build and its profile.
-    pub(crate) fn current(base: &str, account: impl Into<String>) -> Result<Self> {
+    pub fn current(base: &str, account: impl Into<String>) -> Result<Self> {
         Self::scoped(
             base,
             account,

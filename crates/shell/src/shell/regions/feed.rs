@@ -1,39 +1,171 @@
-//! Classify a feed where it changes, before moving its payload into the model.
-//! Unknown command/result channels keep the conservative all-region boundary.
+//! Which regions show what changed. Session, workspace, document, settings
+//! and agent data reach the regions through their subscriptions to the
+//! stores, which ask [`ChroShell::region_shows_session_change`],
+//! [`ChroShell::region_shows_workspace_change`],
+//! [`ChroShell::region_shows_document_change`],
+//! [`ChroShell::region_shows_settings_change`] and
+//! [`ChroShell::region_shows_agent_change`]; the rest of a feed is
+//! classified here from what changed, before its payload moves into the
+//! model. Unknown command/result channels keep the conservative all-region
+//! boundary.
 use super::*;
+use crate::shell::session::SessionChanges;
+use crate::shell::settings::{AgentChanges, SettingsChanges};
 
-fn changed_keys<K: Copy + Eq + Hash, V: PartialEq>(
-    before: &HashMap<K, V>,
-    after: &HashMap<K, V>,
-) -> HashSet<K> {
-    before
-        .keys()
-        .chain(after.keys())
-        .copied()
-        .filter(|key| before.get(key) != after.get(key))
-        .collect()
-}
 impl ChroShell {
+    /// Whether the region `key` shows something the session store changed.
+    pub(in crate::shell) fn region_shows_session_change(
+        &self,
+        key: Region,
+        changes: &SessionChanges,
+    ) -> bool {
+        let activity = !changes.activity.is_empty();
+        match key {
+            Region::TopBar => changes.lists() || changes.relative_times || activity,
+            Region::Sidebar => {
+                changes.lists() || changes.relative_times || changes.previews || activity
+            }
+            Region::RightDock => changes.path_probes,
+            // Non-conversation panes resolve paths through the probes too.
+            Region::Center => {
+                changes.path_probes
+                    && self
+                        .surface_tabs()
+                        .iter()
+                        .any(|tab| !matches!(tab.kind, TabKind::Session { .. } | TabKind::Overview))
+            }
+            Region::SessionHeader(tab) | Region::Transcript(tab) | Region::Composer(tab) => {
+                changes.path_probes
+                    || changes.local
+                    || self.task_id_for_tab(tab).is_some_and(|task| {
+                        changes.tasks.contains(&task) || changes.activity.contains(&task)
+                    })
+            }
+            Region::Edge => self.is_edge(),
+            Region::Session(_) | Region::Tooltip => false,
+        }
+    }
+
+    /// Whether the region `key` shows something the workspace store changed.
+    pub(in crate::shell) fn region_shows_workspace_change(
+        &self,
+        key: Region,
+        changes: &WorkspaceChanges,
+        cx: &App,
+    ) -> bool {
+        match key {
+            Region::RightDock => true,
+            // File, diff and gallery panes show trees and review state.
+            Region::Center => self
+                .surface_tabs()
+                .iter()
+                .any(|tab| !matches!(tab.kind, TabKind::Session { .. } | TabKind::Overview)),
+            // The composer shows the conflict tray of the tab's run.
+            Region::Composer(tab) => self
+                .selected_run_id_for_tab(tab, cx)
+                .is_some_and(|run| changes.review(backend_protocol::GitScope::Run(run))),
+            Region::Edge => self.is_edge(),
+            Region::TopBar
+            | Region::Tooltip
+            | Region::Sidebar
+            | Region::Session(_)
+            | Region::SessionHeader(_)
+            | Region::Transcript(_) => false,
+        }
+    }
+
+    /// Whether the region `key` shows a document or image the document store
+    /// changed.
+    pub(in crate::shell) fn region_shows_document_change(
+        &self,
+        key: Region,
+        changes: &DocumentChanges,
+        cx: &App,
+    ) -> bool {
+        let shown = |resource: &FileResourceKey| changes.resources.contains(resource);
+        match key {
+            Region::Center => self.surface_tabs().iter().any(|tab| match &tab.kind {
+                TabKind::File { path, task_run_id } => self
+                    .file_resource(path, *task_run_id)
+                    .is_some_and(|resource| shown(&resource)),
+                _ => false,
+            }),
+            // A conversation shows the local images its messages attach.
+            Region::Transcript(tab) => {
+                !changes.images.is_empty()
+                    && self.task_id_for_tab(tab).is_some_and(|task| {
+                        self.conversation_model
+                            .read(cx)
+                            .shows_any_image(task, &changes.images)
+                    })
+            }
+            // The edge's side panel shows files, its cards conversations.
+            Region::Edge => self.is_edge(),
+            Region::TopBar
+            | Region::Tooltip
+            | Region::Sidebar
+            | Region::RightDock
+            | Region::Session(_)
+            | Region::SessionHeader(_)
+            | Region::Composer(_) => false,
+        }
+    }
+
+    /// Whether the region `key` shows something the settings store changed.
+    /// Every region does: the language, the theme and the editor font are
+    /// how all of them draw.
+    pub(in crate::shell) fn region_shows_settings_change(
+        &self,
+        _key: Region,
+        changes: &SettingsChanges,
+        _cx: &App,
+    ) -> bool {
+        changes.states
+    }
+
+    /// Whether the region `key` shows something the agent store changed.
+    pub(in crate::shell) fn region_shows_agent_change(
+        &self,
+        key: Region,
+        changes: &AgentChanges,
+        _cx: &App,
+    ) -> bool {
+        match key {
+            // The agent status menu and the install prompt.
+            Region::TopBar => changes.availability(),
+            // A session's header and composer show the profile it runs with
+            // and the models it can pick.
+            Region::SessionHeader(_) | Region::Composer(_) => changes.profiles(),
+            // Non-conversation panes (settings, automations) list agents too.
+            Region::Center => {
+                changes.profiles()
+                    && self
+                        .surface_tabs()
+                        .iter()
+                        .any(|tab| !matches!(tab.kind, TabKind::Session { .. } | TabKind::Overview))
+            }
+            Region::Edge => self.is_edge() && changes.any(),
+            Region::Tooltip
+            | Region::Sidebar
+            | Region::RightDock
+            | Region::Session(_)
+            | Region::Transcript(_) => false,
+        }
+    }
+
+    /// The regions that show what `feed` carries beyond the stores. Every
+    /// part of the feed holds only what changed since the previous one, so
+    /// nothing here compares the window's state with the feed's.
     pub(in crate::shell) fn feed_region_invalidation(
         &self,
         feed: &UiFeedSnapshot,
-        cx: &App,
     ) -> RegionInvalidation {
-        let mut change = RegionInvalidation::default();
-        let phase = match &feed.backend_phase {
-            BackendState::Idle => HydrationState::ShellOnly,
-            BackendState::Starting => HydrationState::LoadingMetadata,
-            BackendState::Ready => HydrationState::Ready,
-            BackendState::Failed(error) => HydrationState::Degraded(error.clone()),
+        // The backend phase can change every region. It is an uncommon data
+        // event, never a hover/scroll tick.
+        let mut change = RegionInvalidation {
+            all: feed.backend_phase.is_some() || !feed.ui_events.is_empty(),
+            regions: HashSet::new(),
         };
-        // Preferences/appearance, startup and workspace layout can change every
-        // region. They are uncommon data events, never hover/scroll ticks.
-        change.all = self.hydration != phase
-            || self.settings_state.preferences != feed.preferences
-            || self.settings_state.appearance_config != feed.appearance_config
-            || self.settings_state.editor_config != feed.editor_config
-            || self.settings_state.notification_config != feed.notification_config
-            || !feed.ui_events.is_empty();
         macro_rules! commands {
             ($($field:ident),* $(,)?) => {$(change.all |= !feed.$field.is_empty();)*};
         }
@@ -72,9 +204,13 @@ impl ChroShell {
             editor_link_search_results,
             workspace_file_operation_results
         );
-        let ui = ui_state_invalidation(self.applied_feed_ui_state.as_ref(), feed.ui_state.as_ref());
-        change.all |= ui.all;
-        change.regions.extend(ui.regions);
+        if let Some(keys) = &feed.ui_state {
+            // The first document restores drafts, layout and onboarding.
+            change.all |= !self.drafts_hydrated;
+            let ui = ui_state_invalidation(keys.keys());
+            change.all |= ui.all;
+            change.regions.extend(ui.regions);
+        }
         for result in &feed.composer_suggestion_results {
             change
                 .regions
@@ -85,68 +221,9 @@ impl ChroShell {
                 .regions
                 .insert(Region::Composer(TabId(result.tab_id)));
         }
-        let metadata = self.session_state.nav != feed.nav
-            || self.session_state.backend_projects != feed.projects
-            || self.session_state.backend_tasks.as_ref() != &feed.tasks;
-        let chrome = metadata
-            || self.cli_status != feed.cli_status
-            || self.executor_install_status != feed.executor_install_status;
-        if chrome {
-            change.regions.insert(Region::TopBar);
-        }
-        if metadata
-            || self.session_state.task_previews != feed.task_previews
-            || self.task_last_messages != feed.task_last_messages
-            || self.session_state.task_session_previews != feed.task_session_previews
-        {
-            change.regions.insert(Region::Sidebar);
-        }
-        let paths = self.session_state.path_probes != feed.path_probes;
-        let files = !feed.workspace_trees.is_empty()
-            || !feed.file_documents.is_empty()
-            || self.review_store != feed.review_store
-            || self.project_searches != feed.project_searches
-            || self.project_folder_suggestions != feed.project_folder_suggestions
-            || self.workspace_file_operation_progress != feed.workspace_file_operation_progress
-            || paths;
-        if files {
-            change.regions.insert(Region::RightDock);
-        }
-        let mut tasks = feed
-            .conversation_entries
-            .keys()
-            .copied()
-            .collect::<HashSet<_>>();
-        tasks.extend(changed_keys(&self.session_state.task_runs, &feed.task_runs));
-        tasks.extend(changed_keys(
-            &self.session_state.streaming_run_ids,
-            &feed.streaming_run_ids,
-        ));
-        tasks.extend(changed_keys(&self.session_state.approvals, &feed.approvals));
-        tasks.extend(changed_keys(
-            &self.task_context_refs,
-            &feed.task_context_refs,
-        ));
-        tasks.extend(changed_keys(&self.task_references, &feed.task_references));
-        tasks.extend(changed_keys(
-            &self.applied_task_executor_profiles,
-            &feed.task_executor_profiles,
-        ));
-        let catalog = self.executor_catalog != feed.executor_catalog
-            || self.executor_profile_update != feed.executor_profile_update;
-        let old = self
-            .session_state
-            .backend_tasks
-            .iter()
-            .map(|task| (task.id, task))
-            .collect::<HashMap<_, _>>();
-        let next = feed
-            .tasks
-            .iter()
-            .map(|task| (task.id, task))
-            .collect::<HashMap<_, _>>();
-        tasks.extend(changed_keys(&old, &next));
-        let model = self.conversation_model.read(cx);
+        let conversation = |id: &TaskId| {
+            feed.conversation_entries.contains_key(id) || feed.conversation_streams.contains_key(id)
+        };
         for tab in self.workspace.layout.tabs().into_iter().chain(
             self.session_cards
                 .surfaces
@@ -157,66 +234,27 @@ impl ChroShell {
                 TabKind::Session { task_id, .. } => task_id,
                 _ => None,
             };
-            let transcript = task.is_some_and(|id| {
-                tasks.contains(&id) || model.stream(id) != feed.conversation_streams.get(&id)
-            }) || self.image_metadata != feed.image_metadata
-                || paths;
-            if transcript {
+            if task.as_ref().is_some_and(conversation) {
                 change.regions.extend([
                     Region::Transcript(tab.id),
                     Region::SessionHeader(tab.id),
                     Region::Composer(tab.id),
                 ]);
-            } else if catalog {
-                change
-                    .regions
-                    .extend([Region::SessionHeader(tab.id), Region::Composer(tab.id)]);
-            }
-            // Non-conversation panes own independent model projections too.
-            if (files || catalog || self.image_metadata != feed.image_metadata)
-                && !matches!(tab.kind, TabKind::Session { .. } | TabKind::Overview)
-            {
-                change.regions.insert(Region::Center);
             }
         }
-        if self.is_edge()
-            && (metadata
-                || !tasks.is_empty()
-                || catalog
-                || files
-                || chrome
-                || change.all
-                || self.session_state.task_session_previews != feed.task_session_previews)
-        {
+        let conversations =
+            !feed.conversation_entries.is_empty() || !feed.conversation_streams.is_empty();
+        if self.is_edge() && (conversations || change.all) {
             change.regions.insert(Region::Edge);
-        }
-        if !feed.cdp_browser_frames.is_empty()
-            || self.cdp_browser_sessions.iter().any(|(id, session)| {
-                feed.cdp_browser_statuses
-                    .get(&id.as_uuid())
-                    .is_some_and(|status| session.status != *status)
-            })
-        {
-            change.regions.insert(Region::Center);
         }
         change
     }
 }
 
-fn ui_state_invalidation(
-    before: Option<&serde_json::Map<String, serde_json::Value>>,
-    after: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> RegionInvalidation {
+/// The regions that show the UI-state keys a feed changed.
+fn ui_state_invalidation<'a>(keys: impl IntoIterator<Item = &'a String>) -> RegionInvalidation {
     let mut change = RegionInvalidation::default();
-    let (Some(before), Some(after)) = (before, after) else {
-        change.all = before != after;
-        return change;
-    };
-    for key in before
-        .keys()
-        .chain(after.keys())
-        .filter(|key| before.get(*key) != after.get(*key))
-    {
+    for key in keys {
         if let Some(id) = key
             .strip_prefix("session:prompt-draft:v1:tab:")
             .and_then(|value| value.parse::<Uuid>().ok())
@@ -251,52 +289,696 @@ mod tests {
     #[test]
     fn region_events_narrow_draft_and_read_state_echoes() {
         let tab = TabId(Uuid::from_u128(1));
-        let key = storage_key(tab);
-        let before = serde_json::Map::new();
-        let mut after = before.clone();
-        after.insert(key, serde_json::json!({"content":"typed"}));
-        let draft = ui_state_invalidation(Some(&before), Some(&after));
+        let draft = ui_state_invalidation([&storage_key(tab)]);
         assert!(!draft.all);
         assert_eq!(draft.regions, HashSet::from([Region::Composer(tab)]));
-        let mut read = before.clone();
-        read.insert(
-            crate::session_read_state::STORAGE_KEY.into(),
-            serde_json::json!({"seen":1}),
-        );
-        let read = ui_state_invalidation(Some(&before), Some(&read));
+        let read = ui_state_invalidation([&crate::session_read_state::STORAGE_KEY.to_owned()]);
         assert!(!read.all);
         assert_eq!(
             read.regions,
             HashSet::from([Region::Sidebar, Region::TopBar, Region::Edge])
         );
-        let same = ui_state_invalidation(Some(&after), Some(&after));
-        assert!(!same.all);
-        assert!(same.regions.is_empty());
-        after.insert("unknown-layout-setting".into(), serde_json::json!(true));
+        let none = ui_state_invalidation(std::iter::empty());
+        assert!(!none.all);
+        assert!(none.regions.is_empty());
         assert!(
-            ui_state_invalidation(Some(&before), Some(&after)).all,
+            ui_state_invalidation([&"unknown-layout-setting".to_owned()]).all,
             "new layout/settings keys retain conservative invalidation"
         );
     }
-    #[test]
-    fn region_read_marks_refresh_every_status_indicator() {
-        let before = serde_json::Map::new();
-        let mut after = before.clone();
-        after.insert(
-            crate::session_read_state::STORAGE_KEY.into(),
-            serde_json::json!({"seen":1}),
-        );
-        let change = ui_state_invalidation(Some(&before), Some(&after));
+}
+
+/// What a window redraws when the services publish session data.
+#[cfg(test)]
+mod window_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::shell::test_host::{open_fixture_project, open_window};
+
+    struct Fixture {
+        shell: Entity<ChroShell>,
+        first: (TaskId, TabId),
+        second: (TaskId, TabId),
+    }
+
+    /// A window showing two sessions of one project in two tabs, with every
+    /// feed so far applied.
+    fn two_open_sessions(cx: &mut gpui::TestAppContext) -> (Fixture, gpui::VisualTestContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let project = open_fixture_project(&shell, &mut window_cx);
+        let (first, second) = window_cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let now = shell.utc_now();
+                let tasks = ["First", "Second"].map(|title| {
+                    let mut task =
+                        optimistic_new_task_row(TabId(Uuid::new_v4()), project, title.into(), now);
+                    task.status = backend_protocol::TaskStatus::Completed;
+                    task
+                });
+                shell.api.publish_tasks(tasks.to_vec());
+                let feed = shell.feed.take().unwrap();
+                shell.apply_ui_feed(feed, cx);
+                let mut opened = tasks.iter().map(|task| {
+                    shell.open_session(task.id, task.title.clone(), cx);
+                    let tab = shell
+                        .workspace
+                        .layout
+                        .tabs()
+                        .into_iter()
+                        .find(|tab| {
+                            matches!(tab.kind, TabKind::Session { task_id: Some(id), .. } if id == task.id)
+                        })
+                        .expect("a session tab")
+                        .id;
+                    (task.id, tab)
+                });
+                (opened.next().unwrap(), opened.next().unwrap())
+            })
+        });
+        window_cx.run_until_parked();
+        settle(&shell, &mut window_cx);
+        (
+            Fixture {
+                shell,
+                first,
+                second,
+            },
+            window_cx,
+        )
+    }
+
+    /// Every region the window can show: the fixed ones and each tab's.
+    fn every_region(shell: &ChroShell) -> Vec<Region> {
+        let mut regions = vec![
+            Region::TopBar,
+            Region::Tooltip,
+            Region::Sidebar,
+            Region::Center,
+            Region::RightDock,
+        ];
+        for tab in shell.surface_tabs() {
+            regions.extend([
+                Region::Session(tab.id),
+                Region::SessionHeader(tab.id),
+                Region::Transcript(tab.id),
+                Region::Composer(tab.id),
+            ]);
+        }
+        regions
+    }
+
+    /// Applies what the services published since the window's last feed and
+    /// returns the regions whose views were told to redraw, however the
+    /// news reached them (the shell's feed classification or a store they
+    /// subscribe to). Every region has a view first, drawn or not.
+    fn settle(shell: &Entity<ChroShell>, cx: &mut gpui::VisualTestContext) -> RegionInvalidation {
+        redraws(shell, cx, |shell, cx| {
+            if let Some(feed) = shell.feed.take() {
+                shell.apply_ui_feed(feed, cx);
+            }
+        })
+    }
+
+    /// The regions whose views were told to redraw for `change`.
+    fn redraws(
+        shell: &Entity<ChroShell>,
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut ChroShell, &mut Context<ChroShell>),
+    ) -> RegionInvalidation {
+        let all = Rc::new(Cell::new(false));
+        let _subscription = cx.update(|_, cx| {
+            let all = all.clone();
+            cx.subscribe(shell, move |_, change: &RegionInvalidation, _| {
+                all.set(all.get() || change.all);
+            })
+        });
+        let before = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                for region in every_region(shell) {
+                    shell.region(region, gpui::StyleRefinement::default(), cx);
+                }
+                shell.region_notifications(cx)
+            })
+        });
+        cx.update(|_, cx| shell.update(cx, change));
+        cx.run_until_parked();
+        let after = cx.update(|_, cx| shell.read(cx).region_notifications(cx));
+        RegionInvalidation {
+            all: all.get(),
+            regions: after
+                .into_iter()
+                .filter(|(region, count)| before.get(region).is_none_or(|was| count > was))
+                .map(|(region, _)| region)
+                .collect(),
+        }
+    }
+
+    fn conversation(tab: TabId) -> [Region; 3] {
+        [
+            Region::Transcript(tab),
+            Region::SessionHeader(tab),
+            Region::Composer(tab),
+        ]
+    }
+
+    #[gpui::test]
+    fn a_changed_task_record_redraws_the_lists_and_its_own_conversation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.first;
+        let mut record = cx.update(|_, cx| {
+            fixture
+                .shell
+                .read(cx)
+                .sessions
+                .read(cx)
+                .backend_task(task)
+                .cloned()
+                .unwrap()
+        });
+        record.title = "Renamed".into();
+        cx.update(|_, cx| fixture.shell.read(cx).api.publish_task_record(record));
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        for region in [Region::TopBar, Region::Sidebar]
+            .into_iter()
+            .chain(conversation(tab))
+        {
+            assert!(change.regions.contains(&region), "{region:?} in {change:?}");
+        }
+        for region in conversation(fixture.second.1) {
+            assert!(
+                !change.regions.contains(&region),
+                "{region:?} in {change:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn region_views_redraw_from_the_session_store_they_subscribe_to(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.first;
+        // A live log attaches straight in the store, past the shell's feed:
+        // the session now runs, which its lists and conversation show.
+        let run = backend_protocol::RunId::from_uuid(Uuid::from_u128(11));
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.sessions.update(cx, |sessions, cx| {
+                sessions.apply_feed(
+                    crate::services::SessionFeedDelta {
+                        streaming_run_ids: HashMap::from([(task, Some(run))]),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
+        let expected = [Region::TopBar, Region::Sidebar]
+            .into_iter()
+            .chain(conversation(tab))
+            .collect::<HashSet<_>>();
+        assert_eq!(change.regions, expected, "{change:?}");
+    }
+
+    /// A relative-time label crossing a boundary changes how the session
+    /// lists read and nothing else.
+    #[gpui::test]
+    fn a_relative_time_boundary_redraws_only_the_session_lists(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.sessions.update(cx, |sessions, cx| {
+                sessions.apply_feed(
+                    crate::services::SessionFeedDelta {
+                        relative_times: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
         assert_eq!(
             change.regions,
-            HashSet::from([Region::Sidebar, Region::TopBar, Region::Edge])
+            HashSet::from([Region::TopBar, Region::Sidebar]),
+            "{change:?}"
         );
-        assert!(!change.all);
     }
-    #[test]
-    fn region_events_detect_task_removal_as_well_as_content_change() {
-        let before = HashMap::from([(1, "same"), (2, "old"), (3, "removed")]);
-        let after = HashMap::from([(1, "same"), (2, "new"), (4, "added")]);
-        assert_eq!(changed_keys(&before, &after), HashSet::from([2, 3, 4]));
+
+    /// The language, theme and editor font are how every region draws.
+    #[gpui::test]
+    fn a_settings_change_redraws_every_region(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.settings.update(cx, |settings, cx| {
+                settings.apply_feed(
+                    crate::services::SettingsFeedDelta {
+                        notification_config: Some(
+                            crate::services::NotificationConfigState::Failed {
+                                last_good: None,
+                                error: "offline".into(),
+                            },
+                        ),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        let every = cx.update(|_, cx| every_region(fixture.shell.read(cx)));
+        assert_eq!(
+            change.regions,
+            every.into_iter().collect::<HashSet<_>>(),
+            "{change:?}"
+        );
+    }
+
+    /// The agent CLI status shows in the top bar's agent menu only.
+    #[gpui::test]
+    fn an_agent_status_change_redraws_only_the_top_bar(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.agents.update(cx, |agents, cx| {
+                agents.apply_feed(
+                    crate::services::AgentFeedDelta {
+                        cli_status: Some(crate::services::CliStatusState::Loading(None)),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
+        assert_eq!(
+            change.regions,
+            HashSet::from([Region::TopBar]),
+            "{change:?}"
+        );
+    }
+
+    /// The executor catalog is what each session's header and composer
+    /// pick a profile and model from.
+    #[gpui::test]
+    fn a_catalog_change_redraws_every_session_header_and_composer(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.agents.update(cx, |agents, cx| {
+                agents.apply_feed(
+                    crate::services::AgentFeedDelta {
+                        executor_catalog: Some(crate::services::ExecutorCatalogState::Failed(
+                            "offline".into(),
+                        )),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
+        let expected = cx.update(|_, cx| {
+            every_region(fixture.shell.read(cx))
+                .into_iter()
+                .filter(|region| matches!(region, Region::SessionHeader(_) | Region::Composer(_)))
+                .collect::<HashSet<_>>()
+        });
+        for tab in [fixture.first.1, fixture.second.1] {
+            assert!(expected.contains(&Region::Composer(tab)));
+        }
+        assert_eq!(change.regions, expected, "{change:?}");
+    }
+
+    #[gpui::test]
+    fn a_run_change_redraws_only_that_sessions_conversation(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.second;
+        cx.update(|_, cx| {
+            fixture
+                .shell
+                .read(cx)
+                .api
+                .publish_task_runs(task, Vec::new())
+        });
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        assert_eq!(
+            change.regions,
+            HashSet::from(conversation(tab)),
+            "{change:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn an_approval_change_redraws_only_that_sessions_conversation(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.first;
+        let run = backend_protocol::RunId::from_uuid(Uuid::from_u128(7));
+        cx.update(|_, cx| {
+            fixture
+                .shell
+                .read(cx)
+                .api
+                .publish_run_approvals(task, run, Vec::new())
+        });
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        assert_eq!(
+            change.regions,
+            HashSet::from(conversation(tab)),
+            "{change:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn an_unrelated_result_redraws_no_session_region(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (_, tab) = fixture.first;
+        cx.update(|_, cx| {
+            fixture.shell.read(cx).api.publish_composer_suggestions(
+                crate::services::ComposerSuggestionResult {
+                    tab_id: tab.as_uuid(),
+                    generation: 0,
+                    kind: crate::services::ComposerSuggestionKind::At,
+                    result: Err("offline".into()),
+                },
+            )
+        });
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        assert_eq!(change.regions, HashSet::from([Region::Composer(tab)]));
+    }
+
+    fn modified(path: &str) -> backend_protocol::WorkingDiffEntry {
+        backend_protocol::WorkingDiffEntry {
+            path: path.into(),
+            diff: backend_protocol::Diff {
+                change: backend_protocol::DiffChangeKind::Modified,
+                old_path: None,
+                new_path: None,
+                old_content: Some("old".into()),
+                new_content: Some("new".into()),
+                content_omitted: false,
+                additions: Some(1),
+                deletions: Some(1),
+                is_binary: false,
+                content_signature: None,
+            },
+        }
+    }
+
+    /// Publishes a review of the fixture project listing `paths` as changed.
+    fn publish_review(
+        shell: &Entity<ChroShell>,
+        scope: backend_protocol::GitScope,
+        paths: &[&str],
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            let api = shell.read(cx).api.clone();
+            let generation =
+                api.request_review_refresh(scope, crate::review_state::RefreshTrigger::User);
+            api.publish_review_refresh(
+                scope,
+                generation,
+                Ok(crate::review_state::ReviewSnapshot {
+                    working_diffs: paths.iter().map(|path| modified(path)).collect(),
+                    ..Default::default()
+                }),
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_review_change_redraws_the_right_dock_and_resizes_its_diff_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let project = cx.update(|_, cx| {
+            fixture
+                .shell
+                .read(cx)
+                .sessions
+                .read(cx)
+                .backend_projects()
+                .first()
+                .map(|project| project.id)
+                .unwrap()
+        });
+        let scope = backend_protocol::GitScope::Project(project);
+        publish_review(&fixture.shell, scope, &["a.rs", "b.rs"], &mut cx);
+        settle(&fixture.shell, &mut cx);
+        let list = cx.update(|_, cx| fixture.shell.read(cx).diff_list_state(scope, 2));
+
+        publish_review(&fixture.shell, scope, &["a.rs", "b.rs", "c.rs"], &mut cx);
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        assert!(change.regions.contains(&Region::RightDock), "{change:?}");
+        for region in [Region::TopBar, Region::Sidebar] {
+            assert!(
+                !change.regions.contains(&region),
+                "{region:?} in {change:?}"
+            );
+        }
+        assert_eq!(
+            list.item_count(),
+            3,
+            "the diff list follows the changed repository's entries"
+        );
+    }
+
+    #[gpui::test]
+    fn region_views_redraw_from_the_workspace_store_they_subscribe_to(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let project =
+            cx.update(|_, cx| fixture.shell.read(cx).sessions.read(cx).backend_projects()[0].id);
+        // A file tree arrives straight in the store, past the shell's feed:
+        // only the dock that lists files shows it.
+        let change = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.workspace_store.update(cx, |workspace, cx| {
+                workspace.apply_feed(
+                    crate::services::WorkspaceFeedDelta {
+                        trees: HashMap::from([(
+                            backend_protocol::WorkspaceScope::Project(project),
+                            WorkspaceTreeState::Loading,
+                        )]),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
+        assert_eq!(change.regions, HashSet::from([Region::RightDock]));
+    }
+
+    #[gpui::test]
+    fn a_review_of_a_sessions_run_redraws_its_composer(cx: &mut gpui::TestAppContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.first;
+        let mut record =
+            crate::shell::tests::run_fixture(13, backend_protocol::RunStatus::Completed, 1);
+        record.task_id = task;
+        let run = record.id;
+        cx.update(|_, cx| {
+            fixture
+                .shell
+                .read(cx)
+                .api
+                .publish_task_runs(task, vec![record])
+        });
+        settle(&fixture.shell, &mut cx);
+
+        // The run's review reports, say, a conflict: its tray is in the
+        // composer.
+        publish_review(
+            &fixture.shell,
+            backend_protocol::GitScope::Run(run),
+            &["a.rs"],
+            &mut cx,
+        );
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(!change.all, "{change:?}");
+        assert!(
+            change.regions.contains(&Region::Composer(tab)),
+            "{change:?}"
+        );
+        assert!(
+            !change.regions.contains(&Region::Composer(fixture.second.1)),
+            "{change:?}"
+        );
+        assert!(!change.regions.contains(&Region::Sidebar), "{change:?}");
+    }
+
+    #[gpui::test]
+    fn the_file_pane_redraws_from_the_document_store_for_its_own_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let scope = cx.update(|_, cx| {
+            let project = fixture.shell.read(cx).sessions.read(cx).backend_projects()[0].id;
+            backend_protocol::WorkspaceScope::Project(project)
+        });
+        cx.update(|_, cx| {
+            fixture.shell.update(cx, |shell, cx| {
+                shell.open_workspace_file(scope, "notes.md".into(), cx)
+            })
+        });
+        settle(&fixture.shell, &mut cx);
+        let read = |path: &str| {
+            HashMap::from([(
+                FileResourceKey::new(scope, path).expect("a workspace path"),
+                FileDocumentState::Ready(backend_protocol::ProjectFile {
+                    relative_path: path.into(),
+                    content: "on disk".into(),
+                    size: 7,
+                    truncated: false,
+                    modified_at: None,
+                    revision: Some("disk-1".into()),
+                }),
+            )])
+        };
+
+        // Another file is read: nothing shows it.
+        let other = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.documents.update(cx, |documents, cx| {
+                documents.apply_feed(read("todo.md"), HashMap::new(), cx);
+            });
+        });
+        assert!(!other.all, "{other:?}");
+        assert!(other.regions.is_empty(), "{other:?}");
+
+        // The open file is read: its pane redraws, and nothing else.
+        let own = redraws(&fixture.shell, &mut cx, |shell, cx| {
+            shell.documents.update(cx, |documents, cx| {
+                documents.apply_feed(read("notes.md"), HashMap::new(), cx);
+            });
+        });
+        assert!(!own.all, "{own:?}");
+        assert_eq!(own.regions, HashSet::from([Region::Center]), "{own:?}");
+    }
+
+    #[gpui::test]
+    fn an_unrelated_feed_update_does_not_rerun_the_conversation_projection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (task, tab) = fixture.second;
+        let say = |text: &'static str, run: u128, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let shell = fixture.shell.read(cx);
+                let run = backend_protocol::RunId::from_uuid(Uuid::from_u128(run));
+                let now = shell.utc_now();
+                let entry =
+                    crate::shell::session::optimistic_conversation_entry(tab, run, text, now);
+                shell
+                    .api
+                    .publish_run_conversation(task, run, now, vec![entry]);
+            });
+        };
+        let builds = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                fixture
+                    .shell
+                    .read(cx)
+                    .conversation_views
+                    .row_projection_builds
+                    .get()
+            })
+        };
+        say("Hello", 21, &mut cx);
+        settle(&fixture.shell, &mut cx);
+        let projected = builds(&mut cx);
+        assert!(projected > 0, "the open conversation was projected");
+
+        let project =
+            cx.update(|_, cx| fixture.shell.read(cx).sessions.read(cx).backend_projects()[0].id);
+        type Publish = Box<dyn Fn(&crate::services::SharedApiState)>;
+        let unrelated: Vec<(&str, Publish)> = vec![
+            (
+                "an image no open conversation shows",
+                Box::new(|api| {
+                    api.publish_image_metadata(
+                        "/elsewhere/picture.png".into(),
+                        crate::services::ImageMetadataState::Loading,
+                    )
+                }),
+            ),
+            (
+                "the agent CLI status",
+                Box::new(|api| api.publish_cli_status(Err("offline".into()))),
+            ),
+            (
+                "the agent catalog",
+                Box::new(|api| {
+                    api.publish_executor_catalog(crate::services::ExecutorCatalogState::Failed(
+                        "offline".into(),
+                    ))
+                }),
+            ),
+            (
+                "a pinned session",
+                Box::new(|api| {
+                    api.set_ui_value(
+                        crate::session_preferences::PIN_STORAGE_KEY.into(),
+                        Some(serde_json::json!({})),
+                    )
+                }),
+            ),
+            (
+                "a review of the project",
+                Box::new(move |api| {
+                    let scope = backend_protocol::GitScope::Project(project);
+                    let generation = api
+                        .request_review_refresh(scope, crate::review_state::RefreshTrigger::User);
+                    api.publish_review_refresh(scope, generation, Ok(Default::default()));
+                }),
+            ),
+        ];
+        for (label, publish) in unrelated {
+            cx.update(|_, cx| publish(&fixture.shell.read(cx).api));
+            let change = settle(&fixture.shell, &mut cx);
+            assert!(
+                !change.all && !change.regions.contains(&Region::Transcript(tab)),
+                "{label} redrew the transcript: {change:?}"
+            );
+            assert_eq!(
+                builds(&mut cx),
+                projected,
+                "{label} re-ran the conversation projection"
+            );
+        }
+
+        // A new turn of the conversation does.
+        say("Again", 22, &mut cx);
+        settle(&fixture.shell, &mut cx);
+        assert!(builds(&mut cx) > projected);
+
+        // So does an answer about an image the conversation shows.
+        let image = ".chro-context/shot.png";
+        say("![shot](.chro-context/shot.png)", 23, &mut cx);
+        settle(&fixture.shell, &mut cx);
+        let shown = builds(&mut cx);
+        cx.update(|_, cx| {
+            fixture.shell.read(cx).api.publish_image_metadata(
+                image.into(),
+                crate::services::ImageMetadataState::Failed("missing".into()),
+            )
+        });
+        let change = settle(&fixture.shell, &mut cx);
+        assert!(
+            change.regions.contains(&Region::Transcript(tab)),
+            "{change:?}"
+        );
+        assert!(
+            !change
+                .regions
+                .contains(&Region::Transcript(fixture.first.1)),
+            "{change:?}"
+        );
+        assert!(builds(&mut cx) > shown);
     }
 }

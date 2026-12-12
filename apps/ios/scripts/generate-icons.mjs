@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Generates the app's icon assets from lucide-static (the same lucide version the
-// desktop ships) as template vector images: Assets.xcassets/Lucide/<name>.imageset.
-// Only the icons the app uses are generated; add a name to ICONS and rerun.
+// Generates the app's icon glyphs from lucide-static (the same lucide version the
+// desktop ships): assets/lucide/<name>.svg, which build.rs embeds. Only the icons
+// the app uses are generated; add a name to ICONS and rerun.
 //
 //   node apps/ios/scripts/generate-icons.mjs
 //
@@ -9,7 +9,7 @@
 // (asset "<name>-sw<width>"), for the few places the mock draws a heavier glyph.
 //
 // It also draws the committed session icon paths on a 24-unit grid, stroked
-// at 1.4 with round caps, into Assets.xcassets/SessionIcon/<name>.imageset.
+// at 1.4 with round caps, into assets/session-icons/<name>.svg.
 // The path catalog was preserved from the final web desktop release.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync, readdirSync } from "node:fs";
@@ -46,8 +46,8 @@ const ICONS = [
 ];
 
 const here = dirname(fileURLToPath(import.meta.url));
-const catalog = join(here, "..", "ChroMobile", "Resources", "Assets.xcassets");
-const folder = join(catalog, "Lucide");
+const assets = join(here, "..", "assets");
+const folder = join(assets, "lucide");
 
 const work = mkdtempSync(join(tmpdir(), "lucide-static-"));
 try {
@@ -58,25 +58,17 @@ try {
 
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "Contents.json"), json({ info: { author: "xcode", version: 1 }, properties: { "provides-namespace": true } }));
 
   for (const spec of ICONS) {
     const [name, width] = spec.split("@");
     const file = join(source, `${name}.svg`);
     if (!existsSync(file)) throw new Error(`lucide-static ${LUCIDE_VERSION} has no icon "${name}"`);
     let svg = readFileSync(file, "utf8").replace(/<!--[\s\S]*?-->\s*/g, "").replace(/\sclass="[^"]*"/, "");
-    // The asset compiler does not resolve currentColor; template rendering only uses the alpha.
+    // GPUI tints a glyph by its alpha, so the stroke colour only has to be opaque.
     svg = svg.replaceAll('"currentColor"', '"#000000"');
     if (width) svg = svg.replace(/stroke-width="[^"]*"/, `stroke-width="${width}"`);
     const asset = width ? `${name}-sw${width.replace(".", "_")}` : name;
-    const set = join(folder, `${asset}.imageset`);
-    mkdirSync(set, { recursive: true });
-    writeFileSync(join(set, `${asset}.svg`), svg);
-    writeFileSync(join(set, "Contents.json"), json({
-      images: [{ filename: `${asset}.svg`, idiom: "universal" }],
-      info: { author: "xcode", version: 1 },
-      properties: { "preserves-vector-representation": true, "template-rendering-intent": "template" },
-    }));
+    writeFileSync(join(folder, `${asset}.svg`), svg);
   }
   console.log(`generated ${ICONS.length} lucide ${LUCIDE_VERSION} icons in ${folder}`);
 } finally {
@@ -84,27 +76,15 @@ try {
 }
 
 const sessionIcons = JSON.parse(readFileSync(join(here, "assets", "session-icons.json"), "utf8"));
-const sessionFolder = join(catalog, "SessionIcon");
+const sessionFolder = join(assets, "session-icons");
 rmSync(sessionFolder, { recursive: true, force: true });
 mkdirSync(sessionFolder, { recursive: true });
-writeFileSync(join(sessionFolder, "Contents.json"), json({ info: { author: "xcode", version: 1 }, properties: { "provides-namespace": true } }));
 for (const name of Object.keys(sessionIcons)) {
   const svg = [
     '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000"',
     ' stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">',
     `<path d="${sessionIcons[name]}"/></svg>\n`,
   ].join("");
-  const set = join(sessionFolder, `${name}.imageset`);
-  mkdirSync(set, { recursive: true });
-  writeFileSync(join(set, `${name}.svg`), svg);
-  writeFileSync(join(set, "Contents.json"), json({
-    images: [{ filename: `${name}.svg`, idiom: "universal" }],
-    info: { author: "xcode", version: 1 },
-    properties: { "preserves-vector-representation": true, "template-rendering-intent": "template" },
-  }));
+  writeFileSync(join(sessionFolder, `${name}.svg`), svg);
 }
 console.log(`generated ${Object.keys(sessionIcons).length} session icons in ${sessionFolder}`);
-
-function json(value) {
-  return `${JSON.stringify(value, null, 2)}\n`;
-}

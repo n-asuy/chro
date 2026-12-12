@@ -9,14 +9,9 @@
 use std::path::PathBuf;
 
 use db::models::TaskRecord;
-use runtime::Runtime;
 use serde::Serialize;
-use sysinfo::System;
 
 use crate::{session_processes, LocalRuntime};
-
-/// How many ignored file names a keep reason carries for display.
-const IGNORED_FILE_EXAMPLES: usize = 3;
 
 /// Why a worktree chro would have removed was kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -49,23 +44,26 @@ pub enum KeepReason {
 /// Checks and removes worktrees against the live runtime.
 pub(crate) struct WorktreeReclaimer<'a> {
     runtime: &'a LocalRuntime,
-    system: System,
 }
 
 impl<'a> WorktreeReclaimer<'a> {
     pub(crate) fn new(runtime: &'a LocalRuntime) -> Self {
-        Self {
-            runtime,
-            system: System::new(),
-        }
+        Self { runtime }
     }
 
     /// Why the worktree at `path` must stay, or `None` when it may go.
     pub(crate) async fn keep_reason(&mut self, path: &str) -> Option<KeepReason> {
-        let worktree = PathBuf::from(path);
-        let processes = tokio::task::block_in_place(|| {
-            session_processes::processes_using(&mut self.system, &worktree)
-        });
+        // Retain the archive report's detailed process locations; deletion
+        // independently checks again after reserving the worktree.
+        let target = PathBuf::from(path);
+        let processes = match tokio::task::spawn_blocking(move || {
+            session_processes::processes_using(&mut sysinfo::System::new(), &target)
+        })
+        .await
+        {
+            Ok(processes) => processes,
+            Err(_) => return Some(KeepReason::GitStatusUnavailable),
+        };
         if !processes.is_empty() {
             return Some(KeepReason::ProcessesRunning {
                 processes: processes
@@ -74,27 +72,23 @@ impl<'a> WorktreeReclaimer<'a> {
                     .collect(),
             });
         }
-
-        let git = self.runtime.git().clone();
-        let paths = vec![path.to_string()];
-        let checked = tokio::task::spawn_blocking(move || {
-            let uncommitted = runtime::count_uncommitted_files(&git, &paths)?;
-            if uncommitted > 0 {
-                return Some(Err(uncommitted));
+        match self
+            .runtime
+            .worktree()
+            .check_removal_safety(&PathBuf::from(path))
+            .await
+        {
+            Ok(()) => None,
+            Err(worktree::WorktreeError::UncommittedChanges { files }) => {
+                Some(KeepReason::UncommittedChanges { files })
             }
-            git.ignored_files(&worktree).ok().map(Ok)
-        })
-        .await
-        .ok()
-        .flatten();
-        match checked {
-            None => Some(KeepReason::GitStatusUnavailable),
-            Some(Err(files)) => Some(KeepReason::UncommittedChanges { files }),
-            Some(Ok(ignored)) if ignored.is_empty() => None,
-            Some(Ok(ignored)) => Some(KeepReason::IgnoredFiles {
-                files: ignored.len(),
-                examples: ignored.into_iter().take(IGNORED_FILE_EXAMPLES).collect(),
-            }),
+            Err(worktree::WorktreeError::IgnoredFiles { files, examples }) => {
+                Some(KeepReason::IgnoredFiles { files, examples })
+            }
+            Err(worktree::WorktreeError::ProcessesRunning { processes }) => {
+                Some(KeepReason::ProcessesRunning { processes })
+            }
+            Err(_) => Some(KeepReason::GitStatusUnavailable),
         }
     }
 

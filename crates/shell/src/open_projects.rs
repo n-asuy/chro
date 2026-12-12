@@ -114,19 +114,24 @@ pub fn sync_route_project(
     }
 }
 
-/// Feed reconciliation may refresh an open entry, but cannot reopen one the user removed.
+/// Feed reconciliation may refresh an open entry, but cannot reopen one the
+/// user removed. The scratch project is dropped: an entry for it can only be
+/// left over from a build that mistook it for a repository.
 pub fn refresh(
     entries: &[OpenProjectTab],
     projects: &[backend_protocol::Project],
 ) -> Vec<OpenProjectTab> {
     entries
         .iter()
-        .map(|entry| {
-            projects
+        .filter_map(|entry| {
+            match projects
                 .iter()
                 .find(|project| project.id.to_string() == entry.id)
-                .map(from_project)
-                .unwrap_or_else(|| entry.clone())
+            {
+                Some(project) if project.is_general => None,
+                Some(project) => Some(from_project(project)),
+                None => Some(entry.clone()),
+            }
         })
         .collect()
 }
@@ -360,6 +365,7 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         backend_protocol::Task {
+            title_pinned: false,
             id: backend_protocol::TaskId::from_uuid(uuid::Uuid::new_v4()),
             slug: None,
             project_id: project.id,
@@ -478,6 +484,17 @@ mod tests {
         let persisted = vec![from_project(&repo), from_project(&general)];
         assert_eq!(
             ids(&sync_route_project(&persisted, &general)),
+            [repo.id.to_string()]
+        );
+    }
+
+    #[test]
+    fn refresh_drops_a_scratch_project_that_slipped_into_the_list() {
+        let repo = backend_project(1, "Repo", false);
+        let general = backend_project(2, "General", true);
+        let persisted = vec![from_project(&repo), from_project(&general)];
+        assert_eq!(
+            ids(&refresh(&persisted, &[repo.clone(), general])),
             [repo.id.to_string()]
         );
     }

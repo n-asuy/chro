@@ -3,7 +3,6 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 
@@ -121,23 +120,27 @@ async fn read_path_from_shell(shell: &Path) -> Option<OsString> {
         return None;
     }
 
-    let mut cmd = process::tokio_command(shell);
-    if let Some(name) = shell.file_name().and_then(|n| n.to_str())
+    let mut args = Vec::new();
+    if let Some(name) = shell.file_name().and_then(|name| name.to_str())
         && matches!(name, "zsh" | "bash")
     {
-        cmd.arg("-l");
+        args.push("-l".into());
     }
-
-    cmd.arg("-c")
-        .arg(script_for_shell(shell))
-        .env("TERM", "dumb")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let output = match timeout(PATH_REFRESH_TIMEOUT, cmd.output()).await {
-        Ok(Ok(output)) => output,
-        _ => return None,
-    };
+    args.extend(["-c".into(), script_for_shell(shell)]);
+    let child = crate::spawn::spawn_resolved(
+        crate::spawn::Invocation {
+            program: shell.to_path_buf(),
+            args,
+        },
+        None,
+        crate::env::EnvPolicy::helper().set("TERM", "dumb"),
+        crate::spawn::StdioPlan::output(),
+    )
+    .ok()?;
+    let output = timeout(PATH_REFRESH_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
 
     if !output.status.success() {
         return None;
@@ -232,21 +235,31 @@ async fn get_login_shell_path() -> Option<OsString> {
 
 #[cfg(windows)]
 async fn read_path_from_powershell(exe: &str) -> Option<OsString> {
-    let mut cmd = process::tokio_command(exe);
-    cmd.arg("-NoLogo")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-Command")
-        .arg(WINDOWS_PATH_SCRIPT)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let output = match timeout(PATH_REFRESH_TIMEOUT, cmd.output()).await {
-        Ok(Ok(output)) => output,
-        _ => return None,
-    };
+    let child = crate::spawn::spawn_resolved(
+        crate::spawn::Invocation {
+            program: exe.into(),
+            args: [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_PATH_SCRIPT,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        },
+        None,
+        crate::env::EnvPolicy::helper(),
+        crate::spawn::StdioPlan::output(),
+    )
+    .ok()?;
+    let output = timeout(PATH_REFRESH_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
 
     if !output.status.success() {
         return None;

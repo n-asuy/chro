@@ -12,21 +12,20 @@ use db::{
     models::{SessionLocation, TaskContextRef, TaskRecord, TaskRun},
     types::RunStatus,
 };
-use executors::{
-    executors::{hermes::Hermes, BaseCodingAgent, StandardCodingAgentExecutor},
-    profile::ExecutorProfileId,
-};
+use executors::executors::{hermes::Hermes, StandardCodingAgentExecutor};
 use local_runtime::{
     remote_host::{RemoteHosts, RemoteTurnTiming},
     LocalRuntime,
 };
-use log_types::{fold_conversation_patches, LogEntry, NormalizedEntry, NormalizedEntryType};
-use runtime::{
-    ExecutionSessionStart, Runtime, RuntimeError, SendTaskMessageParams,
-    StartExecutionSessionParams, TaskService, WhenBusy,
+use local_runtime::{
+    ExecutionSessionStart, RuntimeError, SendTaskMessageParams, StartExecutionSessionParams,
+    TaskService, WhenBusy,
 };
+use log_types::{fold_conversation_patches, LogEntry, NormalizedEntry, NormalizedEntryType};
 use serde_json::{json, Value};
-use server_contract::{ExecutionLocation, RemoteHostId, UpdateRemoteHost};
+use server_contract::{
+    BaseCodingAgent, ExecutionLocation, ExecutorProfileId, RemoteHostId, UpdateRemoteHost,
+};
 
 use super::{fake_hermes::FakeHermes, support};
 
@@ -171,9 +170,8 @@ async fn a_turn_runs_on_the_host_and_a_follow_up_continues_its_conversation() {
     assert_eq!(run.status, RunStatus::Completed);
     assert_eq!(run.executor_job_id.as_deref(), Some(remote.as_str()));
     assert_eq!(run.branch_name, None, "a host turn has no branch");
-    let label: ExecutorProfileId =
-        serde_json::from_str(run.executor_label.as_deref().unwrap()).unwrap();
-    assert_eq!(label.executor, BaseCodingAgent::Hermes);
+    let agent = run.executor.as_ref().unwrap();
+    assert_eq!(agent.executor, BaseCodingAgent::Hermes);
     assert_eq!(
         SessionLocation::get(s.runtime.db().pool(), started.task.id)
             .await
@@ -246,7 +244,7 @@ async fn approvals_are_answered_through_the_approvals_service() {
                    "choices": ["once", "deny", "session", "always"]}),
         );
         let approval = loop {
-            let pending = s.runtime.approvals().pending().await;
+            let pending = s.runtime.approvals().pending().await.unwrap();
             if let Some(approval) = pending.into_iter().find(|a| a.task_run_id == run_id) {
                 break approval;
             }
@@ -257,6 +255,7 @@ async fn approvals_are_answered_through_the_approvals_service() {
             .approvals()
             .request(&approval.approval_id)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(request.tool_input["command"], command);
         assert_eq!(request.tool_input["description"], "recursive delete");
@@ -317,7 +316,7 @@ async fn stopping_a_turn_stops_the_run_on_the_host() {
         &remote,
         json!({"event": "message.delta", "delta": "Working"}),
     );
-    s.runtime.cancel_execution(run_id).await.unwrap();
+    s.runtime.stop_run(run_id).await.unwrap().await;
     let run = finished(&s.runtime, run_id).await;
     assert_eq!(run.status, RunStatus::Cancelled);
     assert_eq!(s.host.stops(), vec![remote]);
@@ -598,7 +597,7 @@ async fn deliver_queues_behind_a_running_host_turn() {
         )
         .await
         .unwrap();
-    assert!(matches!(outcome, runtime::SendOutcome::Queued { .. }));
+    assert!(matches!(outcome, local_runtime::SendOutcome::Queued { .. }));
     s.host
         .send(&remote, json!({"event": "run.completed", "output": "One."}));
     let second = s.host.wait_for_run(2).await;

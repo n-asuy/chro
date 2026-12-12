@@ -12,7 +12,12 @@
 //! reads, so log normalization is unchanged. `AskUserQuestion` becomes a chro
 //! question approval and its answers go back in `updatedInput.answers`; every
 //! other tool is allowed as is (permissions are already bypassed). Stdin is
-//! closed once the turn's `result` line arrives, which ends the process.
+//! closed once a `result` line arrives, which ends the process.
+//!
+//! The prompt's own `result` (one without an `origin`; side-channel turns a
+//! resumed session replays carry one) is the turn's outcome: `is_error`
+//! fails it, anything else succeeds. Output that ends before it reports
+//! nothing.
 
 use std::sync::Arc;
 
@@ -27,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::QUESTION_TOOL;
 use crate::{
     approvals::{ExecutorApprovalError, ExecutorApprovalService, QuestionStatus},
+    executors::{OutcomeSender, RunOutcome},
     stdout_dup::LogWriter,
 };
 
@@ -55,8 +61,9 @@ enum Line {
     ControlRequest { request_id: String, request: Value },
     /// Control bookkeeping with no log meaning (cancellations, responses).
     ControlOther,
-    /// The turn's final `result` line; logged, then stdin closes.
-    TurnResult,
+    /// A turn's final `result` line; logged, then stdin closes. `Some` for
+    /// the prompt's own turn, with its outcome.
+    TurnResult(Option<RunOutcome>),
     /// Anything else, logged as is.
     Log,
 }
@@ -74,9 +81,43 @@ fn classify(line: &str) -> Line {
             None => Line::ControlOther,
         },
         Some("control_response" | "control_cancel_request") => Line::ControlOther,
-        Some("result") => Line::TurnResult,
+        Some("result") => Line::TurnResult(prompt_turn_outcome(&value)),
         _ => Line::Log,
     }
+}
+
+/// The outcome a stream-json stdout line reports, when it is the `result`
+/// that ends the prompt's turn. Grok speaks the same dialect.
+pub(crate) fn result_line_outcome(line: &str) -> Option<RunOutcome> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("result") {
+        return None;
+    }
+    prompt_turn_outcome(&value)
+}
+
+/// The outcome a `result` line reports, when it ends the prompt's turn.
+/// Side-channel turns carry an `origin` and decide nothing.
+fn prompt_turn_outcome(result: &Value) -> Option<RunOutcome> {
+    if result.get("origin").is_some() {
+        return None;
+    }
+    if result.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return Some(RunOutcome::Succeeded);
+    }
+    let text = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    Some(RunOutcome::Failed {
+        reason: text("result")
+            .or_else(|| text("subtype"))
+            .unwrap_or("Claude Code reported an error.")
+            .to_string(),
+    })
 }
 
 fn success(request_id: &str, response: Value) -> Value {
@@ -131,6 +172,7 @@ pub(crate) struct ControlChannel {
     /// `None` once closed; responses after that are dropped.
     stdin: Mutex<Option<Stdin>>,
     log: LogWriter,
+    outcome: OutcomeSender,
     approvals: Option<Arc<dyn ExecutorApprovalService>>,
     cancel: CancellationToken,
 }
@@ -144,10 +186,12 @@ impl ControlChannel {
         approvals: Option<Arc<dyn ExecutorApprovalService>>,
         cancel: CancellationToken,
         prompt: &str,
+        outcome: OutcomeSender,
     ) -> JoinHandle<()> {
         let channel = Arc::new(Self {
             stdin: Mutex::new(Some(Box::new(stdin))),
             log,
+            outcome,
             approvals,
             // A child token: the run's cancellation reaches question waits,
             // while the channel ending its own waits leaves the run alone.
@@ -183,8 +227,11 @@ impl ControlChannel {
                             }));
                         }
                         Line::ControlOther => {}
-                        Line::TurnResult => {
+                        Line::TurnResult(ended) => {
                             self.mirror(&line).await;
+                            if let Some(ended) = ended {
+                                self.outcome.report(ended);
+                            }
                             self.close_stdin().await;
                         }
                         Line::Log => self.mirror(&line).await,
@@ -328,6 +375,7 @@ mod tests {
         cli_stdout: DuplexStream,
         cli_stdin: tokio::io::Lines<BufReader<DuplexStream>>,
         log: tokio::io::Lines<BufReader<DuplexStream>>,
+        outcome: crate::executors::OutcomeReceiver,
         task: JoinHandle<()>,
     }
 
@@ -335,6 +383,7 @@ mod tests {
         let (stdin_writer, stdin_reader) = duplex(64 * 1024);
         let (stdout_writer, stdout_reader) = duplex(64 * 1024);
         let (log_writer, log_reader) = duplex(64 * 1024);
+        let (outcome, outcome_rx) = OutcomeSender::channel();
         let task = ControlChannel::start(
             stdin_writer,
             stdout_reader,
@@ -342,13 +391,102 @@ mod tests {
             approvals,
             CancellationToken::new(),
             "Pick a name",
+            outcome,
         );
         Harness {
             cli_stdout: stdout_writer,
             cli_stdin: BufReader::new(stdin_reader).lines(),
             log: BufReader::new(log_reader).lines(),
+            outcome: outcome_rx,
             task,
         }
+    }
+
+    /// Feed `lines` to the channel, end the CLI's output, and return the
+    /// outcome it reported.
+    async fn outcome_after(
+        lines: Vec<Value>,
+    ) -> Result<RunOutcome, tokio::sync::oneshot::error::RecvError> {
+        let mut harness = start(None);
+        next_json(&mut harness.cli_stdin).await;
+        for line in lines {
+            emit(&mut harness, line).await;
+        }
+        drop(harness.cli_stdout);
+        let log = harness.log;
+        let drain = tokio::spawn(async move {
+            let mut log = log;
+            while log.next_line().await.ok().flatten().is_some() {}
+        });
+        harness.task.await.unwrap();
+        drain.await.unwrap();
+        harness.outcome.await
+    }
+
+    #[tokio::test]
+    async fn the_prompts_result_reports_success() {
+        let outcome = outcome_after(vec![json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "done",
+        })])
+        .await;
+        assert_eq!(outcome, Ok(RunOutcome::Succeeded));
+    }
+
+    #[tokio::test]
+    async fn an_error_result_fails_the_turn_with_its_text() {
+        let outcome = outcome_after(vec![json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "result": "API Error: Rate limited",
+        })])
+        .await;
+        assert_eq!(
+            outcome,
+            Ok(RunOutcome::Failed {
+                reason: "API Error: Rate limited".to_string()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_result_without_text_fails_with_its_subtype() {
+        let outcome = outcome_after(vec![json!({
+            "type": "result", "subtype": "error_max_turns", "is_error": true,
+        })])
+        .await;
+        assert_eq!(
+            outcome,
+            Ok(RunOutcome::Failed {
+                reason: "error_max_turns".to_string()
+            })
+        );
+    }
+
+    /// A resumed session replays side-channel turns (tagged with an `origin`)
+    /// before the prompt's own turn; their results do not end the run.
+    #[tokio::test]
+    async fn a_side_channel_result_does_not_decide_the_turn() {
+        let side_channel = json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "origin": { "kind": "task-notification" },
+        });
+        assert!(outcome_after(vec![side_channel.clone()]).await.is_err());
+        let outcome = outcome_after(vec![
+            side_channel,
+            json!({ "type": "result", "subtype": "success", "is_error": true, "result": "boom" }),
+        ])
+        .await;
+        assert_eq!(
+            outcome,
+            Ok(RunOutcome::Failed {
+                reason: "boom".to_string()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn output_ending_without_a_result_reports_nothing() {
+        let outcome = outcome_after(vec![json!({ "type": "assistant", "message": {} })]).await;
+        assert!(outcome.is_err(), "no result is not a success: {outcome:?}");
     }
 
     async fn emit(harness: &mut Harness, line: Value) {

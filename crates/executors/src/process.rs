@@ -5,6 +5,10 @@ use std::time::Duration;
 
 use command_group::AsyncGroupChild;
 
+/// How long each termination signal is given before the next, stronger one.
+#[cfg(unix)]
+pub const TERMINATE_STEP: Duration = Duration::from_secs(2);
+
 /// Terminal status of an execution process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExit {
@@ -55,7 +59,10 @@ impl ExecutionProcess {
         Ok(ProcessExit::from_exit_status(self.0.wait().await?))
     }
 
-    /// Best-effort termination of the process and everything it spawned.
+    /// Best-effort termination of the process and everything it spawned:
+    /// SIGINT, then SIGTERM, then SIGKILL to the process group, each given up
+    /// to [`TERMINATE_STEP`] to take effect. Returns as soon as the process
+    /// is gone, so the longest a stop takes is three steps.
     pub async fn terminate(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -71,8 +78,10 @@ impl ExecutionProcess {
                     if let Err(error) = killpg(pgid, sig) {
                         tracing::warn!("failed to send {sig:?} to process group {pgid}: {error}");
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if self.0.inner().try_wait()?.is_some() {
+                    if tokio::time::timeout(TERMINATE_STEP, self.0.wait())
+                        .await
+                        .is_ok()
+                    {
                         break;
                     }
                 }

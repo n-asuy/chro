@@ -3,19 +3,20 @@
 use super::*;
 
 impl ChroShell {
-    pub(super) fn skills_workspace_path(&self) -> Option<String> {
+    pub(super) fn skills_workspace_path(&self, cx: &App) -> Option<String> {
         self.workspace
             .active_project()
             .map(|project| {
-                self.session_state
-                    .project_paths
+                self.sessions
+                    .read(cx)
+                    .project_paths()
                     .resolved_path(&project.root)
             })
             .filter(|path| !path.trim().is_empty())
     }
 
-    pub(super) fn ensure_skills_panel_loaded(&mut self, force: bool) {
-        let workspace_path = self.skills_workspace_path();
+    pub(super) fn ensure_skills_panel_loaded(&mut self, force: bool, cx: &App) {
+        let workspace_path = self.skills_workspace_path(cx);
         let workspace_changed = self.skills_panel.workspace_path != workspace_path;
         let should_load = force
             || workspace_changed
@@ -47,7 +48,7 @@ impl ChroShell {
 
     pub(super) fn ensure_mcp_loaded(&mut self, force: bool, cx: &mut Context<Self>) {
         if !self.settings_state.mcp_panel.target_selected {
-            let Some(profile) = self.global_executor_profile() else {
+            let Some(profile) = self.agents.read(cx).global_executor_profile() else {
                 return;
             };
             let target = profile.executor;
@@ -107,15 +108,17 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.settings_state.settings_menu_open = None;
-        if self.global_executor_profile().is_none()
+        if self.agents.read(cx).global_executor_profile().is_none()
             || matches!(
-                self.executor_profile_update,
+                self.agents.read(cx).profile_update(),
                 ExecutorProfileUpdateState::Saving
             )
         {
             return;
         }
         if self
+            .agents
+            .read(cx)
             .global_executor_profile()
             .map(|profile| profile.executor)
             == Some(executor)
@@ -1017,11 +1020,12 @@ impl ChroShell {
         let tree_path = skill_tree_path(&skill.abs_dir, workspace_path);
         let hidden = tree_path.as_deref().is_some_and(tree_path_contains_hidden);
         let hidden_visible = self
-            .settings_state
-            .preferences
+            .settings
+            .read(cx)
+            .preferences()
             .current()
             .is_some_and(|preferences| preferences.show_hidden_entries);
-        let scope = self.active_workspace_scope();
+        let scope = self.active_workspace_scope(cx);
         if skill_is_workspace(&skill.source) && (!hidden || hidden_visible) {
             if let (Some(tree_path), Some(scope)) = (tree_path, scope) {
                 self.pane_maximized = false;
@@ -1029,7 +1033,7 @@ impl ChroShell {
                     .chrome
                     .right_dock
                     .set_active_panel(Some(RightDockPanel::FileTree));
-                self.ensure_active_workspace_tree(false);
+                self.ensure_active_workspace_tree(false, cx);
                 self.reveal_file_tree_path(scope, &tree_path, cx);
                 self.persist_workspace_ui();
                 cx.notify();

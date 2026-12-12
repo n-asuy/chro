@@ -11,8 +11,6 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use backend_client::BackendClient;
-
 /// Longer than the timeout that guards ordinary RPC, shorter than any bound a
 /// run start should honour.
 const PROVISIONING_DELAY: Duration = Duration::from_secs(11);
@@ -46,20 +44,25 @@ async fn serve_slow_backend(gate: super::support::RequestGate) -> String {
 
 #[tokio::test]
 async fn a_slow_run_start_still_returns_its_started_execution() {
-    let (gate, delay) = super::support::delayed_requests();
-    let client = BackendClient::new(serve_slow_backend(gate).await);
-    let task_id = TASK_ID.parse().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let (gate, delay) = super::support::delayed_requests();
+            let client = backend_client::native_client(serve_slow_backend(gate).await);
+            let task_id = TASK_ID.parse().unwrap();
 
-    let request = backend_client::SendTaskMessageRequest::auto("ship it");
-    let started = delay
-        .complete_after(
-            1,
-            PROVISIONING_DELAY,
-            client.send_task_message(task_id, &request),
-        )
-        .await
-        .expect("a run start that provisions a worktree is not an RPC timeout");
+            let request = backend_client::SendTaskMessageRequest::auto("ship it");
+            let started = delay
+                .complete_after(
+                    1,
+                    PROVISIONING_DELAY,
+                    client.send_task_message(task_id, &request),
+                )
+                .await
+                .expect("a run start that provisions a worktree is not an RPC timeout");
 
-    assert_eq!(started.task_id, task_id);
-    assert_eq!(started.task_run_id, RUN_ID.parse().unwrap());
+            assert_eq!(started.task_id, task_id);
+            assert_eq!(started.task_run_id, RUN_ID.parse().unwrap());
+        })
+        .await;
 }

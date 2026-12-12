@@ -1,5 +1,5 @@
-//! The session screen's sheets (SwiftUI app: Session/SessionSheets.swift):
-//! References, the branch chip's facts, and the message navigator.
+//! The session screen's sheets: References, the branch chip's facts, and the
+//! message navigator.
 use super::colors::alpha;
 use super::SessionScreen;
 use crate::services::conversation::{Reference, ReferencesState};

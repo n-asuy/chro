@@ -11,23 +11,18 @@
 use std::{collections::HashMap, sync::Arc};
 
 use events::MsgStore;
-use futures::StreamExt;
-use json_patch::Patch;
 use log_types::{
     ActionType, ConversationPatch, EntryIndexProvider, FileChange, LogEntry, NormalizedEntry,
     NormalizedEntryType, TodoItem, ToolStatus, create_unified_diff,
 };
 use serde_json::Value;
 
+use crate::normalization::{self, Emit, Normalizer};
+
 use super::{
     AcpError, AcpProfile,
     protocol::{Inbound, PlanEntry, SessionUpdate, ToolCallContent, ToolCallFields},
 };
-
-enum Emit {
-    Patch(Patch),
-    SessionId(String),
-}
 
 /// A streamed text entry (the reply or the reasoning).
 #[derive(Default)]
@@ -69,44 +64,35 @@ impl LogState {
     }
 }
 
+struct AcpNormalizer {
+    state: LogState,
+    entry_index: EntryIndexProvider,
+}
+
+impl Normalizer for AcpNormalizer {
+    fn process(&mut self, entry: &log_types::LogEntry) -> Vec<Emit> {
+        process_entry(entry, &mut self.state, &self.entry_index)
+    }
+}
+
 /// Stream-process the live message store into conversation patches.
 pub fn normalize_logs(profile: &'static AcpProfile, msg_store: Arc<MsgStore>) {
-    let history = msg_store.history();
-    let entry_index = EntryIndexProvider::start_from_history(&history);
-    tokio::spawn(async move {
-        let mut state = LogState::new(profile);
-        let mut stream = msg_store.history_plus_stream();
-        while let Some(entry) = stream.next().await {
-            for emit in process_entry(&entry, &mut state, &entry_index) {
-                match emit {
-                    Emit::Patch(patch) => msg_store.push_patch(patch),
-                    Emit::SessionId(id) => msg_store.push_session_id(id),
-                }
-            }
-        }
-    });
+    let normalizer = AcpNormalizer {
+        state: LogState::new(profile),
+        entry_index: EntryIndexProvider::start_from_history(&msg_store.history()),
+    };
+    drop(normalization::live(normalizer, msg_store));
 }
 
 /// Reconstruct conversation patches from persisted log entries.
 pub fn replay_log_entries(profile: &'static AcpProfile, entries: &[LogEntry]) -> Vec<LogEntry> {
-    let entry_index = EntryIndexProvider::new();
-    let mut state = LogState::new(profile);
-    let mut result = log_types::ReplayLog::new();
-    for entry in entries {
-        if matches!(entry, LogEntry::Finished) {
-            result.push(LogEntry::Finished);
-            break;
-        }
-        for emit in process_entry(entry, &mut state, &entry_index) {
-            result.push(match emit {
-                Emit::Patch(patch) => {
-                    LogEntry::JsonPatch(serde_json::to_value(&patch).unwrap_or(Value::Null))
-                }
-                Emit::SessionId(id) => LogEntry::SessionId(id),
-            });
-        }
-    }
-    result.into_entries()
+    normalization::replay(
+        AcpNormalizer {
+            state: LogState::new(profile),
+            entry_index: EntryIndexProvider::new(),
+        },
+        entries,
+    )
 }
 
 fn process_entry(entry: &LogEntry, state: &mut LogState, idx: &EntryIndexProvider) -> Vec<Emit> {
@@ -347,6 +333,29 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::executors::acp::{ToolRender, session_id_line};
+
+    #[tokio::test]
+    async fn live_and_replay_share_entry_and_terminal_handling() {
+        let entries = vec![
+            LogEntry::UserPrompt("hello".into()),
+            LogEntry::Stdout(crate::executors::acp::session_id_line(&PROFILE, "session")),
+            LogEntry::Stdout(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello"}
+            }))),
+            LogEntry::Stdout(update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "!"}
+            }))),
+            LogEntry::Stdout("malformed".into()),
+            LogEntry::Stderr("fatal: failed".into()),
+            LogEntry::Finished,
+            LogEntry::Stderr("fatal: must not render".into()),
+        ];
+        crate::normalization::tests::assert_live_replay(&entries, || AcpNormalizer {
+            state: LogState::new(&PROFILE),
+            entry_index: EntryIndexProvider::new(),
+        })
+        .await;
+    }
 
     fn render(fields: &ToolCallFields, diffs: &[FileChange]) -> ToolRender {
         let name = fields.name.clone().unwrap_or_else(|| "tool".to_string());

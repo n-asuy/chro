@@ -358,6 +358,7 @@ mod tests {
 
     fn task(id: Uuid, project_id: ProjectId, status: TaskStatus, awaiting_input: bool) -> Task {
         Task {
+            title_pinned: false,
             id: TaskId::from_uuid(id),
             slug: Some(format!("task-{}", &id.to_string()[..8])),
             project_id,

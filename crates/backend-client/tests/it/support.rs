@@ -95,3 +95,12 @@ impl DelayedRequests {
         work.await
     }
 }
+
+/// Raw-path fixtures exercise the same patch producer used by the live client.
+pub fn subscribe(
+    base: &str,
+    path: &str,
+    root: serde_json::Value,
+) -> backend_api::rt::sync::mpsc::UnboundedReceiver<backend_client::StreamEvent> {
+    backend_client::native_client(base).patch_feed(path.to_owned(), root)
+}

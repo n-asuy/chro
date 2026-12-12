@@ -5,7 +5,7 @@ mod slack;
 mod waitlist;
 
 use error::ApiError;
-use feedback::{store_feedback, FeedbackInput};
+use feedback::{store_feedback, FeedbackRequest};
 use invites::{claim_invite_code, verify_invite_code};
 use serde::Serialize;
 use slack::FeedbackInfo;
@@ -23,7 +23,7 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .post_async("/waitlist", |mut req, ctx| async move {
             handle_join_waitlist(&mut req, ctx).await
         })
-        .post_async("/feedback", |mut req, ctx| async move {
+        .post_async(server_contract::FEEDBACK_PATH, |mut req, ctx| async move {
             handle_submit_feedback(&mut req, ctx).await
         })
         .get_async("/invite-codes/:code/verify", |req, ctx| async move {
@@ -39,7 +39,7 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 }
 
 async fn handle_submit_feedback(req: &mut Request, ctx: RouteContext<()>) -> Result<Response> {
-    let payload: FeedbackInput = match req.json().await {
+    let payload: FeedbackRequest = match req.json().await {
         Ok(body) => body,
         Err(err) => return bad_request(format!("invalid JSON: {}", err)),
     };
@@ -114,10 +114,7 @@ fn bad_request(message: impl Into<String>) -> Result<Response> {
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, DELETE, OPTIONS",
     )?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type",
-    )?;
+    headers.set("Access-Control-Allow-Headers", "Content-Type")?;
     Ok(response.with_status(400))
 }
 
@@ -130,10 +127,7 @@ fn json_response<T: Serialize>(payload: &T) -> Result<Response> {
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, DELETE, OPTIONS",
     )?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type",
-    )?;
+    headers.set("Access-Control-Allow-Headers", "Content-Type")?;
     Ok(response)
 }
 
@@ -145,10 +139,7 @@ fn cors_preflight() -> Result<Response> {
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, DELETE, OPTIONS",
     )?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type",
-    )?;
+    headers.set("Access-Control-Allow-Headers", "Content-Type")?;
     headers.set("Access-Control-Max-Age", "86400")?;
     Ok(response.with_status(204))
 }
@@ -160,9 +151,6 @@ fn add_cors_headers(mut response: Response) -> Result<Response> {
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, DELETE, OPTIONS",
     )?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type",
-    )?;
+    headers.set("Access-Control-Allow-Headers", "Content-Type")?;
     Ok(response)
 }

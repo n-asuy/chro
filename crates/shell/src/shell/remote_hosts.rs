@@ -140,9 +140,10 @@ impl ChroShell {
     }
 
     /// Every listed session that runs somewhere other than this computer.
-    pub(super) fn session_environments(&self) -> HashMap<TaskId, LocationLabel> {
-        self.session_state
-            .backend_tasks
+    pub(super) fn session_environments(&self, cx: &App) -> HashMap<TaskId, LocationLabel> {
+        self.sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .map(|task| (task.id, self.session_environment(task.id)))
             .filter(|(_, label)| *label != LocationLabel::Computer)
@@ -150,18 +151,18 @@ impl ChroShell {
     }
 
     /// A tab whose session runs, or will start, on a host.
-    pub(super) fn tab_on_remote_host(&self, tab: TabId) -> bool {
+    pub(super) fn tab_on_remote_host(&self, tab: TabId, cx: &App) -> bool {
         match self.task_id_for_tab(tab) {
             Some(task) => self.session_host_name(task).is_some(),
             None => self
-                .cloud_submission_location(tab)
+                .cloud_submission_location(tab, cx)
                 .is_some_and(|location| location.remote_host().is_some()),
         }
     }
 
     /// The fixed agent of a new session on a host: Hermes.
-    pub(super) fn fixed_profile_for_tab(&self, tab: TabId) -> Option<&ExecutorProfileId> {
-        self.cloud_submission_location(tab)
+    pub(super) fn fixed_profile_for_tab(&self, tab: TabId, cx: &App) -> Option<&ExecutorProfileId> {
+        self.cloud_submission_location(tab, cx)
             .and_then(fixed_agent)
             .map(|_| &self.remote_hosts.hermes)
     }
@@ -182,8 +183,9 @@ impl ChroShell {
         // Rows of sessions that may run on a host learn where they run once:
         // a session never moves to or from a host.
         let lookups = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .filter(|task| {
                 task.last_executor
@@ -277,10 +279,11 @@ impl ChroShell {
     /// because the host stayed unreachable.
     fn turn_phase(&self, task: TaskId, cx: &App) -> TurnPhase {
         let Some(run) = self
-            .session_state
-            .task_runs
+            .sessions
+            .read(cx)
+            .task_runs()
             .get(&task)
-            .and_then(|state| backend_protocol::latest_run(&state.runs))
+            .and_then(|state| backend_protocol::latest_run(state.runs()))
         else {
             return TurnPhase::None;
         };
@@ -432,8 +435,8 @@ impl ChroShell {
     // -- location picker ----------------------------------------------------
 
     /// The new-session location rows for a tab whose composer offers them.
-    pub(super) fn new_session_location_options(&self, tab: TabId) -> Vec<LocationOption> {
-        if !self.cloud_new_session_eligible(tab) {
+    pub(super) fn new_session_location_options(&self, tab: TabId, cx: &App) -> Vec<LocationOption> {
+        if !self.cloud_new_session_eligible(tab, cx) {
             return Vec::new();
         }
         let cloud = self.feature_flag_enabled("cloud_sessions", true);
@@ -442,7 +445,7 @@ impl ChroShell {
         } else {
             &[]
         };
-        let options = location_options(cloud, self.local_only_agent(tab), hosts);
+        let options = location_options(cloud, self.local_only_agent(tab, cx), hosts);
         if options.len() > 1 {
             options
         } else {
@@ -450,13 +453,17 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn filtered_location_options(&self, tab: TabId) -> Vec<LocationOption> {
+    pub(super) fn filtered_location_options(&self, tab: TabId, cx: &App) -> Vec<LocationOption> {
         let query = self
             .execution_options
             .get(&tab)
             .map(|state| state.branch_query.as_str())
             .unwrap_or_default();
-        filter_options(self.new_session_location_options(tab), query, self.locale())
+        filter_options(
+            self.new_session_location_options(tab, cx),
+            query,
+            self.locale(),
+        )
     }
 
     pub(super) fn choose_new_session_location(
@@ -492,7 +499,7 @@ impl ChroShell {
             return;
         };
         if let Some(option) = self
-            .filtered_location_options(tab)
+            .filtered_location_options(tab, cx)
             .get(menu.active_index)
             .cloned()
         {
@@ -502,10 +509,10 @@ impl ChroShell {
 
     /// The tray chip that opens the location picker.
     pub(super) fn location_chip(&self, tab: TabId, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.new_session_location_options(tab).is_empty() {
+        if self.new_session_location_options(tab, cx).is_empty() {
             return None;
         }
-        let location = self.cloud_submission_location(tab).unwrap_or_default();
+        let location = self.cloud_submission_location(tab, cx).unwrap_or_default();
         let label = location_label(location, &self.remote_hosts.registry);
         let open = self
             .execution_menu
@@ -548,8 +555,8 @@ impl ChroShell {
         active_index: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let current = self.cloud_submission_location(tab).unwrap_or_default();
-        self.filtered_location_options(tab)
+        let current = self.cloud_submission_location(tab, cx).unwrap_or_default();
+        self.filtered_location_options(tab, cx)
             .into_iter()
             .enumerate()
             .map(|(index, option)| {
@@ -694,7 +701,7 @@ impl ChroShell {
             TurnNoticeView::Failed(failure) => (
                 reconnect_failure_text(self.locale(), &failure),
                 T::RemoteHostRetry,
-                self.tab_is_sending(tab),
+                self.tab_is_sending(tab, cx),
             ),
         };
         Some(
@@ -812,45 +819,53 @@ impl ChroShell {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(crate::settings_view::SETTINGS_SECTION_GAP))
+            .child(crate::settings_view::settings_page_header(
+                self.text(T::SettingsTabsConnections),
+                None,
+            ))
             .child(
                 div()
-                    .text_size(px(20.0))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p::text())
-                    .child(self.text(T::SettingsTabsConnections)),
-            )
-            .child(
-                div()
-                    .mt(px(14.0))
-                    .px(px(2.0))
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p::text())
-                            .child(self.text(T::RemoteHostsTitle)),
+                            .px(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(
+                                        crate::settings_view::SETTINGS_SECTION_TITLE_SIZE,
+                                    ))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_SECTION_TITLE_LINE_HEIGHT,
+                                    ))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p::text())
+                                    .child(self.text(T::RemoteHostsTitle)),
+                            )
+                            .child(native_button(
+                                "remote-host-add",
+                                self.text(T::RemoteHostAdd),
+                                false,
+                                false,
+                                ui_core::ButtonVariant::Primary,
+                                cx.surface_listener(|shell, _event, window, cx| {
+                                    shell.open_remote_host_dialog(None, window, cx)
+                                }),
+                            )),
                     )
-                    .child(native_button(
-                        "remote-host-add",
-                        self.text(T::RemoteHostAdd),
-                        false,
-                        false,
-                        ui_core::ButtonVariant::Primary,
-                        cx.surface_listener(|shell, _event, window, cx| {
-                            shell.open_remote_host_dialog(None, window, cx)
-                        }),
-                    )),
+                    .child(settings_card().overflow_hidden().child(body)),
             )
-            .child(settings_card().child(body))
             .when_some(stale_error, |section, error| {
                 section.child(
                     div()
                         .px(px(2.0))
-                        .text_size(px(12.0))
+                        .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
                         .text_color(p::error_text())
                         .child(error),
                 )
@@ -860,9 +875,9 @@ impl ChroShell {
 
     fn connections_message(&self, text: String, error: bool) -> AnyElement {
         div()
-            .px(px(16.0))
-            .py(px(14.0))
-            .text_size(px(12.0))
+            .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
+            .py(px(crate::settings_view::SETTINGS_ROW_PADDING_Y))
+            .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
             .text_color(if error { p::error_text() } else { p::muted() })
             .child(text)
             .into_any_element()
@@ -886,35 +901,38 @@ impl ChroShell {
         let saving = self.remote_hosts.saving_enabled.contains(&id);
         div()
             .id(("remote-host-row", index))
-            .px(px(16.0))
+            .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
             .py(px(11.0))
             .flex()
             .items_center()
-            .gap(px(13.0))
+            .gap(px(12.0))
             .when(index > 0, |row| {
                 row.border_t_1().border_color(p::card_border_alpha(0.3))
             })
-            .child(icon("server", 18.0, p::icon_fg()))
+            .child(icon("server", 16.0, p::icon_fg()))
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .flex()
                     .flex_col()
+                    .gap(px(1.0))
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                            .line_height(px(crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(p::text())
                             .child(host.name.clone()),
                     )
                     .child(
                         div()
-                            .mt(px(3.0))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .text_size(px(11.5))
+                            .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
+                            .line_height(px(16.0))
                             .text_color(p::quiet_text())
                             .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot))
                             .child(status),
@@ -975,12 +993,12 @@ impl ChroShell {
         let item = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .h(px(30.0))
+                .h(px(28.0))
                 .px(px(8.0))
                 .flex()
                 .items_center()
                 .rounded(px(5.0))
-                .text_size(px(13.0))
+                .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
                 .cursor_pointer()
                 .hover(|style| style.bg(p::hover()))
                 .child(label)
@@ -1098,7 +1116,7 @@ impl ChroShell {
         let form = editing
             .map(HostForm::edit)
             .unwrap_or_else(HostForm::new_host);
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let field = |cx: &mut Context<Self>, field: FormField, value: &str, placeholder: &str| {
             let input = crate::input_chrome::build_text_input(cx, placeholder.to_owned());
             let change = shell.clone();
@@ -1107,7 +1125,7 @@ impl ChroShell {
                 input.set_content(value, cx);
                 input.set_on_change(move |value, _window, cx| {
                     let value = value.to_owned();
-                    change.update(cx, |shell, cx| {
+                    let _ = change.update(cx, |shell, cx| {
                         if let Some(dialog) = shell.remote_hosts.dialog.as_mut() {
                             match field {
                                 FormField::Name => dialog.form.name = value,
@@ -1140,11 +1158,17 @@ impl ChroShell {
                 input.set_single_line(true);
                 input.set_submit_on_plain_enter(true);
                 input.set_masked(true, cx);
+                input.set_editor_presentation(
+                    false,
+                    crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE,
+                    18.0,
+                    cx,
+                );
                 input.set_max_height(32.0, cx);
                 input.set_element_id("remote-host-key", cx);
                 input.set_on_change(move |value, _window, cx| {
                     let value = value.to_owned();
-                    change.update(cx, |shell, cx| {
+                    let _ = change.update(cx, |shell, cx| {
                         if let Some(dialog) = shell.remote_hosts.dialog.as_mut() {
                             dialog.form.key = value;
                         }
@@ -1152,7 +1176,7 @@ impl ChroShell {
                     });
                 });
                 input.set_on_submit(move |_value, _window, cx| {
-                    submit.update(cx, |shell, cx| shell.submit_remote_host_dialog(cx));
+                    let _ = submit.update(cx, |shell, cx| shell.submit_remote_host_dialog(cx));
                 });
             });
         }
@@ -1233,7 +1257,7 @@ impl ChroShell {
                 .border_1()
                 .border_color(p::card_border())
                 .bg(p::canvas())
-                .text_size(px(13.0))
+                .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
                 .child(content)
         };
         let labeled = |label: &'static str, control: AnyElement| {

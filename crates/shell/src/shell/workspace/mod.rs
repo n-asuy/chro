@@ -1,11 +1,14 @@
 //! Workspace hydration, persistence, and review-state synchronization.
 
+mod store;
+pub(in crate::shell) use store::*;
+
 use super::*;
 
 impl ChroShell {
     pub(super) fn build_composer(
         tab_id: TabId,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         host: Rc<dyn ui_core::host::Host>,
         locale: Locale,
         cx: &mut Context<Self>,
@@ -21,24 +24,24 @@ impl ChroShell {
             input.set_on_document_change(move |text, atoms, cursor, _window, cx| {
                 let text = text.to_string();
                 let atoms = atoms.to_vec();
-                change_target.update(cx, |shell, cx| {
+                let _ = change_target.update(cx, |shell, cx| {
                     shell.on_composer_document_change(tab_id, text, atoms, cursor, cx);
                 });
             });
             input.set_on_popup_key(move |key, text, window, cx| {
                 popup_target.update(cx, |shell, cx| {
                     shell.handle_composer_popover_key(tab_id, key, Some(text), window, cx)
-                })
+                }).unwrap_or(false)
             });
             input.set_on_atom_hover(move |atom, bounds, cx| {
-                hover_target.update(cx, |shell, cx| {
+                let _ = hover_target.update(cx, |shell, cx| {
                     let task_id = atom.as_ref()
                         .and_then(|atom| serde_json::from_str::<PromptPart>(&atom.payload).ok())
                         .and_then(|part| match part {
                             PromptPart::Session { task_id, .. } => task_id.parse::<TaskId>().ok(),
                             _ => None,
                         })
-                        .filter(|id| shell.task_for_ui(*id).is_some());
+                        .filter(|id| shell.sessions.read(cx).display_task(*id).is_some());
                     if let (Some(task_id), Some(bounds)) = (task_id, bounds) {
                         if shell.tooltip.clear() { shell.notify_region(regions::Region::Tooltip, cx); }
                         let anchor = SessionPreviewAnchor::Text {
@@ -67,20 +70,43 @@ impl ChroShell {
                 move |files, _window, cx| {
                     attachment_target
                         .update(cx, |shell, cx| shell.attach_pasted_files(tab_id, files, cx))
+                        .unwrap_or(false)
                 },
             );
             input.set_on_submit(move |text, window, cx| {
                 let text = text.to_string();
-                let sent = submit_target.update(cx, |shell, cx| {
-                    shell.handle_composer_submit(tab_id, text, window, cx)
-                });
+                let sent = submit_target
+                    .update(cx, |shell, cx| {
+                        shell.handle_composer_submit(tab_id, text, window, cx)
+                    })
+                    .unwrap_or(false);
                 tracing::debug!(target: "composer", tab = %tab_id, sent, "composer submission completed");
             });
         });
         composer
     }
 
-    pub(super) fn active_review_scope(&self) -> Option<backend_protocol::GitScope> {
+    /// A surface listing the active review scope's diffs is on screen: the
+    /// source control panel, a diff tab, or a worktree file whose changes
+    /// are marked.
+    pub(super) fn review_diffs_visible(&self) -> bool {
+        let dock = &self.workspace.chrome.right_dock;
+        let panel = !dock.collapsed && dock.active_panel == Some(RightDockPanel::SourceControl);
+        let tab = matches!(
+            self.workspace.layout.active_tab().map(|tab| &tab.kind),
+            Some(
+                TabKind::Diff { .. }
+                    | TabKind::ProjectDiff { .. }
+                    | TabKind::File {
+                        task_run_id: Some(_),
+                        ..
+                    }
+            )
+        );
+        panel || tab
+    }
+
+    pub(super) fn active_review_scope(&self, cx: &App) -> Option<backend_protocol::GitScope> {
         let tab = self.workspace.layout.active_tab();
         match tab.map(|tab| (&tab.kind, tab.id)) {
             Some((TabKind::Diff { run_id }, _)) => Some(backend_protocol::GitScope::Run(*run_id)),
@@ -100,7 +126,7 @@ impl ChroShell {
                 },
                 tab_id,
             )) => self
-                .selected_run_id_for_tab(tab_id)
+                .selected_run_id_for_tab(tab_id, cx)
                 .map(backend_protocol::GitScope::Run)
                 .or_else(|| {
                     self.workspace
@@ -116,19 +142,16 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn run_by_id(
+    pub(super) fn run_by_id<'a>(
         &self,
         run_id: backend_protocol::RunId,
-    ) -> Option<&backend_protocol::Run> {
-        self.session_state
-            .task_runs
-            .values()
-            .flat_map(|state| state.runs.iter())
-            .find(|run| run.id == run_id)
+        cx: &'a App,
+    ) -> Option<&'a backend_protocol::Run> {
+        self.sessions.read(cx).run(run_id)
     }
 
-    pub(super) fn run_uses_worktree(&self, run_id: backend_protocol::RunId) -> bool {
-        let Some(run) = self.run_by_id(run_id) else {
+    pub(super) fn run_uses_worktree(&self, run_id: backend_protocol::RunId, cx: &App) -> bool {
+        let Some(run) = self.run_by_id(run_id, cx) else {
             return true;
         };
         if run.worktree_deleted {
@@ -150,7 +173,10 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn active_workspace_scope(&self) -> Option<backend_protocol::WorkspaceScope> {
+    pub(super) fn active_workspace_scope(
+        &self,
+        cx: &App,
+    ) -> Option<backend_protocol::WorkspaceScope> {
         let project_scope = || {
             self.workspace
                 .active_project()
@@ -171,13 +197,14 @@ impl ChroShell {
                 task_id: Some(task_id),
                 run_id,
             } => {
-                let run_id = run_id.or_else(|| self.selected_run_id_for_tab(tab.id));
+                let run_id = run_id.or_else(|| self.selected_run_id_for_tab(tab.id, cx));
                 crate::files_state::file_tree_session_scope(
                     project_scope(),
                     run_id,
-                    run_id.is_none_or(|run| self.run_uses_worktree(run)),
-                    self.session_state
-                        .task_runs
+                    run_id.is_none_or(|run| self.run_uses_worktree(run, cx)),
+                    self.sessions
+                        .read(cx)
+                        .task_runs()
                         .get(task_id)
                         .is_none_or(|state| state.loading),
                     self.file_tree_held_scope.get(),
@@ -189,21 +216,21 @@ impl ChroShell {
         scope
     }
 
-    pub(super) fn visible_review_scope(&self) -> Option<backend_protocol::GitScope> {
+    pub(super) fn visible_review_scope(&self, cx: &App) -> Option<backend_protocol::GitScope> {
         if matches!(
             self.workspace.layout.active_tab().map(|tab| &tab.kind),
             Some(TabKind::Diff { .. } | TabKind::ProjectDiff { .. })
         ) {
-            return self.active_review_scope();
+            return self.active_review_scope(cx);
         }
         match self.workspace.chrome.right_dock.active_panel {
-            Some(RightDockPanel::FileTree) => match self.active_workspace_scope() {
+            Some(RightDockPanel::FileTree) => match self.active_workspace_scope(cx) {
                 Some(backend_protocol::WorkspaceScope::Project(project_id)) => {
                     Some(backend_protocol::GitScope::Project(project_id))
                 }
                 Some(backend_protocol::WorkspaceScope::Run(_)) | None => None,
             },
-            Some(RightDockPanel::SourceControl) => self.active_review_scope(),
+            Some(RightDockPanel::SourceControl) => self.active_review_scope(cx),
             Some(RightDockPanel::Search) | None => None,
         }
     }
@@ -245,13 +272,14 @@ impl ChroShell {
         &self,
         path: String,
         task_run_id: Option<backend_protocol::RunId>,
+        cx: &App,
     ) -> (String, Option<backend_protocol::RunId>) {
         if !std::path::Path::new(&path).is_absolute() {
             return (path, task_run_id);
         }
         if let Some(run_id) = task_run_id {
             let run_roots = self
-                .run_by_id(run_id)
+                .run_by_id(run_id, cx)
                 .into_iter()
                 .flat_map(|run| [run.container_ref.as_deref(), run.workspace_path.as_deref()])
                 .flatten();
@@ -357,18 +385,12 @@ impl ChroShell {
             cx,
             format!("Commit message ({} to commit)", secondary_shortcut("Enter")),
         );
-        let target = cx.entity();
-        input.update(cx, |input, cx| {
-            input.set_content(default_commit_message(self.local_now()), cx);
+        let target = cx.weak_entity();
+        input.update(cx, |input, _cx| {
             input.set_on_submit(move |message, _window, cx| {
                 let message = message.to_string();
-                target.update(cx, |shell, cx| {
-                    if !message.trim().is_empty() {
-                        shell
-                            .api
-                            .request_review_action(scope, ReviewAction::Commit(message));
-                        cx.notify();
-                    }
+                let _ = target.update(cx, |shell, cx| {
+                    shell.commit_review_message(scope, message, cx)
                 });
             });
         });
@@ -376,34 +398,8 @@ impl ChroShell {
         input
     }
 
-    pub(super) fn ensure_review_commit_focus_subscriptions(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let missing = self
-            .review_commit_inputs
-            .iter()
-            .filter(|(scope, _)| !self.review_commit_focus_subscriptions.contains_key(*scope))
-            .map(|(scope, input)| (*scope, input.clone()))
-            .collect::<Vec<_>>();
-        for (scope, input) in missing {
-            let focus = input.read(cx).focus_handle();
-            let subscription = cx.on_focus(&focus, window, move |shell, _window, cx| {
-                let local_now = shell.local_now();
-                input.update(cx, |input, cx| {
-                    if refresh_default_commit_message(input.content()) {
-                        input.set_content(default_commit_message(local_now), cx);
-                    }
-                });
-            });
-            self.review_commit_focus_subscriptions
-                .insert(scope, subscription);
-        }
-    }
-
     pub(super) fn request_active_review_refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = self.active_review_scope() else {
+        let Some(scope) = self.active_review_scope(cx) else {
             return;
         };
         self.ensure_review_commit_input(scope, cx);
@@ -412,12 +408,12 @@ impl ChroShell {
         cx.notify();
     }
 
-    pub(super) fn sync_workspace_git_runtime(&mut self) {
-        let Some(scope) = self.active_review_scope() else {
+    pub(super) fn sync_workspace_git_runtime(&mut self, cx: &App) {
+        let Some(scope) = self.active_review_scope(cx) else {
             self.workspace.git = ::workspace::GitRuntime::default();
             return;
         };
-        let Some(review) = self.review_store.state(scope) else {
+        let Some(review) = self.workspace_store.read(cx).reviews().state(scope) else {
             self.workspace.git = ::workspace::GitRuntime::default();
             return;
         };
@@ -472,20 +468,5 @@ impl ChroShell {
                 self.workspace.git.apply(branch, target_branch, summary);
             }
         }
-    }
-}
-
-fn refresh_default_commit_message(content: &str) -> bool {
-    content.starts_with("backup:")
-}
-
-#[cfg(test)]
-mod file_surface_tests {
-    #[test]
-    fn focusing_only_refreshes_the_default_backup_pattern() {
-        assert!(super::refresh_default_commit_message("backup: yesterday"));
-        assert!(!super::refresh_default_commit_message(
-            "fix: retain user text"
-        ));
     }
 }

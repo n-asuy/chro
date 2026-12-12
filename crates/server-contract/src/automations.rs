@@ -202,6 +202,8 @@ impl<'de> Deserialize<'de> for AutomationSchedule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     pub id: AutomationRunId,
     pub automation_id: AutomationId,
     pub scheduled_for: DateTime<Utc>,
@@ -281,6 +283,8 @@ pub struct AutomationDetail {
 /// `POST /rpc/automations`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAutomationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_run_grace_minutes: Option<i64>,
     pub project_id: ProjectId,
     pub prompt: String,
     pub schedule: AutomationSchedule,
@@ -308,36 +312,56 @@ pub struct CreateAutomationRequest {
 
 /// `PATCH /rpc/automations/:id`: only the fields present change.
 /// `executor_profile` and `precheck_command` take an explicit `null` to clear.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateAutomationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<AutomationSchedule>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
     pub executor_profile: Option<Option<ExecutorProfileId>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_worktree: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_session: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
     pub precheck_command: Option<Option<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<AutomationNotify>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck_timeout_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_run_grace_minutes: Option<i64>,
 }
 
 impl UpdateAutomationRequest {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -486,6 +510,7 @@ mod tests {
     #[test]
     fn a_create_request_omits_unset_options() {
         let request = CreateAutomationRequest {
+            missed_run_grace_minutes: None,
             project_id: ProjectId::from_uuid(uuid::Uuid::nil()),
             prompt: "Check CI".into(),
             schedule: AutomationSchedule::Daily {

@@ -1,7 +1,6 @@
-//! The Files panel's sheets (SwiftUI app: Files/TreeMenuSheet.swift;
-//! tree-context-menu.tsx, move-selection-dialog.tsx): a row's long-press
-//! menu, New file, and Move to…. A session's worktree is read-only: only the
-//! path copies are offered there.
+//! The Files panel's sheets (tree-context-menu.tsx, move-selection-dialog.tsx):
+//! a row's long-press menu, New file, and Move to…. A session's worktree is
+//! read-only: only the path copies are offered there.
 use super::{return_to_dock, PendingDelete};
 use crate::screens::dock::{sheet_hint, DockContext, Panels};
 use crate::services::checkout::CheckoutScope;

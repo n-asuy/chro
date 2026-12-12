@@ -6,10 +6,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use db::models::AutomationRun;
-use runtime::automations::{
-    AutomationDetail, AutomationList, AutomationService, AutomationView, CreateAutomation,
-    UpdateAutomation,
+use local_runtime::automations::AutomationService;
+use server_contract::{
+    Automation as AutomationView, AutomationDetail, AutomationList, AutomationRun,
+    CreateAutomationRequest as CreateAutomation, UpdateAutomationRequest as UpdateAutomation,
 };
 use uuid::Uuid;
 
@@ -24,25 +24,29 @@ pub(super) fn router() -> Router<AppState> {
 }
 
 async fn list(State(state): State<AppState>) -> Result<Json<AutomationList>, ApiError> {
-    Ok(Json(AutomationService::new(state.runtime()).list().await?))
+    Ok(Json(super::wire::response(
+        AutomationService::new(state.runtime()).list().await?,
+    )?))
 }
 
 async fn create(
     State(state): State<AppState>,
     Json(body): Json<CreateAutomation>,
 ) -> Result<Json<AutomationView>, ApiError> {
-    Ok(Json(
-        AutomationService::new(state.runtime()).create(body).await?,
-    ))
+    Ok(Json(super::wire::response(
+        AutomationService::new(state.runtime())
+            .create(super::wire::request(body)?)
+            .await?,
+    )?))
 }
 
 async fn detail(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<AutomationDetail>, ApiError> {
-    Ok(Json(
+    Ok(Json(super::wire::response(
         AutomationService::new(state.runtime()).detail(id).await?,
-    ))
+    )?))
 }
 
 async fn update(
@@ -50,11 +54,11 @@ async fn update(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateAutomation>,
 ) -> Result<Json<AutomationView>, ApiError> {
-    Ok(Json(
+    Ok(Json(super::wire::response(
         AutomationService::new(state.runtime())
-            .update(id, body)
+            .update(id, super::wire::request(body)?)
             .await?,
-    ))
+    )?))
 }
 
 async fn remove(
@@ -74,27 +78,32 @@ async fn run_now(
     let runtime = state.runtime().clone();
     let run = tokio::spawn(async move { AutomationService::new(&runtime).run_now(id).await })
         .await
-        .map_err(|err| ApiError::Runtime(runtime::RuntimeError::Other(anyhow::anyhow!(err))))??;
-    Ok(Json(run))
+        .map_err(|err| {
+            ApiError::Runtime(local_runtime::RuntimeError::Other(anyhow::anyhow!(err)))
+        })??;
+    Ok(Json(super::wire::response(run)?))
 }
 
 async fn mark_read(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<AutomationView>, ApiError> {
-    Ok(Json(
+    Ok(Json(super::wire::response(
         AutomationService::new(state.runtime())
             .mark_read(id)
             .await?,
-    ))
+    )?))
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
-    use db::models::{AutomationNotify, AutomationOutcome, AutomationTrigger};
-    use executors::{BaseCodingAgent, ExecutorProfileId};
-    use runtime::automations::Schedule;
+    use db::models::{AutomationNotify, AutomationOutcome, AutomationRun, AutomationTrigger};
+    use local_runtime::automations::{
+        AutomationDetail, AutomationList, AutomationView, CreateAutomation, Schedule,
+        UpdateAutomation,
+    };
+    use server_contract::{BaseCodingAgent, ExecutorProfileId};
 
     use super::*;
 
@@ -204,6 +213,7 @@ mod tests {
     #[test]
     fn the_routes_accept_the_app_requests() {
         let create = server_contract::CreateAutomationRequest {
+            missed_run_grace_minutes: None,
             project_id: server_contract::ProjectId::from_uuid(Uuid::new_v4()),
             prompt: "Check CI".into(),
             schedule: server_contract::AutomationSchedule::Weekly {

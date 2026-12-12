@@ -33,7 +33,6 @@ use futures::{
     SinkExt, Stream, StreamExt,
 };
 use log_types::{LogEntry, ReplayLog};
-use runtime::Runtime;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::{self, error::RecvError};
 use uuid::Uuid;
@@ -68,11 +67,16 @@ pub(crate) enum StreamSource {
     Tasks {
         project_id: Uuid,
     },
+    /// A task's runs: every run, or the newest `window` (see
+    /// `EventService::stream_task_runs_raw`).
     TaskRuns {
         task_id: Uuid,
+        window: Option<usize>,
     },
+    /// A task's sessions: every session, or those of the same run window.
     TaskSessions {
         task_id: Uuid,
+        window: Option<usize>,
     },
     SessionQueue {
         task_id: Uuid,
@@ -113,8 +117,8 @@ pub(crate) enum StreamEnd {
 pub(crate) const STREAM_TEMPLATES: &[&str] = &[
     "/streams/tasks?project_id",
     "/streams/session-list?sort,limit,project_limits,include",
-    "/streams/tasks/:task_id/runs",
-    "/streams/tasks/:task_id/sessions",
+    "/streams/tasks/:task_id/runs?window",
+    "/streams/tasks/:task_id/sessions?window",
     "/streams/tasks/:task_id/queue",
     "/streams/task-drafts?project_id",
     "/streams/task-runs/:id/logs",
@@ -142,15 +146,25 @@ impl StreamSource {
         })
     }
 
-    pub(crate) async fn task_runs(state: &AppState, task_id: &str) -> Result<Self, ApiError> {
+    pub(crate) async fn task_runs(
+        state: &AppState,
+        task_id: &str,
+        window: Option<&str>,
+    ) -> Result<Self, ApiError> {
         Ok(Self::TaskRuns {
             task_id: identifiers::resolve_task_id(state.pool(), task_id).await?,
+            window: run_window(window)?,
         })
     }
 
-    pub(crate) async fn task_sessions(state: &AppState, task_id: &str) -> Result<Self, ApiError> {
+    pub(crate) async fn task_sessions(
+        state: &AppState,
+        task_id: &str,
+        window: Option<&str>,
+    ) -> Result<Self, ApiError> {
         Ok(Self::TaskSessions {
             task_id: identifiers::resolve_task_id(state.pool(), task_id).await?,
+            window: run_window(window)?,
         })
     }
 
@@ -221,14 +235,17 @@ impl StreamSource {
                 .map(String::as_str)
                 .ok_or_else(|| ApiError::BadRequest(format!("missing stream parameter `{name}`")))
         };
+        let window = params.get("window").map(String::as_str);
         let source = match template {
             "/streams/tasks" => {
                 Self::tasks(state, params.get("project_id").map(String::as_str)).await?
             }
             "/streams/session-list" => Self::session_list(params)?,
-            "/streams/tasks/:task_id/runs" => Self::task_runs(state, param("task_id")?).await?,
+            "/streams/tasks/:task_id/runs" => {
+                Self::task_runs(state, param("task_id")?, window).await?
+            }
             "/streams/tasks/:task_id/sessions" => {
-                Self::task_sessions(state, param("task_id")?).await?
+                Self::task_sessions(state, param("task_id")?, window).await?
             }
             "/streams/tasks/:task_id/queue" => {
                 Self::session_queue(state, param("task_id")?).await?
@@ -310,20 +327,28 @@ impl StreamSource {
                     state.runtime().events().stream_tasks_raw(project_id).await
                 })
             }
-            Self::TaskRuns { task_id } => {
-                shared("task_runs", json!({ "task_id": task_id }), async move {
-                    state.runtime().events().stream_task_runs_raw(task_id).await
-                })
-            }
-            Self::TaskSessions { task_id } => {
-                shared("task_sessions", json!({ "task_id": task_id }), async move {
+            Self::TaskRuns { task_id, window } => shared(
+                "task_runs",
+                json!({ "task_id": task_id, "window": window }),
+                async move {
                     state
                         .runtime()
                         .events()
-                        .stream_task_sessions_raw(task_id)
+                        .stream_task_runs_raw(task_id, window)
                         .await
-                })
-            }
+                },
+            ),
+            Self::TaskSessions { task_id, window } => shared(
+                "task_sessions",
+                json!({ "task_id": task_id, "window": window }),
+                async move {
+                    state
+                        .runtime()
+                        .events()
+                        .stream_task_sessions_raw(task_id, window)
+                        .await
+                },
+            ),
             Self::SessionQueue { task_id } => {
                 shared("session_queue", json!({ "task_id": task_id }), async move {
                     state
@@ -353,6 +378,18 @@ impl StreamSource {
             } => task_run_diff(state, task_run_id, stats_only, scope),
         }
     }
+}
+
+/// A run-stream window from its query value: a positive count, or none for
+/// every run.
+fn run_window(raw: Option<&str>) -> Result<Option<usize>, ApiError> {
+    raw.map(|raw| match raw.parse::<usize>() {
+        Ok(window) if window > 0 => Ok(window),
+        _ => Err(ApiError::BadRequest(format!(
+            "window must be a positive count, not {raw:?}"
+        ))),
+    })
+    .transpose()
 }
 
 /// Pump a source into a WebSocket until either side ends, then end the
@@ -829,10 +866,15 @@ fn repo_events(state: AppState, worktree: PathBuf) -> MessageStream {
         // Git dir resolution reads the filesystem; keep it off the async
         // workers. Non-git worktrees (scratch chats) have no git channel.
         let runtime = state.runtime().clone();
-        let git = tokio::task::spawn_blocking(move || runtime.subscribe_git_state(&worktree))
+        let mut git = tokio::task::spawn_blocking(move || runtime.subscribe_git_state(&worktree))
             .await
             .ok()
             .flatten();
+        if let Some(subscription) = &mut git {
+            if subscription.ready().await.is_err() {
+                git = None;
+            }
+        }
         repo_event_messages(files, git)
     })
     .flatten()
@@ -1030,6 +1072,7 @@ mod tests {
             git_dir: PathBuf::from(git_dir),
             common_dir: PathBuf::from("/repo/.git"),
             receiver,
+            readiness: tokio::sync::watch::channel(filesystem::watcher::Readiness::Live).1,
         }
     }
 
@@ -1117,6 +1160,7 @@ mod tests {
             git_dir: git_dir.clone(),
             common_dir: git_dir.clone(),
             receiver,
+            readiness: tokio::sync::watch::channel(filesystem::watcher::Readiness::Live).1,
         };
 
         let other_branch: GitStateEventBatch = Arc::new(vec![
@@ -1256,6 +1300,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_streams_take_a_positive_window() {
+        let app = crate::test_support::app().await;
+        let project = app.project("repo").await;
+        let task = app.task(&project, "Window").await;
+        let params = |window: &str| {
+            HashMap::from([
+                ("task_id".to_string(), task.id.to_string()),
+                ("window".to_string(), window.to_string()),
+            ])
+        };
+        assert_eq!(
+            StreamSource::resolve(&app.state, "/streams/tasks/:task_id/runs", &params("50"))
+                .await
+                .unwrap(),
+            Some(StreamSource::TaskRuns {
+                task_id: task.id,
+                window: Some(50),
+            })
+        );
+        assert_eq!(
+            StreamSource::resolve(&app.state, "/streams/tasks/:task_id/sessions", &params("5"))
+                .await
+                .unwrap(),
+            Some(StreamSource::TaskSessions {
+                task_id: task.id,
+                window: Some(5),
+            })
+        );
+        for invalid in ["0", "-1", "all"] {
+            assert!(
+                matches!(
+                    StreamSource::resolve(
+                        &app.state,
+                        "/streams/tasks/:task_id/runs",
+                        &params(invalid)
+                    )
+                    .await,
+                    Err(ApiError::BadRequest(_))
+                ),
+                "window {invalid:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn diff_stream_scope_is_branch_unless_asked_for_the_session() {
         let app = crate::test_support::app().await;
         let project = app.project("repo").await;
@@ -1300,7 +1389,11 @@ mod tests {
         let id = Uuid::nil();
         assert_eq!(StreamSource::AllTasks.ws_end(), StreamEnd::Linger);
         assert_eq!(
-            StreamSource::TaskRuns { task_id: id }.ws_end(),
+            StreamSource::TaskRuns {
+                task_id: id,
+                window: None,
+            }
+            .ws_end(),
             StreamEnd::Linger
         );
         assert_eq!(

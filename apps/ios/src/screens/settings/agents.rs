@@ -1,7 +1,6 @@
-//! Settings › Agents (agent-list.tsx; the SwiftUI app's AgentsPane.swift):
-//! the agent CLIs the desktop detected, the ones it did not, and the chro CLI.
-//! Launch arguments and pi credentials stay on the desktop: the server
-//! refuses them to phones.
+//! Settings › Agents (agent-list.tsx): the agent CLIs the desktop detected, the
+//! ones it did not, and the chro CLI. Launch arguments and pi credentials stay
+//! on the desktop: the server refuses them to phones.
 use super::components::{
     alert, badge, command_snippet, error_line, loading_line, row_separator, switch, GhostButton,
     Row, Section,

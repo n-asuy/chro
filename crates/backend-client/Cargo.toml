@@ -8,6 +8,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+backend-api.workspace = true
 process = { workspace = true }
 backend-protocol.workspace = true
 ui-core.workspace = true
@@ -20,13 +21,14 @@ uuid.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
 tokio-tungstenite.workspace = true
 futures.workspace = true
 sha2.workspace = true
 sysinfo = "0.31"
 
 [dev-dependencies]
+backend-api = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true, features = ["ws"] }
 tempfile = "3"

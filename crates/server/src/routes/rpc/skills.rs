@@ -1,22 +1,13 @@
 //! Skill discovery endpoints.
 
+pub(crate) use server_contract::{ListSkillsQuery, SkillsEnvelope};
 use std::path::PathBuf;
 
 use axum::{extract::Query, routing::get, Json, Router};
-use serde::{Deserialize, Serialize};
-use skills::{SkillRegistry, SkillSummary};
+
+use skills::SkillRegistry;
 
 use crate::{ApiError, AppState};
-
-#[derive(Debug, Deserialize)]
-struct ListSkillsQuery {
-    workspace_path: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct SkillsEnvelope {
-    skills: Vec<SkillSummary>,
-}
 
 pub(super) fn router() -> Router<AppState> {
     Router::new().route("/skills", get(list_skills))
@@ -35,5 +26,7 @@ async fn list_skills(
         .list(workspace_path.as_deref())
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
 
-    Ok(Json(SkillsEnvelope { skills }))
+    Ok(Json(SkillsEnvelope {
+        skills: super::wire::response(skills)?,
+    }))
 }

@@ -13,10 +13,10 @@ mod provisioning_failure;
 mod queued_message_start_failure;
 mod remote_host_turns;
 mod remote_hosts;
+mod run_lifecycle;
 mod runtime_config;
 mod session_delete;
 mod session_exchange;
-#[path = "../session_scope_diff.rs"]
 mod session_scope_diff;
 mod session_sweep_identity;
 mod support;

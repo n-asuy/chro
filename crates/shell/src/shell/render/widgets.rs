@@ -46,16 +46,15 @@ pub(in crate::shell) trait TooltipExt:
         text: impl Into<SharedString>,
         delay_ms: u64,
     ) -> Self {
-        self.tooltip_text_for(cx.entity(), text, delay_ms)
+        self.tooltip_text_for(cx.weak_entity(), text, delay_ms)
     }
 
     fn tooltip_text_for(
         self,
-        shell: gpui::Entity<ChroShell>,
+        shell: gpui::WeakEntity<ChroShell>,
         text: impl Into<SharedString>,
         delay_ms: u64,
     ) -> Self {
-        let shell = shell.downgrade();
         let text = text.into();
         let anchor_shell = shell.clone();
         let anchor_text = text.clone();

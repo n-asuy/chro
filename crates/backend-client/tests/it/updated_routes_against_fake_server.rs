@@ -179,103 +179,115 @@ async fn route(
     Json(value).into_response()
 }
 
-async fn client() -> (BackendClient, tokio::task::JoinHandle<()>) {
+async fn client() -> (backend_client::BackendClient, tokio::task::JoinHandle<()>) {
     let (url, server) = super::support::serve(Router::new().fallback(route)).await;
-    (BackendClient::with_bearer_token(url, "fake-token"), server)
+    (
+        backend_client::native_client_with_bearer(url, "fake-token"),
+        server,
+    )
 }
 
 #[tokio::test]
 async fn settings_pairing_and_session_queries_use_the_server_wire_format() {
-    let (client, server) = client().await;
-    assert_eq!(
-        client.mobile_interfaces().await.unwrap().addresses[0].kind,
-        "future-network"
-    );
-    assert!(client
-        .mobile_address_preference()
-        .await
-        .unwrap()
-        .custom_addresses
-        .is_empty());
-    let preference = MobileAddressPreference {
-        custom_addresses: vec!["my-machine".into()],
-        selected_custom_address: Some("my-machine".into()),
-    };
-    assert_eq!(
-        client
-            .update_mobile_address_preference(&preference)
-            .await
-            .unwrap(),
-        preference
-    );
-    let offer = client
-        .mobile_pairing_offer(&PairingOfferRequest {
-            address: Some("my-machine".into()),
-            rotate: true,
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let (client, server) = client().await;
+            assert_eq!(
+                client.mobile_interfaces().await.unwrap().addresses[0].kind,
+                "future-network"
+            );
+            assert!(client
+                .mobile_address_preference()
+                .await
+                .unwrap()
+                .custom_addresses
+                .is_empty());
+            let preference = MobileAddressPreference {
+                custom_addresses: vec!["my-machine".into()],
+                selected_custom_address: Some("my-machine".into()),
+            };
+            assert_eq!(
+                client
+                    .update_mobile_address_preference(&preference)
+                    .await
+                    .unwrap(),
+                preference
+            );
+            let offer = client
+                .mobile_pairing_offer(&PairingOfferRequest {
+                    address: Some("my-machine".into()),
+                    rotate: true,
+                })
+                .await
+                .unwrap();
+            assert_eq!(offer.endpoint, "ws://my-machine:6001");
+            assert_eq!(
+                client.mobile_devices().await.unwrap().devices[0].last_seen_at,
+                None
+            );
+            client
+                .revoke_mobile_device(uuid::Uuid::nil())
+                .await
+                .unwrap();
+            assert_eq!(
+                client.agent_launch_settings().await.unwrap().launch_args["GROK"],
+                "--verbose"
+            );
+            client
+                .update_agent_launch_settings(&UpdateAgentLaunchSettingsRequest {
+                    executor: BaseCodingAgent::Grok,
+                    args: Some("--verbose".into()),
+                    question_tool: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                client.question_tool().await.unwrap().question_tool_disabled,
+                vec!["CODEX"]
+            );
+            client
+                .update_question_tool(&UpdateQuestionToolRequest {
+                    executor: BaseCodingAgent::Codex,
+                    enabled: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(client.archived_worktrees().await.unwrap().limit_gb, 100);
+            assert_eq!(
+                client
+                    .update_archived_worktree_limit(&UpdateArchivedWorktreeLimitRequest {
+                        limit_gb: 0
+                    })
+                    .await
+                    .unwrap()
+                    .limit_gb,
+                0
+            );
+            let query = SessionListQuery {
+                archived: true,
+                q: Some("a & b".into()),
+                sort: "name-asc".into(),
+                ..Default::default()
+            };
+            assert_eq!(client.session_list(&query).await.unwrap().total, 17);
+            assert_eq!(
+                client
+                    .task_delete_plan(TaskId::from_uuid(uuid::Uuid::nil()))
+                    .await
+                    .unwrap()
+                    .uncommitted_files,
+                None
+            );
+            server.abort();
         })
-        .await
-        .unwrap();
-    assert_eq!(offer.endpoint, "ws://my-machine:6001");
-    assert_eq!(
-        client.mobile_devices().await.unwrap().devices[0].last_seen_at,
-        None
-    );
-    client
-        .revoke_mobile_device(uuid::Uuid::nil())
-        .await
-        .unwrap();
-    assert_eq!(
-        client.agent_launch_settings().await.unwrap().launch_args["GROK"],
-        "--verbose"
-    );
-    client
-        .update_agent_launch_settings(&UpdateAgentLaunchSettingsRequest {
-            executor: BaseCodingAgent::Grok,
-            args: Some("--verbose".into()),
-            question_tool: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        client.question_tool().await.unwrap().question_tool_disabled,
-        vec!["CODEX"]
-    );
-    client
-        .update_question_tool(&UpdateQuestionToolRequest {
-            executor: BaseCodingAgent::Codex,
-            enabled: false,
-        })
-        .await
-        .unwrap();
-    assert_eq!(client.archived_worktrees().await.unwrap().limit_gb, 100);
-    assert_eq!(
-        client
-            .update_archived_worktree_limit(&UpdateArchivedWorktreeLimitRequest { limit_gb: 0 })
-            .await
-            .unwrap()
-            .limit_gb,
-        0
-    );
-    let query = SessionListQuery {
-        archived: true,
-        q: Some("a & b".into()),
-        sort: "name-asc".into(),
-        ..Default::default()
-    };
-    assert_eq!(client.session_list(&query).await.unwrap().total, 17);
-    assert_eq!(
-        client
-            .task_delete_plan(TaskId::from_uuid(uuid::Uuid::nil()))
-            .await
-            .unwrap()
-            .uncommitted_files,
-        None
-    );
-    server.abort();
+        .await;
 }
 
 #[tokio::test]
 async fn cloud_and_sign_in_calls_support_local_fakes() {
+    tokio::task::LocalSet::new().run_until(async {
+        let _driver_runtime = backend_api::test_support::install_tokio();
     let (client, server) = client().await;
     let task = TaskId::from_uuid(uuid::Uuid::nil());
     let run = RunId::from_uuid(uuid::Uuid::nil());
@@ -362,98 +374,114 @@ async fn cloud_and_sign_in_calls_support_local_fakes() {
     );
     assert!(!client.cloud_run_diff(run).await.unwrap().settled);
     server.abort();
+    }).await;
 }
 
 #[tokio::test]
 async fn cloud_workstate_transfer_calls_use_the_session_routes() {
-    let (client, server) = client().await;
-    let task = TaskId::from_uuid(uuid::Uuid::nil());
-    let run = RunId::from_uuid(uuid::Uuid::from_u128(3));
-    let waiting = client.cloud_waiting_result(task).await.unwrap().unwrap();
-    assert_eq!(waiting.task_run_id, run);
-    assert_eq!(waiting.outcome, "future_outcome");
-    assert_eq!(
-        client
-            .cloud_waiting_result(TaskId::from_uuid(uuid::Uuid::from_u128(2)))
-            .await
-            .unwrap(),
-        None
-    );
-    let resolution = client
-        .resolve_cloud_result(task, run, CloudResultChoice::Replace)
-        .await
-        .unwrap();
-    assert_eq!(resolution.outcome, "merged");
-    assert_eq!(resolution.conflicts, ["a.txt", "b.txt"]);
-    client
-        .move_cloud_session(task, ExecutionLocation::Cloud)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(CloudResultChoice::ALL).unwrap(),
-        json!(["merge", "replace", "keep"])
-    );
-    assert_eq!(
-        serde_json::to_value(ExecutionLocation::default()).unwrap(),
-        json!("computer")
-    );
-    server.abort();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let (client, server) = client().await;
+            let task = TaskId::from_uuid(uuid::Uuid::nil());
+            let run = RunId::from_uuid(uuid::Uuid::from_u128(3));
+            let waiting = client.cloud_waiting_result(task).await.unwrap().unwrap();
+            assert_eq!(waiting.task_run_id, run);
+            assert_eq!(waiting.outcome, "future_outcome");
+            assert_eq!(
+                client
+                    .cloud_waiting_result(TaskId::from_uuid(uuid::Uuid::from_u128(2)))
+                    .await
+                    .unwrap(),
+                None
+            );
+            let resolution = client
+                .resolve_cloud_result(task, run, CloudResultChoice::Replace)
+                .await
+                .unwrap();
+            assert_eq!(resolution.outcome, "merged");
+            assert_eq!(resolution.conflicts, ["a.txt", "b.txt"]);
+            client
+                .move_cloud_session(task, ExecutionLocation::Cloud)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(CloudResultChoice::ALL).unwrap(),
+                json!(["merge", "replace", "keep"])
+            );
+            assert_eq!(
+                serde_json::to_value(ExecutionLocation::default()).unwrap(),
+                json!("computer")
+            );
+            server.abort();
+        })
+        .await;
 }
 
 #[tokio::test]
 async fn remote_host_calls_use_the_remote_host_routes() {
-    let (client, server) = client().await;
-    let id = RemoteHostId::from_uuid(uuid::Uuid::from_u128(9));
-    let hosts = client.remote_hosts().await.unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].id, id);
-    assert_eq!(hosts[0].status, RemoteHostStatus::Offline);
-    let added = client
-        .add_remote_host(&AddRemoteHost {
-            name: "ops-box".into(),
-            base_url: "http://100.64.0.2:8642".into(),
-            key: "test-key".into(),
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let (client, server) = client().await;
+            let id = RemoteHostId::from_uuid(uuid::Uuid::from_u128(9));
+            let hosts = client.remote_hosts().await.unwrap();
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(hosts[0].id, id);
+            assert_eq!(hosts[0].status, RemoteHostStatus::Offline);
+            let added = client
+                .add_remote_host(&AddRemoteHost {
+                    name: "ops-box".into(),
+                    base_url: "http://100.64.0.2:8642".into(),
+                    key: "test-key".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(added.status, RemoteHostStatus::Connected);
+            assert_eq!(added.protocol, RemoteHostProtocol::HermesApi);
+            let updated = client
+                .update_remote_host(
+                    id,
+                    &UpdateRemoteHost {
+                        enabled: Some(false),
+                        ..UpdateRemoteHost::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!updated.enabled);
+            assert_eq!(
+                client.check_remote_host(id).await.unwrap(),
+                RemoteHostStatus::NeedsAuth
+            );
+            client.remove_remote_host(id).await.unwrap();
+            let run = RunId::from_uuid(uuid::Uuid::from_u128(3));
+            let connection = client.remote_turn_connection(run).await.unwrap().unwrap();
+            assert!(!connection.connected);
+            assert!(connection.disconnected_since.is_some());
+            assert!(client.reconnect_remote_turn(run).await.unwrap());
+            // A run that is no longer a running turn on a host answers 404: it ended.
+            let ended = RunId::from_uuid(uuid::Uuid::from_u128(4));
+            assert_eq!(client.remote_turn_connection(ended).await.unwrap(), None);
+            assert!(!client.reconnect_remote_turn(ended).await.unwrap());
+            server.abort();
         })
-        .await
-        .unwrap();
-    assert_eq!(added.status, RemoteHostStatus::Connected);
-    assert_eq!(added.protocol, RemoteHostProtocol::HermesApi);
-    let updated = client
-        .update_remote_host(
-            id,
-            &UpdateRemoteHost {
-                enabled: Some(false),
-                ..UpdateRemoteHost::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(!updated.enabled);
-    assert_eq!(
-        client.check_remote_host(id).await.unwrap(),
-        RemoteHostStatus::NeedsAuth
-    );
-    client.remove_remote_host(id).await.unwrap();
-    let run = RunId::from_uuid(uuid::Uuid::from_u128(3));
-    let connection = client.remote_turn_connection(run).await.unwrap().unwrap();
-    assert!(!connection.connected);
-    assert!(connection.disconnected_since.is_some());
-    assert!(client.reconnect_remote_turn(run).await.unwrap());
-    // A run that is no longer a running turn on a host answers 404: it ended.
-    let ended = RunId::from_uuid(uuid::Uuid::from_u128(4));
-    assert_eq!(client.remote_turn_connection(ended).await.unwrap(), None);
-    assert!(!client.reconnect_remote_turn(ended).await.unwrap());
-    server.abort();
+        .await;
 }
 
 #[tokio::test]
 async fn mobile_errors_include_the_server_message() {
-    let (client, server) = client().await;
-    let error = client
-        .revoke_mobile_device(uuid::Uuid::from_u128(1))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("This phone is no longer paired"));
-    assert!(!error.to_string().contains("{\"error\""));
-    server.abort();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let (client, server) = client().await;
+            let error = client
+                .revoke_mobile_device(uuid::Uuid::from_u128(1))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("This phone is no longer paired"));
+            assert!(!error.to_string().contains("{\"error\""));
+            server.abort();
+        })
+        .await;
 }

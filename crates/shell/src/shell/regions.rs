@@ -51,6 +51,13 @@ pub(super) struct RegionView<M: RegionModel> {
     bounds_subscription: Option<Subscription>,
 }
 impl<M: RegionModel> RegionView<M> {
+    /// Something the region shows changed: draw it again.
+    fn data_changed(&mut self, cx: &mut Context<Self>) {
+        self.model_notifications += 1;
+        self.dirty.set(true);
+        cx.notify();
+    }
+
     fn new(model: &Entity<M>, draw: Draw<M>, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let dirty = Rc::new(Cell::new(true));
@@ -82,6 +89,29 @@ impl<M: RegionModel> RegionView<M> {
         })
     }
 }
+impl RegionView<ChroShell> {
+    /// Redraws the region `key` whenever `store` publishes a change that
+    /// `shows` says the region shows.
+    fn follow<S: gpui::EventEmitter<E>, E: 'static>(
+        &mut self,
+        store: &Entity<S>,
+        key: Region,
+        shows: fn(&ChroShell, Region, &E, &App) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions
+            .push(cx.subscribe(store, move |view, _, change: &E, cx| {
+                let shown = view
+                    .model
+                    .upgrade()
+                    .is_some_and(|shell| shows(shell.read(cx), key, change, cx));
+                if shown {
+                    view.data_changed(cx);
+                }
+            }));
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct RegionInvalidation {
     pub all: bool,
@@ -107,9 +137,7 @@ impl<M: RegionModel + gpui::EventEmitter<RegionInvalidation>> RegionView<M> {
                 model,
                 move |view, _, change: &RegionInvalidation, cx| {
                     if change.all || change.regions.contains(&key) {
-                        view.model_notifications += 1;
-                        view.dirty.set(true);
-                        cx.notify();
+                        view.data_changed(cx);
                     }
                 },
             ));
@@ -388,7 +416,12 @@ impl ChroShell {
                         })
                         .unwrap_or_else(|| div().into_any_element())
                     }
-                    Region::Composer(id) => shell.composer_area(id, None, cx),
+                    Region::Composer(id) => shell.composer_area(
+                        id,
+                        None,
+                        Some(f32::from(window.viewport_size().height)),
+                        cx,
+                    ),
                 }),
                 cx,
             );
@@ -409,6 +442,30 @@ impl ChroShell {
                     }
                 });
             }
+            let (sessions, workspace, documents, settings, agents) = (
+                self.sessions.clone(),
+                self.workspace_store.clone(),
+                self.documents.clone(),
+                self.settings.clone(),
+                self.agents.clone(),
+            );
+            view.update(cx, |view, cx| {
+                view.follow(
+                    &sessions,
+                    key,
+                    |shell, key, changes, _| shell.region_shows_session_change(key, changes),
+                    cx,
+                );
+                view.follow(
+                    &workspace,
+                    key,
+                    ChroShell::region_shows_workspace_change,
+                    cx,
+                );
+                view.follow(&documents, key, ChroShell::region_shows_document_change, cx);
+                view.follow(&settings, key, ChroShell::region_shows_settings_change, cx);
+                view.follow(&agents, key, ChroShell::region_shows_agent_change, cx);
+            });
             self.region_views.borrow_mut().insert(key, view.clone());
             view
         });
@@ -434,6 +491,16 @@ impl ChroShell {
             .map(|(key, view)| (format!("{key:?}"), view.read(cx).model_notifications))
             .collect()
     }
+    /// How many times each region's view was told to redraw.
+    #[cfg(test)]
+    pub(super) fn region_notifications(&self, cx: &App) -> HashMap<Region, u64> {
+        self.region_views
+            .borrow()
+            .iter()
+            .map(|(key, view)| (*key, view.read(cx).model_notifications))
+            .collect()
+    }
+
     /// Forgets every region's measured bounds and redraws them all, so the
     /// next frame measures exactly the regions it paints.
     #[cfg(feature = "parity-probe")]

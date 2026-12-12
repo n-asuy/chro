@@ -49,7 +49,7 @@ fn initial_ui_state_and_projects_requests_do_not_wait_for_each_other() {
         let driver = ::tokio::task::spawn_local(session_driver::drive_session_list(
             crate::services::suites::http_backend(format!("http://{address}")),
             unused_host(),
-            SharedApiState::new(),
+            SharedApiState::new().0,
         ));
         let observed = ::tokio::time::timeout(Duration::from_secs(5), async {
             let mut observed = std::collections::HashSet::new();
@@ -134,7 +134,7 @@ fn stop_during_atomic_creation_cancels_the_created_run_without_a_second_send() {
             }
             paths
         });
-        let api = SharedApiState::new();
+        let (api, mut feeds) = SharedApiState::new();
         let tab = Uuid::new_v4();
         let creation = crate::services::conversation_driver::create_prompt(
             crate::services::suites::http_backend(format!("http://{address}")),
@@ -175,7 +175,7 @@ fn stop_during_atomic_creation_cancels_the_created_run_without_a_second_send() {
                 format!("GET /rpc/task-runs/{run_id}/with-task HTTP/1.1"),
             ]
         );
-        let feed = api.ui_feed_if_newer(0).unwrap();
+        let feed = feeds.take().unwrap();
         assert!(
             matches!(feed.prompt_dispatch_results[0].status, PromptDispatchStatus::Cancelled { task_id: Some(id), run_id: Some(run) } if id == task_id && run == run_id)
         );
@@ -275,7 +275,7 @@ fn assert_queued_first_prompt_survives_stop(during_project_resolution: bool) {
                 socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });
-        let api = SharedApiState::new();
+        let (api, mut feeds) = SharedApiState::new();
         let tab = Uuid::new_v4();
         api.enqueue_prompt(QueuedPrompt {
             origin_tab: Some(tab),
@@ -328,7 +328,7 @@ fn assert_queued_first_prompt_survives_stop(during_project_resolution: bool) {
         }
         ::tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let feed = api.ui_feed_if_newer(0).unwrap();
+                let feed = feeds.take().unwrap();
                 if feed.prompt_dispatch_results.iter().any(|result| {
                     result.origin_tab == tab && matches!(result.status, PromptDispatchStatus::Cancelled { task_id: Some(task), run_id: Some(run) } if task == task_id && run == run_id)
                 }) {
@@ -345,7 +345,7 @@ fn assert_queued_first_prompt_survives_stop(during_project_resolution: bool) {
 #[test]
 fn stop_before_a_followup_is_dispatched_still_skips_the_send() {
     block_on_services(async {
-        let api = SharedApiState::new();
+        let (api, mut feeds) = SharedApiState::new();
         let tab = Uuid::new_v4();
         let task_id = TaskId::from_uuid(Uuid::new_v4());
         api.request_prompt_cancel(PromptCancelRequest {
@@ -373,7 +373,7 @@ fn stop_before_a_followup_is_dispatched_still_skips_the_send() {
         .await
         .unwrap();
         assert_eq!(
-            api.ui_feed_if_newer(0).unwrap().prompt_dispatch_results[0].status,
+            feeds.take().unwrap().prompt_dispatch_results[0].status,
             PromptDispatchStatus::Cancelled {
                 task_id: Some(task_id),
                 run_id: None
@@ -399,7 +399,7 @@ fn detail_free_session_failures_reach_the_localized_fallback() {
             }
         });
         let client = crate::services::suites::http_backend(format!("http://{address}"));
-        let api = SharedApiState::new();
+        let (api, mut feeds) = SharedApiState::new();
         for create in [false, true] {
             let request = RunPromptRequest {
                 prompt: "first turn".into(),
@@ -436,7 +436,7 @@ fn detail_free_session_failures_reach_the_localized_fallback() {
                 .unwrap();
         }
         server.await.unwrap();
-        let feed = api.ui_feed_if_newer(0).unwrap();
+        let feed = feeds.take().unwrap();
         assert_eq!(feed.prompt_dispatch_results.len(), 2);
         for result in feed.prompt_dispatch_results {
             assert_eq!(result.status, PromptDispatchStatus::Failed(String::new()));
@@ -446,7 +446,7 @@ fn detail_free_session_failures_reach_the_localized_fallback() {
 
 #[test]
 fn restored_database_files_request_their_own_run_project() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let project = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(901));
     let run = backend_protocol::RunId::from_uuid(Uuid::from_u128(902));
     assert_eq!(
@@ -462,4 +462,74 @@ fn restored_database_files_request_their_own_run_project() {
         None
     );
     assert_eq!(api.drain_run_lookups(), vec![run]);
+}
+
+#[test]
+fn slow_ui_state_does_not_block_stop_or_task_subscription() {
+    use super::scripted_transport::ScriptedTransport;
+    use crate::services::rt::testing::TestRuntime;
+    let mut runtime = TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    let (api, _feeds) = SharedApiState::new();
+    let run_id = RunId::from_uuid(Uuid::from_u128(999));
+    api.request_prompt_cancel(PromptCancelRequest {
+        origin_tab: Uuid::new_v4(),
+        task_id: None,
+        run_id: Some(run_id),
+    });
+    let driver = rt::spawn(session_driver::drive_session_list(
+        backend::Backend::new(transport.clone()),
+        unused_host(),
+        api,
+    ));
+    runtime.advance(Duration::from_millis(200));
+    assert!(
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .any(|request| request.path_and_query.contains(&run_id.to_string())),
+        "Stop dispatch must not wait for UI-state or projects HTTP"
+    );
+    assert!(
+        !transport.opened.borrow().is_empty(),
+        "task feed starts independently"
+    );
+    driver.abort();
+}
+
+#[test]
+fn initial_ui_state_failure_stays_unloaded_and_retries() {
+    use super::scripted_transport::ScriptedTransport;
+    use crate::services::rt::testing::TestRuntime;
+    let mut runtime = TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    *transport.reply.borrow_mut() = Some(ui_core::host::Response {
+        status: 503,
+        content_type: None,
+        revision: None,
+        body: Vec::new(),
+    });
+    let (api, mut feeds) = SharedApiState::new();
+    let driver = rt::spawn(session_driver::drive_session_list(
+        backend::Backend::new(transport.clone()),
+        unused_host(),
+        api.clone(),
+    ));
+    runtime.settle();
+    assert!(
+        feeds.take().unwrap().ui_state.is_none(),
+        "failed reads cannot hydrate an empty document"
+    );
+    runtime.advance(Duration::from_secs(2));
+    assert!(
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .filter(|request| request.path_and_query == "/rpc/ui-state")
+            .count()
+            >= 2
+    );
+    driver.abort();
 }

@@ -5,8 +5,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+use server_contract::AgentSignInCodeRequest as Code;
+
+use server_contract::{AgentSignInFlowResponse, AgentSignInStatusResponse, EmptyResponse};
 
 use crate::agent_sign_in::{Agent, SignInError};
 use crate::{ApiError, AppState};
@@ -30,49 +31,52 @@ fn refused(error: SignInError) -> ApiError {
     }
 }
 
-async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn status(
+    State(state): State<AppState>,
+) -> Result<Json<AgentSignInStatusResponse>, ApiError> {
     let agents = state.agent_sign_ins.status().await.map_err(refused)?;
-    Ok(Json(json!({ "agents": agents })))
+    Ok(Json(AgentSignInStatusResponse {
+        agents: super::wire::response(agents)?,
+    }))
 }
 
 async fn start(
     State(state): State<AppState>,
     Path(name): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<AgentSignInFlowResponse>, ApiError> {
     let flow = state
         .agent_sign_ins
         .start(agent(&name)?)
         .await
         .map_err(refused)?;
-    Ok(Json(json!({ "flow": flow })))
-}
-
-#[derive(Deserialize)]
-struct Code {
-    code: String,
+    Ok(Json(AgentSignInFlowResponse {
+        flow: super::wire::response(flow)?,
+    }))
 }
 
 async fn code(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(body): Json<Code>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<AgentSignInFlowResponse>, ApiError> {
     let flow = state
         .agent_sign_ins
         .submit_code(agent(&name)?, &body.code)
         .await
         .map_err(refused)?;
-    Ok(Json(json!({ "flow": flow })))
+    Ok(Json(AgentSignInFlowResponse {
+        flow: super::wire::response(flow)?,
+    }))
 }
 
 async fn cancel(
     State(state): State<AppState>,
     Path(name): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<EmptyResponse>, ApiError> {
     state
         .agent_sign_ins
         .cancel(agent(&name)?)
         .await
         .map_err(refused)?;
-    Ok(Json(json!({})))
+    Ok(Json(EmptyResponse {}))
 }

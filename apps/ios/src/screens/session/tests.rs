@@ -389,7 +389,7 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
     );
     let (screen, cx) = open_screen(cx, &desk);
 
-    let task = json!({"task_id": SESSION_ID});
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
     desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "running", "created_at": "2026-12-04T10:00:00Z", "container_ref": "/w"}})));
     desk.push(
         SESSIONS,
@@ -449,7 +449,8 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         json!({
             "prompt": "Also the docs", "mode": "auto",
             "executor_profile_id": {"executor": "CLAUDE_CODE"},
-            "use_worktree": true, "selected_skill_ids": [], "context_refs": []
+            "image_ids": null, "use_worktree": true, "target_branch": null,
+            "selected_skill_ids": [], "context_refs": []
         })
     );
 
@@ -501,7 +502,7 @@ fn a_follow_up_to_a_finished_turn_shows_at_once_and_a_refusal_takes_it_back(
         envelope(json!({"refs": []})),
     );
     let (screen, cx) = open_screen(cx, &desk);
-    let task = json!({"task_id": SESSION_ID});
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
     desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "completed", "created_at": "2026-12-04T10:00:00Z"}})));
     desk.push(
         SESSIONS,
@@ -573,7 +574,7 @@ fn a_photo_uploads_when_picked_and_goes_with_the_next_turn_and_its_model(cx: &mu
     );
     desk.route(
         "POST /rpc/images/upload",
-        json!({"status": 200, "body": {"image": {"id": "img-1", "file_path": ".chro/images/p.png"}}}),
+        json!({"status": 200, "body": {"image": {"id": "6f1e0c4a-0000-4000-8000-000000000001", "file_path": ".chro/images/p.png"}}}),
     );
     let messages = format!("/rpc/tasks/{SESSION_ID}/messages");
     desk.route(
@@ -581,7 +582,7 @@ fn a_photo_uploads_when_picked_and_goes_with_the_next_turn_and_its_model(cx: &mu
         json!({"status": 200, "body": {}}),
     );
     let (screen, cx) = open_screen(cx, &desk);
-    let task = json!({"task_id": SESSION_ID});
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
     desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "completed", "created_at": "2026-12-04T10:00:00Z"}})));
     desk.push(
         SESSIONS,
@@ -653,7 +654,7 @@ fn a_photo_uploads_when_picked_and_goes_with_the_next_turn_and_its_model(cx: &mu
         json!({
             "prompt": "![photo-1.png](.chro/images/p.png)\nWhat is this?", "mode": "auto",
             "executor_profile_id": {"executor": "CLAUDE_CODE", "model": "opus"},
-            "image_ids": ["img-1"], "use_worktree": false,
+            "image_ids": ["6f1e0c4a-0000-4000-8000-000000000001"], "use_worktree": false, "target_branch": null,
             "selected_skill_ids": [], "context_refs": []
         })
     );
@@ -688,7 +689,7 @@ fn the_header_renames_and_finds_and_the_prompt_area_edits_the_queue_and_aborts_a
     let (screen, cx) = open_screen_with(cx, &desk, true);
     screen.read_with(cx, |screen, _| assert!(screen.offers_references()));
 
-    let task = json!({"task_id": SESSION_ID});
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
     desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "running", "created_at": "2026-12-04T10:00:00Z", "container_ref": "/w"}})));
     desk.push(
         SESSIONS,
@@ -707,7 +708,7 @@ fn the_header_renames_and_finds_and_the_prompt_area_edits_the_queue_and_aborts_a
     );
     desk.push(
         "/streams/tasks/:task_id/queue",
-        task,
+        json!({"task_id": SESSION_ID}),
         patch(
             "/session_queue",
             json!({"q1": {"id": "q1", "seq": 1, "prompt": "<context>\n<file path=\"a.rs\" />\n</context>\nThen the docs"}}),

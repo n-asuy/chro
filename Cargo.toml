@@ -8,15 +8,15 @@ members = [
     "crates/speech-engine",
     "crates/native-packs",
     "crates/workspace",
+    "crates/domain-rules",
     "crates/settings",
     "crates/terminal-core",
-    "crates/file-index",
-    "crates/chat-core",
     "crates/knowledge-view",
-    "crates/agent",
+    "crates/agent-identity",
     "crates/local-api",
     "crates/server-contract",
     "crates/backend-client",
+    "crates/backend-api",
     "crates/backend-protocol",
     # Embedded backend imported from the pinned reference baseline. Keeping
     # these crates in the workspace makes both `cargo run` and release builds
@@ -40,7 +40,6 @@ members = [
     "crates/mobile-link",
     "crates/log-types",
     "crates/process",
-    "crates/runtime",
     "crates/server",
     "crates/skills",
     "crates/worktree",
@@ -71,14 +70,15 @@ rust-version = "1.100"
 # Internal crates.
 ui-core = { path = "crates/ui-core" }
 workspace = { path = "crates/workspace" }
+domain-rules = { path = "crates/domain-rules" }
 settings = { path = "crates/settings", default-features = false }
 terminal-core = { path = "crates/terminal-core", default-features = false }
-file-index = { path = "crates/file-index" }
 knowledge-view = { path = "crates/knowledge-view" }
 indexmap = "2"
-agent = { path = "crates/agent" }
+agent-identity = { path = "crates/agent-identity" }
 local-api = { path = "crates/local-api" }
 server-contract = { path = "crates/server-contract" }
+backend-api = { path = "crates/backend-api" }
 backend-client = { path = "crates/backend-client" }
 backend-protocol = { path = "crates/backend-protocol" }
 process = { path = "crates/process" }
@@ -122,8 +122,6 @@ json-patch = "2"
 
 # Persistence / indexing.
 crossbeam-channel = "0.5"
-notify = "6"
-notify-debouncer-full = "0.3"
 
 # Plumbing.
 serde = { version = "1.0.229", features = ["derive"] }

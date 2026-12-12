@@ -1,5 +1,4 @@
-//! The system photo picker (the SwiftUI app's `PhotosPicker` in
-//! ComposerSheets.swift).
+//! The system photo picker.
 //!
 //! # API
 //!
@@ -8,8 +7,8 @@
 //! picked, in the order picked; cancelling resolves to none. Each
 //! [`PickedPhoto`] carries its bytes and type: a PNG stays a PNG, anything
 //! else (HEIC, JPEG, ...) is re-encoded as JPEG at quality 0.9 for the
-//! server, and it is named `photo-<n>.png|jpg` as the SwiftUI app names it.
-//! The caller closes its own sheet first, as the SwiftUI composer does.
+//! server, and it is named `photo-<n>.png|jpg`. The caller closes its own
+//! sheet first.
 //!
 //! On macOS the development window offers the desktop's open panel for PNG
 //! and JPEG files instead.

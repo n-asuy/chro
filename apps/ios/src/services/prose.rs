@@ -1,8 +1,7 @@
-//! Markdown as the prose layout renders and edits it (SwiftUI app: ChroDomain
-//! ProseMarkdown.swift, Frontmatter.swift and DiagramSource.swift; the
-//! mock's `proseLine`, the desktop's live-preview decorations and
-//! frontmatter-editor.tsx). Every line renders on its own until it is
-//! tapped, then edits as its Markdown source.
+//! Markdown as the prose layout renders and edits it (the mock's `proseLine`,
+//! the desktop's live-preview decorations and frontmatter-editor.tsx). Every
+//! line renders on its own until it is tapped, then edits as its Markdown
+//! source.
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -446,16 +445,32 @@ pub struct Frontmatter {
     pub body_start: usize,
 }
 
+/// The index of the line closing the note's frontmatter block, where
+/// `document::frontmatter::split` (the desktop's reader) finds one. Only lines up to a
+/// possible closing fence are joined, so a long note costs no more than its
+/// block.
+fn block_close(lines: &[String]) -> Option<usize> {
+    let fence = |line: &str| line.strip_suffix('\r').unwrap_or(line) == "---";
+    if !fence(lines.first()?) {
+        return None;
+    }
+    (1..lines.len())
+        .filter(|&index| fence(&lines[index]))
+        .find(|&close| {
+            let mut block = lines[..=close].join("\n");
+            if close + 1 < lines.len() {
+                block.push('\n');
+            }
+            document::frontmatter::split(&block).is_some()
+        })
+}
+
 static IS_DATE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\d{4}-\d{2}-\d{2}$"));
 static IS_NUMBER: LazyLock<Regex> = LazyLock::new(|| regex(r"^-?\d+(\.\d+)?$"));
 
 impl Frontmatter {
     pub fn parse(lines: &[String]) -> Self {
-        let close = (lines.first().map(String::as_str) == Some("---"))
-            .then(|| lines.iter().skip(1).position(|l| l == "---" || l == "..."))
-            .flatten()
-            .map(|i| i + 1);
-        let Some(close) = close else {
+        let Some(close) = block_close(lines) else {
             return Self {
                 properties: Vec::new(),
                 body_start: 0,
@@ -789,6 +804,30 @@ mod tests {
         assert_eq!(fm.properties[1].value.display(), "3");
         assert_eq!(Frontmatter::parse(&lines("# no block")).body_start, 0);
         assert_eq!(Frontmatter::parse(&lines("---\nopen")).body_start, 0);
+    }
+
+    /// What counts as a frontmatter block is the desktop's (`document::frontmatter::split`):
+    /// `...` does not close one, and a block may end the note.
+    #[test]
+    fn the_frontmatter_block_is_the_desktops() {
+        for text in [
+            "---\ntitle: a\n---\nbody",
+            "---\ntitle: a\n...\nbody",
+            "---\ntitle: a\n---",
+            "---\r\ntitle: a\r\n---\r\nbody",
+            "--- \ntitle: a\n---\nbody",
+            "# none",
+        ] {
+            let fm = Frontmatter::parse(&lines(text));
+            assert_eq!(
+                fm.body_start > 0,
+                document::frontmatter::split(text).is_some(),
+                "{text:?}"
+            );
+        }
+        let ended = Frontmatter::parse(&lines("---\ntitle: a\n---"));
+        assert_eq!(ended.body_start, 3);
+        assert_eq!(ended.properties[0].key, "title");
     }
 
     #[test]

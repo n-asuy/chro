@@ -30,6 +30,13 @@ pub(crate) fn window_handle() -> Option<WindowHandle<ChroShell>> {
     WINDOW.with(|window| *window.borrow())
 }
 
+/// Asks the edge for a step: something it reflects changed outside it.
+pub(crate) fn wake(cx: &mut App) {
+    if let Some(handle) = window_handle() {
+        let _ = handle.update(cx, |shell, _, _| shell.wake_edge());
+    }
+}
+
 /// Shows or removes the edge window. The edge shell gets its own host view
 /// over the process services, like every window.
 pub(crate) fn sync(enabled: bool, cx: &mut App) {
@@ -83,7 +90,7 @@ pub(crate) fn sync(enabled: bool, cx: &mut App) {
             cx.set_menus(crate::native_menu::menus());
             let _ = handle.update(cx, |shell, window, cx| {
                 shell.start_services(cx);
-                shell.start_edge_poll(window, cx);
+                shell.start_edge(window, cx);
             });
         }
         Err(error) => tracing::error!(%error, "failed to create edge window"),
@@ -132,8 +139,17 @@ impl EdgePlatform for DesktopEdgePlatform {
         native::local_cursor(window, global)
     }
 
-    fn sample(&self) -> Option<Sample> {
-        native::sample()
+    fn input(&self) -> Option<futures::stream::BoxStream<'static, Sample>> {
+        use futures::StreamExt as _;
+        let (samples, input) = futures::channel::mpsc::unbounded();
+        // Off the main thread: the poll wakes the app only for input the
+        // edge reads.
+        std::thread::Builder::new()
+            .name("chro-edge-input".into())
+            .spawn(move || native::sample_input(samples))
+            .inspect_err(|error| tracing::error!(%error, "edge input sampling did not start"))
+            .ok()?;
+        Some(input.boxed())
     }
 
     fn play_sound(&self, name: &str) {

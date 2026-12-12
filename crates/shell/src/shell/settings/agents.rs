@@ -3,6 +3,11 @@ use super::*;
 use crate::agent_launch_settings::{
     LaunchDraft, LaunchError, LaunchRequest, LaunchResult, LaunchSettings,
 };
+use crate::settings_view::{
+    SETTINGS_BUTTON_HEIGHT, SETTINGS_CONTROL_TEXT_SIZE, SETTINGS_DESCRIPTION_LINE_HEIGHT,
+    SETTINGS_DESCRIPTION_SIZE, SETTINGS_META_LINE_HEIGHT, SETTINGS_META_SIZE,
+    SETTINGS_ROW_TITLE_LINE_HEIGHT, SETTINGS_ROW_TITLE_SIZE,
+};
 
 #[derive(Default)]
 pub(in crate::shell) struct AgentLaunchPanel {
@@ -334,6 +339,8 @@ impl ChroShell {
                     .is_some_and(|settings| settings.starts_open(agent))
             });
         let is_default = self
+            .agents
+            .read(cx)
             .global_executor_profile()
             .is_some_and(|profile| profile.executor == agent);
         let busy = panel.pending.contains_key(&agent);
@@ -342,7 +349,7 @@ impl ChroShell {
             .get(&agent)
             .is_some_and(|draft| draft.error.is_some());
         let mut row = div()
-            .py(px(12.0))
+            .py(px(10.0))
             .border_b_1()
             .border_color(p::card_border_alpha(0.3))
             .flex()
@@ -351,31 +358,39 @@ impl ChroShell {
         let title =
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap(px(12.0))
                 .child(
                     div()
                         .size(px(28.0))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(6.0))
                         .border_1()
                         .border_color(p::card_border_alpha(0.5))
-                        .children(agent_logo(Some(&agent.to_string()), 16.0, p::text())),
+                        .children(agent_logo(Some(&agent.to_string()), 15.0, p::text())),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
                         .child(
                             div()
-                                .text_size(px(14.0))
+                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p::text())
                                 .child(self.executor_option_label(agent)),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(SETTINGS_META_SIZE))
+                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
                                 .text_color(p::muted())
                                 .font_family(p::MONO_FONT)
                                 .overflow_hidden()
@@ -416,7 +431,9 @@ impl ChroShell {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .rounded(px(6.0))
                             .cursor_pointer()
+                            .hover(|style| style.bg(p::hover()))
                             .tooltip_text(
                                 cx,
                                 self.text(if open {
@@ -432,7 +449,7 @@ impl ChroShell {
                             }))
                             .child(icon(
                                 if open { "chevron-up" } else { "chevron-down" },
-                                14.0,
+                                13.0,
                                 p::muted(),
                             )),
                     )
@@ -444,7 +461,8 @@ impl ChroShell {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .text_size(px(12.0));
+                .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                .line_height(px(SETTINGS_DESCRIPTION_LINE_HEIGHT));
             fields =
                 fields
                     .child(
@@ -460,9 +478,11 @@ impl ChroShell {
                             .gap(px(8.0))
                             .rounded(px(6.0))
                             .bg(p::card_border_alpha(0.2))
-                            .px(px(12.0))
+                            .px(px(10.0))
                             .py(px(6.0))
                             .font_family(p::MONO_FONT)
+                            .text_size(px(SETTINGS_META_SIZE))
+                            .line_height(px(SETTINGS_META_LINE_HEIGHT))
                             .text_color(p::muted())
                             .child(
                                 div()
@@ -490,10 +510,17 @@ impl ChroShell {
                         .child(
                             div()
                                 .flex_1()
-                                .child(self.text(T::AgentsQuestionToolLabel))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p::text())
+                                        .child(self.text(T::AgentsQuestionToolLabel)),
+                                )
+                                .child(
+                                    div()
                                         .text_color(p::muted())
                                         .child(self.text(T::AgentsQuestionToolDescription)),
                                 ),
@@ -537,6 +564,7 @@ impl ChroShell {
                                     .flex_1()
                                     .min_w_0()
                                     .font_family(p::MONO_FONT)
+                                    .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
                                     .on_key_down(cx.surface_listener(
                                         move |shell, event: &gpui::KeyDownEvent, window, cx| {
                                             if event.keystroke.key == "escape" {
@@ -582,7 +610,6 @@ impl ChroShell {
             }
             fields = fields.child(
                 div()
-                    .text_size(px(11.0))
                     .text_color(p::muted())
                     .child(self.text(T::AgentsLaunchArgsHelp)),
             );
@@ -603,12 +630,13 @@ fn launch_button(
         .focusable()
         .tab_stop(!disabled)
         .focus_visible(p::focus_ring_style)
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(SETTINGS_BUTTON_HEIGHT))
+        .px(px(9.0))
         .flex()
         .items_center()
         .rounded(px(6.0))
-        .text_size(px(12.0))
+        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p::muted())
         .when(disabled, |button| button.opacity(0.6))
         .when(!disabled, |button| {
@@ -665,14 +693,22 @@ impl ChroShell {
             LogicalRect::new(x + width - 110.0, y, 110.0, 28.0),
             "settings.agent.refresh",
             NodeState {
-                disabled: self.cli_status.is_loading(),
+                disabled: self.agents.read(cx).cli_status().is_loading(),
                 ..Default::default()
             },
         );
         y += 36.0;
-        y += self.append_default_profile_accessibility(tree, parent, key, x, y, width);
+        y += self.append_default_profile_accessibility(
+            tree,
+            parent,
+            key,
+            LogicalRect::new(x, y, width, (bounds.y + bounds.height - y).max(0.0)),
+            cx,
+        );
         let panel = &self.settings_state.agent_launch;
-        if self.cli_status.status().is_none() && self.cli_status.is_loading() {
+        if self.agents.read(cx).cli_status().status().is_none()
+            && self.agents.read(cx).cli_status().is_loading()
+        {
             tree.add(
                 parent,
                 format!("{key}.agents.loading"),
@@ -689,16 +725,19 @@ impl ChroShell {
             );
             y += 32.0;
         }
-        let profile_error = match &self.executor_profile_update {
+        let profile_error = match self.agents.read(cx).profile_update() {
             ExecutorProfileUpdateState::Failed(error) => Some(error.clone()),
-            _ => match &self.executor_catalog {
+            _ => match self.agents.read(cx).catalog() {
                 ExecutorCatalogState::Failed(error) => Some(error.clone()),
                 _ => None,
             },
         };
         let errors = [
-            matches!(self.cli_status, CliStatusState::Failed { .. })
-                .then(|| self.text(T::AgentsCliStatusLoadError).to_string()),
+            matches!(
+                self.agents.read(cx).cli_status(),
+                CliStatusState::Failed { .. }
+            )
+            .then(|| self.text(T::AgentsCliStatusLoadError).to_string()),
             profile_error,
         ];
         for (index, error) in errors.into_iter().flatten().enumerate() {
@@ -737,11 +776,16 @@ impl ChroShell {
         }
         for found in [true, false] {
             if !found
-                && !self.cli_status.status().is_some_and(|status| {
-                    status.agents.iter().any(|agent| {
-                        !agent.found && BaseCodingAgent::from_cli_name(&agent.name).is_some()
+                && !self
+                    .agents
+                    .read(cx)
+                    .cli_status()
+                    .status()
+                    .is_some_and(|status| {
+                        status.agents.iter().any(|agent| {
+                            !agent.found && BaseCodingAgent::from_cli_name(&agent.name).is_some()
+                        })
                     })
-                })
             {
                 continue;
             }
@@ -758,12 +802,17 @@ impl ChroShell {
             );
             y += 28.0;
             for agent in BaseCodingAgent::ALL {
-                let Some(status) = self.cli_status.status().and_then(|status| {
-                    status
-                        .agents
-                        .iter()
-                        .find(|status| status.name == agent.cli_name() && status.found == found)
-                }) else {
+                let Some(status) =
+                    self.agents
+                        .read(cx)
+                        .cli_status()
+                        .status()
+                        .and_then(|status| {
+                            status.agents.iter().find(|status| {
+                                status.name == agent.cli_name() && status.found == found
+                            })
+                        })
+                else {
                     continue;
                 };
                 let id = format!("{key}.agents.{}", agent.cli_name());
@@ -798,6 +847,8 @@ impl ChroShell {
                     None,
                 );
                 if self
+                    .agents
+                    .read(cx)
                     .global_executor_profile()
                     .is_some_and(|profile| profile.executor == agent)
                 {

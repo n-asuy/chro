@@ -1,7 +1,6 @@
 //! The live workspace the left panel, the palette and Home read: sessions,
 //! projects and the shared list preferences, kept current from the services'
-//! watches, plus the left panel's own browsing state (SwiftUI app:
-//! Sessions/WorkspaceStore.swift).
+//! watches, plus the left panel's own browsing state.
 use super::layout::{
     related_sessions, LayoutInput, LeadingMarker, SessionListLayout, SessionListRow, StatusMarker,
     Subline,

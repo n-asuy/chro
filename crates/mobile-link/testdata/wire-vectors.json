@@ -1,0 +1,376 @@
+{
+  "description": "Plaintext layer of the chro mobile link: RPC envelopes of text frames (compare as JSON values) and binary frames (compare bytes). Payload bodies are bytes i % 251 for i in 0..bodyLength.",
+  "apiGeneration": 1,
+  "hostCapabilities": [
+    "pairing.ticket-exchange.v1",
+    "stream.message-parts.v1",
+    "sessions.list-window.v1"
+  ],
+  "clientCapabilities": [
+    "stream.message-parts.v1"
+  ],
+  "requests": [
+    {
+      "name": "capabilities",
+      "request": {
+        "id": "rpc-1-1",
+        "deviceToken": "tok",
+        "method": "runtime.clientCapabilities.update",
+        "params": {
+          "apiGeneration": 1,
+          "clientCapabilities": [
+            "stream.message-parts.v1"
+          ]
+        }
+      }
+    },
+    {
+      "name": "status",
+      "request": {
+        "id": "rpc-1-2",
+        "deviceToken": "tok",
+        "method": "status.get",
+        "params": {
+          "probe": true
+        }
+      }
+    },
+    {
+      "name": "router call",
+      "request": {
+        "id": "rpc-1-3",
+        "deviceToken": "tok",
+        "method": "request",
+        "params": {
+          "body": {
+            "content": "two",
+            "expected_revision": "sha256:ab",
+            "relative_path": "a b.md"
+          },
+          "method": "PUT",
+          "path": "/rpc/projects/p%201/file",
+          "query": {
+            "kind": [
+              "x",
+              "y"
+            ],
+            "limit": 5
+          },
+          "requestId": "rid-1"
+        }
+      }
+    },
+    {
+      "name": "subscribe",
+      "request": {
+        "id": "rpc-1-4",
+        "deviceToken": "tok",
+        "method": "subscribe",
+        "params": {
+          "params": {
+            "id": "r1",
+            "stats_only": true
+          },
+          "stream": "/rpc/task-runs/:id/diff"
+        }
+      }
+    },
+    {
+      "name": "unsubscribe",
+      "request": {
+        "id": "rpc-1-5",
+        "deviceToken": "tok",
+        "method": "subscribe.unsubscribe",
+        "params": {
+          "subscriptionId": "sub-1"
+        }
+      }
+    },
+    {
+      "name": "ticket exchange",
+      "request": {
+        "id": "rpc-1-6",
+        "deviceToken": "ticket",
+        "method": "pairing.exchangeTicket",
+        "params": {
+          "deviceToken": "abababababababababababababababababababababababab"
+        }
+      }
+    }
+  ],
+  "replies": [
+    {
+      "name": "success",
+      "reply": {
+        "id": "rpc-1-3",
+        "ok": true,
+        "result": {
+          "body": {
+            "file": {
+              "revision": "sha256:cd"
+            }
+          },
+          "status": 200
+        },
+        "_meta": {
+          "runtimeId": "rt-1"
+        }
+      }
+    },
+    {
+      "name": "success without result",
+      "reply": {
+        "id": "rpc-1-2",
+        "ok": true,
+        "_meta": {
+          "runtimeId": "rt-1"
+        }
+      }
+    },
+    {
+      "name": "failure",
+      "reply": {
+        "id": "rpc-1-1",
+        "ok": false,
+        "error": {
+          "code": "incompatible_api",
+          "message": "update the older side",
+          "data": {
+            "apiGeneration": 1
+          }
+        },
+        "_meta": {
+          "runtimeId": "rt-1"
+        }
+      }
+    },
+    {
+      "name": "failure without data",
+      "reply": {
+        "id": "unknown",
+        "ok": false,
+        "error": {
+          "code": "bad_request",
+          "message": "not a request",
+          "data": null
+        },
+        "_meta": {
+          "runtimeId": null
+        }
+      }
+    },
+    {
+      "name": "streamed",
+      "reply": {
+        "id": "rpc-1-4",
+        "ok": true,
+        "result": {
+          "subscriptionId": "sub-1",
+          "type": "ready"
+        },
+        "_meta": {
+          "runtimeId": "rt-1"
+        },
+        "streaming": true
+      }
+    }
+  ],
+  "subscriptionEvents": [
+    {
+      "name": "ready",
+      "event": {
+        "type": "ready",
+        "subscriptionId": "sub-1"
+      }
+    },
+    {
+      "name": "message",
+      "event": {
+        "type": "message",
+        "subscriptionId": "sub-1",
+        "data": {
+          "payload": [
+            {
+              "op": "replace",
+              "path": "/diffs",
+              "value": {}
+            }
+          ],
+          "type": "json_patch"
+        }
+      }
+    },
+    {
+      "name": "part",
+      "event": {
+        "type": "part",
+        "subscriptionId": "sub-1",
+        "text": "{\"type\":\"json_",
+        "final": false
+      }
+    },
+    {
+      "name": "last part",
+      "event": {
+        "type": "part",
+        "subscriptionId": "sub-1",
+        "text": "patch\"}",
+        "final": true
+      }
+    },
+    {
+      "name": "end",
+      "event": {
+        "type": "end",
+        "subscriptionId": "sub-1"
+      }
+    },
+    {
+      "name": "end with error",
+      "event": {
+        "type": "end",
+        "subscriptionId": "sub-1",
+        "error": {
+          "code": "reply_too_large",
+          "message": "a stream message exceeded 4194304 bytes",
+          "data": null
+        }
+      }
+    }
+  ],
+  "binary": {
+    "version": 1,
+    "chunkBytes": 786432,
+    "frames": [
+      {
+        "name": "reply chunk",
+        "header": {
+          "id": "r",
+          "seq": 0,
+          "final": true,
+          "ok": true,
+          "result": {
+            "contentLength": 2,
+            "contentType": "image/png",
+            "status": 200
+          }
+        },
+        "chunkHex": "aabb",
+        "frameHex": "010000006d7b2266696e616c223a747275652c226964223a2272222c226f6b223a747275652c22726573756c74223a7b22636f6e74656e744c656e677468223a322c22636f6e74656e7454797065223a22696d6167652f706e67222c22737461747573223a3230307d2c22736571223a307daabb"
+      },
+      {
+        "name": "upload chunk",
+        "header": {
+          "id": "u",
+          "seq": 0,
+          "final": true,
+          "deviceToken": "tok",
+          "method": "request",
+          "params": {
+            "method": "POST",
+            "path": "/rpc/images/upload",
+            "upload": {
+              "contentType": "image/png",
+              "field": "image",
+              "fileName": "IMG_0412.png"
+            }
+          }
+        },
+        "chunkHex": "504e47",
+        "frameHex": "01000000cc7b22646576696365546f6b656e223a22746f6b222c2266696e616c223a747275652c226964223a2275222c226d6574686f64223a2272657175657374222c22706172616d73223a7b226d6574686f64223a22504f5354222c2270617468223a222f7270632f696d616765732f75706c6f6164222c2275706c6f6164223a7b22636f6e74656e7454797065223a22696d6167652f706e67222c226669656c64223a22696d616765222c2266696c654e616d65223a22494d475f303431322e706e67227d7d2c22736571223a307d504e47"
+      },
+      {
+        "name": "later chunk",
+        "header": {
+          "id": "u",
+          "seq": 1,
+          "final": false
+        },
+        "chunkHex": "",
+        "frameHex": "01000000207b2266696e616c223a66616c73652c226964223a2275222c22736571223a317d"
+      }
+    ],
+    "payloads": [
+      {
+        "name": "three-chunk reply",
+        "id": "rpc-7-2",
+        "first": {
+          "ok": true,
+          "result": {
+            "contentLength": 1572874,
+            "contentType": "application/pdf",
+            "status": 200
+          }
+        },
+        "bodyLength": 1572874,
+        "frames": [
+          {
+            "headerJson": "{\"final\":false,\"id\":\"rpc-7-2\",\"ok\":true,\"result\":{\"contentLength\":1572874,\"contentType\":\"application/pdf\",\"status\":200},\"seq\":0}",
+            "chunkLength": 786432,
+            "sha256": "d5d63eb256dff44b6ef9395517fdd02e7df4d6829fc749e91236ed3e098b7baa"
+          },
+          {
+            "headerJson": "{\"final\":false,\"id\":\"rpc-7-2\",\"seq\":1}",
+            "chunkLength": 786432,
+            "sha256": "9e73f26cc938bee6fdb2977aa92fc26f388470c93a7a935ec616d196b1bbcf35"
+          },
+          {
+            "headerJson": "{\"final\":true,\"id\":\"rpc-7-2\",\"seq\":2}",
+            "chunkLength": 10,
+            "sha256": "f2e139373fdabdce35ad357cb2888e180638c7b5af0c86f04c39e18bd99af338"
+          }
+        ]
+      },
+      {
+        "name": "empty reply",
+        "id": "rpc-7-3",
+        "first": {
+          "ok": true,
+          "result": {
+            "contentLength": 0,
+            "contentType": "text/plain",
+            "status": 204
+          }
+        },
+        "bodyLength": 0,
+        "frames": [
+          {
+            "headerJson": "{\"final\":true,\"id\":\"rpc-7-3\",\"ok\":true,\"result\":{\"contentLength\":0,\"contentType\":\"text/plain\",\"status\":204},\"seq\":0}",
+            "chunkLength": 0,
+            "sha256": "7ee16032439aab0f72e7b4ba8ce5161d184ce09f78b398a9a0138766d5945381"
+          }
+        ]
+      },
+      {
+        "name": "two-chunk upload",
+        "id": "rpc-7-1",
+        "first": {
+          "deviceToken": "tok",
+          "method": "request",
+          "params": {
+            "method": "POST",
+            "path": "/rpc/tasks/t1/images/upload",
+            "upload": {
+              "contentType": "image/jpeg",
+              "field": "image",
+              "fileName": "shelf.jpg"
+            }
+          }
+        },
+        "bodyLength": 786433,
+        "frames": [
+          {
+            "headerJson": "{\"deviceToken\":\"tok\",\"final\":false,\"id\":\"rpc-7-1\",\"method\":\"request\",\"params\":{\"method\":\"POST\",\"path\":\"/rpc/tasks/t1/images/upload\",\"upload\":{\"contentType\":\"image/jpeg\",\"field\":\"image\",\"fileName\":\"shelf.jpg\"}},\"seq\":0}",
+            "chunkLength": 786432,
+            "sha256": "66b157f8270caa22bb2a0cacce493ee1db0c9213e0f9850dd4e444be9ceb33ff"
+          },
+          {
+            "headerJson": "{\"final\":true,\"id\":\"rpc-7-1\",\"seq\":1}",
+            "chunkLength": 1,
+            "sha256": "07d05f8a9f06fef66c54b857bb0389994d5105b07ca6ae1a177b7decc7b7184e"
+          }
+        ]
+      }
+    ]
+  }
+}

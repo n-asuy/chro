@@ -11,7 +11,7 @@ impl ChroShell {
         let native_bases = self
             .file_native_editors
             .keys()
-            .map(|resource| (resource.clone(), self.file_change_base(resource)))
+            .map(|resource| (resource.clone(), self.file_change_base(resource, cx)))
             .collect::<Vec<_>>();
         for (resource, base) in native_bases {
             let native = self
@@ -32,7 +32,9 @@ impl ChroShell {
 
     pub(super) fn ensure_native_markdown_editors(&mut self, cx: &mut Context<Self>) {
         let sources = self
-            .file_documents
+            .documents
+            .read(cx)
+            .documents()
             .iter()
             .filter_map(|(resource, state)| {
                 if !is_markdown_path(&resource.relative_path) {
@@ -42,7 +44,7 @@ impl ChroShell {
                     return None;
                 };
                 let editor = self.file_editor_sessions.get(resource);
-                let revision = editor.map(|editor| editor.buffer.revision());
+                let revision = editor.map(|editor| editor.doc().buffer.revision());
                 let external_revision = file.revision.clone().or_else(|| file.modified_at.clone());
                 if self
                     .file_native_editors
@@ -56,7 +58,7 @@ impl ChroShell {
                 Some((
                     resource.clone(),
                     editor
-                        .map(|editor| editor.buffer.content())
+                        .map(|editor| editor.doc().buffer.content())
                         .unwrap_or_else(|| file.content.clone()),
                     revision,
                     external_revision,
@@ -178,13 +180,16 @@ impl ChroShell {
             self.file_editor_changed(resource, change.snapshot.to_string(), cx);
             return;
         }
-        let Some(session) = self.file_editor_sessions.get_mut(&resource) else {
+        let Some(session) = self.file_editor_sessions.get(&resource) else {
             return;
         };
-        session
-            .buffer
-            .adopt_native_snapshot(change.snapshot.clone());
-        let revision = session.buffer.revision();
+        let revision = {
+            let mut document = session.doc();
+            document
+                .buffer
+                .adopt_native_snapshot(change.snapshot.clone());
+            document.buffer.revision()
+        };
         if let Some(native) = self.file_native_editors.get_mut(&resource) {
             native.revision = Some(revision);
         }
@@ -220,7 +225,7 @@ impl ChroShell {
         let source =
             native.changes.is_some() || self.file_views.frontmatter_source.contains(resource);
         let note_dir = self
-            .local_file_resource_path(resource)
+            .local_file_resource_path(resource, cx)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
         let dark = p::is_dark();
         native.view.update(cx, |editor, cx| {

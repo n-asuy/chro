@@ -7,9 +7,15 @@
 //! beside the real run (see
 //! [`StandardCodingAgentExecutor::generate_session_name`](crate::executors::StandardCodingAgentExecutor::generate_session_name)).
 
-use std::{process::Stdio, time::Duration};
+use std::time::Duration;
 
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    command::CommandParts,
+    env::EnvPolicy,
+    spawn::{StdioPlan, spawn_agent},
+};
 
 use crate::executors::ExecutorError;
 
@@ -174,20 +180,23 @@ fn strip_wrapper(title: &str) -> &str {
 /// its stdin and its stdout is the reply. `Ok(None)` when there is nothing to
 /// name or the reply holds no title; an error when the call itself failed.
 pub(crate) async fn generate(
-    mut command: Command,
+    command: CommandParts,
+    env: EnvPolicy,
     request: &str,
 ) -> Result<Option<SessionName>, ExecutorError> {
     if request.trim().is_empty() {
         return Ok(None);
     }
 
-    let mut child = command
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn_agent(
+        command,
+        Some(&std::env::temp_dir()),
+        env,
+        StdioPlan::piped(),
+    )
+    .await?;
     let mut stdin = child
+        .inner()
         .stdin
         .take()
         .ok_or_else(|| std::io::Error::other("titling process missing stdin"))?;
@@ -346,10 +355,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn shell(script: &str) -> Command {
-        let mut command = process::tokio_command("/bin/sh");
-        command.args(["-c", script]);
-        command
+    fn shell(script: &str) -> CommandParts {
+        CommandParts::new("/bin/sh".into(), vec!["-c".into(), script.into()])
     }
 
     #[cfg(unix)]
@@ -359,7 +366,9 @@ mod tests {
         let command = shell(
             "grep -q 'fix the login bug' && printf 'Title: \"Login bug fix\"\\nIcon: bug\\n'",
         );
-        let name = generate(command, "fix the login bug").await.unwrap();
+        let name = generate(command, EnvPolicy::helper(), "fix the login bug")
+            .await
+            .unwrap();
         assert_eq!(
             name,
             Some(SessionName {
@@ -373,7 +382,9 @@ mod tests {
     #[tokio::test]
     async fn generate_reports_a_failed_call() {
         let command = shell("cat >/dev/null; echo 'not logged in' >&2; exit 3");
-        let error = generate(command, "fix the login bug").await.unwrap_err();
+        let error = generate(command, EnvPolicy::helper(), "fix the login bug")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("not logged in"), "{error}");
     }
 
@@ -381,7 +392,9 @@ mod tests {
     #[tokio::test]
     async fn generate_skips_the_call_when_there_is_nothing_to_name() {
         // The command would fail if it ran.
-        let title = generate(shell("exit 1"), "  \n").await.unwrap();
+        let title = generate(shell("exit 1"), EnvPolicy::helper(), "  \n")
+            .await
+            .unwrap();
         assert_eq!(title, None);
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use backend_protocol::{
     CliStatusResponse, ExecutorInstallStatusResult, ExecutorProfileEnvelope, PiModelOption, RunId,
@@ -7,6 +8,9 @@ use backend_protocol::{
 use uuid::Uuid;
 
 use crate::review_state::{RefreshTrigger, ReviewOperation, ReviewSnapshot};
+
+/// How often a review refresh fetches diffs no surface shows.
+const HIDDEN_REVIEW_DIFF_INTERVAL: Duration = Duration::from_secs(10);
 
 use super::{
     CliStatusState, ComposerSuggestionRequest, ComposerSuggestionResult, ExecutorCatalogState,
@@ -272,14 +276,20 @@ impl SharedApiState {
 
     pub fn publish_pi_models(&self, pi_models: Vec<PiModelOption>) {
         let mut inner = self.inner.lock().unwrap();
-        if let ExecutorCatalogState::Ready {
-            pi_models: current, ..
-        } = &mut inner.integrations.executor_catalog
-        {
-            if *current != pi_models {
-                *current = pi_models;
-                self.bump_ui_revision(&mut inner);
-            }
+        let changed = inner
+            .integrations
+            .executor_catalog
+            .update(|catalog| match catalog {
+                ExecutorCatalogState::Ready {
+                    pi_models: current, ..
+                } if *current != pi_models => {
+                    *current = pi_models;
+                    true
+                }
+                _ => false,
+            });
+        if changed {
+            self.bump_ui_revision(&mut inner);
         }
     }
 
@@ -575,6 +585,45 @@ impl SharedApiState {
         }
     }
 
+    /// Whether a surface listing the subscribed scope's diffs (the source
+    /// control panel, a diff tab, a file with change markers) is on screen.
+    /// Showing them refreshes the review at once.
+    pub fn set_review_diffs_visible(&self, visible: bool) {
+        let shown_scope = {
+            let mut inner = self.inner.lock().unwrap();
+            let integrations = &mut inner.integrations;
+            let shown = visible && !integrations.review_diffs_visible;
+            integrations.review_diffs_visible = visible;
+            integrations.review_subscription_scope.filter(|_| shown)
+        };
+        if let Some(scope) = shown_scope {
+            self.request_review_refresh(scope, RefreshTrigger::Background);
+        }
+    }
+
+    /// Whether a review refresh of `scope` starting at `now` fetches the
+    /// diffs, which are the bulk of a refresh. Shown diffs are fetched every
+    /// time; hidden ones (still summarised for the local API) at most every
+    /// [`HIDDEN_REVIEW_DIFF_INTERVAL`], and the refresh keeps the last ones.
+    pub fn claim_review_diffs(
+        &self,
+        scope: backend_protocol::GitScope,
+        now: ui_core::host::Tick,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let integrations = &mut inner.integrations;
+        let shown = integrations.review_diffs_visible
+            && integrations.review_subscription_scope == Some(scope);
+        let due = integrations
+            .review_diffs_loaded_at
+            .get(&scope)
+            .is_none_or(|loaded| now >= loaded.saturating_add(HIDDEN_REVIEW_DIFF_INTERVAL));
+        if shown || due {
+            integrations.review_diffs_loaded_at.insert(scope, now);
+        }
+        shown || due
+    }
+
     pub fn take_review_subscription_change(&self) -> Option<Option<backend_protocol::GitScope>> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.integrations.review_subscription_changed {
@@ -715,20 +764,26 @@ impl SharedApiState {
     ) {
         let mut inner = self.inner.lock().unwrap();
         inner.integrations.agent_models_refreshing = false;
-        if let ExecutorCatalogState::Ready { agent_models, .. } =
-            &mut inner.integrations.executor_catalog
-        {
-            if !models.is_empty() && *agent_models != models {
-                *agent_models = models;
-                self.bump_ui_revision(&mut inner);
-            }
+        let changed = inner
+            .integrations
+            .executor_catalog
+            .update(|catalog| match catalog {
+                ExecutorCatalogState::Ready { agent_models, .. }
+                    if !models.is_empty() && *agent_models != models =>
+                {
+                    *agent_models = models;
+                    true
+                }
+                _ => false,
+            });
+        if changed {
+            self.bump_ui_revision(&mut inner);
         }
     }
 
     pub fn publish_executor_catalog(&self, state: ExecutorCatalogState) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.integrations.executor_catalog != state {
-            inner.integrations.executor_catalog = state;
+        if inner.integrations.executor_catalog.set(state) {
             self.bump_ui_revision(&mut inner);
         }
     }
@@ -736,14 +791,17 @@ impl SharedApiState {
     pub fn request_executor_profile_update(&self, request: UpdateExecutorProfileRequest) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if matches!(
-            inner.integrations.executor_profile_update,
+            *inner.integrations.executor_profile_update,
             ExecutorProfileUpdateState::Saving
         ) || inner.integrations.pending_executor_profile_update.is_some()
         {
             return false;
         }
         inner.integrations.pending_executor_profile_update = Some(request);
-        inner.integrations.executor_profile_update = ExecutorProfileUpdateState::Saving;
+        inner
+            .integrations
+            .executor_profile_update
+            .set(ExecutorProfileUpdateState::Saving);
         self.bump_ui_revision(&mut inner);
         true
     }
@@ -782,24 +840,32 @@ impl SharedApiState {
         let mut inner = self.inner.lock().unwrap();
         match result {
             Ok(envelope) => {
-                let pi_models = match &inner.integrations.executor_catalog {
+                let pi_models = match &*inner.integrations.executor_catalog {
                     ExecutorCatalogState::Ready { pi_models, .. } => pi_models.clone(),
                     ExecutorCatalogState::Loading | ExecutorCatalogState::Failed(_) => Vec::new(),
                 };
-                let agent_models = match &inner.integrations.executor_catalog {
+                let agent_models = match &*inner.integrations.executor_catalog {
                     ExecutorCatalogState::Ready { agent_models, .. } => agent_models.clone(),
                     _ => server_contract::model_catalog::bundled_models(),
                 };
-                inner.integrations.executor_catalog = ExecutorCatalogState::Ready {
-                    envelope,
-                    pi_models,
-                    agent_models,
-                };
-                inner.integrations.executor_profile_update = ExecutorProfileUpdateState::Idle;
+                inner
+                    .integrations
+                    .executor_catalog
+                    .set(ExecutorCatalogState::Ready {
+                        envelope,
+                        pi_models,
+                        agent_models,
+                    });
+                inner
+                    .integrations
+                    .executor_profile_update
+                    .set(ExecutorProfileUpdateState::Idle);
             }
             Err(error) => {
-                inner.integrations.executor_profile_update =
-                    ExecutorProfileUpdateState::Failed(error);
+                inner
+                    .integrations
+                    .executor_profile_update
+                    .set(ExecutorProfileUpdateState::Failed(error));
             }
         }
         self.bump_ui_revision(&mut inner);
@@ -809,13 +875,16 @@ impl SharedApiState {
     /// refresh. Requests coalesce while a five-second version probe is active.
     pub fn request_cli_status(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let previous = match &inner.integrations.cli_status {
+        let previous = match &*inner.integrations.cli_status {
             CliStatusState::Loading(_) => return false,
             CliStatusState::Ready(status) => Some(status.clone()),
             CliStatusState::Failed { last_good, .. } => last_good.clone(),
             CliStatusState::NotLoaded => None,
         };
-        inner.integrations.cli_status = CliStatusState::Loading(previous);
+        inner
+            .integrations
+            .cli_status
+            .set(CliStatusState::Loading(previous));
         inner.integrations.pending_cli_status_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -834,16 +903,16 @@ impl SharedApiState {
 
     pub fn publish_cli_status(&self, result: Result<CliStatusResponse, String>) {
         let mut inner = self.inner.lock().unwrap();
-        let last_good = match &inner.integrations.cli_status {
+        let last_good = match &*inner.integrations.cli_status {
             CliStatusState::Loading(previous) => previous.clone(),
             CliStatusState::Ready(status) => Some(status.clone()),
             CliStatusState::Failed { last_good, .. } => last_good.clone(),
             CliStatusState::NotLoaded => None,
         };
-        inner.integrations.cli_status = match result {
+        inner.integrations.cli_status.set(match result {
             Ok(status) => CliStatusState::Ready(status),
             Err(error) => CliStatusState::Failed { last_good, error },
-        };
+        });
         self.bump_ui_revision(&mut inner);
     }
 
@@ -851,13 +920,16 @@ impl SharedApiState {
     /// reports Git and resolves PATH exactly as task execution will.
     pub fn request_executor_install_status(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let previous = match &inner.integrations.executor_install_status {
+        let previous = match &*inner.integrations.executor_install_status {
             ExecutorInstallStatusState::Loading(_) => return false,
             ExecutorInstallStatusState::Ready(status) => Some(status.clone()),
             ExecutorInstallStatusState::Failed { last_good, .. } => last_good.clone(),
             ExecutorInstallStatusState::NotLoaded => None,
         };
-        inner.integrations.executor_install_status = ExecutorInstallStatusState::Loading(previous);
+        inner
+            .integrations
+            .executor_install_status
+            .set(ExecutorInstallStatusState::Loading(previous));
         inner.integrations.pending_executor_install_status_refresh = true;
         self.bump_ui_revision(&mut inner);
         true
@@ -879,16 +951,19 @@ impl SharedApiState {
         result: Result<ExecutorInstallStatusResult, String>,
     ) {
         let mut inner = self.inner.lock().unwrap();
-        let last_good = match &inner.integrations.executor_install_status {
+        let last_good = match &*inner.integrations.executor_install_status {
             ExecutorInstallStatusState::Loading(previous) => previous.clone(),
             ExecutorInstallStatusState::Ready(status) => Some(status.clone()),
             ExecutorInstallStatusState::Failed { last_good, .. } => last_good.clone(),
             ExecutorInstallStatusState::NotLoaded => None,
         };
-        inner.integrations.executor_install_status = match result {
-            Ok(status) => ExecutorInstallStatusState::Ready(status),
-            Err(error) => ExecutorInstallStatusState::Failed { last_good, error },
-        };
+        inner
+            .integrations
+            .executor_install_status
+            .set(match result {
+                Ok(status) => ExecutorInstallStatusState::Ready(status),
+                Err(error) => ExecutorInstallStatusState::Failed { last_good, error },
+            });
         self.bump_ui_revision(&mut inner);
     }
 }

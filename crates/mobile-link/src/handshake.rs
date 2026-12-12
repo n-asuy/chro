@@ -61,8 +61,17 @@ pub(crate) fn exact(v: &Value, keys: &[&str]) -> Result<()> {
 pub(crate) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or(Error::Invalid("string"))
 }
-pub(crate) fn version(v: &Value) -> Result<()> {
-    if v["v"].as_u64() != Some(2) {
+/// The handshake version a message names.
+pub(crate) fn version(v: &Value) -> Result<Version> {
+    v["v"]
+        .as_u64()
+        .and_then(Version::parse)
+        .ok_or(Error::Invalid("version"))
+}
+
+/// The message names `expected` as its version.
+pub(crate) fn version_is(v: &Value, expected: Version) -> Result<()> {
+    if version(v)? != expected {
         return Err(Error::Invalid("version"));
     }
     Ok(())
@@ -144,6 +153,7 @@ pub(crate) fn strict_json(s: &str) -> Result<Value> {
 }
 #[derive(Clone)]
 pub struct Hello {
+    pub version: Version,
     pub client_public_key: [u8; 32],
     pub client_nonce: [u8; 32],
     pub context: Context,
@@ -162,7 +172,7 @@ impl Hello {
                 "context",
             ],
         )?;
-        version(&v)?;
+        let version = version(&v)?;
         if text(&v, "type")? != "e2ee_hello" {
             return Err(Error::Invalid("hello type"));
         }
@@ -177,30 +187,52 @@ impl Hello {
             return Err(Error::Invalid("public key"));
         }
         Ok(Self {
+            version,
             client_public_key: pk,
             client_nonce: b32(text(&v, "clientNonceB64")?)?,
             context: expected.clone(),
         })
     }
-    pub fn ready(&self, pk: [u8; 32], nonce: [u8; 32]) -> Value {
-        json!({"type":"e2ee_ready","v":2,"desktopPublicKeyB64":STANDARD.encode(pk),"clientNonceB64":STANDARD.encode(self.client_nonce),"desktopNonceB64":STANDARD.encode(nonce),"selection":{"framing":2,"payloadKinds":["text","binary"]},"context":self.context})
+    /// The plaintext `e2ee_ready` answering this hello in its version: the
+    /// desktop's static key `pk`, and for v3 its `ephemeral` key.
+    pub fn ready(&self, pk: [u8; 32], ephemeral: Option<[u8; 32]>, nonce: [u8; 32]) -> Value {
+        let mut ready = json!({"type":"e2ee_ready","v":self.version.number(),"desktopPublicKeyB64":STANDARD.encode(pk),"clientNonceB64":STANDARD.encode(self.client_nonce),"desktopNonceB64":STANDARD.encode(nonce),"selection":{"framing":2,"payloadKinds":["text","binary"]},"context":self.context});
+        if let Some(ephemeral) = ephemeral {
+            ready["desktopEphemeralKeyB64"] = json!(STANDARD.encode(ephemeral));
+        }
+        ready
     }
 }
-pub fn validate_ready(s: &str, hello: &Hello, pinned: &[u8; 32]) -> Result<[u8; 32]> {
+/// The keys of the ready message that answer a hello.
+pub(crate) const READY_KEYS: [&str; 7] = [
+    "type",
+    "v",
+    "desktopPublicKeyB64",
+    "clientNonceB64",
+    "desktopNonceB64",
+    "selection",
+    "context",
+];
+/// A ready message's keys, with v3's ephemeral key.
+pub(crate) fn ready_keys(version: Version) -> Vec<&'static str> {
+    let mut keys = READY_KEYS.to_vec();
+    if version == Version::V3 {
+        keys.push("desktopEphemeralKeyB64");
+    }
+    keys
+}
+/// What a valid `e2ee_ready` carries beyond the pinned key it was checked
+/// against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub desktop_nonce: [u8; 32],
+    /// The desktop's key for this connection only (v3).
+    pub desktop_ephemeral: Option<[u8; 32]>,
+}
+pub fn validate_ready(s: &str, hello: &Hello, pinned: &[u8; 32]) -> Result<Ready> {
     let v = strict_json(s)?;
-    exact(
-        &v,
-        &[
-            "type",
-            "v",
-            "desktopPublicKeyB64",
-            "clientNonceB64",
-            "desktopNonceB64",
-            "selection",
-            "context",
-        ],
-    )?;
-    version(&v)?;
+    exact(&v, &ready_keys(hello.version))?;
+    version_is(&v, hello.version)?;
     if text(&v, "type")? != "e2ee_ready" || v["context"] != serde_json::to_value(&hello.context)? {
         return Err(Error::Invalid("ready"));
     }
@@ -210,7 +242,13 @@ pub fn validate_ready(s: &str, hello: &Hello, pinned: &[u8; 32]) -> Result<[u8; 
     {
         return Err(Error::Invalid("ready pin or nonce"));
     }
-    b32(text(&v, "desktopNonceB64")?)
+    Ok(Ready {
+        desktop_nonce: b32(text(&v, "desktopNonceB64")?)?,
+        desktop_ephemeral: match hello.version {
+            Version::V2 => None,
+            Version::V3 => Some(b32(text(&v, "desktopEphemeralKeyB64")?)?),
+        },
+    })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -250,11 +288,15 @@ impl AuthError {
         json!({"type":"e2ee_error","error":e})
     }
 }
-pub fn validate_auth(s: &str, hash: &[u8; 32]) -> std::result::Result<String, AuthError> {
+pub fn validate_auth(
+    s: &str,
+    hash: &[u8; 32],
+    expected: Version,
+) -> std::result::Result<String, AuthError> {
     let parse = || -> Result<String> {
         let v = strict_json(s)?;
         exact(&v, &["type", "v", "transcriptHashB64", "deviceToken"])?;
-        version(&v)?;
+        version_is(&v, expected)?;
         if text(&v, "type")? != "e2ee_auth" {
             return Err(Error::Invalid("auth type"));
         }
@@ -314,23 +356,43 @@ enum Phase {
     Closed,
 }
 /// The responder's answer to a plaintext hello: the plaintext ready message
-/// and the framer of the session it opens. For listeners that run their own
-/// socket loop; `Responder` uses the same step.
+/// and the framer of the session it opens, in the hello's version. A v3
+/// session's keys also depend on a key pair made for this connection and
+/// dropped (zeroed) here, so the desktop's static key alone never opens it.
+/// For listeners that run their own socket loop; `Responder` uses the same step.
 pub fn answer_hello(host: &HostKey, context: &Context, hello: &str) -> Result<(String, Framer)> {
     let hello = Hello::parse(hello, context)?;
     let mut dn = [0; 32];
     OsRng.fill_bytes(&mut dn);
-    let shared = host.shared(hello.client_public_key)?;
     let pk = host.public_key();
+    let static_shared = host.shared(hello.client_public_key)?;
+    let (shared, ephemeral) = match hello.version {
+        // The retired SwiftUI iPhone app's handshake; remove with
+        // `Version::V2` once the Rust phone app has shipped to TestFlight.
+        Version::V2 => (static_shared.to_vec(), None),
+        Version::V3 => {
+            let ephemeral = HostKey::generate();
+            let ephemeral_shared = ephemeral.shared(hello.client_public_key)?;
+            (
+                [static_shared, ephemeral_shared].concat(),
+                Some(ephemeral.public_key()),
+            )
+        }
+    };
     let tr = transcript(
+        hello.version,
         context,
         &hello.client_public_key,
         &hello.client_nonce,
         &pk,
+        ephemeral.as_ref(),
         &dn,
     );
-    let keys = SessionKeys::derive(shared, &hello.client_nonce, &dn, &tr);
-    Ok((hello.ready(pk, dn).to_string(), Framer::responder(keys)))
+    let keys = SessionKeys::derive(hello.version, &shared, &hello.client_nonce, &dn, &tr);
+    Ok((
+        hello.ready(pk, ephemeral, dn).to_string(),
+        Framer::responder(keys),
+    ))
 }
 /// A refused `e2ee_auth`: send the sealed error frame (as text), then close
 /// with `error.close()`.
@@ -370,7 +432,7 @@ pub fn accept_auth(
         .open(Kind::Text, frame)
         .map_err(|_| AuthError::BadAuth)
         .and_then(|p| String::from_utf8(p).map_err(|_| AuthError::BadAuth))
-        .and_then(|s| validate_auth(&s, &framer.transcript_hash()))
+        .and_then(|s| validate_auth(&s, &framer.transcript_hash(), framer.version()))
     {
         Ok(t) => t,
         Err(e) => return Err(refuse(framer, e)),
@@ -380,7 +442,7 @@ pub fn accept_auth(
         Err(Error::Protocol(_)) => return Err(refuse(framer, AuthError::Unauthorized)),
         Err(_) => return Err(refuse(framer, AuthError::RegistryUnavailable)),
     };
-    let reply = json!({"type":"e2ee_authenticated","v":2,"transcriptHashB64":STANDARD.encode(framer.transcript_hash())});
+    let reply = json!({"type":"e2ee_authenticated","v":framer.version().number(),"transcriptHashB64":STANDARD.encode(framer.transcript_hash())});
     Ok(Accepted {
         credential,
         device_token: token,

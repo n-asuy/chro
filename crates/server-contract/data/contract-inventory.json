@@ -1,8 +1,136 @@
 {
   "schema_version": 1,
-  "baseline_commit": "0583d857c6b83a24d577270741de523ae943e15c",
-  "contract_revision": "chro-orig-0583d85",
+  "baseline_commit": "97563120b8e38ab9914ae351f64e6366bae85320",
+  "contract_revision": "rpc-v1",
   "routes": [
+    {
+      "method": "DELETE",
+      "path": "/rpc/automations/:id",
+      "handler": "remove",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/executor/pi/api-key",
+      "transport": "http",
+      "handler": "delete_pi_credential_handler",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": null,
+      "response_body_type": "PiCredentialMutationResult",
+      "path_type": null,
+      "query_type": "PiProviderQuery"
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/images/:id",
+      "transport": "http",
+      "handler": "delete_image",
+      "source": "crates/server/src/routes/rpc/images.rs",
+      "parent_ids": [
+        "CT-12"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/mobile/devices/:id",
+      "handler": "revoke",
+      "source": "crates/server/src/mobile/routes.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/projects/:project_id/file",
+      "transport": "http",
+      "handler": "delete_project_file",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": null,
+      "response_body_type": "DeleteProjectFileResponse",
+      "path_type": "String",
+      "query_type": "ProjectFileQuery"
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/remote-hosts/:id",
+      "handler": "remove",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/tasks/:id",
+      "transport": "http",
+      "handler": "delete_task",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "DELETE",
+      "path": "/rpc/tasks/:id/queue/:item_id",
+      "handler": "withdraw_queued_message",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "(String, Uuid)",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/git/:session/info/refs",
+      "handler": "serve",
+      "source": "crates/server/src/routes/git_http.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/git/:session/lfs/:oid",
+      "handler": "lfs_get",
+      "source": "crates/server/src/routes/git_http.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "(Uuid, String)",
+      "query_type": null
+    },
     {
       "method": "GET",
       "path": "/health",
@@ -13,7 +141,19 @@
         "CT-00"
       ],
       "request_body_type": null,
-      "response_body_type": "serde_json :: Value",
+      "response_body_type": "HealthResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/agent-sign-in",
+      "handler": "status",
+      "source": "crates/server/src/routes/rpc/agent_sign_in.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AgentSignInStatusResponse",
       "path_type": null,
       "query_type": null
     },
@@ -32,20 +172,6 @@
       "query_type": null
     },
     {
-      "method": "POST",
-      "path": "/rpc/approvals",
-      "transport": "http",
-      "handler": "create_approval_request",
-      "source": "crates/server/src/routes/rpc/approvals.rs",
-      "parent_ids": [
-        "CT-05"
-      ],
-      "request_body_type": "CreateApprovalRequest",
-      "response_body_type": "ApprovalRequest",
-      "path_type": null,
-      "query_type": null
-    },
-    {
       "method": "GET",
       "path": "/rpc/approvals/:id",
       "transport": "http",
@@ -60,17 +186,27 @@
       "query_type": null
     },
     {
-      "method": "POST",
-      "path": "/rpc/approvals/:id/respond",
+      "method": "GET",
+      "path": "/rpc/automations",
+      "handler": "list",
+      "source": "crates/server/src/routes/rpc/automations.rs",
       "transport": "http",
-      "handler": "respond_to_approval",
-      "source": "crates/server/src/routes/rpc/approvals.rs",
-      "parent_ids": [
-        "CT-05"
-      ],
-      "request_body_type": "ApprovalResponse",
-      "response_body_type": "ApprovalStatusResponse",
-      "path_type": "String",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AutomationList",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/automations/:id",
+      "handler": "detail",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AutomationDetail",
+      "path_type": "Uuid",
       "query_type": null
     },
     {
@@ -88,16 +224,98 @@
       "query_type": null
     },
     {
-      "method": "POST",
-      "path": "/rpc/developer/worktree-cleanup",
+      "method": "GET",
+      "path": "/rpc/cloud/runs/:id/diff",
+      "handler": "diff",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
       "transport": "http",
-      "handler": "cleanup_worktrees",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudDiffResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/runs/:id/snapshot",
+      "handler": "snapshot",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudSnapshotResponse",
+      "path_type": "Uuid",
+      "query_type": "CloudLogCursor"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/sessions/:task_id",
+      "handler": "session",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "SessionLocationResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/sessions/:task_id/agent-session",
+      "handler": "export_agent_session",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AgentSessionFile",
+      "path_type": "Uuid",
+      "query_type": "AgentSessionQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/sessions/:task_id/agent-sign-in",
+      "handler": "agent_sign_in_status",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "Value",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/sessions/:task_id/waiting-result",
+      "handler": "waiting_result",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "Option<CloudTurnRecord",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/cloud/status",
+      "handler": "status",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudStatus",
+      "path_type": null,
+      "query_type": "CloudStatusQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/developer/archived-worktrees",
+      "handler": "get_archived_worktrees",
       "source": "crates/server/src/routes/rpc/developer.rs",
-      "parent_ids": [
-        "CT-17"
-      ],
-      "request_body_type": "CleanupWorktreesRequest",
-      "response_body_type": "CleanupWorktreesResponse",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "ArchivedWorktreesEnvelope",
       "path_type": null,
       "query_type": null
     },
@@ -139,35 +357,19 @@
         "CT-15"
       ],
       "request_body_type": null,
-      "response_body_type": "impl IntoResponse",
+      "response_body_type": null,
       "path_type": null,
       "query_type": null
     },
     {
-      "method": "POST",
-      "path": "/rpc/events/ui",
+      "method": "GET",
+      "path": "/rpc/executor/antigravity/models",
+      "handler": "get_antigravity_models_handler",
+      "source": "crates/server/src/routes/rpc/config.rs",
       "transport": "http",
-      "handler": "trigger_ui_event",
-      "source": "crates/server/src/routes/rpc/events.rs",
-      "parent_ids": [
-        "CT-15"
-      ],
-      "request_body_type": "UiEventRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/executions/claude",
-      "transport": "http",
-      "handler": "start_execution_session",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "StartExecutionSessionRequest",
-      "response_body_type": "StartExecutionSessionResponse",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "Vec<AntigravityModelOption",
       "path_type": null,
       "query_type": null
     },
@@ -187,6 +389,18 @@
     },
     {
       "method": "GET",
+      "path": "/rpc/executor/launch-settings",
+      "handler": "get_agent_launch_settings",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AgentLaunchSettingsEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
       "path": "/rpc/executor/mcp-status",
       "transport": "http",
       "handler": "check_mcp_status_handler",
@@ -200,32 +414,16 @@
       "query_type": "CheckMcpStatusQuery"
     },
     {
-      "method": "DELETE",
-      "path": "/rpc/executor/pi/api-key",
-      "transport": "http",
-      "handler": "delete_pi_credential_handler",
+      "method": "GET",
+      "path": "/rpc/executor/models",
+      "handler": "get_agent_models",
       "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
+      "transport": "http",
+      "parent_ids": [],
       "request_body_type": null,
-      "response_body_type": "PiCredentialMutationResult",
+      "response_body_type": "Vec<server_contract::model_catalog::AgentModelOption",
       "path_type": null,
-      "query_type": "PiProviderQuery"
-    },
-    {
-      "method": "PUT",
-      "path": "/rpc/executor/pi/api-key",
-      "transport": "http",
-      "handler": "set_pi_api_key_handler",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "SetPiApiKeyRequest",
-      "response_body_type": "PiCredentialMutationResult",
-      "path_type": null,
-      "query_type": null
+      "query_type": "ModelCatalogQuery"
     },
     {
       "method": "GET",
@@ -237,7 +435,7 @@
         "CT-09"
       ],
       "request_body_type": null,
-      "response_body_type": "Vec < PiCredentialInfo >",
+      "response_body_type": "Vec<PiCredentialInfo",
       "path_type": null,
       "query_type": null
     },
@@ -251,7 +449,7 @@
         "CT-09"
       ],
       "request_body_type": null,
-      "response_body_type": "Vec < PiModelOption >",
+      "response_body_type": "Vec<PiModelOption",
       "path_type": null,
       "query_type": null
     },
@@ -270,16 +468,14 @@
       "query_type": null
     },
     {
-      "method": "PUT",
-      "path": "/rpc/executor/profile",
-      "transport": "http",
-      "handler": "update_executor_profile",
+      "method": "GET",
+      "path": "/rpc/executor/question-tool",
+      "handler": "get_question_tool",
       "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdateExecutorProfileRequest",
-      "response_body_type": "ExecutorProfileEnvelope",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "QuestionToolEnvelope",
       "path_type": null,
       "query_type": null
     },
@@ -321,8 +517,8 @@
         "CT-10"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
-      "path_type": "(String , String)",
+      "response_body_type": null,
+      "path_type": "(String, String)",
       "query_type": "AssetQuery"
     },
     {
@@ -335,7 +531,7 @@
         "CT-10"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
+      "response_body_type": null,
       "path_type": null,
       "query_type": "WorkspaceFileQuery"
     },
@@ -369,6 +565,18 @@
     },
     {
       "method": "GET",
+      "path": "/rpc/filesystem/workspace-file-events",
+      "handler": "stream_workspace_file_events",
+      "source": "crates/server/src/routes/rpc/filesystem.rs",
+      "transport": "websocket",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": "WorkspaceRootQuery"
+    },
+    {
+      "method": "GET",
       "path": "/rpc/flags/registry",
       "transport": "http",
       "handler": "get_flag_registry",
@@ -382,20 +590,6 @@
       "query_type": null
     },
     {
-      "method": "DELETE",
-      "path": "/rpc/images/:id",
-      "transport": "http",
-      "handler": "delete_image",
-      "source": "crates/server/src/routes/rpc/images.rs",
-      "parent_ids": [
-        "CT-12"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "Uuid",
-      "query_type": null
-    },
-    {
       "method": "GET",
       "path": "/rpc/images/:id/file",
       "transport": "http",
@@ -405,7 +599,7 @@
         "CT-12"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
+      "response_body_type": null,
       "path_type": "Uuid",
       "query_type": null
     },
@@ -424,20 +618,6 @@
       "query_type": "MetadataQuery"
     },
     {
-      "method": "POST",
-      "path": "/rpc/images/upload",
-      "transport": "http",
-      "handler": "upload_image",
-      "source": "crates/server/src/routes/rpc/images.rs",
-      "parent_ids": [
-        "CT-12"
-      ],
-      "request_body_type": "Multipart",
-      "response_body_type": "ImageEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
       "method": "GET",
       "path": "/rpc/mcp-config",
       "transport": "http",
@@ -452,59 +632,39 @@
       "query_type": "McpConfigQuery"
     },
     {
-      "method": "PUT",
-      "path": "/rpc/mcp-config",
+      "method": "GET",
+      "path": "/rpc/mobile/address-preference",
+      "handler": "address_preference",
+      "source": "crates/server/src/mobile/routes.rs",
       "transport": "http",
-      "handler": "update_mcp_config_handler",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "SaveMcpConfigRequest",
-      "response_body_type": "McpConfigSaveResponse",
-      "path_type": null,
-      "query_type": "McpConfigQuery"
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/merges",
-      "transport": "http",
-      "handler": "create_merge_record",
-      "source": "crates/server/src/routes/rpc/merges.rs",
-      "parent_ids": [
-        "CT-06"
-      ],
-      "request_body_type": "CreateMergeRequest",
-      "response_body_type": "MergeEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/merges/:id/revert",
-      "transport": "http",
-      "handler": "revert_merge_record",
-      "source": "crates/server/src/routes/rpc/merges.rs",
-      "parent_ids": [
-        "CT-06"
-      ],
+      "parent_ids": [],
       "request_body_type": null,
-      "response_body_type": "MergeEnvelope",
-      "path_type": "Uuid",
+      "response_body_type": null,
+      "path_type": null,
       "query_type": null
     },
     {
-      "method": "PATCH",
-      "path": "/rpc/merges/:id/status",
+      "method": "GET",
+      "path": "/rpc/mobile/devices",
+      "handler": "devices",
+      "source": "crates/server/src/mobile/routes.rs",
       "transport": "http",
-      "handler": "update_merge_status",
-      "source": "crates/server/src/routes/rpc/merges.rs",
-      "parent_ids": [
-        "CT-06"
-      ],
-      "request_body_type": "UpdateMergeStatusRequest",
-      "response_body_type": "MergeEnvelope",
-      "path_type": "Uuid",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/mobile/interfaces",
+      "handler": "interfaces",
+      "source": "crates/server/src/mobile/routes.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
       "query_type": null
     },
     {
@@ -517,20 +677,6 @@
         "CT-09"
       ],
       "request_body_type": null,
-      "response_body_type": "PreferencesEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "PUT",
-      "path": "/rpc/preferences",
-      "transport": "http",
-      "handler": "update_preferences",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdatePreferencesRequest",
       "response_body_type": "PreferencesEnvelope",
       "path_type": null,
       "query_type": null
@@ -550,20 +696,6 @@
       "query_type": null
     },
     {
-      "method": "PUT",
-      "path": "/rpc/preferences/appearance",
-      "transport": "http",
-      "handler": "update_appearance_config",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdateAppearanceConfigRequest",
-      "response_body_type": "AppearanceConfigEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
       "method": "GET",
       "path": "/rpc/preferences/editor",
       "transport": "http",
@@ -573,20 +705,6 @@
         "CT-09"
       ],
       "request_body_type": null,
-      "response_body_type": "EditorConfigEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "PUT",
-      "path": "/rpc/preferences/editor",
-      "transport": "http",
-      "handler": "update_editor_config",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdateEditorConfigRequest",
       "response_body_type": "EditorConfigEnvelope",
       "path_type": null,
       "query_type": null
@@ -606,20 +724,6 @@
       "query_type": null
     },
     {
-      "method": "PUT",
-      "path": "/rpc/preferences/merge",
-      "transport": "http",
-      "handler": "update_merge_settings",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdateMergeSettingsRequest",
-      "response_body_type": "MergeSettingsEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
       "method": "GET",
       "path": "/rpc/preferences/notifications",
       "transport": "http",
@@ -634,18 +738,16 @@
       "query_type": null
     },
     {
-      "method": "PUT",
-      "path": "/rpc/preferences/notifications",
+      "method": "GET",
+      "path": "/rpc/preview/:capability/*relative_path",
+      "handler": "read_preview_asset",
+      "source": "crates/server/src/routes/rpc/asset_response.rs",
       "transport": "http",
-      "handler": "update_notification_config",
-      "source": "crates/server/src/routes/rpc/config.rs",
-      "parent_ids": [
-        "CT-09"
-      ],
-      "request_body_type": "UpdateNotificationConfigRequest",
-      "response_body_type": "NotificationConfigEnvelope",
-      "path_type": null,
-      "query_type": null
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "(String, String)",
+      "query_type": "AssetQuery"
     },
     {
       "method": "GET",
@@ -699,8 +801,8 @@
         "CT-01"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
-      "path_type": "(String , String)",
+      "response_body_type": null,
+      "path_type": "(String, String)",
       "query_type": "AssetQuery"
     },
     {
@@ -713,9 +815,1283 @@
         "CT-01"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": "ProjectFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/entries",
+      "transport": "http",
+      "handler": "list_project_entries",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": null,
+      "response_body_type": "ProjectEntriesEnvelope",
+      "path_type": "String",
+      "query_type": "ProjectEntriesQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/file",
+      "transport": "http",
+      "handler": "read_project_file",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": null,
+      "response_body_type": "ProjectFileEnvelope",
+      "path_type": "String",
+      "query_type": "ProjectFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/file-events",
+      "transport": "websocket",
+      "handler": "stream_project_file_events",
+      "source": "crates/server/src/routes/rpc/workspace.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/git/branch",
+      "transport": "http",
+      "handler": "get_current_branch",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-07"
+      ],
+      "request_body_type": null,
+      "response_body_type": "CurrentBranchResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/git/branches",
+      "transport": "http",
+      "handler": "list_branches",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-07"
+      ],
+      "request_body_type": null,
+      "response_body_type": "BranchListResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/git/decorated-tree",
+      "transport": "http",
+      "handler": "get_decorated_tree",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-07"
+      ],
+      "request_body_type": null,
+      "response_body_type": "DecoratedTreeResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/git/diff",
+      "transport": "http",
+      "handler": "get_diff",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-07"
+      ],
+      "request_body_type": null,
+      "response_body_type": "WorkingDiffResponse",
+      "path_type": "String",
+      "query_type": "DiffQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/git/status",
+      "transport": "http",
+      "handler": "get_git_status",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-07"
+      ],
+      "request_body_type": null,
+      "response_body_type": "GitStatusResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/media",
+      "transport": "http",
+      "handler": "list_project_media",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01",
+        "CT-12"
+      ],
+      "request_body_type": null,
+      "response_body_type": "MediaEnvelope",
+      "path_type": "String",
+      "query_type": "MediaQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/resolve-file",
+      "handler": "resolve_project_file",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "ResolveFileResponse",
+      "path_type": "String",
+      "query_type": "ResolveFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/search",
+      "transport": "http",
+      "handler": "search_project_files",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01",
+        "CT-11"
+      ],
+      "request_body_type": null,
+      "response_body_type": "ProjectSearchResponse",
+      "path_type": "String",
+      "query_type": "ProjectSearchQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/sessions",
+      "transport": "http",
+      "handler": "list_project_sessions",
+      "source": "crates/server/src/routes/rpc/sessions.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": "SessionsResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/tree",
+      "transport": "http",
+      "handler": "project_tree",
+      "source": "crates/server/src/routes/rpc/directory_map.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TreeResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/tree-events",
+      "transport": "websocket",
+      "handler": "project_tree_events",
+      "source": "crates/server/src/routes/rpc/directory_map.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/remote-hosts",
+      "handler": "list",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "Vec<RemoteHost",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/remote-hosts/turns/:run_id",
+      "handler": "turn_connection",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "RemoteTurnConnection",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/session-list",
+      "handler": "query_sessions",
+      "source": "crates/server/src/routes/rpc/session_list.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "SessionPage",
+      "path_type": null,
+      "query_type": "HashMap<String, String"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/skills",
+      "transport": "http",
+      "handler": "list_skills",
+      "source": "crates/server/src/routes/rpc/skills.rs",
+      "parent_ids": [
+        "CT-14"
+      ],
+      "request_body_type": null,
+      "response_body_type": "SkillsEnvelope",
+      "path_type": null,
+      "query_type": "ListSkillsQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/absolute-path",
+      "transport": "http",
+      "handler": "get_task_run_absolute_path",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskRunAbsolutePathResponse",
+      "path_type": "String",
+      "query_type": "TaskRunFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/asset/*relative_path",
+      "transport": "http",
+      "handler": "read_task_run_asset",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "(String, String)",
+      "query_type": "AssetQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/binary-file",
+      "transport": "http",
+      "handler": "read_task_run_binary_file",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": "TaskRunFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/branch-status",
+      "transport": "http",
+      "handler": "get_task_run_branch_status",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "BranchStatusResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/branches",
+      "transport": "http",
+      "handler": "list_task_run_branches",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskRunBranchListResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/diff",
+      "transport": "websocket",
+      "handler": "stream_task_run_diff",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": "DiffStreamQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/entries",
+      "transport": "http",
+      "handler": "list_task_run_entries",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "super::projects::ProjectEntriesEnvelope",
+      "path_type": "String",
+      "query_type": "TaskRunEntriesQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/file",
+      "transport": "http",
+      "handler": "read_task_run_file",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskRunFileEnvelope",
+      "path_type": "String",
+      "query_type": "TaskRunFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/file-events",
+      "handler": "stream_task_run_file_events",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "websocket",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/git/branch",
+      "transport": "http",
+      "handler": "run_current_branch",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-08"
+      ],
+      "request_body_type": null,
+      "response_body_type": "CurrentBranchResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/git/branches",
+      "transport": "http",
+      "handler": "run_list_branches",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-08"
+      ],
+      "request_body_type": null,
+      "response_body_type": "BranchListResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/git/decorated-tree",
+      "transport": "http",
+      "handler": "run_decorated_tree",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-08"
+      ],
+      "request_body_type": null,
+      "response_body_type": "DecoratedTreeResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/git/diff",
+      "transport": "http",
+      "handler": "run_get_diff",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-08"
+      ],
+      "request_body_type": null,
+      "response_body_type": "WorkingDiffResponse",
+      "path_type": "String",
+      "query_type": "DiffQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/git/status",
+      "transport": "http",
+      "handler": "run_git_status",
+      "source": "crates/server/src/routes/rpc/git.rs",
+      "parent_ids": [
+        "CT-08"
+      ],
+      "request_body_type": null,
+      "response_body_type": "GitStatusResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/media",
+      "transport": "http",
+      "handler": "list_task_run_media",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "super::projects::MediaEnvelope",
+      "path_type": "String",
+      "query_type": "super::projects::MediaQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/resolve-file",
+      "handler": "resolve_task_run_file",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "ResolveFileResponse",
+      "path_type": "String",
+      "query_type": "TaskRunResolveFileQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/:id/with-task",
+      "transport": "http",
+      "handler": "get_task_run_with_task",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskRunTaskProjectResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/task-runs/by-session/:session_id",
+      "transport": "http",
+      "handler": "find_task_run_by_session_handler",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "Option<Uuid",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/context-refs",
+      "transport": "http",
+      "handler": "list_task_context_refs",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskContextRefsEnvelope",
+      "path_type": "String",
+      "query_type": "ContextRefsQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/delete-plan",
+      "handler": "get_task_delete_plan",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "server_contract::SessionDeletePlan",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/diff",
+      "transport": "http",
+      "handler": "get_task_diff",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskDiffResponse",
+      "path_type": "String",
+      "query_type": "TaskRunSelector"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/exchanges",
+      "handler": "list_task_exchanges",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "TaskExchangeTurnsResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/exchanges/:session_id",
+      "handler": "get_task_session_exchange",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "TaskLastMessageResponse",
+      "path_type": "(String, Uuid)",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/images",
+      "transport": "http",
+      "handler": "list_task_images",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "ImageListResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/last-message",
+      "transport": "http",
+      "handler": "get_task_last_message",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskLastMessageResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/pending-question",
+      "transport": "http",
+      "handler": "get_task_pending_question",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskPendingQuestionResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/referenced-by",
+      "transport": "http",
+      "handler": "list_task_referenced_by",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskContextRefsEnvelope",
+      "path_type": "String",
+      "query_type": "ContextRefsQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/reply-image",
+      "handler": "reply_image",
+      "source": "crates/server/src/routes/rpc/reply_images.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": "ReplyImageQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/runs",
+      "transport": "http",
+      "handler": "get_task_runs",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskRunsResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/transcript",
+      "transport": "http",
+      "handler": "get_task_transcript",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskTranscriptResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:id/turns",
+      "transport": "http",
+      "handler": "get_task_turns",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TaskTurnsResponse",
+      "path_type": "String",
+      "query_type": "TaskTurnsQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/tasks/:task_id/merges",
+      "transport": "http",
+      "handler": "list_task_merges",
+      "source": "crates/server/src/routes/rpc/merges.rs",
+      "parent_ids": [
+        "CT-06"
+      ],
+      "request_body_type": null,
+      "response_body_type": "MergeListResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/ui-state",
+      "transport": "http",
+      "handler": "get_ui_state",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": "UiStateReadQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/sessions",
+      "transport": "http",
+      "handler": "list_sessions_by_workspace",
+      "source": "crates/server/src/routes/rpc/sessions.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": "SessionsResponse",
+      "path_type": null,
+      "query_type": "WorkspaceSessionsQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/streams/projects/:project_id/repo-events",
+      "transport": "websocket",
+      "handler": "stream_project_repo_events",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-15"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/streams/session-list",
+      "handler": "stream_session_list",
+      "source": "crates/server/src/routes/streams.rs",
+      "transport": "websocket",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": "HashMap<String, String"
+    },
+    {
+      "method": "GET",
+      "path": "/streams/task-drafts",
+      "transport": "websocket",
+      "handler": "stream_task_drafts",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": "StreamProjectQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/streams/task-runs/:id/logs",
+      "transport": "websocket",
+      "handler": "stream_task_run_logs",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/streams/task-runs/:id/repo-events",
+      "transport": "websocket",
+      "handler": "stream_run_repo_events",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-15"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/streams/tasks",
+      "transport": "websocket",
+      "handler": "stream_tasks",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": "StreamTasksQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/streams/tasks/:task_id/queue",
+      "handler": "stream_session_queue",
+      "source": "crates/server/src/routes/streams.rs",
+      "transport": "websocket",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
+      "path": "/streams/tasks/:task_id/runs",
+      "transport": "websocket",
+      "handler": "stream_task_runs",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": "RunWindowQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/streams/tasks/:task_id/sessions",
+      "transport": "websocket",
+      "handler": "stream_task_sessions",
+      "source": "crates/server/src/routes/streams.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": "RunWindowQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/tasks",
+      "transport": "http",
+      "handler": "list_tasks_by_workspace",
+      "source": "crates/server/src/routes/rpc/sessions.rs",
+      "parent_ids": [
+        "CT-04"
+      ],
+      "request_body_type": null,
+      "response_body_type": "TasksResponse",
+      "path_type": null,
+      "query_type": "WorkspaceSessionsQuery"
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/automations/:id",
+      "handler": "update",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateAutomationRequest",
+      "response_body_type": "Automation",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/remote-hosts/:id",
+      "handler": "update",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateRemoteHost",
+      "response_body_type": "RemoteHost",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/task-runs/:id/git",
+      "transport": "http",
+      "handler": "update_task_run_git",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": "UpdateGitRequest",
+      "response_body_type": "TaskRunEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/task-runs/:id/worktree-deleted",
+      "transport": "http",
+      "handler": "mark_worktree_deleted",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/tasks/:id/queue/:item_id",
+      "handler": "edit_queued_message",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "EditQueuedMessageRequest",
+      "response_body_type": null,
+      "path_type": "(String, Uuid)",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/tasks/:id/status",
+      "transport": "http",
+      "handler": "update_task_status",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": "UpdateTaskStatusRequest",
+      "response_body_type": "TaskEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "PATCH",
+      "path": "/rpc/tasks/:id/title",
+      "transport": "http",
+      "handler": "update_task_title",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
+      "parent_ids": [
+        "CT-02"
+      ],
+      "request_body_type": "UpdateTaskTitleRequest",
+      "response_body_type": "TaskEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/git/:session/git-receive-pack",
+      "handler": "serve",
+      "source": "crates/server/src/routes/git_http.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/git/:session/git-upload-pack",
+      "handler": "serve",
+      "source": "crates/server/src/routes/git_http.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/agent-sign-in/:agent/cancel",
+      "handler": "cancel",
+      "source": "crates/server/src/routes/rpc/agent_sign_in.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "EmptyResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/agent-sign-in/:agent/code",
+      "handler": "code",
+      "source": "crates/server/src/routes/rpc/agent_sign_in.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "Code",
+      "response_body_type": "AgentSignInFlowResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/agent-sign-in/:agent/start",
+      "handler": "start",
+      "source": "crates/server/src/routes/rpc/agent_sign_in.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AgentSignInFlowResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/approvals",
+      "transport": "http",
+      "handler": "create_approval_request",
+      "source": "crates/server/src/routes/rpc/approvals.rs",
+      "parent_ids": [
+        "CT-05"
+      ],
+      "request_body_type": "CreateApprovalRequest",
+      "response_body_type": "ApprovalRequest",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/approvals/:id/respond",
+      "transport": "http",
+      "handler": "respond_to_approval",
+      "source": "crates/server/src/routes/rpc/approvals.rs",
+      "parent_ids": [
+        "CT-05"
+      ],
+      "request_body_type": "ApprovalResponse",
+      "response_body_type": "ApprovalStatusResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/automations",
+      "handler": "create",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CreateAutomationRequest",
+      "response_body_type": "Automation",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/automations/:id/read",
+      "handler": "mark_read",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "Automation",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/automations/:id/run",
+      "handler": "run_now",
+      "source": "crates/server/src/routes/rpc/automations.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "AutomationRun",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/cancel",
+      "handler": "cancel",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "EmptyResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/login",
+      "handler": "login",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudLoginResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/logout",
+      "handler": "logout",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudLogoutResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/repositories/:id/start",
+      "handler": "start",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudStartRequest",
+      "response_body_type": "CloudStartResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/runs/:id/result",
+      "handler": "result",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudResultResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/sessions/:task_id/agent-sign-in/:agent/:action",
+      "handler": "agent_sign_in_action",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudSignInAction",
+      "response_body_type": "Value",
+      "path_type": "(Uuid, String, String)",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/sessions/:task_id/location",
+      "handler": "move_session",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudMove",
+      "response_body_type": "SessionLocationResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/sessions/:task_id/screen",
+      "handler": "screen",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudScreenResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/sessions/:task_id/waiting-result/resolution",
+      "handler": "resolve",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "Resolution",
+      "response_body_type": "CloudResolution",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/dev-events",
+      "handler": "ingest",
+      "source": "crates/server/src/routes/rpc/dev_events.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "IngestRequest",
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/developer/worktree-cleanup",
+      "transport": "http",
+      "handler": "cleanup_worktrees",
+      "source": "crates/server/src/routes/rpc/developer.rs",
+      "parent_ids": [
+        "CT-17"
+      ],
+      "request_body_type": "CleanupWorktreesRequest",
+      "response_body_type": "CleanupWorktreesResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/events/ui",
+      "transport": "http",
+      "handler": "trigger_ui_event",
+      "source": "crates/server/src/routes/rpc/events.rs",
+      "parent_ids": [
+        "CT-15"
+      ],
+      "request_body_type": "UiEventRequest",
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/executions/claude",
+      "transport": "http",
+      "handler": "start_execution_session",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "parent_ids": [
+        "CT-03"
+      ],
+      "request_body_type": "StartExecutionSessionRequest",
+      "response_body_type": "StartExecutionSessionResponse",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/images/upload",
+      "transport": "http",
+      "handler": "upload_image",
+      "source": "crates/server/src/routes/rpc/images.rs",
+      "parent_ids": [
+        "CT-12"
+      ],
+      "request_body_type": null,
+      "response_body_type": "ImageEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/mobile/pairing-offer",
+      "handler": "pairing_offer",
+      "source": "crates/server/src/mobile/routes.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "PairingOfferRequest",
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/preview",
+      "handler": "grant_preview",
+      "source": "crates/server/src/routes/rpc/asset_response.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "PreviewGrantRequest",
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/projects/:project_id/badge-color",
+      "handler": "set_project_badge_color",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "SetProjectBadgeColorRequest",
+      "response_body_type": "ProjectEnvelope",
+      "path_type": "String",
+      "query_type": null
     },
     {
       "method": "POST",
@@ -726,7 +2102,7 @@
       "parent_ids": [
         "CT-01"
       ],
-      "request_body_type": "Multipart",
+      "request_body_type": null,
       "response_body_type": "WriteBinaryFileResponse",
       "path_type": "String",
       "query_type": null
@@ -769,7 +2145,7 @@
         "CT-13"
       ],
       "request_body_type": "SetPropertyRequest",
-      "response_body_type": "Result < axum :: http :: StatusCode , ApiError >",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": null
     },
@@ -802,104 +2178,6 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/entries",
-      "transport": "http",
-      "handler": "list_project_entries",
-      "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "ProjectEntriesEnvelope",
-      "path_type": "String",
-      "query_type": "ProjectEntriesQuery"
-    },
-    {
-      "method": "DELETE",
-      "path": "/rpc/projects/:project_id/file",
-      "transport": "http",
-      "handler": "delete_project_file",
-      "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "DeleteProjectFileResponse",
-      "path_type": "String",
-      "query_type": "ProjectFileQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/file",
-      "transport": "http",
-      "handler": "read_project_file",
-      "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "ProjectFileEnvelope",
-      "path_type": "String",
-      "query_type": "ProjectFileQuery"
-    },
-    {
-      "method": "PUT",
-      "path": "/rpc/projects/:project_id/file",
-      "transport": "http",
-      "handler": "write_project_file",
-      "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": "WriteProjectFileRequest",
-      "response_body_type": "ProjectFileEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/file-events",
-      "transport": "websocket",
-      "handler": "stream_project_file_events",
-      "source": "crates/server/src/routes/rpc/workspace.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/git/branch",
-      "transport": "http",
-      "handler": "get_current_branch",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-07"
-      ],
-      "request_body_type": null,
-      "response_body_type": "CurrentBranchResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/git/branches",
-      "transport": "http",
-      "handler": "list_branches",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-07"
-      ],
-      "request_body_type": null,
-      "response_body_type": "BranchListResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/projects/:project_id/git/commit",
       "transport": "http",
@@ -914,32 +2192,16 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/git/decorated-tree",
-      "transport": "http",
-      "handler": "get_decorated_tree",
+      "method": "POST",
+      "path": "/rpc/projects/:project_id/git/commit-message",
+      "handler": "generate_commit_message",
       "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-07"
-      ],
-      "request_body_type": null,
-      "response_body_type": "DecoratedTreeResponse",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "GenerateCommitMessageRequest",
+      "response_body_type": "GenerateCommitMessageResponse",
       "path_type": "String",
       "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/git/diff",
-      "transport": "http",
-      "handler": "get_diff",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-07"
-      ],
-      "request_body_type": null,
-      "response_body_type": "WorkingDiffResponse",
-      "path_type": "String",
-      "query_type": "DiffQuery"
     },
     {
       "method": "POST",
@@ -1026,20 +2288,6 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/git/status",
-      "transport": "http",
-      "handler": "get_git_status",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-07"
-      ],
-      "request_body_type": null,
-      "response_body_type": "GitStatusResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/projects/:project_id/git/unstage",
       "transport": "http",
@@ -1054,19 +2302,16 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/media",
-      "transport": "http",
-      "handler": "list_project_media",
+      "method": "POST",
+      "path": "/rpc/projects/:project_id/probe-paths",
+      "handler": "probe_project_paths",
       "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01",
-        "CT-12"
-      ],
-      "request_body_type": null,
-      "response_body_type": "MediaEnvelope",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "server_contract::PathProbeRequest",
+      "response_body_type": "server_contract::PathProbeBatchResponse",
       "path_type": "String",
-      "query_type": "MediaQuery"
+      "query_type": null
     },
     {
       "method": "POST",
@@ -1092,36 +2337,7 @@
         "CT-01"
       ],
       "request_body_type": "RevealInFinderRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/search",
-      "transport": "http",
-      "handler": "search_project_files",
-      "source": "crates/server/src/routes/rpc/projects.rs",
-      "parent_ids": [
-        "CT-01",
-        "CT-11"
-      ],
-      "request_body_type": null,
-      "response_body_type": "ProjectSearchResponse",
-      "path_type": "String",
-      "query_type": "ProjectSearchQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/sessions",
-      "transport": "http",
-      "handler": "list_project_sessions",
-      "source": "crates/server/src/routes/rpc/sessions.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "SessionsResponse",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": null
     },
@@ -1154,101 +2370,63 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/skills",
+      "method": "POST",
+      "path": "/rpc/quiesce",
+      "handler": "quiesce",
+      "source": "crates/server/src/routes/rpc/quiesce.rs",
       "transport": "http",
-      "handler": "list_skills",
-      "source": "crates/server/src/routes/rpc/skills.rs",
-      "parent_ids": [
-        "CT-14"
-      ],
+      "parent_ids": [],
       "request_body_type": null,
-      "response_body_type": "SkillsEnvelope",
+      "response_body_type": "QuiesceAcknowledgement",
       "path_type": null,
-      "query_type": "ListSkillsQuery"
+      "query_type": null
     },
     {
       "method": "POST",
-      "path": "/rpc/task-runs",
+      "path": "/rpc/remote-hosts",
+      "handler": "add",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
       "transport": "http",
-      "handler": "create_task_run",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "CreateTaskRunRequest",
-      "response_body_type": "TaskRunEnvelope",
+      "parent_ids": [],
+      "request_body_type": "AddRemoteHost",
+      "response_body_type": "RemoteHost",
       "path_type": null,
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/absolute-path",
+      "method": "POST",
+      "path": "/rpc/remote-hosts/:id/check",
+      "handler": "check",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
       "transport": "http",
-      "handler": "get_task_run_absolute_path",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
+      "parent_ids": [],
       "request_body_type": null,
-      "response_body_type": "TaskRunAbsolutePathResponse",
-      "path_type": "String",
-      "query_type": "TaskRunFileQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/asset/*relative_path",
-      "transport": "http",
-      "handler": "read_task_run_asset",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
-      "path_type": "(String , String)",
-      "query_type": "AssetQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/binary-file",
-      "transport": "http",
-      "handler": "read_task_run_binary_file",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < Response , ApiError >",
-      "path_type": "String",
-      "query_type": "TaskRunFileQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/branch-status",
-      "transport": "http",
-      "handler": "get_task_run_branch_status",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "BranchStatusResponse",
-      "path_type": "String",
+      "response_body_type": "RemoteHostCheck",
+      "path_type": "Uuid",
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/branches",
+      "method": "POST",
+      "path": "/rpc/remote-hosts/turns/:run_id/reconnect",
+      "handler": "reconnect",
+      "source": "crates/server/src/routes/rpc/remote_hosts.rs",
       "transport": "http",
-      "handler": "list_task_run_branches",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
+      "parent_ids": [],
       "request_body_type": null,
-      "response_body_type": "BranchListResponse",
-      "path_type": "String",
+      "response_body_type": null,
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/resume",
+      "handler": "resume",
+      "source": "crates/server/src/routes/rpc/quiesce.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "ResumeAcknowledgement",
+      "path_type": null,
       "query_type": null
     },
     {
@@ -1261,7 +2439,7 @@
         "CT-03"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": null
     },
@@ -1275,77 +2453,7 @@
         "CT-03"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/diff",
-      "transport": "http",
-      "handler": "stream_task_run_diff",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": "DiffStreamQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/entries",
-      "transport": "http",
-      "handler": "list_task_run_entries",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "super :: projects :: ProjectEntriesEnvelope",
-      "path_type": "String",
-      "query_type": "TaskRunEntriesQuery"
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/task-runs/:id/executions",
-      "transport": "http",
-      "handler": "start_execution_process",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "StartExecutionProcessRequest",
-      "response_body_type": "ExecutionEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/file",
-      "transport": "http",
-      "handler": "read_task_run_file",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskRunFileEnvelope",
-      "path_type": "String",
-      "query_type": "TaskRunFileQuery"
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/task-runs/:id/follow-up",
-      "transport": "http",
-      "handler": "follow_up_execution",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "FollowUpRequest",
-      "response_body_type": "StartExecutionSessionResponse",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": null
     },
@@ -1364,48 +2472,6 @@
       "query_type": null
     },
     {
-      "method": "PATCH",
-      "path": "/rpc/task-runs/:id/git",
-      "transport": "http",
-      "handler": "update_task_run_git",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "UpdateGitRequest",
-      "response_body_type": "TaskRunEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/git/branch",
-      "transport": "http",
-      "handler": "run_current_branch",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-08"
-      ],
-      "request_body_type": null,
-      "response_body_type": "CurrentBranchResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/git/branches",
-      "transport": "http",
-      "handler": "run_list_branches",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-08"
-      ],
-      "request_body_type": null,
-      "response_body_type": "BranchListResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/task-runs/:id/git/commit",
       "transport": "http",
@@ -1420,32 +2486,16 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/git/decorated-tree",
-      "transport": "http",
-      "handler": "run_decorated_tree",
+      "method": "POST",
+      "path": "/rpc/task-runs/:id/git/commit-message",
+      "handler": "run_generate_commit_message",
       "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-08"
-      ],
-      "request_body_type": null,
-      "response_body_type": "DecoratedTreeResponse",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "GenerateCommitMessageRequest",
+      "response_body_type": "GenerateCommitMessageResponse",
       "path_type": "String",
       "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/git/diff",
-      "transport": "http",
-      "handler": "run_get_diff",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-08"
-      ],
-      "request_body_type": null,
-      "response_body_type": "WorkingDiffResponse",
-      "path_type": "String",
-      "query_type": "DiffQuery"
     },
     {
       "method": "POST",
@@ -1518,20 +2568,6 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/git/status",
-      "transport": "http",
-      "handler": "run_git_status",
-      "source": "crates/server/src/routes/rpc/git.rs",
-      "parent_ids": [
-        "CT-08"
-      ],
-      "request_body_type": null,
-      "response_body_type": "GitStatusResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/task-runs/:id/git/unstage",
       "transport": "http",
@@ -1554,52 +2590,10 @@
       "parent_ids": [
         "CT-03"
       ],
-      "request_body_type": "Multipart",
-      "response_body_type": "super :: ImageEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/logs",
-      "transport": "http",
-      "handler": "get_task_run_logs",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
       "request_body_type": null,
-      "response_body_type": "TaskRunLogsResponse",
+      "response_body_type": "super::ImageEnvelope",
       "path_type": "String",
       "query_type": null
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/task-runs/:id/logs",
-      "transport": "http",
-      "handler": "append_task_run_logs",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "AppendLogsRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/media",
-      "transport": "http",
-      "handler": "list_task_run_media",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "super :: projects :: MediaEnvelope",
-      "path_type": "String",
-      "query_type": "super :: projects :: MediaQuery"
     },
     {
       "method": "POST",
@@ -1612,6 +2606,18 @@
       ],
       "request_body_type": "MergeTaskRunRequest",
       "response_body_type": "MergeTaskRunResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/task-runs/:id/probe-paths",
+      "handler": "probe_task_run_paths",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "server_contract::PathProbeRequest",
+      "response_body_type": "server_contract::PathProbeBatchResponse",
       "path_type": "String",
       "query_type": null
     },
@@ -1639,92 +2645,8 @@
         "CT-03"
       ],
       "request_body_type": "TaskRunRevealRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
+      "response_body_type": null,
       "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "PATCH",
-      "path": "/rpc/task-runs/:id/status",
-      "transport": "http",
-      "handler": "update_execution_status",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "UpdateStatusRequest",
-      "response_body_type": "ExecutionEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/:id/with-task",
-      "transport": "http",
-      "handler": "get_task_run_with_task",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskRunTaskProjectResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "PATCH",
-      "path": "/rpc/task-runs/:id/worktree-deleted",
-      "transport": "http",
-      "handler": "mark_worktree_deleted",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/task-runs/by-session/:session_id",
-      "transport": "http",
-      "handler": "find_task_run_by_session_handler",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Option < Uuid >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/task-sessions",
-      "transport": "http",
-      "handler": "create_executor_session",
-      "source": "crates/server/src/routes/rpc/sessions.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": "CreateSessionRequest",
-      "response_body_type": "SessionEnvelope",
-      "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "PATCH",
-      "path": "/rpc/task-sessions/:id/external",
-      "transport": "http",
-      "handler": "update_session_external_id",
-      "source": "crates/server/src/routes/rpc/sessions.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": "UpdateExternalSessionRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "Uuid",
       "query_type": null
     },
     {
@@ -1742,20 +2664,6 @@
       "query_type": null
     },
     {
-      "method": "DELETE",
-      "path": "/rpc/tasks/:id",
-      "transport": "http",
-      "handler": "delete_task",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/tasks/:id/cancel",
       "transport": "http",
@@ -1765,23 +2673,9 @@
         "CT-03"
       ],
       "request_body_type": null,
-      "response_body_type": "Result < StatusCode , ApiError >",
+      "response_body_type": null,
       "path_type": "String",
       "query_type": "TaskRunSelector"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/context-refs",
-      "transport": "http",
-      "handler": "list_task_context_refs",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskContextRefsEnvelope",
-      "path_type": "String",
-      "query_type": null
     },
     {
       "method": "POST",
@@ -1794,34 +2688,6 @@
       ],
       "request_body_type": "DelegateRequest",
       "response_body_type": "DelegateResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/diff",
-      "transport": "http",
-      "handler": "get_task_diff",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskDiffResponse",
-      "path_type": "String",
-      "query_type": "TaskRunSelector"
-    },
-    {
-      "method": "POST",
-      "path": "/rpc/tasks/:id/follow-up",
-      "transport": "http",
-      "handler": "follow_up_by_task",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": "FollowUpRequest",
-      "response_body_type": "StartExecutionSessionResponse",
       "path_type": "String",
       "query_type": null
     },
@@ -1840,16 +2706,14 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/images",
+      "method": "POST",
+      "path": "/rpc/tasks/:id/icon",
+      "handler": "set_task_icon",
+      "source": "crates/server/src/routes/rpc/tasks.rs",
       "transport": "http",
-      "handler": "list_task_images",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "ImageListResponse",
+      "parent_ids": [],
+      "request_body_type": "SetTaskIconRequest",
+      "response_body_type": "TaskEnvelope",
       "path_type": "String",
       "query_type": null
     },
@@ -1862,22 +2726,8 @@
       "parent_ids": [
         "CT-03"
       ],
-      "request_body_type": "Multipart",
-      "response_body_type": "super :: ImageEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/last-message",
-      "transport": "http",
-      "handler": "get_task_last_message",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
       "request_body_type": null,
-      "response_body_type": "TaskLastMessageResponse",
+      "response_body_type": "super::ImageEnvelope",
       "path_type": "String",
       "query_type": null
     },
@@ -1910,17 +2760,39 @@
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/pending-question",
-      "transport": "http",
-      "handler": "get_task_pending_question",
+      "method": "POST",
+      "path": "/rpc/tasks/:id/probe-paths",
+      "handler": "probe_task_paths",
       "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskPendingQuestionResponse",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "PathProbeRequest",
+      "response_body_type": "PathProbeBatchResponse",
       "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/tasks/:id/queue",
+      "handler": "queue_task_message",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "SendTaskMessageRequest",
+      "response_body_type": "QueueTaskMessageResponse",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/tasks/:id/queue/:item_id/send",
+      "handler": "send_queued_message_now",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "SendQueuedMessageNowResponse",
+      "path_type": "(String, Uuid)",
       "query_type": null
     },
     {
@@ -1938,90 +2810,6 @@
       "query_type": "TaskRunSelector"
     },
     {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/referenced-by",
-      "transport": "http",
-      "handler": "list_task_referenced_by",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskContextRefsEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/runs",
-      "transport": "http",
-      "handler": "get_task_runs",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskRunsResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "PATCH",
-      "path": "/rpc/tasks/:id/status",
-      "transport": "http",
-      "handler": "update_task_status",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": "UpdateTaskStatusRequest",
-      "response_body_type": "TaskEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "PATCH",
-      "path": "/rpc/tasks/:id/title",
-      "transport": "http",
-      "handler": "update_task_title",
-      "source": "crates/server/src/routes/rpc/tasks.rs",
-      "parent_ids": [
-        "CT-02"
-      ],
-      "request_body_type": "UpdateTaskTitleRequest",
-      "response_body_type": "TaskEnvelope",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:id/transcript",
-      "transport": "http",
-      "handler": "get_task_transcript",
-      "source": "crates/server/src/routes/rpc/task_runs.rs",
-      "parent_ids": [
-        "CT-03"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TaskTranscriptResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/tasks/:task_id/merges",
-      "transport": "http",
-      "handler": "list_task_merges",
-      "source": "crates/server/src/routes/rpc/merges.rs",
-      "parent_ids": [
-        "CT-06"
-      ],
-      "request_body_type": null,
-      "response_body_type": "MergeListResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
       "method": "POST",
       "path": "/rpc/tasks/reorder",
       "transport": "http",
@@ -2031,22 +2819,254 @@
         "CT-02"
       ],
       "request_body_type": "ReorderTasksRequest",
-      "response_body_type": "Result < StatusCode , ApiError >",
+      "response_body_type": null,
       "path_type": null,
       "query_type": null
     },
     {
-      "method": "GET",
-      "path": "/rpc/ui-state",
+      "method": "PUT",
+      "path": "/git/:session/lfs/:oid",
+      "handler": "lfs_put",
+      "source": "crates/server/src/routes/git_http.rs",
       "transport": "http",
-      "handler": "get_ui_state",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": "(Uuid, String)",
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/cloud/sessions/:task_id/agent-session",
+      "handler": "import_agent_session",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "AgentSessionFile",
+      "response_body_type": "EmptyResponse",
+      "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/developer/archived-worktrees",
+      "handler": "update_archived_worktree_limit",
+      "source": "crates/server/src/routes/rpc/developer.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateArchivedWorktreeLimitRequest",
+      "response_body_type": "ArchivedWorktreesEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/developer/merge-auto-archive",
+      "handler": "update_merge_auto_archive",
+      "source": "crates/server/src/routes/rpc/developer.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateMergeAutoArchiveRequest",
+      "response_body_type": "ArchivedWorktreesEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/executor/launch-settings",
+      "handler": "update_agent_launch_settings",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateAgentLaunchSettingsRequest",
+      "response_body_type": "AgentLaunchSettingsEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/executor/pi/api-key",
+      "transport": "http",
+      "handler": "set_pi_api_key_handler",
       "source": "crates/server/src/routes/rpc/config.rs",
       "parent_ids": [
         "CT-09"
       ],
-      "request_body_type": null,
-      "response_body_type": "UiStateEnvelope",
+      "request_body_type": "SetPiApiKeyRequest",
+      "response_body_type": "PiCredentialMutationResult",
       "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/executor/profile",
+      "transport": "http",
+      "handler": "update_executor_profile",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdateExecutorProfileRequest",
+      "response_body_type": "ExecutorProfileEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/executor/question-tool",
+      "handler": "update_question_tool",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "UpdateQuestionToolRequest",
+      "response_body_type": "QuestionToolEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/filesystem/workspace-file",
+      "handler": "write_workspace_file",
+      "source": "crates/server/src/routes/rpc/filesystem.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "WriteWorkspaceFileRequest",
+      "response_body_type": "WorkspaceFileEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/mcp-config",
+      "transport": "http",
+      "handler": "update_mcp_config_handler",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "SaveMcpConfigRequest",
+      "response_body_type": "McpConfigSaveResponse",
+      "path_type": null,
+      "query_type": "McpConfigQuery"
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/mobile/address-preference",
+      "handler": "save_address_preference",
+      "source": "crates/server/src/mobile/routes.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "AddressPreference",
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/preferences",
+      "transport": "http",
+      "handler": "update_preferences",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdatePreferencesRequest",
+      "response_body_type": "PreferencesEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/preferences/appearance",
+      "transport": "http",
+      "handler": "update_appearance_config",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdateAppearanceConfigRequest",
+      "response_body_type": "AppearanceConfigEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/preferences/editor",
+      "transport": "http",
+      "handler": "update_editor_config",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdateEditorConfigRequest",
+      "response_body_type": "EditorConfigEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/preferences/merge",
+      "transport": "http",
+      "handler": "update_merge_settings",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdateMergeSettingsRequest",
+      "response_body_type": "MergeSettingsEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/preferences/notifications",
+      "transport": "http",
+      "handler": "update_notification_config",
+      "source": "crates/server/src/routes/rpc/config.rs",
+      "parent_ids": [
+        "CT-09"
+      ],
+      "request_body_type": "UpdateNotificationConfigRequest",
+      "response_body_type": "NotificationConfigEnvelope",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/projects/:project_id/file",
+      "transport": "http",
+      "handler": "write_project_file",
+      "source": "crates/server/src/routes/rpc/projects.rs",
+      "parent_ids": [
+        "CT-01"
+      ],
+      "request_body_type": "WriteProjectFileRequest",
+      "response_body_type": "ProjectFileEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/task-runs/:id/file",
+      "handler": "write_task_run_file",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "WriteTaskRunFileRequest",
+      "response_body_type": "TaskRunFileEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "PUT",
+      "path": "/rpc/tasks/:id/queue",
+      "handler": "reorder_session_queue",
+      "source": "crates/server/src/routes/rpc/task_runs.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "ReorderSessionQueueRequest",
+      "response_body_type": null,
+      "path_type": "String",
       "query_type": null
     },
     {
@@ -2058,282 +3078,136 @@
       "parent_ids": [
         "CT-09"
       ],
-      "request_body_type": "serde_json :: Map < String , Value >",
-      "response_body_type": "UiStateEnvelope",
+      "request_body_type": "serde_json::Map<String, Value",
+      "response_body_type": null,
       "path_type": null,
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/sessions",
-      "transport": "http",
-      "handler": "list_sessions_by_workspace",
-      "source": "crates/server/src/routes/rpc/sessions.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "SessionsResponse",
-      "path_type": null,
-      "query_type": "WorkspaceSessionsQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/streams/browser",
-      "transport": "websocket",
-      "handler": "stream_browser",
-      "source": "crates/server/src/routes/streams_browser.rs",
-      "parent_ids": [
-        "CT-15"
-      ],
-      "request_body_type": null,
-      "response_body_type": "impl IntoResponse",
-      "path_type": null,
-      "query_type": "BrowserQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/streams/projects/:project_id/repo-events",
-      "transport": "websocket",
-      "handler": "stream_project_repo_events",
-      "source": "crates/server/src/routes/streams_repo.rs",
-      "parent_ids": [
-        "CT-15"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/streams/task-drafts",
-      "transport": "websocket",
-      "handler": "stream_task_drafts",
-      "source": "crates/server/src/routes/streams.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": null,
-      "query_type": "StreamProjectQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/streams/task-runs/:id/logs",
-      "transport": "websocket",
-      "handler": "stream_task_run_logs",
-      "source": "crates/server/src/routes/streams.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/streams/task-runs/:id/repo-events",
-      "transport": "websocket",
-      "handler": "stream_run_repo_events",
-      "source": "crates/server/src/routes/streams_repo.rs",
-      "parent_ids": [
-        "CT-15"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/streams/tasks",
-      "transport": "websocket",
-      "handler": "stream_tasks",
-      "source": "crates/server/src/routes/streams.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": null,
-      "query_type": "StreamTasksQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/streams/tasks/:task_id/runs",
-      "transport": "websocket",
-      "handler": "stream_task_runs",
-      "source": "crates/server/src/routes/streams.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/streams/tasks/:task_id/sessions",
-      "transport": "websocket",
-      "handler": "stream_task_sessions",
-      "source": "crates/server/src/routes/streams.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "Result < impl IntoResponse , ApiError >",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/tasks",
-      "transport": "http",
-      "handler": "list_tasks_by_workspace",
-      "source": "crates/server/src/routes/rpc/sessions.rs",
-      "parent_ids": [
-        "CT-04"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TasksResponse",
-      "path_type": null,
-      "query_type": "WorkspaceSessionsQuery"
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/tree",
-      "transport": "http",
-      "handler": "project_tree",
-      "source": "crates/server/src/routes/rpc/directory_map.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "TreeResponse",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/tree-events",
-      "transport": "websocket",
-      "handler": "project_tree_events",
-      "source": "crates/server/src/routes/rpc/directory_map.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "String",
-      "path_type": "String",
-      "query_type": null
-    },
-    {
-      "method": "GET",
-      "path": "/rpc/projects/:project_id/directory-agent",
-      "transport": "http",
-      "handler": "directory_agent",
-      "source": "crates/server/src/routes/rpc/directory_map.rs",
-      "parent_ids": [
-        "CT-01"
-      ],
-      "request_body_type": null,
-      "response_body_type": "DirectoryAgentResponse",
-      "path_type": "String",
-      "query_type": "DirectoryAgentQuery"
+      "query_type": "UiStateWriteQuery"
     }
   ],
   "source_files": [
     {
+      "path": "crates/server/src/mobile/routes.rs",
+      "git_object": "d581174e93823e6bc43880f52de8df0a283646d1"
+    },
+    {
+      "path": "crates/server/src/routes/git_http.rs",
+      "git_object": "0c1962cc5904dc5a533119d4ac1268c3d5e6ef68"
+    },
+    {
       "path": "crates/server/src/routes/mod.rs",
-      "git_object": "32fcae2442725095e0a4deb5cc8774b3a77a6c03"
+      "git_object": "6f9b088514dc9143762c07ba395c15b9b50a95b8"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/agent_sign_in.rs",
+      "git_object": "ad868196e1b446e5ff501d17039715998d3a7e66"
     },
     {
       "path": "crates/server/src/routes/rpc/approvals.rs",
-      "git_object": "57fea96faa1dfea370336c46ae67da5a307fbaa2"
+      "git_object": "504ef046ee2bd79f543d514b20e1650fe1f03563"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/asset_response.rs",
+      "git_object": "370a258e5cc1ceab7bfa10f156abde694b720fb1"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/automations.rs",
+      "git_object": "62b167dfc6844e15dab3159f3b48cf3fcd487f8f"
     },
     {
       "path": "crates/server/src/routes/rpc/cbase.rs",
-      "git_object": "81d5fab141184b7a9d1bf6e2cc8f6a10e751b469"
+      "git_object": "91b50ba01e1e3480a0eca0709f8ea12c3b1288aa"
     },
     {
       "path": "crates/server/src/routes/rpc/cli_status.rs",
-      "git_object": "c0aa78fcd86b96655ccb92fcea8014d5ccc83103"
+      "git_object": "f2255d1ed887d5207dd89ce1851272c085cc9cf7"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/cloud.rs",
+      "git_object": "163bb9d91dcb60e048b37b7fb989365a6ae27635"
     },
     {
       "path": "crates/server/src/routes/rpc/config.rs",
-      "git_object": "ec5bc1385830b44c4d126619bf17e8f7777fce7f"
+      "git_object": "47b7c379465d335220b7f7e5c4557d61e6f29a9b"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/dev_events.rs",
+      "git_object": "31c1f623d897d6b77d295161719a8d2e25a60194"
     },
     {
       "path": "crates/server/src/routes/rpc/developer.rs",
-      "git_object": "01ff9fd33f577d56ea4606dd551c1f66f36a9344"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/events.rs",
-      "git_object": "633729517efd2eea7a86c52611ddf4f19214cfb5"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/filesystem.rs",
-      "git_object": "23bac14c296d855362c0a8ddf0a54c1d80e5dc90"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/flags.rs",
-      "git_object": "ebc97b1d7a190744d6465b48767acdd064eeb709"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/git.rs",
-      "git_object": "153c484b4645f60235bfa10e0f320a3182558437"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/images.rs",
-      "git_object": "e92c4d7ff012fab057c5b4b4e53bdf43ef8d7417"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/merges.rs",
-      "git_object": "1cb95a91b1a631feb6eb784b4d4b616199e141dd"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/projects.rs",
-      "git_object": "e677c96b90e0c26d7f2ca0d0f30456f7da3fe38e"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/sessions.rs",
-      "git_object": "d0d377eef13036fd94f89e61d0c35d0212682d20"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/skills.rs",
-      "git_object": "a4d397c5530508faa0be261cc2572dc0b35a6dd2"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/task_runs.rs",
-      "git_object": "14610fc0502fc056d6b1ce5672da0beadce991a2"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/tasks.rs",
-      "git_object": "200deae2e82a9fdd4c19ee3ba304e97053fd0e2f"
-    },
-    {
-      "path": "crates/server/src/routes/rpc/workspace.rs",
-      "git_object": "815e94c85ae3e98d9a1a574b5e229d6e5f54e4b7"
-    },
-    {
-      "path": "crates/server/src/routes/streams.rs",
-      "git_object": "8ab141b5928b2cce1339baa1e45c0ab5488ac203"
-    },
-    {
-      "path": "crates/server/src/routes/streams_browser.rs",
-      "git_object": "3362d65cd61bf1687c899816b9edfa0c9e165925"
-    },
-    {
-      "path": "crates/server/src/routes/streams_repo.rs",
-      "git_object": "8e7a1969e8261b376356cac15c2969a845edfa51"
+      "git_object": "3404096e5937188a9b6d8485fd3d620b1a416fbb"
     },
     {
       "path": "crates/server/src/routes/rpc/directory_map.rs",
-      "git_object": "57d133e3cea4f4e7641768b01d8250126cf7c14b"
+      "git_object": "d3e97c9a981cc95d7f28f96f0584aac8eb286550"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/events.rs",
+      "git_object": "74be1dbf8f15a60aa1d2d41e628ac4005d064ec5"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/filesystem.rs",
+      "git_object": "69d48fcc213015ab14f88de23b0a67baeeac45d1"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/flags.rs",
+      "git_object": "ae546c9eb02747416ebf32c5c1ebf9f1a407e5f5"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/git.rs",
+      "git_object": "c79123db945895331306f8a22fe9d16fdb944fe2"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/images.rs",
+      "git_object": "3e5bdfb8e6612cbccb33d4301d14b47360e14cae"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/merges.rs",
+      "git_object": "b6d714b8adc01bbc85c034ef9f3a86860dcc7b13"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/projects.rs",
+      "git_object": "e895bec1e8c3c8bdb52383c8a845cb624b54468d"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/quiesce.rs",
+      "git_object": "42b237e326922fa1e058183a4d097a0db285b839"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/remote_hosts.rs",
+      "git_object": "0b7e10b89cd75dbec82aade9800abc6175b359d8"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/reply_images.rs",
+      "git_object": "67d97b486076b1adeee10d7ea586c84196edd0be"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/session_list.rs",
+      "git_object": "f856c4667a9f5db776b68f38906545b740f16a8a"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/sessions.rs",
+      "git_object": "61cae8540b655f939ebf8a1eb24ecb4e2c61a04e"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/skills.rs",
+      "git_object": "b2b94acf4e350479ad95a65eb6303a2c33fd0aa8"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/task_runs.rs",
+      "git_object": "83c399ca723586f5edc1a487d2e65ba718874596"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/tasks.rs",
+      "git_object": "84c11011b42a7fbe0610af0ca357bcdcb05be067"
+    },
+    {
+      "path": "crates/server/src/routes/rpc/workspace.rs",
+      "git_object": "04ae4552e364d68f10a4e27dafc3ee8e61358f2d"
+    },
+    {
+      "path": "crates/server/src/routes/streams.rs",
+      "git_object": "24cfd2658b77a44696021292f4782b87683aa910"
     }
   ]
 }

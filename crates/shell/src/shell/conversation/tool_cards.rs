@@ -17,7 +17,7 @@ impl ChroShell {
         };
         let mut background = tone;
         background.a = 0.06;
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let toggle_key = key.to_string();
         let focus = self.transcript_control_focus(&format!("plan-{key}"), cx);
         div()
@@ -42,7 +42,7 @@ impl ChroShell {
                     .text_color(tone)
                     .on_click(move |event: &ClickEvent, _, cx| {
                         if transcript_control_click(event) {
-                            shell.update(cx, |shell, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
                                 shell.toggle_tool_detail(&toggle_key, expanded, cx)
                             });
                         }

@@ -4,7 +4,7 @@ use ui_core::i18n::Locale;
 use crate::palette as p;
 use crate::shell::conversation::{tool_action_summary, tool_status_presentation};
 use crate::shell::text_util::utf16_offset_to_byte;
-use crate::user_content::{parse_context_from_content, ContextEntry};
+use domain_rules::prompt_markup::{parse_context_from_content, ContextEntry};
 
 pub(in crate::shell) fn search_highlighted_text(
     text: &str,

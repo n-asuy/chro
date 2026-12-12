@@ -225,9 +225,9 @@ fn send_line(line: String) {
 /// Spawn the dedicated writer task. Call once at startup when `--perf` is enabled.
 pub(crate) fn init_writer() -> tokio::task::JoinHandle<()> {
     let (tx, rx) = mpsc::channel::<String>(CHANNEL_CAPACITY);
-    // Share the sender with runtime::perf so crates like local-runtime can
+    // Share the sender with local_runtime::perf so crates like local-runtime can
     // emit backend perf events without depending on the server crate.
-    runtime::perf::register_sender(tx.clone());
+    local_runtime::perf::register_sender(tx.clone());
     WRITER_TX.set(tx).expect("perf writer already initialized");
 
     assert!(

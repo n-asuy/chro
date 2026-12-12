@@ -1,5 +1,5 @@
-//! The app's chrome that every screen shares: the navigation stack, the
-//! bottom sheet and the toast (SwiftUI app: Shell/ and DesignSystem/).
+//! The app's chrome that every screen shares: the navigation stack, the bottom
+//! sheet and the toast.
 mod motion;
 mod navigator;
 mod route;

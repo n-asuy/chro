@@ -1,24 +1,25 @@
 //! Feed protocols over the transport: snapshots, live patches, multi-part
 //! snapshots, out-of-order patch recovery, reconnect backoff, the first
-//! message watchdog, log coalescing, event buses, notifications and the
-//! bidirectional browser stream. Time is paused, so every delay is exact.
+//! message watchdog, log coalescing, event buses and notifications. Time is
+//! paused, so every delay is exact.
 
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::services::rt::sync::mpsc::UnboundedReceiver;
 use ::tokio::time::Instant;
+use backend_api::rt::sync::mpsc::UnboundedReceiver;
 use backend_protocol::{
-    AppEventStreamEvent, BrowserInboundFrame, BrowserQuery, BrowserStreamEvent, GitScope,
-    ProjectId, RepoEventStreamEvent, RunId, StreamEvent, TaskId,
+    AppEventStreamEvent, GitScope, KeyedEvent, ProjectId, RepoEventStreamEvent, RunId, StreamEvent,
+    TaskId,
 };
 use serde_json::json;
-use ui_core::host::{FeedFrame, Handle, HostError};
+use ui_core::host::HostError;
 use uuid::Uuid;
 
 use super::scripted_transport::ScriptedTransport;
 use crate::services::backend::Backend;
+use crate::services::feeds::KeyedFeedEvent;
 
 fn run_paused<F: Future>(future: F) -> F::Output {
     let runtime = ::tokio::runtime::Builder::new_current_thread()
@@ -27,7 +28,7 @@ fn run_paused<F: Future>(future: F) -> F::Output {
         .build()
         .unwrap();
     ::tokio::task::LocalSet::new().block_on(&runtime, async {
-        let _drivers = crate::services::rt::testing::install_tokio();
+        let _drivers = backend_api::test_support::install_tokio();
         future.await
     })
 }
@@ -161,6 +162,52 @@ fn a_snapshot_sent_in_parts_is_delivered_once_complete() {
     });
 }
 
+/// A session's runs open on a window and then change run by run: the
+/// consumer receives the changed run alone, never the collection again.
+#[test]
+fn run_streams_open_on_a_window_and_send_only_changed_runs() {
+    run_paused(async {
+        let transport = ScriptedTransport::new();
+        let peer = transport.accept();
+        let mut events = backend(&transport).subscribe_task_runs(task());
+        peer.json(patch(json!([
+            {"op": "replace", "path": "/task_runs", "value": {"r1": {"id": "r1"}}},
+            {"op": "add", "path": "/run_window", "value": {"has_older": true}},
+            {"op": "add", "path": "/snapshot_pending", "value": true}
+        ])));
+        peer.json(patch(json!([
+            {"op": "add", "path": "/task_runs/r2", "value": {"id": "r2"}},
+            {"op": "remove", "path": "/snapshot_pending"}
+        ])));
+        match next(&mut events).await {
+            KeyedFeedEvent::Changes(changes) => match changes.as_slice() {
+                [KeyedEvent::Snapshot { rows, meta }] => {
+                    assert_eq!(rows.len(), 2, "the parts arrive as one snapshot");
+                    assert_eq!(meta, &Some(json!({"has_older": true})));
+                }
+                other => panic!("expected the snapshot, got {other:?}"),
+            },
+            other => panic!("expected the snapshot, got {other:?}"),
+        }
+        peer.json(patch(json!([
+            {"op": "replace", "path": "/task_runs/r2", "value": {"id": "r2", "status": "completed"}}
+        ])));
+        assert!(matches!(
+            next(&mut events).await,
+            KeyedFeedEvent::Changes(changes)
+                if changes == [KeyedEvent::Upsert(json!({"id": "r2", "status": "completed"}))]
+        ));
+        assert_eq!(
+            *transport.opened.borrow(),
+            [format!(
+                "/streams/tasks/{}/runs?window={}",
+                task(),
+                backend_protocol::TURN_PAGE_SIZE
+            )]
+        );
+    });
+}
+
 #[test]
 fn a_dropped_connection_reconnects_into_a_fresh_snapshot() {
     run_paused(async {
@@ -169,24 +216,29 @@ fn a_dropped_connection_reconnects_into_a_fresh_snapshot() {
         let second = transport.accept();
         let mut events = backend(&transport).subscribe_task_runs(task());
         first.json(patch(
-            json!([{"op": "add", "path": "/task_runs/r1", "value": {"id": "r1"}}]),
+            json!([{"op": "replace", "path": "/task_runs", "value": {"r1": {"id": "r1"}}}]),
         ));
-        assert!(matches!(next(&mut events).await, StreamEvent::Snapshot(_)));
+        assert!(matches!(
+            next(&mut events).await,
+            KeyedFeedEvent::Changes(changes) if matches!(changes.as_slice(), [KeyedEvent::Snapshot { .. }])
+        ));
         first.fail(HostError::Disconnected);
         let dropped = Instant::now();
         assert!(matches!(
             next(&mut events).await,
-            StreamEvent::Disconnected(reason) if reason == "stream closed"
+            KeyedFeedEvent::Disconnected(reason) if reason == "stream closed"
         ));
         second.json(patch(
-            json!([{"op": "add", "path": "/task_runs/r2", "value": {"id": "r2"}}]),
+            json!([{"op": "replace", "path": "/task_runs", "value": {"r2": {"id": "r2"}}}]),
         ));
         match next(&mut events).await {
-            StreamEvent::Snapshot(document) => {
-                let runs = document.collection("task_runs");
-                assert_eq!(runs.len(), 1, "the old connection's document is discarded");
-                assert_eq!(runs[0]["id"], "r2");
-            }
+            KeyedFeedEvent::Changes(changes) => match changes.as_slice() {
+                [KeyedEvent::Snapshot { rows, .. }] => {
+                    assert_eq!(rows.len(), 1, "the old connection's rows are discarded");
+                    assert_eq!(rows[0]["id"], "r2");
+                }
+                other => panic!("expected a fresh snapshot, got {other:?}"),
+            },
             other => panic!("expected a fresh snapshot, got {other:?}"),
         }
         assert_eq!(dropped.elapsed(), Duration::from_millis(500));
@@ -363,20 +415,30 @@ fn read_errors_double_the_backoff_and_name_the_failure() {
 }
 
 #[test]
-fn a_normal_close_finishes_without_reconnecting() {
+fn a_run_log_close_reconnects_until_a_finished_frame() {
     run_paused(async {
         let transport = ScriptedTransport::new();
-        let peer = transport.accept();
+        let first = transport.accept();
+        let second = transport.accept();
         let mut events =
             backend(&transport).subscribe_run_logs(RunId::from_uuid(Uuid::from_u128(2)));
-        peer.json(patch(
+        first.json(patch(
             json!([{"op": "add", "path": "/entries/0", "value": {"n": 0}}]),
         ));
         assert!(matches!(next(&mut events).await, StreamEvent::Snapshot(_)));
-        peer.close();
+        first.close();
+        assert!(matches!(
+            next(&mut events).await,
+            StreamEvent::Disconnected(_)
+        ));
+        second.json(patch(
+            json!([{"op": "add", "path": "/entries/0", "value": {"n": 1}}]),
+        ));
+        assert!(matches!(next(&mut events).await, StreamEvent::Snapshot(_)));
+        second.json(json!({"finished": true}));
         assert!(matches!(next(&mut events).await, StreamEvent::Finished));
-        assert!(events.recv().await.is_none(), "the feed ends");
-        assert_eq!(transport.opened_count(), 1);
+        assert!(events.recv().await.is_none());
+        assert_eq!(transport.opened_count(), 2);
     });
 }
 
@@ -578,62 +640,6 @@ fn tree_notifications_fire_on_updated_frames_only() {
 }
 
 #[test]
-fn browser_commands_go_out_on_the_connection_and_frames_come_back() {
-    run_paused(async {
-        let transport = ScriptedTransport::new();
-        let first = transport.accept();
-        let second = transport.accept();
-        let mut subscription = backend(&transport).subscribe_browser(BrowserQuery {
-            url: None,
-            headless: Some(false),
-            width: None,
-            height: None,
-        });
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Connecting
-        ));
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Connected { reconnected: false }
-        ));
-        let command: BrowserInboundFrame =
-            serde_json::from_value(json!({"type": "back"})).expect("browser command fixture");
-        subscription.commands.send(command.clone()).unwrap();
-        first.json(json!({"type": "error", "message": "tab crashed"}));
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Error(message) if message == "tab crashed"
-        ));
-        assert_eq!(
-            transport.sent.borrow().as_slice(),
-            [(
-                Handle(1),
-                FeedFrame::Text(serde_json::to_string(&command).unwrap())
-            )]
-        );
-        first.close();
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Disconnected(reason) if reason == "browser stream closed"
-        ));
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Connecting
-        ));
-        assert!(matches!(
-            next(&mut subscription.events).await,
-            BrowserStreamEvent::Connected { reconnected: true }
-        ));
-        drop(second);
-        assert_eq!(
-            transport.opened.borrow()[0],
-            "/streams/browser?headless=false"
-        );
-    });
-}
-
-#[test]
 fn requests_give_up_at_their_route_deadline() {
     run_paused(async {
         let transport = ScriptedTransport::new();
@@ -670,5 +676,72 @@ fn requests_give_up_at_their_route_deadline() {
             .unwrap_err();
         assert_eq!(started.elapsed(), Duration::from_secs(15 * 60));
         assert_eq!(transport.requests.borrow().len(), 4);
+    });
+}
+
+/// A session follower opens the runs, sessions and queue feeds. Releasing
+/// the session closes all of them, not only the one the follower awaits.
+#[test]
+fn releasing_a_session_closes_every_feed_its_follower_opened() {
+    run_paused(async {
+        let transport = ScriptedTransport::new();
+        let peers: Vec<_> = (0..3).map(|_| transport.accept()).collect();
+        let (api, _feeds) = crate::services::SharedApiState::new();
+        let mut followers = std::collections::HashMap::new();
+        crate::services::conversation_driver::ensure_task_follower(
+            &mut followers,
+            task(),
+            backend(&transport),
+            api.clone(),
+        );
+        while transport.opened_count() < 3 {
+            ::tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(peers.iter().all(|peer| !peer.is_closed()));
+
+        crate::services::conversation_driver::release_task_followers(
+            &mut followers,
+            [task()],
+            &api,
+        );
+        ::tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            peers.iter().all(|peer| peer.is_closed()),
+            "feeds left open: {:?}",
+            transport.opened.borrow()
+        );
+        assert!(followers.is_empty());
+    });
+}
+
+#[test]
+fn draft_followers_open_and_close_with_the_desired_projects() {
+    run_paused(async {
+        let transport = ScriptedTransport::new();
+        let first = transport.accept();
+        let (api, _feeds) = crate::services::SharedApiState::new();
+        let client = backend(&transport);
+        let project = ProjectId::from_uuid(Uuid::from_u128(1));
+        let mut followers = std::collections::HashMap::new();
+        crate::services::conversation_driver::sync_task_draft_followers(
+            &std::collections::HashSet::from([project]),
+            &client,
+            &api,
+            &mut followers,
+        );
+        while transport.opened_count() < 1 {
+            ::tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(transport.opened.borrow()[0].starts_with("/streams/task-drafts"));
+
+        crate::services::conversation_driver::sync_task_draft_followers(
+            &std::collections::HashSet::new(),
+            &client,
+            &api,
+            &mut followers,
+        );
+        ::tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(first.is_closed());
+        assert!(followers.is_empty());
     });
 }

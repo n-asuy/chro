@@ -1,85 +1,38 @@
 //! The cross-project task stream the desktop and phone sidebars follow: its
 //! snapshot carries only unarchived sessions, so its size follows the live
-//! work and not the history; an archive arrives as the archived session and
-//! a deletion as a removal.
+//! work and not the history; every change to a session, its creation
+//! included, arrives as a `replace` with its sidebar value; an archive
+//! arrives as the archived session and a deletion as a removal.
 
-use super::support::setup;
-use std::time::Duration;
+use super::support::{
+    apply, create_project, create_task, next_patch, next_value, replaced, setup, snapshot_document,
+    Messages,
+};
 
 use db::{
-    models::{ProjectRecord, TaskRecord},
+    models::TaskRecord,
     types::{ArchiveReason, TaskStatus},
-    DBService,
 };
-use futures::{stream::BoxStream, StreamExt};
 use json_patch::{Patch, PatchOperation};
-use log_types::LogEntry;
 use serde_json::{json, Value};
 
-type Messages = BoxStream<'static, Result<LogEntry, std::io::Error>>;
-
-async fn session(db: &DBService, project: &ProjectRecord, title: &str) -> TaskRecord {
-    let task = TaskRecord::new(project.id, title, None);
-    task.insert(db.pool()).await.unwrap();
-    task
-}
-
-/// Applies messages until `done` holds. Removing a session the subscriber
-/// never held is a no-op, as it is for the client document.
-async fn fold_until(stream: &mut Messages, document: &mut Value, done: impl Fn(&Value) -> bool) {
-    while !done(document) {
-        let entry = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("a message")
-            .expect("the stream is open")
-            .expect("no error");
-        let LogEntry::JsonPatch(patch) = entry else {
-            continue;
-        };
-        let patch: Patch = serde_json::from_value(patch).unwrap();
-        for operation in patch.0 {
-            if let PatchOperation::Remove(remove) = &operation {
-                if document.pointer(&remove.path).is_none() {
-                    continue;
-                }
-            }
-            if let PatchOperation::Replace(replace) = &operation {
-                if document.pointer(&replace.path).is_none() {
-                    json_patch::patch(
-                        document,
-                        &[PatchOperation::Add(json_patch::AddOperation {
-                            path: replace.path.clone(),
-                            value: replace.value.clone(),
-                        })],
-                    )
-                    .unwrap();
-                    continue;
-                }
-            }
-            json_patch::patch(document, &[operation]).unwrap();
-        }
-    }
+fn path(task: &TaskRecord) -> String {
+    format!("/tasks/{}", task.id)
 }
 
 #[tokio::test]
 async fn archived_sessions_stay_out_of_the_snapshot() {
     let (events, db, _dir) = setup().await;
-    let repo = ProjectRecord::ensure_with_name_hint(db.pool(), "/tmp/repo", Some("repo"))
-        .await
-        .unwrap();
-    let live = session(&db, &repo, "live").await;
-    let archived = session(&db, &repo, "archived").await;
+    let repo = create_project(&db, "repo").await;
+    let live = create_task(&db, repo.id, "live").await;
+    let archived = create_task(&db, repo.id, "archived").await;
     TaskRecord::update_status(db.pool(), archived.id, TaskStatus::Cancelled)
         .await
         .unwrap();
-    let path = |task: &TaskRecord| format!("/tasks/{}", task.id);
 
     let mut stream = events.stream_all_tasks_raw().await.unwrap();
-    let mut document = json!({ "tasks": {} });
-    fold_until(&mut stream, &mut document, |doc| {
-        doc.pointer(&path(&live)).is_some()
-    })
-    .await;
+    let document = snapshot_document(&mut stream, json!({ "tasks": {} })).await;
+    assert!(document.pointer(&path(&live)).is_some());
     assert!(
         document.pointer(&path(&archived)).is_none(),
         "the snapshot holds only unarchived sessions: {document}"
@@ -88,15 +41,33 @@ async fn archived_sessions_stay_out_of_the_snapshot() {
     TaskRecord::update_status(db.pool(), archived.id, TaskStatus::Pending)
         .await
         .unwrap();
-    fold_until(&mut stream, &mut document, |doc| {
-        doc.pointer(&path(&archived))
-            .is_some_and(|task| task["status"] == "pending")
-    })
-    .await;
-    assert_eq!(
-        document.pointer(&path(&archived)).unwrap()["title"],
-        "archived"
-    );
+    events.task_changed(archived.id).await;
+    let operations = next_patch(&mut stream).await;
+    let (changed, value) = replaced(&operations);
+    assert_eq!(changed, path(&archived));
+    assert_eq!(value["status"], "pending");
+    assert_eq!(value["title"], "archived");
+}
+
+/// A new session is a `replace` too, carrying the sidebar value: no
+/// description, which no sidebar reads.
+#[tokio::test]
+async fn a_created_session_arrives_as_its_sidebar_value() {
+    let (events, db, _dir) = setup().await;
+    let repo = create_project(&db, "repo").await;
+    let mut stream = events.stream_all_tasks_raw().await.unwrap();
+    snapshot_document(&mut stream, json!({ "tasks": {} })).await;
+
+    let created = TaskRecord::new(repo.id, "created", Some("a long prompt".repeat(100)));
+    created.insert(db.pool()).await.unwrap();
+    events.task_created(created.id).await;
+
+    let operations = next_patch(&mut stream).await;
+    let (changed, value) = replaced(&operations);
+    assert_eq!(changed, path(&created));
+    assert_eq!(value["title"], "created");
+    assert_eq!(value["project_id"], repo.id.to_string());
+    assert_eq!(value["description"], Value::Null);
 }
 
 /// Every archive, one a person made or one chro made after a merge, reaches
@@ -105,85 +76,68 @@ async fn archived_sessions_stay_out_of_the_snapshot() {
 #[tokio::test]
 async fn every_archive_arrives_as_the_archived_session_with_its_reason() {
     let (events, db, _dir) = setup().await;
-    let repo = ProjectRecord::ensure_with_name_hint(db.pool(), "/tmp/repo", Some("repo"))
-        .await
-        .unwrap();
-    let by_hand = session(&db, &repo, "by hand").await;
-    let merged = session(&db, &repo, "merged").await;
-    let path = |task: &TaskRecord| format!("/tasks/{}", task.id);
-
+    let repo = create_project(&db, "repo").await;
+    let by_hand = create_task(&db, repo.id, "by hand").await;
+    let merged = create_task(&db, repo.id, "merged").await;
     let mut stream = events.stream_all_tasks_raw().await.unwrap();
-    let mut document = json!({ "tasks": {} });
-    fold_until(&mut stream, &mut document, |doc| {
-        doc.pointer(&path(&by_hand)).is_some() && doc.pointer(&path(&merged)).is_some()
-    })
-    .await;
+    let document = snapshot_document(&mut stream, json!({ "tasks": {} })).await;
+    assert!(document.pointer(&path(&by_hand)).is_some());
+    assert!(document.pointer(&path(&merged)).is_some());
 
     TaskRecord::update_status(db.pool(), by_hand.id, TaskStatus::Cancelled)
         .await
         .unwrap();
+    events.task_changed(by_hand.id).await;
     TaskRecord::archive(db.pool(), merged.id, ArchiveReason::Merged)
         .await
         .unwrap();
-    fold_until(&mut stream, &mut document, |doc| {
-        [&by_hand, &merged].iter().all(|task| {
-            doc.pointer(&path(task))
-                .is_some_and(|task| task["status"] == "cancelled")
-        })
-    })
-    .await;
-    assert_eq!(
-        document.pointer(&path(&by_hand)).unwrap()["archive_reason"],
-        "manual"
-    );
-    assert_eq!(
-        document.pointer(&path(&merged)).unwrap()["archive_reason"],
-        "merged"
-    );
+    events.task_changed(merged.id).await;
+
+    for (task, reason) in [(&by_hand, "manual"), (&merged, "merged")] {
+        let operations = next_patch(&mut stream).await;
+        let (changed, value) = replaced(&operations);
+        assert_eq!(changed, path(task));
+        assert_eq!(value["status"], "cancelled");
+        assert_eq!(value["archive_reason"], reason);
+    }
 }
 
 /// A deleted session leaves as a removal, never as an archived row.
 #[tokio::test]
 async fn a_deletion_arrives_as_a_removal() {
     let (events, db, _dir) = setup().await;
-    let repo = ProjectRecord::ensure_with_name_hint(db.pool(), "/tmp/repo", Some("repo"))
-        .await
-        .unwrap();
-    let doomed = session(&db, &repo, "doomed").await;
-    let path = format!("/tasks/{}", doomed.id);
-
+    let repo = create_project(&db, "repo").await;
+    let doomed = create_task(&db, repo.id, "doomed").await;
     let mut stream = events.stream_all_tasks_raw().await.unwrap();
-    let mut document = json!({ "tasks": {} });
-    fold_until(&mut stream, &mut document, |doc| {
-        doc.pointer(&path).is_some()
-    })
-    .await;
+    let mut document = snapshot_document(&mut stream, json!({ "tasks": {} })).await;
+    assert!(document.pointer(&path(&doomed)).is_some());
 
     TaskRecord::delete(db.pool(), doomed.id).await.unwrap();
-    fold_until(&mut stream, &mut document, |doc| {
-        doc.pointer(&path).is_none()
-    })
-    .await;
+    events.task_removed(doomed.id, repo.id);
+
+    let operations = next_patch(&mut stream).await;
+    assert!(
+        matches!(operations.as_slice(), [PatchOperation::Remove(remove)] if remove.path == path(&doomed)),
+        "{operations:?}"
+    );
+    apply(&mut document, operations);
+    assert!(document.pointer(&path(&doomed)).is_none());
 }
 
-/// The snapshot's messages, until the document no longer waits for parts.
-async fn snapshot_messages(stream: &mut Messages) -> Vec<Value> {
-    let mut messages = Vec::new();
+/// The snapshot read part by part, until the document no longer waits for
+/// parts: the size of each message as sent, and the document they build.
+async fn snapshot_parts(stream: &mut Messages) -> (Vec<usize>, Value) {
+    let mut sizes = Vec::new();
     let mut document = json!({ "tasks": {} });
     loop {
-        let entry = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("a message")
-            .expect("the stream is open")
-            .expect("no error");
-        let LogEntry::JsonPatch(patch) = entry else {
-            continue;
-        };
-        let parsed: Patch = serde_json::from_value(patch.clone()).unwrap();
-        json_patch::patch(&mut document, &parsed).unwrap();
-        messages.push(patch);
+        let message = next_value(stream).await;
+        sizes.push(message.to_string().len());
+        apply(
+            &mut document,
+            serde_json::from_value::<Patch>(message).unwrap().0,
+        );
         if document.pointer(log_types::SNAPSHOT_PENDING_PATH).is_none() {
-            return messages;
+            return (sizes, document);
         }
     }
 }
@@ -191,24 +145,17 @@ async fn snapshot_messages(stream: &mut Messages) -> Vec<Value> {
 #[tokio::test]
 async fn a_long_sidebar_arrives_in_bounded_messages() {
     let (events, db, _dir) = setup().await;
-    let repo = ProjectRecord::ensure_with_name_hint(db.pool(), "/tmp/repo", Some("repo"))
-        .await
-        .unwrap();
+    let repo = create_project(&db, "repo").await;
     let title = "t".repeat(3_000);
     for _ in 0..600 {
-        session(&db, &repo, &title).await;
+        create_task(&db, repo.id, &title).await;
     }
 
     let mut stream = events.stream_all_tasks_raw().await.unwrap();
-    let messages = snapshot_messages(&mut stream).await;
-    assert!(messages.len() > 1, "1.8 MB of sessions is sent in parts");
-    for message in &messages {
-        assert!(message.to_string().len() <= 2 * log_types::SNAPSHOT_PART_BYTES);
-    }
-    let mut document = json!({ "tasks": {} });
-    for message in messages {
-        let patch: Patch = serde_json::from_value(message).unwrap();
-        json_patch::patch(&mut document, &patch).unwrap();
+    let (sizes, document) = snapshot_parts(&mut stream).await;
+    assert!(sizes.len() > 1, "1.8 MB of sessions is sent in parts");
+    for size in sizes {
+        assert!(size <= 2 * log_types::SNAPSHOT_PART_BYTES);
     }
     assert_eq!(document["tasks"].as_object().unwrap().len(), 600);
 }
@@ -216,21 +163,14 @@ async fn a_long_sidebar_arrives_in_bounded_messages() {
 #[tokio::test]
 async fn one_huge_session_cannot_outgrow_a_message() {
     let (events, db, _dir) = setup().await;
-    let repo = ProjectRecord::ensure_with_name_hint(db.pool(), "/tmp/repo", Some("repo"))
-        .await
-        .unwrap();
+    let repo = create_project(&db, "repo").await;
     let huge = TaskRecord::new(repo.id, "a".repeat(20 << 20), Some("d".repeat(20 << 20)));
     huge.insert(db.pool()).await.unwrap();
 
     let mut stream = events.stream_all_tasks_raw().await.unwrap();
-    let messages = snapshot_messages(&mut stream).await;
-    for message in &messages {
-        assert!(message.to_string().len() <= log_types::SNAPSHOT_PART_BYTES);
-    }
-    let mut document = json!({ "tasks": {} });
-    for message in messages {
-        let patch: Patch = serde_json::from_value(message).unwrap();
-        json_patch::patch(&mut document, &patch).unwrap();
+    let (sizes, document) = snapshot_parts(&mut stream).await;
+    for size in sizes {
+        assert!(size <= log_types::SNAPSHOT_PART_BYTES);
     }
     let item = &document["tasks"][huge.id.to_string()];
     assert!(
@@ -242,26 +182,9 @@ async fn one_huge_session_cannot_outgrow_a_message() {
     TaskRecord::update_title(db.pool(), huge.id, "b".repeat(20 << 20), None)
         .await
         .unwrap();
-    let path = format!("/tasks/{}", huge.id);
-    // The stream subscribes before it reads its snapshot, so the insert's own
-    // change can still arrive after the snapshot. Every change to the session
-    // must fit a message; the rename is the one that ends the wait.
-    loop {
-        let entry = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("a message")
-            .expect("the stream is open")
-            .expect("no error");
-        let LogEntry::JsonPatch(patch) = entry else {
-            continue;
-        };
-        let patch = patch.to_string();
-        if !patch.contains(&path) {
-            continue;
-        }
-        assert!(patch.len() <= log_types::SNAPSHOT_PART_BYTES);
-        if patch.contains("bbbb") {
-            break;
-        }
-    }
+    events.task_changed(huge.id).await;
+    let change = next_value(&mut stream).await.to_string();
+    assert!(change.contains(&path(&huge)));
+    assert!(change.contains("bbbb"));
+    assert!(change.len() <= log_types::SNAPSHOT_PART_BYTES);
 }

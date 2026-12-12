@@ -22,7 +22,7 @@ fn main() -> ExitCode {
 async fn serve_or_run_command() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(err) => return chro_server::cli::parse_failure(err),
+        Err(err) => return cli::parse_failure(err),
     };
 
     match cli.command {
@@ -34,10 +34,8 @@ async fn serve_or_run_command() -> ExitCode {
             }
         },
         // Commands block on HTTP calls; keep them off the async workers.
-        Some(command) => {
-            tokio::task::spawn_blocking(move || chro_server::cli::run(command, cli.global))
-                .await
-                .unwrap_or(ExitCode::FAILURE)
-        }
+        Some(command) => tokio::task::spawn_blocking(move || cli::run(command, cli.global))
+            .await
+            .unwrap_or(ExitCode::FAILURE),
     }
 }

@@ -4,28 +4,65 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, FontWeight, Rgba};
 use terminal_core::{Cell, Color, GridSnapshot, Selection, Style};
 
+pub const DEFAULT_FONT_SIZE: f32 = 12.5;
+pub const FONT_SIZES: [f32; 8] = [10.0, 11.0, 12.5, 14.0, 16.0, 18.0, 20.0, 24.0];
+pub(crate) const DEFAULT_FONT_SIZE_INDEX: usize = 2;
 pub const CELL_WIDTH: f32 = 8.0;
 /// Terminal text is set in the bundled monospace family on every platform.
 pub const TERMINAL_FONT: &str = ui_core::TYPOGRAPHY.mono_family;
 pub const LINE_HEIGHT: f32 = 18.0;
 
+/// Logical pixel dimensions shared by painting, hit testing and PTY sizing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalMetrics {
+    pub font_size: f32,
+    pub cell_width: f32,
+    pub line_height: f32,
+}
+
+impl TerminalMetrics {
+    pub fn new(font_size: f32) -> Self {
+        let scale = font_size / DEFAULT_FONT_SIZE;
+        Self {
+            font_size,
+            cell_width: CELL_WIDTH * scale,
+            line_height: LINE_HEIGHT * scale,
+        }
+    }
+}
+
+impl Default for TerminalMetrics {
+    fn default() -> Self {
+        Self::new(DEFAULT_FONT_SIZE)
+    }
+}
+
 /// Render styled terminal cells. Adjacent cells with identical style are
 /// batched into a single element to keep the number of GPUI elements bounded.
 pub fn grid_element(snapshot: &GridSnapshot, selection: Option<Selection>) -> AnyElement {
+    grid_element_with_metrics(snapshot, selection, TerminalMetrics::default())
+}
+
+pub fn grid_element_with_metrics(
+    snapshot: &GridSnapshot,
+    selection: Option<Selection>,
+    metrics: TerminalMetrics,
+) -> AnyElement {
     let cursor_visible = snapshot.cursor.visible && snapshot.display_offset == 0;
     div()
         .flex()
         .flex_col()
         .font_family(TERMINAL_FONT)
-        .text_size(px(12.5))
-        .line_height(px(LINE_HEIGHT))
+        .text_size(px(metrics.font_size))
+        .line_height(px(metrics.line_height))
         .children(snapshot.cells.iter().enumerate().map(|(row_index, row)| {
-            row_element(
+            row_element_with_metrics(
                 row_index,
                 row,
                 (cursor_visible && snapshot.cursor.row == row_index)
                     .then_some(snapshot.cursor.column),
                 selection,
+                metrics,
             )
         }))
         .into_any_element()
@@ -39,6 +76,22 @@ pub fn row_element(
     row: &[Cell],
     cursor_column: Option<usize>,
     selection: Option<Selection>,
+) -> AnyElement {
+    row_element_with_metrics(
+        row_index,
+        row,
+        cursor_column,
+        selection,
+        TerminalMetrics::default(),
+    )
+}
+
+pub fn row_element_with_metrics(
+    row_index: usize,
+    row: &[Cell],
+    cursor_column: Option<usize>,
+    selection: Option<Selection>,
+    metrics: TerminalMetrics,
 ) -> AnyElement {
     let mut runs = Vec::new();
     let mut column = 0;
@@ -64,18 +117,18 @@ pub fn row_element(
             column += 1;
         }
         runs.push(run_element(
-            start, cell_count, text, style, selected, cursor,
+            start, cell_count, text, style, selected, cursor, metrics,
         ));
     }
     div()
         .id(("terminal-grid-row", row_index))
-        .h(px(LINE_HEIGHT))
+        .h(px(metrics.line_height))
         .flex_none()
         .flex()
         .flex_row()
         .font_family(TERMINAL_FONT)
-        .text_size(px(12.5))
-        .line_height(px(LINE_HEIGHT))
+        .text_size(px(metrics.font_size))
+        .line_height(px(metrics.line_height))
         .children(runs)
         .into_any_element()
 }
@@ -87,6 +140,7 @@ fn run_element(
     style: Style,
     selected: bool,
     cursor: bool,
+    metrics: TerminalMetrics,
 ) -> AnyElement {
     let (mut foreground, mut background) = (
         terminal_color(style.foreground, false),
@@ -104,8 +158,8 @@ fn run_element(
         foreground = rgb(0x181A1F);
     }
     div()
-        .w(px(CELL_WIDTH * cell_count as f32))
-        .h(px(LINE_HEIGHT))
+        .w(px(metrics.cell_width * cell_count as f32))
+        .h(px(metrics.line_height))
         .flex_none()
         .overflow_hidden()
         .text_color(foreground)
@@ -176,6 +230,22 @@ fn indexed_color(index: u8) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_scale_every_font_step_from_the_default_cell() {
+        let default = TerminalMetrics::default();
+        assert_eq!(default.font_size, 12.5);
+        assert_eq!(default.cell_width, CELL_WIDTH);
+        assert_eq!(default.line_height, LINE_HEIGHT);
+        assert_eq!(FONT_SIZES[DEFAULT_FONT_SIZE_INDEX], DEFAULT_FONT_SIZE);
+        for font_size in FONT_SIZES {
+            let metrics = TerminalMetrics::new(font_size);
+            assert!((metrics.cell_width / CELL_WIDTH - font_size / DEFAULT_FONT_SIZE).abs() < 1e-6);
+            assert!(
+                (metrics.line_height / LINE_HEIGHT - font_size / DEFAULT_FONT_SIZE).abs() < 1e-6
+            );
+        }
+    }
 
     #[test]
     fn selection_is_inclusive_and_direction_independent() {

@@ -242,14 +242,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_the_model_also_removes_the_engine_cache() {
+    async fn removing_the_model_releases_only_its_engine_reference() {
         let dir = tempfile::tempdir().unwrap();
         let dictation = dictation(dir.path());
         place_model_files(&dictation);
         let engine = crate::model::engine_directory(dir.path());
-        std::fs::create_dir_all(engine.join("0.0.0")).unwrap();
+        let own_reference = engine.join("0.0.0/test-target");
+        let other_reference = engine.join("another-release/test-target");
+        std::fs::create_dir_all(&own_reference).unwrap();
+        std::fs::create_dir_all(&other_reference).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                engine.clone(),
+                engine.join("0.0.0"),
+                own_reference.clone(),
+                engine.join("another-release"),
+                other_reference.clone(),
+            ] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         dictation.remove_model().await.unwrap();
-        assert!(!engine.exists());
+        assert!(!own_reference.exists());
+        assert!(other_reference.exists(), "another application owns this reference");
         assert!(!dictation.model_directory().exists());
         dictation.remove_model().await.unwrap();
     }

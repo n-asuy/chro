@@ -1,6 +1,5 @@
 //! The desktop's first-run steps (onboarding/*): welcome, then agent,
-//! capabilities, theme and workspace, run against the paired desktop
-//! (SwiftUI app: Onboarding/OnboardingFlow.swift).
+//! capabilities, theme and workspace, run against the paired desktop.
 use super::folder_picker::FolderPickerScreen;
 use crate::screens::sessions::store::Workspace;
 use crate::services::composer::AgentKind;

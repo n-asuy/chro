@@ -1,3 +1,4 @@
+import { resolveCodeFontFamily } from "./code-font.mjs";
 import { installCsv } from "./csv-grid.mjs";
 import {
   history,
@@ -139,13 +140,14 @@ const updateListener = EditorView.updateListener.of((update) => {
   }
 });
 
+const codeFontFamily = resolveCodeFontFamily(config.fontFamily);
 const extensions: Extension[] = [
   config.lineWrapping ? EditorView.lineWrapping : [],
   EditorView.theme({
     ".cm-content": {
       fontSize: `${(config.fontSize ?? 14) - 1}px`,
       lineHeight: String(config.lineHeight ?? 1.6),
-      fontFamily: config.fontFamily ?? '"SF Mono", Menlo, Monaco, Consolas, monospace',
+      fontFamily: codeFontFamily,
     },
     ".cm-gutters": { fontSize: `${(config.fontSize ?? 14) - 1}px` },
   }),
@@ -213,8 +215,7 @@ if (config.diff) {
       });
     },
     onSave: () => send({ type: "save-request" }),
-    fontFamily:
-      config.fontFamily ?? 'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    fontFamily: codeFontFamily,
     fontSize: config.fontSize,
     lineHeight: config.lineHeight,
   });

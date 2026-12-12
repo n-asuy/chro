@@ -12,7 +12,8 @@ use base64::{
 };
 use futures::{SinkExt, StreamExt};
 use mobile_link::{
-    nonce, transcript, validate_ready, Context, Hello, HostKey, Kind, PairingOffer, SessionKeys,
+    nonce, transcript, validate_ready, Context, Hello, HostKey, Kind, PairingOffer, Scope,
+    SessionKeys, Version,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -20,7 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{
     data_dir,
-    disk_link::{DiskLink, HOST_KEY_FILE, REGISTRY_FILE},
+    disk_link::{DiskLink, KeyStore, HOST_KEY_FILE, REGISTRY_FILE},
     link::{DeviceGrant, DeviceLink, FrameKind, SourceClass, Standing},
     listener::{BindScope, PortChoice},
     tests::{close_code, rpc, ws_connect, Client, WAIT},
@@ -59,7 +60,9 @@ fn public_key(offer: &PairingOffer) -> [u8; 32] {
         .unwrap()
 }
 
-/// The phone's half of the handshake, independent of the transport.
+/// The phone's half of the handshake, independent of the transport, in
+/// version 2 as the shipped phone app speaks it. (The phone client in
+/// `mobile_link::client` speaks v3; see the test that pairs it.)
 struct PhoneHandshake {
     key: HostKey,
     hello_json: String,
@@ -89,18 +92,25 @@ impl PhoneHandshake {
     /// Check the ready message against the pinned host key and derive the
     /// session keys.
     fn keys(&self, ready: &str, pinned: &[u8; 32]) -> SessionKeys {
-        let desktop_nonce = validate_ready(ready, &self.hello, pinned).expect("a valid ready");
+        let ready = validate_ready(ready, &self.hello, pinned).expect("a valid ready");
+        assert_eq!(
+            ready.desktop_ephemeral, None,
+            "a v2 ready has no ephemeral key"
+        );
         let client_nonce = self.hello.client_nonce;
         SessionKeys::derive(
-            self.key.shared(*pinned).unwrap(),
+            Version::V2,
+            &self.key.shared(*pinned).unwrap(),
             &client_nonce,
-            &desktop_nonce,
+            &ready.desktop_nonce,
             &transcript(
+                Version::V2,
                 &Context::direct(),
                 &self.key.public_key(),
                 &client_nonce,
                 pinned,
-                &desktop_nonce,
+                None,
+                &ready.desktop_nonce,
             ),
         )
     }
@@ -159,7 +169,7 @@ impl Phone {
         };
         assert_eq!(
             sealed[..24],
-            nonce(&keys.session_id, HOST_TO_PHONE, Kind::Text, 0),
+            nonce(Version::V2, &keys.session_id, HOST_TO_PHONE, Kind::Text, 0),
             "the first host frame carries counter 0 in its nonce"
         );
         let reply: Value = serde_json::from_slice(
@@ -275,7 +285,7 @@ struct Server {
 async fn server() -> Server {
     let app = test_support::app().await;
     let dir = data_dir(&app.dir.path().join("chro.sqlite"));
-    let link = DiskLink::open(&dir).expect("the pairing state opens");
+    let link = DiskLink::open(&dir, KeyStore::File).expect("the pairing state opens");
     let hub = MobileHub::start(
         app.state.clone(),
         Arc::new(link.clone()),
@@ -522,6 +532,8 @@ async fn servers_on_separate_databases_pair_their_own_phones() {
     let main = server().await;
     let isolated = server().await;
     assert_ne!(main.port, isolated.port);
+    let (_, offer) = main.offer(false).await;
+    let (_, isolated_offer) = isolated.offer(false).await;
     assert_ne!(main.link.public_key(), isolated.link.public_key());
     for server in [&main, &isolated] {
         let dir = data_dir(&server.app.dir.path().join("chro.sqlite"));
@@ -535,7 +547,6 @@ async fn servers_on_separate_databases_pair_their_own_phones() {
 
     // A ticket of the main server means nothing to the isolated one, even
     // when the phone pins the isolated server's key.
-    let (_, offer) = main.offer(false).await;
     let refused = Phone::connect(
         isolated.port,
         &isolated.link.public_key(),
@@ -546,7 +557,6 @@ async fn servers_on_separate_databases_pair_their_own_phones() {
     .expect("another server's ticket");
     assert_eq!(refused.error.as_deref(), Some("unauthorized"));
 
-    let (_, isolated_offer) = isolated.offer(false).await;
     Phone::connect(
         isolated.port,
         &public_key(&isolated_offer),
@@ -570,11 +580,130 @@ fn pairing_state_lives_beside_the_database() {
     );
 }
 
+/// The OS keychain, in memory: an item that is not there reads as the
+/// keychain's own "no entry", and `broken` makes every call fail otherwise.
+#[derive(Default)]
+struct MemoryKeychain {
+    items: std::sync::Mutex<
+        std::collections::HashMap<local_runtime::credentials::CredentialIdentity, String>,
+    >,
+    broken: bool,
+}
+
+impl local_runtime::credentials::CredentialStore for MemoryKeychain {
+    fn load(
+        &self,
+        identity: &local_runtime::credentials::CredentialIdentity,
+    ) -> anyhow::Result<String> {
+        if self.broken {
+            anyhow::bail!("the keychain is locked");
+        }
+        self.items
+            .lock()
+            .unwrap()
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| keyring::Error::NoEntry.into())
+    }
+    fn save(
+        &self,
+        identity: &local_runtime::credentials::CredentialIdentity,
+        secret: &str,
+    ) -> anyhow::Result<()> {
+        if self.broken {
+            anyhow::bail!("the keychain is locked");
+        }
+        self.items
+            .lock()
+            .unwrap()
+            .insert(identity.clone(), secret.to_string());
+        Ok(())
+    }
+    fn delete(
+        &self,
+        identity: &local_runtime::credentials::CredentialIdentity,
+    ) -> anyhow::Result<()> {
+        self.items.lock().unwrap().remove(identity);
+        Ok(())
+    }
+}
+
+/// A server that never offered a pairing holds no host key, in the keychain
+/// or anywhere, and refuses every handshake; the first offer makes the key
+/// in the keychain, where the next start finds it.
+#[test]
+fn the_first_offer_makes_the_host_key_in_the_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(MemoryKeychain::default());
+    let link = DiskLink::open(dir.path(), KeyStore::Keychain(keychain.clone())).unwrap();
+    assert!(keychain.items.lock().unwrap().is_empty());
+    assert!(link
+        .responder()
+        .hello(&PhoneHandshake::new().hello_json)
+        .is_err());
+
+    let offer = issue(&link);
+    assert_eq!(keychain.items.lock().unwrap().len(), 1);
+    assert!(!dir.path().join(HOST_KEY_FILE).exists(), "no plaintext key");
+    let restarted = DiskLink::open(dir.path(), KeyStore::Keychain(keychain)).unwrap();
+    assert_eq!(restarted.public_key(), public_key(&offer));
+    pair_in_memory(&restarted, &offer.device_token, SourceClass::Loopback);
+}
+
+/// A key file from before the keychain kept the key moves into it, keeping
+/// every pairing, and the plaintext file is removed.
+#[test]
+fn a_host_key_file_moves_into_the_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_link = DiskLink::open(dir.path(), KeyStore::File).unwrap();
+    let offer = issue(&file_link);
+    let file = dir.path().join(HOST_KEY_FILE);
+    assert!(file.is_file());
+    drop(file_link);
+
+    let keychain = Arc::new(MemoryKeychain::default());
+    let link = DiskLink::open(dir.path(), KeyStore::Keychain(keychain.clone())).unwrap();
+    assert_eq!(link.public_key(), public_key(&offer));
+    assert!(
+        !file.exists(),
+        "the plaintext key is gone once the keychain has it"
+    );
+    pair_in_memory(&link, &offer.device_token, SourceClass::Loopback);
+
+    // A key file that came back holding the same key is removed again.
+    HostKey::import_secret(keychain.items.lock().unwrap().values().next().unwrap())
+        .unwrap()
+        .persist(&file)
+        .unwrap();
+    DiskLink::open(dir.path(), KeyStore::Keychain(keychain.clone())).unwrap();
+    assert!(!file.exists());
+
+    // One holding another key is a conflict to resolve, not a key to pick.
+    HostKey::generate().persist(&file).unwrap();
+    assert!(DiskLink::open(dir.path(), KeyStore::Keychain(keychain)).is_err());
+    assert!(file.exists());
+}
+
+/// A keychain that cannot be read is an error: neither a new key nor a key
+/// file that would replace the kept one.
+#[test]
+fn an_unreadable_keychain_leaves_the_key_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = issue(&DiskLink::open(dir.path(), KeyStore::File).unwrap());
+    let broken = Arc::new(MemoryKeychain {
+        broken: true,
+        ..Default::default()
+    });
+    assert!(DiskLink::open(dir.path(), KeyStore::Keychain(broken)).is_err());
+    let file_link = DiskLink::open(dir.path(), KeyStore::File).unwrap();
+    assert_eq!(file_link.public_key(), public_key(&offer));
+}
+
 #[test]
 fn an_unreadable_host_key_is_an_error_and_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(HOST_KEY_FILE), "not a key").unwrap();
-    assert!(DiskLink::open(dir.path()).is_err());
+    assert!(DiskLink::open(dir.path(), KeyStore::File).is_err());
     assert_eq!(
         std::fs::read_to_string(dir.path().join(HOST_KEY_FILE)).unwrap(),
         "not a key"
@@ -582,7 +711,7 @@ fn an_unreadable_host_key_is_an_error_and_is_left_alone() {
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(REGISTRY_FILE), "[{").unwrap();
-    assert!(DiskLink::open(dir.path()).is_err());
+    assert!(DiskLink::open(dir.path(), KeyStore::File).is_err());
 }
 
 /// Run the handshake against `link` in memory, as the listener would for a
@@ -617,18 +746,42 @@ fn pair_in_memory(link: &DiskLink, token: &str, source: SourceClass) -> DeviceGr
 }
 
 fn issue(link: &DiskLink) -> PairingOffer {
+    issue_scoped(link, &Scope::ALL)
+}
+
+fn issue_scoped(link: &DiskLink, scopes: &[Scope]) -> PairingOffer {
     decode_offer(
         &link
-            .issue_offer("ws://127.0.0.1:6768", true)
+            .issue_offer("ws://127.0.0.1:6768", scopes, true)
             .unwrap()
             .pairing_url,
     )
 }
 
+/// A connection carries the scopes its device was granted at pairing, and
+/// its standing is read from the registry in memory: a registry file
+/// changed behind the server's back neither revokes nor restores anyone.
+#[test]
+fn grants_carry_their_scopes_and_standing_is_read_from_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = DiskLink::open(dir.path(), KeyStore::File).unwrap();
+    let offer = issue_scoped(&link, &[Scope::Approve]);
+    let grant = pair_in_memory(&link, &offer.device_token, SourceClass::Private);
+    assert_eq!(grant.scopes, [Scope::Approve]);
+    assert_eq!(link.devices().unwrap()[0].scopes, [Scope::Approve]);
+
+    let registry = dir.path().join(REGISTRY_FILE);
+    std::fs::write(&registry, "[]").unwrap();
+    assert_eq!(link.standing(&grant), Standing::Active);
+    assert!(link.revoke(grant.device_id).unwrap());
+    assert_eq!(link.standing(&grant), Standing::Revoked);
+    assert_eq!(std::fs::read_to_string(&registry).unwrap().trim(), "[]");
+}
+
 #[test]
 fn ticket_exchange_and_standing_follow_the_registry() {
     let dir = tempfile::tempdir().unwrap();
-    let link = DiskLink::open(dir.path()).unwrap();
+    let link = DiskLink::open(dir.path(), KeyStore::File).unwrap();
     let offer = issue(&link);
     let ticket = pair_in_memory(&link, &offer.device_token, SourceClass::Loopback);
     assert!(ticket.is_ticket);
@@ -684,7 +837,7 @@ fn ticket_exchange_and_standing_follow_the_registry() {
 async fn a_phone_paired_over_the_network_reopens_the_listener_after_a_restart() {
     let app = test_support::app().await;
     let dir = tempfile::tempdir().unwrap();
-    let link = DiskLink::open(dir.path()).unwrap();
+    let link = DiskLink::open(dir.path(), KeyStore::File).unwrap();
     let local = issue(&link);
     pair_in_memory(&link, &local.device_token, SourceClass::Loopback);
 
@@ -698,13 +851,13 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_after_a_restart() 
         }
     };
     assert_eq!(
-        start(DiskLink::open(dir.path()).unwrap()).await,
+        start(DiskLink::open(dir.path(), KeyStore::File).unwrap()).await,
         Some(BindScope::Loopback)
     );
 
     let remote = issue(&link);
     let grant = pair_in_memory(&link, &remote.device_token, SourceClass::Tailnet);
-    let restarted = DiskLink::open(dir.path()).unwrap();
+    let restarted = DiskLink::open(dir.path(), KeyStore::File).unwrap();
     let devices = restarted.devices().unwrap();
     let remote_row = devices
         .iter()
@@ -722,8 +875,8 @@ async fn a_phone_paired_over_the_network_reopens_the_listener_after_a_restart() 
 #[tokio::test]
 async fn the_phone_client_pairs_calls_subscribes_exchanges_and_is_cut_off() {
     use mobile_link::client::{
-        Link, LinkError, LinkHost, LinkLimits, LinkState, LinkTiming, RawRequest, RawResponse,
-        StreamEvent, WebSocketConnector,
+        HttpMethod, Link, LinkError, LinkHost, LinkLimits, LinkState, LinkTiming, RawRequest,
+        RawResponse, StreamEvent, WebSocketConnector,
     };
     use mobile_link::{CodeSource, Offer};
 
@@ -773,7 +926,10 @@ async fn the_phone_client_pairs_calls_subscribes_exchanges_and_is_cut_off() {
         .contains(&json!("pairing.ticket-exchange.v1")));
 
     let RawResponse::Json { status, body } = ticket_link
-        .send(&RawRequest::get("/v1/status"), None)
+        .send(
+            &RawRequest::operator(HttpMethod::Get, "/v1/status".into()),
+            None,
+        )
         .await
         .unwrap()
     else {

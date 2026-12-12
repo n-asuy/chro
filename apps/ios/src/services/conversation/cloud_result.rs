@@ -1,5 +1,5 @@
-//! A session's cloud result that waits for a choice (SwiftUI app:
-//! ChroServices/CloudResultModel.swift; desktop: cloud-result-notice.tsx).
+//! A session's cloud result that waits for a choice (desktop:
+//! cloud-result-notice.tsx).
 //!
 //! - Read again whenever the session's turns start or end; a read starts from
 //!   nothing shown, as the desktop's does.
@@ -11,10 +11,10 @@
 use super::super::model::{outcome_unknown, Observed};
 use super::super::Client;
 use crate::api::ApiError;
-use mobile_link::client::{HttpMethod, RawRequest};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use regex::Regex;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use server_contract::operator::ErrorCode;
 use std::sync::LazyLock;
 
@@ -30,7 +30,8 @@ pub mod text {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CloudResultChoice {
     Merge,
     Replace,
@@ -53,14 +54,6 @@ impl CloudResultChoice {
             Self::Merge => "Combine the result with the changes made here",
             Self::Replace => "Replace the changes made here, which are saved to a Git ref",
             Self::Keep => "Leave the result unapplied in its Git ref",
-        }
-    }
-
-    fn wire(self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Replace => "replace",
-            Self::Keep => "keep",
         }
     }
 }
@@ -98,6 +91,13 @@ struct Waiting {
     task_run_id: String,
 }
 
+/// The choice made about the waiting result it names.
+#[derive(Serialize)]
+struct ResolutionRequest {
+    task_run_id: String,
+    choice: CloudResultChoice,
+}
+
 #[derive(Deserialize)]
 struct Resolution {
     #[allow(dead_code)]
@@ -122,22 +122,14 @@ impl CloudResult {
         self.view.changes()
     }
 
-    fn path(&self, tail: &[&str]) -> String {
-        let mut segments = vec![
-            "rpc",
-            "cloud",
-            "sessions",
-            self.session_id.as_str(),
-            "waiting-result",
-        ];
-        segments.extend_from_slice(tail);
-        RawRequest::path(&segments)
+    fn waiting_request(&self) -> RawRequest {
+        RawRequest::route(&routes::CLOUD_WAITING_RESULT, &[&self.session_id])
     }
 
     /// The waiting result; None when there is none, or the desktop keeps the
     /// choice to itself (one from before phones could choose).
-    async fn waiting(client: Client, path: String) -> Result<Option<String>, ApiError> {
-        let call = client.json::<Option<Waiting>>(RawRequest::get(&path));
+    async fn waiting(client: Client, request: RawRequest) -> Result<Option<String>, ApiError> {
+        let call = client.json::<Option<Waiting>>(request);
         match call.await {
             Ok(waiting) => Ok(waiting.map(|w| w.task_run_id)),
             Err(error) if error.is(ErrorCode::Unauthorized) || error.is(ErrorCode::NotFound) => {
@@ -156,9 +148,13 @@ impl CloudResult {
             v.error = None;
             v.generation
         });
-        let (client, path, view) = (self.client.clone(), self.path(&[]), self.view.clone());
+        let (client, request, view) = (
+            self.client.clone(),
+            self.waiting_request(),
+            self.view.clone(),
+        );
         let task = self.client.runtime().spawn(async move {
-            let Ok(Some(task_run_id)) = Self::waiting(client, path).await else {
+            let Ok(Some(task_run_id)) = Self::waiting(client, request).await else {
                 return;
             };
             view.update(|v| {
@@ -186,13 +182,19 @@ impl CloudResult {
             _ => None,
         });
         let (client, view) = (self.client.clone(), self.view.clone());
-        let (waiting_path, resolution_path) = (self.path(&[]), self.path(&["resolution"]));
+        let waiting_request = self.waiting_request();
+        let resolution_request = RawRequest::route(
+            &routes::CLOUD_WAITING_RESULT_RESOLUTION,
+            &[&self.session_id],
+        );
         let task = self.client.runtime().spawn(async move {
             let Some(task_run_id) = started else {
                 return;
             };
-            let request = RawRequest::new(HttpMethod::Post, resolution_path)
-                .body(json!({"task_run_id": task_run_id, "choice": choice.wire()}));
+            let request = resolution_request.body(&ResolutionRequest {
+                task_run_id: task_run_id.clone(),
+                choice,
+            });
             let answer = client.json::<Resolution>(request).await;
             let next = match answer {
                 Ok(resolution) => Ok(if resolution.conflicts.is_empty() {
@@ -201,7 +203,7 @@ impl CloudResult {
                     CloudResultState::Conflicts(resolution.conflicts)
                 }),
                 Err(error) if outcome_unknown(&error) => {
-                    match Self::waiting(client, waiting_path).await {
+                    match Self::waiting(client, waiting_request).await {
                         Ok(Some(still)) if still == task_run_id => Err(text::FAILED.to_owned()),
                         _ => Ok(CloudResultState::None),
                     }
@@ -271,6 +273,7 @@ pub fn localize(message: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use mobile_link::client::testing::{default_answer, ok, FakeDesk};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     const PATH: &str = "/rpc/cloud/sessions/s1/waiting-result";

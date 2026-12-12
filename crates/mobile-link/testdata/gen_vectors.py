@@ -1,9 +1,8 @@
 """Generate the chro mobile E2EE v2 test vectors (labels are chro's own).
 
 Run: uv run --with pynacl python gen_vectors.py <out.json>
-Every value is derived here with libsodium (PyNaCl) and stdlib HMAC/SHA-256, so the
-Rust (crates/mobile-link) and Swift (ChroKit/ChroLink) implementations must both
-reproduce it byte for byte.
+Every value is derived here with libsodium (PyNaCl) and stdlib HMAC/SHA-256,
+independently of crates/mobile-link, which must reproduce it byte for byte.
 """
 import base64, hashlib, hmac, json, struct, sys
 from nacl.bindings import crypto_box_beforenm, crypto_scalarmult_base, crypto_secretbox

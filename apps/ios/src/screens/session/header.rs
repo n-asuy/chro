@@ -1,6 +1,5 @@
-//! The session header (SwiftUI app: Session/SessionScreen.swift `header`,
-//! `FindBar`): Back, the title (tap to rename), Find in conversation and the
-//! right panel; and the find bar over the conversation.
+//! The session header: Back, the title (tap to rename), Find in conversation
+//! and the right panel; and the find bar over the conversation.
 use super::{find, FindState, SessionScreen};
 use crate::screens::dock::{self, DockContext};
 use crate::services::conversation::SessionConversation;

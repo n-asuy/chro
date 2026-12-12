@@ -12,8 +12,8 @@ settings = { workspace = true, features = ["native"] }
 sha2.workspace = true
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 anyhow = "1.0"
-command-group = "5"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
@@ -40,8 +40,8 @@ crypto_box = { version = "0.9", features = ["std"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 open = "5"
 tempfile = "3"
+thiserror = "2.0"
 
-runtime = { path = "../runtime" }
 config = { path = "../config" }
 db = { path = "../db" }
 filesystem = { path = "../filesystem" }
@@ -55,6 +55,7 @@ approvals = { path = "../approvals" }
 file-search-cache = { path = "../file-search-cache" }
 executors = { path = "../executors" }
 server-contract = { path = "../server-contract" }
+skills = { path = "../skills" }
 
 [dev-dependencies]
 tempfile = "3.0"

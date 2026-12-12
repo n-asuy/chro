@@ -132,6 +132,9 @@ async fn ops_resume(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.quiesce.resume(&state.quiesced).await;
-    StatusCode::NO_CONTENT.into_response()
+    if state.quiesce.resume(&state.quiesced).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CONFLICT.into_response()
+    }
 }

@@ -1,8 +1,7 @@
 //! Dictation's words: the desktop's (locales/en.ts, `dictate*` and
 //! `dictation*`) with "this Mac" as "this iPhone", and the phone's own for
 //! what the desktop does not have (speech recognition permission, a
-//! language read by the recognition service, no language to read). The
-//! SwiftUI app's `DictationText`, word for word.
+//! language read by the recognition service, no language to read).
 use super::engine::{SpeechModel, SpeechRecognitionPlace};
 
 pub const DICTATE: &str = "Dictate";
@@ -65,7 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn describes_the_model_as_the_swiftui_app_does() {
+    fn describes_the_model() {
         assert_eq!(
             model(&SpeechModel::Downloading(0.426), "Japanese (Japan)"),
             "Downloading 43%"

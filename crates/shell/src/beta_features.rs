@@ -1,10 +1,13 @@
 //! Per-machine beta switches, deliberately separate from the backend's
 //! config and database, in the host's storage under [`BETA_FEATURES_KEY`].
-//! Every window of the process reads the same copy.
+//! Every window of the process reads the same copy. Which list a key's choice
+//! goes in is the flag registry's; the server reads the same opt-in list for
+//! the betas it gates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use domain_rules::flags::{user_switch, OPT_INS_KEY as OPT_INS, OPT_OUTS_KEY as OPT_OUTS};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 use ui_core::host::{Storage, StoredValue};
@@ -12,18 +15,6 @@ use ui_core::host::{Storage, StoredValue};
 use crate::stored_document::StoredDocument;
 
 pub const BETA_FEATURES_KEY: &str = "beta-features/v1";
-
-pub const OPT_INS: &str = "chro:beta-features-on";
-pub const OPT_OUTS: &str = "chro:beta-features-off";
-
-/// Betas that stay off until the person turns them on; every other beta is
-/// on until turned off. The server reads the same opt-in list for the ones it
-/// gates (`cloud_sessions`, `remote_hosts`).
-const OPT_IN_KEYS: [&str; 3] = ["edge_toolbar", "cloud_sessions", "remote_hosts"];
-
-fn opt_in(key: &str) -> bool {
-    OPT_IN_KEYS.contains(&key)
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Switches {
@@ -42,26 +33,18 @@ impl Switches {
             .collect()
     }
     pub fn enabled(&self, key: &str, offered: bool) -> bool {
-        offered
-            && if opt_in(key) {
-                self.keys(OPT_INS).contains(key)
-            } else {
-                !self.keys(OPT_OUTS).contains(key)
-            }
+        let switch = user_switch(key);
+        switch.is_on(offered, self.keys(switch.storage_key()).contains(key))
     }
     fn set(&mut self, key: &str, enabled: bool) {
-        let storage = if opt_in(key) { OPT_INS } else { OPT_OUTS };
+        let switch = user_switch(key);
+        let storage = switch.storage_key();
         let mut keys = self
             .keys(storage)
             .into_iter()
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
-        let include = if storage == OPT_INS {
-            enabled
-        } else {
-            !enabled
-        };
-        if include {
+        if switch.lists(enabled) {
             keys.insert(key.into());
         } else {
             keys.remove(key);

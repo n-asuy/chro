@@ -3,9 +3,10 @@
 //! so a request that expires or is dropped before it is sent leaves no gap in
 //! the frame counters. Replies (text, or binary frames reassembled) are routed
 //! by request id.
-use super::error::{LinkError, RpcError};
+use super::error::LinkError;
 use super::socket::{close_code, Message, Socket, SocketClosed};
-use super::wire::{binary, request_envelope, Reply, Response};
+use super::wire::{Reply, ReplyAssembly};
+use crate::wire::{self, binary, ErrorCode, RequestParams};
 use crate::{Framer, Kind, FRAME_OVERHEAD};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -140,7 +141,7 @@ struct State {
     request_count: u64,
     pending: HashMap<String, oneshot::Sender<Result<Reply, LinkError>>>,
     streams: HashMap<String, StreamSender>,
-    assemblies: HashMap<String, binary::Assembly>,
+    assemblies: HashMap<String, ReplyAssembly>,
     decryption_failures: u8,
     last_received: Instant,
     end: Option<ChannelEnd>,
@@ -225,11 +226,10 @@ impl Channel {
         params: &Value,
         timeout: Duration,
     ) -> Result<Reply, LinkError> {
-        let token = self.inner.device_token.clone();
-        self.exchange(timeout, method == "request", |id| {
+        self.exchange(timeout, method == wire::method::REQUEST, |id| {
             Ok(vec![(
                 Kind::Text,
-                text_payload(request_envelope(id, &token, method, params))?,
+                text_payload(self.inner.envelope(id, method, params))?,
             )])
         })
         .await
@@ -238,16 +238,16 @@ impl Channel {
     /// Sends a `request` whose body travels in binary frames.
     pub async fn upload(
         &self,
-        params: &Value,
+        params: &RequestParams,
         body: &[u8],
         timeout: Duration,
     ) -> Result<Reply, LinkError> {
         if body.len() > MAX_UPLOAD_BYTES {
             return Err(LinkError::RequestTooLarge);
         }
-        let token = self.inner.device_token.clone();
+        let first = binary::upload_envelope(&self.inner.device_token, params);
         self.exchange(timeout, true, |id| {
-            Ok(binary::upload_frames(id, &token, params, body)
+            Ok(binary::frames(id, first, body)
                 .into_iter()
                 .map(|frame| (Kind::Binary, frame))
                 .collect())
@@ -299,12 +299,7 @@ impl Channel {
             return Err(LinkError::Disconnected);
         }
         let id = next_id(&mut state);
-        let payload = text_payload(request_envelope(
-            &id,
-            &self.inner.device_token,
-            method,
-            params,
-        ))?;
+        let payload = text_payload(self.inner.envelope(&id, method, params))?;
         let (tx, rx) = mpsc::channel(self.inner.limits.subscription_events.max(1));
         let end = Arc::new(Mutex::new(None));
         state.streams.insert(
@@ -396,6 +391,17 @@ fn canonical_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 impl Inner {
+    /// The request envelope of call `id`.
+    fn envelope(&self, id: &str, method: &str, params: &Value) -> Vec<u8> {
+        wire::Request {
+            id: id.to_owned(),
+            device_token: self.device_token.clone(),
+            method: method.to_owned(),
+            params: params.clone(),
+        }
+        .to_json()
+    }
+
     /// Moves waiting items into the outbox in order while there are bytes for
     /// them, and wakes the writer. A request without a free slot keeps waiting
     /// and lets later items pass; bytes are admitted strictly in order.
@@ -546,8 +552,8 @@ impl Inner {
         match kind {
             Kind::Binary => self.receive_binary(state, &payload),
             Kind::Text => {
-                if let Ok(response) = Response::parse(&payload) {
-                    self.route(state, response);
+                if let Ok(reply) = wire::Reply::parse(&payload) {
+                    self.route(state, reply);
                 }
             }
         }
@@ -559,28 +565,23 @@ impl Inner {
         let Ok((header, chunk)) = binary::decode(payload) else {
             return;
         };
-        let (Some(id), Some(seq), Some(last)) = (
-            header.get("id").and_then(Value::as_str),
-            header.get("seq").and_then(Value::as_u64),
-            header.get("final").and_then(Value::as_bool),
-        ) else {
+        let Ok(binary::Position { id, seq, is_final }) = binary::position(&header) else {
             return;
         };
-        if !state.pending.contains_key(id) {
+        if !state.pending.contains_key(&id) {
             return;
         }
-        let id = id.to_owned();
         let step = if seq == 0 {
             if state.assemblies.contains_key(&id) {
                 Err(LinkError::MalformedResponse(format!(
                     "binary reply {id} restarted"
                 )))
             } else {
-                binary::Assembly::first(&header, chunk)
+                ReplyAssembly::first(header, chunk, is_final)
             }
         } else {
             match state.assemblies.remove(&id) {
-                Some(mut assembly) => assembly.append(seq, chunk, last).map(|()| assembly),
+                Some(mut assembly) => assembly.append(seq, chunk, is_final).map(|()| assembly),
                 None => Err(LinkError::MalformedResponse(format!(
                     "binary reply {id} without its first frame"
                 ))),
@@ -597,9 +598,12 @@ impl Inner {
         }
     }
 
-    fn route(&self, state: &mut State, response: Response) {
-        let unauthorized = matches!(&response.outcome, Err(e) if e.code == RpcError::UNAUTHORIZED);
-        self.deliver(state, response);
+    fn route(&self, state: &mut State, reply: wire::Reply) {
+        let unauthorized = reply
+            .error
+            .as_ref()
+            .is_some_and(|error| error.is(ErrorCode::Unauthorized));
+        self.deliver(state, reply);
         if unauthorized {
             // The host no longer accepts this token: end the channel, count a rejection.
             self.socket.close(close_code::NORMAL, "Unauthorized");
@@ -607,19 +611,20 @@ impl Inner {
         }
     }
 
-    fn deliver(&self, state: &mut State, response: Response) {
-        if state.pending.contains_key(&response.id) {
-            let result = response.outcome.map(Reply::Text).map_err(LinkError::Rpc);
-            self.resolve(state, &response.id, result);
+    fn deliver(&self, state: &mut State, reply: wire::Reply) {
+        let (id, streaming) = (reply.id.clone(), reply.streaming);
+        if state.pending.contains_key(&id) {
+            let result = reply.outcome().map(Reply::Text).map_err(LinkError::Rpc);
+            self.resolve(state, &id, result);
             return;
         }
-        let Some(stream) = state.streams.remove(&response.id) else {
+        let Some(stream) = state.streams.remove(&id) else {
             return;
         };
-        match response.outcome {
+        match reply.outcome() {
             Ok(value) => match stream.tx.try_send(value) {
-                Ok(()) if response.streaming => {
-                    state.streams.insert(response.id, stream);
+                Ok(()) if streaming => {
+                    state.streams.insert(id, stream);
                 }
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => stream.fail(StreamError::Overflow),

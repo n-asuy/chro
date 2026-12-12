@@ -1,5 +1,5 @@
-//! Settings › MCP (the SwiftUI app's McpPane.swift): the target agent, its
-//! servers' connection status, and the JSON editor.
+//! Settings › MCP: the target agent, its servers' connection status, and the
+//! JSON editor.
 use super::components::{
     alert, card_line, error_line, loading_line, segmented_field, uppercase_label, GhostButton, Row,
     Section,

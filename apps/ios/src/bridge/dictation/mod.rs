@@ -1,6 +1,5 @@
 //! Dictation into a composer: one microphone, one recording, owned by the
-//! composer it was started from (the desktop's dictation-store.ts; the
-//! SwiftUI app's `Dictation` in ChroDomain and `ChroMobile/Sources/Dictation`).
+//! composer it was started from (the desktop's dictation-store.ts).
 //!
 //! # API
 //!
@@ -28,15 +27,14 @@
 //! work it started (`detach` it or await it).
 //!
 //! On iOS the engine is [`system::SystemSpeechEngine`] (`SFSpeechRecognizer`
-//! fed by `AVAudioEngine`). The SwiftUI app's iOS 26 `SpeechAnalyzer` is a
-//! Swift-only API, so the phone reads on the device where the recognizer has
-//! the language's model and through Apple's speech service otherwise; no
-//! model is ever downloaded by the app. Elsewhere there is no engine and
+//! fed by `AVAudioEngine`; iOS 26's `SpeechAnalyzer` has no Objective-C
+//! interface), so the phone reads on the device where the recognizer has the
+//! language's model and through Apple's speech service otherwise; no model is
+//! ever downloaded by the app. Elsewhere there is no engine and
 //! [`Dictation::is_supported`] is false.
 
 pub mod engine;
 pub mod language;
-pub mod meter;
 #[cfg(target_os = "ios")]
 pub mod system;
 pub mod text;

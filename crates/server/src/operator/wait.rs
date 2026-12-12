@@ -1,8 +1,8 @@
 //! `GET /v1/sessions/:session/wait`: block until a session reaches a state.
 //!
 //! The answer is pushed, not polled: the wait re-evaluates the session when
-//! the database reports a change (turns starting and ending, tasks updating)
-//! and when the session's running turn raises or resolves an approval. While
+//! one of its domain events arrives (its task, turns or queue changed) and
+//! when an approval is raised or resolved. While
 //! it waits it writes a blank line every [`KEEPALIVE`] so proxies and clients
 //! keep the connection open; the final envelope follows the padding, which
 //! JSON parsers skip as whitespace.
@@ -17,8 +17,7 @@ use axum::{
     Extension,
 };
 use db::models::{TaskRecord, TaskRun};
-use log_types::LogEntry;
-use runtime::Runtime;
+use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
 use server_contract::operator::{
     api::{SessionState, SessionView, WaitFor, WaitOutcome, DEFAULT_WAIT_MS, MAX_WAIT_MS},
@@ -53,21 +52,6 @@ fn holds(wanted: WaitFor, view: &SessionView) -> Option<WaitFor> {
         WaitFor::Settled if idle => Some(WaitFor::Idle),
         WaitFor::Settled if input => Some(WaitFor::Input),
         _ => None,
-    }
-}
-
-/// Whether an entry on a turn's own stream can change the session's state.
-fn moves_state(entry: &LogEntry) -> bool {
-    match entry {
-        LogEntry::Finished => true,
-        LogEntry::JsonPatch(patch) => patch.as_array().is_some_and(|ops| {
-            ops.iter().any(|op| {
-                op.get("path")
-                    .and_then(|path| path.as_str())
-                    .is_some_and(|path| path.starts_with("/approvals/"))
-            })
-        }),
-        _ => false,
     }
 }
 
@@ -124,8 +108,8 @@ async fn watch(
 ) -> Result<WaitOutcome, V1Error> {
     // Subscribe before the first look, so a change between the look and the
     // subscription cannot be missed.
-    let mut database = state.runtime().events().msg_store().subscribe();
-    let mut turn_stream: Option<(Uuid, tokio::sync::broadcast::Receiver<LogEntry>)> = None;
+    let mut activity = state.runtime().events().session_activity(task_id);
+    let mut approvals = state.runtime().approvals().subscribe();
     let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -138,7 +122,7 @@ async fn watch(
                         .runtime()
                         .approvals()
                         .pending_request_for_run(run_id)
-                        .await
+                        .await?
                     {
                         Some(request) => Some(
                             views::approval_view(
@@ -162,70 +146,32 @@ async fn watch(
             });
         }
 
-        if turn_stream.as_ref().map(|(id, _)| *id) != in_flight {
-            turn_stream = match in_flight {
-                Some(run_id) => state
-                    .runtime()
-                    .msg_stores()
-                    .read()
-                    .await
-                    .get(&run_id)
-                    .map(|store| (run_id, store.subscribe())),
-                None => None,
-            };
-        }
-
         // Sleep until something that can change the answer happens.
-        loop {
-            tokio::select! {
-                _ = sleep_until(deadline) => {
-                    let handle = view.handle();
-                    return Err(V1Error::from(
-                        server_contract::operator::ErrorBody::new(
-                            ErrorCode::Timeout,
-                            format!("session {handle} is still {} after the wait ran out", view.state.as_str()),
-                        )
-                        .with_next(format!("chro session wait {handle} --for {}", wanted.as_str()))
-                        .with_data(serde_json::to_value(&view).unwrap_or_default()),
-                    ));
-                }
-                _ = keepalive.tick() => {
-                    if padding.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
-                        // The caller hung up; nobody is left to answer.
-                        return Err(V1Error::new(ErrorCode::Internal, "caller disconnected"));
-                    }
-                    break;
-                }
-                received = database.recv() => {
-                    match received {
-                        Ok(_) | Err(RecvError::Lagged(_)) => {
-                            // Coalesce a burst of changes into one look.
-                            while database.try_recv().is_ok() {}
-                            break;
-                        }
-                        Err(RecvError::Closed) => {
-                            database = state.runtime().events().msg_store().subscribe();
-                            break;
-                        }
-                    }
-                }
-                received = async {
-                    match turn_stream.as_mut() {
-                        Some((_, stream)) => stream.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match received {
-                        Ok(entry) if moves_state(&entry) => break,
-                        Ok(_) => continue,
-                        Err(RecvError::Lagged(_)) => break,
-                        Err(RecvError::Closed) => {
-                            turn_stream = None;
-                            break;
-                        }
-                    }
+        tokio::select! {
+            _ = sleep_until(deadline) => {
+                let handle = view.handle();
+                return Err(V1Error::from(
+                    server_contract::operator::ErrorBody::new(
+                        ErrorCode::Timeout,
+                        format!("session {handle} is still {} after the wait ran out", view.state.as_str()),
+                    )
+                    .with_next(format!("chro session wait {handle} --for {}", wanted.as_str()))
+                    .with_data(serde_json::to_value(&view).unwrap_or_default()),
+                ));
+            }
+            _ = keepalive.tick() => {
+                if padding.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
+                    // The caller hung up; nobody is left to answer.
+                    return Err(V1Error::new(ErrorCode::Internal, "caller disconnected"));
                 }
             }
+            Some(()) = activity.next() => {
+                // Coalesce a burst of changes into one look.
+                while let Some(Some(())) = activity.next().now_or_never() {}
+            }
+            // A raised or resolved approval can move the session in and out
+            // of awaiting input.
+            Ok(_) | Err(RecvError::Lagged(_)) = approvals.recv() => {}
         }
     }
 }
@@ -233,8 +179,94 @@ async fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{self, TestApp};
     use chrono::Utc;
     use server_contract::operator::api::ProjectView;
+
+    /// Well under [`KEEPALIVE`]: an answer this fast came from an event, not
+    /// from the keepalive's look.
+    const WOKEN: Duration = Duration::from_secs(5);
+
+    /// A session whose turn is in flight. Returns `(task_id, run_id)`.
+    async fn session_with_a_turn(app: &TestApp) -> (Uuid, Uuid) {
+        let project = app.project("wait").await;
+        let task = app.task(&project, "wait").await;
+        let run = TaskRun::new_local(task.id, None);
+        run.insert(app.pool()).await.unwrap();
+        app.state.runtime().events().run_created(run.id).await;
+        (task.id, run.id)
+    }
+
+    /// Wait for `wanted` on the task, started and past its first look
+    /// before this returns.
+    async fn waiting(
+        app: &TestApp,
+        task_id: Uuid,
+        wanted: WaitFor,
+    ) -> tokio::task::JoinHandle<Result<WaitOutcome, V1Error>> {
+        let state = app.state.clone();
+        let handle = tokio::spawn(async move {
+            let (padding, _keep) = mpsc::channel(1);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            watch(&state, task_id, wanted, deadline, &padding).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!handle.is_finished(), "the condition must not hold yet");
+        handle
+    }
+
+    async fn answer(wait: tokio::task::JoinHandle<Result<WaitOutcome, V1Error>>) -> WaitOutcome {
+        match tokio::time::timeout(WOKEN, wait).await {
+            Ok(Ok(Ok(outcome))) => outcome,
+            Ok(Ok(Err(err))) => panic!("the wait failed: {err:?}"),
+            Ok(Err(err)) => panic!("the wait panicked: {err}"),
+            Err(_) => panic!("the wait was not woken by the change"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_turn_wakes_a_wait_for_idle() {
+        let app = test_support::app().await;
+        let (task_id, run_id) = session_with_a_turn(&app).await;
+        let wait = waiting(&app, task_id, WaitFor::Idle).await;
+
+        sqlx::query("UPDATE task_runs SET status = 'completed' WHERE id = ?")
+            .bind(run_id)
+            .execute(app.pool())
+            .await
+            .unwrap();
+        app.state.runtime().events().run_changed(run_id).await;
+
+        let outcome = answer(wait).await;
+        assert_eq!(outcome.reason, WaitFor::Idle);
+        assert!(outcome.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_raised_approval_wakes_a_wait_for_input() {
+        let app = test_support::app().await;
+        let (task_id, run_id) = session_with_a_turn(&app).await;
+        let wait = waiting(&app, task_id, WaitFor::Input).await;
+
+        let request = app
+            .state
+            .runtime()
+            .approvals()
+            .create(approvals::CreateApprovalRequest {
+                task_run_id: run_id,
+                tool_name: "Bash".to_string(),
+                tool_input: serde_json::json!({ "command": "ls" }),
+            })
+            .await
+            .unwrap();
+
+        let outcome = answer(wait).await;
+        assert_eq!(outcome.reason, WaitFor::Input);
+        assert_eq!(
+            outcome.approval.map(|approval| approval.id),
+            Some(request.id)
+        );
+    }
 
     fn view(state: SessionState, queued: usize) -> SessionView {
         SessionView {
@@ -303,17 +335,5 @@ mod tests {
             holds(WaitFor::Settled, &view(SessionState::Running, 0)),
             None
         );
-    }
-
-    #[test]
-    fn only_approvals_and_the_end_of_a_turn_move_state() {
-        assert!(moves_state(&LogEntry::Finished));
-        assert!(moves_state(&LogEntry::JsonPatch(serde_json::json!([
-            { "op": "add", "path": "/approvals/a1", "value": {} }
-        ]))));
-        assert!(!moves_state(&LogEntry::JsonPatch(serde_json::json!([
-            { "op": "add", "path": "/entries/0", "value": {} }
-        ]))));
-        assert!(!moves_state(&LogEntry::Stdout("chunk".into())));
     }
 }

@@ -45,6 +45,18 @@ pub fn migrate_legacy_server_data() -> anyhow::Result<()> {
     {
         if let Some(base) = platform_app_data_base() {
             legacy_data::migrate(&base)?;
+            legacy_data::migrate_executor_profiles(
+                &base.join("com.chro-ai.chro"),
+                &release_agent_config_dir(),
+            )?;
+            #[cfg(target_os = "linux")]
+            if let Some(dirs) = directories::BaseDirs::new() {
+                let legacy_base = dirs.config_dir();
+                if legacy_base != base {
+                    legacy_data::migrate(legacy_base)?;
+                    legacy_data::migrate_profile(&legacy_base.join("chro"), &base.join("chro"))?;
+                }
+            }
         }
     }
     Ok(())
@@ -54,18 +66,63 @@ pub fn migrate_legacy_server_data() -> anyhow::Result<()> {
 /// remain fully isolated; normal production launches share the original
 /// `chro/db.sqlite` location so upgrade installs retain all task/run state.
 pub fn server_database_path() -> PathBuf {
+    server_data_dir().join("db.sqlite")
+}
+
+/// Shared by the embedded server, standalone server and operator CLI.
+pub fn server_data_dir() -> PathBuf {
     if isolated_profile_requested() {
-        return app_data_dir().join("backend/db.sqlite");
+        return app_data_dir().join("backend");
     }
     if let Ok(value) = std::env::var(USER_DATA_DIR_ENV) {
         let value = value.trim();
         if !value.is_empty() {
-            return PathBuf::from(value).join("db.sqlite");
+            return PathBuf::from(value);
         }
     }
-    platform_app_data_base().map_or_else(
-        || app_data_dir().join("backend/db.sqlite"),
-        |base| base.join("chro/db.sqlite"),
+    platform_app_data_base()
+        .map_or_else(|| app_data_dir().join("backend"), |base| base.join("chro"))
+}
+
+/// Explicit runtime selection precedes the active profile's discovery file.
+pub fn runtime_file_candidates(file_name: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("CHRO_RUNTIME_FILE").filter(|p| !p.is_empty()) {
+        paths.push(PathBuf::from(path));
+    }
+    let path = server_data_dir().join(file_name);
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+    paths
+}
+
+/// Config and executor profiles share the same debug and release directory.
+pub fn agent_config_dir() -> PathBuf {
+    if cfg!(debug_assertions) {
+        debug_asset_dir()
+    } else {
+        release_agent_config_dir()
+    }
+}
+
+fn release_agent_config_dir() -> PathBuf {
+    directories::ProjectDirs::from("com", "chro-ai", "chro")
+        .expect("OS did not provide a home directory")
+        .data_dir()
+        .to_path_buf()
+}
+
+pub const ASSET_DIR_ENV: &str = "CHRO_ASSET_DIR";
+
+pub fn debug_asset_dir() -> PathBuf {
+    debug_asset_dir_from(std::env::var_os(ASSET_DIR_ENV))
+}
+
+fn debug_asset_dir_from(override_dir: Option<OsString>) -> PathBuf {
+    override_dir.filter(|path| !path.is_empty()).map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dev_assets"),
+        PathBuf::from,
     )
 }
 
@@ -124,9 +181,6 @@ fn isolated_profile_requested() -> bool {
 
 fn platform_app_data_base() -> Option<PathBuf> {
     let directories = directories::BaseDirs::new()?;
-    #[cfg(target_os = "linux")]
-    return Some(directories.config_dir().to_path_buf());
-    #[cfg(not(target_os = "linux"))]
     Some(directories.data_dir().to_path_buf())
 }
 
@@ -185,6 +239,48 @@ mod tests {
         assert_eq!(
             app_data_dir_with_override(Some(OsString::new())),
             app_data_dir_with_override(None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod shared_path_tests {
+    #[test]
+    fn server_data_uses_the_platform_data_directory_on_every_platform() {
+        assert_eq!(
+            super::platform_app_data_base(),
+            directories::BaseDirs::new().map(|dirs| dirs.data_dir().to_path_buf())
+        );
+    }
+    #[test]
+    fn settings_does_not_detect_agent_executables() {
+        assert!(
+            !include_str!("lib.rs").contains("pub mod tool_status;"),
+            "agent availability belongs to the server"
+        );
+    }
+}
+
+#[cfg(test)]
+mod asset_path_tests {
+    use super::*;
+    #[test]
+    fn debug_assets_ignore_empty_overrides() {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dev_assets");
+        assert_eq!(debug_asset_dir_from(None), source);
+        assert_eq!(debug_asset_dir_from(Some(OsString::new())), source);
+        assert_eq!(
+            debug_asset_dir_from(Some("/profile".into())),
+            PathBuf::from("/profile")
+        );
+    }
+    #[test]
+    fn release_assets_keep_the_shipped_profile_location() {
+        assert_eq!(
+            release_agent_config_dir(),
+            directories::ProjectDirs::from("com", "chro-ai", "chro")
+                .unwrap()
+                .data_dir()
         );
     }
 }

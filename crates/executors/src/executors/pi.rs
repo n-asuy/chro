@@ -7,6 +7,7 @@
 //! data plane mirrors the Codex executor because pi exposes a first-class
 //! embedding protocol.
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod auth;
 pub mod client;
 pub mod models;
@@ -27,26 +28,23 @@ use serde::{Deserialize, Serialize};
 use strum_macros::AsRefStr;
 use ts_rs::TS;
 
-use self::{
-    client::{ExitSignalSender, PiClient},
-    normalize_logs::PiError,
-};
+use self::{client::PiClient, normalize_logs::PiError};
 use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder, apply_overrides},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
-        AppendPrompt, AvailabilityInfo, CancellationToken, ExecutorError, ExecutorExitResult,
-        SpawnedChild, StandardCodingAgentExecutor,
+        AppendPrompt, AvailabilityInfo, CancellationToken, ExecutorError, OutcomeSender,
+        RunOutcome, SpawnedChild, StandardCodingAgentExecutor, TurnReport,
     },
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
     stdout_dup::{LogWriter, create_stdout_pipe_writer},
 };
 
 /// Returns the pi config home directory (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`).
 pub fn pi_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::PI)
+    crate::BaseCodingAgent::Pi.spec().config_home()
 }
 
 /// Reasoning depth for the underlying model.
@@ -158,24 +156,13 @@ impl Pi {
         let command_parts = self
             .build_command_builder(resume_session)?
             .build_initial()?;
-        let Invocation {
-            program: program_path,
-            args,
-        } = command_parts.into_resolved().await?;
-
-        let mut process = process::tokio_command(&program_path);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args)
-            .env("NODE_NO_WARNINGS", "1")
-            .env("NO_COLOR", "1");
-        env.apply_to_command(&mut process);
-
-        let mut child = process::group(&mut process).spawn()?;
+        let mut child = spawn_agent(
+            command_parts,
+            Some(current_dir),
+            EnvPolicy::session(env).defaults(&[("NODE_NO_WARNINGS", "1"), ("NO_COLOR", "1")]),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         let child_stdout =
             child.inner().stdout.take().ok_or_else(|| {
@@ -191,8 +178,7 @@ impl Pi {
         let log_stdout = create_stdout_pipe_writer(&mut child)?;
         let log_writer = LogWriter::new(log_stdout);
 
-        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-        let exit_signal = ExitSignalSender::new(exit_tx);
+        let (outcome, outcome_rx) = OutcomeSender::channel();
         let cancel = CancellationToken::new();
 
         let client = PiClient::new(
@@ -202,7 +188,7 @@ impl Pi {
             self.auto_approve(),
             cancel.clone(),
         );
-        client.spawn_reader(child_stdout, exit_signal.clone());
+        client.spawn_reader(child_stdout, outcome.clone());
 
         // Drive the turn: confirm liveness / surface the session id, then prompt.
         //
@@ -220,18 +206,18 @@ impl Pi {
             if let Err(err) = client.prompt(combined_prompt).await {
                 let message = err.to_string();
                 let pi_error = if looks_like_auth_error(&message) {
-                    PiError::auth_required(message)
+                    PiError::auth_required(message.clone())
                 } else {
-                    PiError::launch_error(message)
+                    PiError::launch_error(message.clone())
                 };
                 client.log_error(pi_error).await;
-                exit_signal.send(ExecutorExitResult::Failure).await;
+                outcome.report(RunOutcome::Failed { reason: message });
             }
         });
 
         Ok(SpawnedChild {
             child: child.into(),
-            exit_signal: Some(exit_rx),
+            report: TurnReport::Protocol(outcome_rx),
             cancel: Some(cancel),
             stop_grace: None,
         })
@@ -281,9 +267,7 @@ impl StandardCodingAgentExecutor for Pi {
     }
 
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        // pi does not expose a chro-writable MCP server config; treat it as
-        // MCP-unsupported until that contract is verified.
-        None
+        crate::BaseCodingAgent::Pi.spec().mcp_config_path()
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {

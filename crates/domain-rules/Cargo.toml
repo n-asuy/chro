@@ -1,0 +1,21 @@
+[package]
+name = "domain-rules"
+version = "0.1.0"
+description = "Pure rules every client and the server share: prompt markup, the session queue, palette ranking, feature flags, the voice level meter and the line diff."
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+# No UI framework and no async runtime: the desktop, the phone, the web host
+# and the server all link this crate.
+[dependencies]
+serde.workspace = true
+server-contract.workspace = true
+strum = "0.28"
+strum_macros = "0.28"
+
+[dev-dependencies]
+chrono.workspace = true
+serde_json.workspace = true

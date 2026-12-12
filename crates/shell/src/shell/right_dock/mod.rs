@@ -1,12 +1,14 @@
 //! Right dock layout, resizing, and panel rendering.
 
 mod change_list;
+mod commit_box;
 mod file_scope_picker;
 mod scope;
 mod target_picker;
 
 pub(super) use change_list::ChangeListState;
 use change_list::{ChangeListModel, ChangeListRow, ChangeListView, ChangeSection};
+use commit_box::CommitBoxModel;
 pub(super) use scope::*;
 use target_picker::BranchRowModel;
 pub(super) use target_picker::ReviewTargetMenu;
@@ -442,7 +444,8 @@ impl ChroShell {
         if request.token == self.diff_reveal_started_token {
             return;
         }
-        let entries = Self::review_diff_entries(&self.review_store, request.scope);
+        let entries =
+            Self::review_diff_entries(self.workspace_store.read(cx).reviews(), request.scope);
         let paths = entries
             .iter()
             .map(|entry| entry.path.clone())
@@ -483,7 +486,10 @@ impl ChroShell {
                     {
                         return DiffRevealStep::Cancelled;
                     }
-                    let entries = Self::review_diff_entries(&shell.review_store, request.scope);
+                    let entries = Self::review_diff_entries(
+                        shell.workspace_store.read(cx).reviews(),
+                        request.scope,
+                    );
                     let Some(index) = entries.iter().position(|entry| {
                         entry.path.trim_start_matches('/') == request.path.trim_start_matches('/')
                     }) else {
@@ -574,16 +580,18 @@ impl ChroShell {
     ) {
         if matches!(action, ReviewAction::AbortConflicts) {
             if let backend_protocol::GitScope::Run(run_id) = scope {
-                if self.run_by_id(run_id).is_some_and(|run| {
-                    self.session_state
-                        .streaming_run_ids
+                if self.run_by_id(run_id, cx).is_some_and(|run| {
+                    self.sessions
+                        .read(cx)
+                        .streaming_run_ids()
                         .contains_key(&run.task_id)
                         || self
-                            .session_state
-                            .task_runs
+                            .sessions
+                            .read(cx)
+                            .task_runs()
                             .get(&run.task_id)
                             .is_some_and(|state| {
-                                state.runs.iter().any(|run| {
+                                state.runs().iter().any(|run| {
                                     matches!(
                                         run.status,
                                         backend_protocol::RunStatus::Running
@@ -603,7 +611,9 @@ impl ChroShell {
             let targets = match &action {
                 ReviewAction::DiscardFiles(paths) => paths.clone(),
                 ReviewAction::DiscardAll => self
-                    .review_store
+                    .workspace_store
+                    .read(cx)
+                    .reviews()
                     .state(scope)
                     .and_then(|review| review.snapshot.status.as_ref())
                     .map(|status| {
@@ -727,13 +737,11 @@ impl ChroShell {
         result: crate::services::ReviewActionResult,
         cx: &mut Context<Self>,
     ) {
-        if result.operation == ReviewOperation::Commit {
-            // The pinned source panel replaces the timestamped backup message
-            // after the commit request settles (its hook consumes the error).
+        // A landed commit empties the box; a refused one (a failing hook, say)
+        // keeps the draft so it can be fixed and committed again.
+        if result.operation == ReviewOperation::Commit && result.result.is_ok() {
             if let Some(input) = self.review_commit_inputs.get(&result.scope) {
-                input.update(cx, |input, cx| {
-                    input.set_content(default_commit_message(self.local_now()), cx)
-                });
+                input.update(cx, |input, cx| input.set_content("", cx));
             }
         }
         match result.result {
@@ -1081,7 +1089,7 @@ impl ChroShell {
             scroll,
         } = list;
         let scrollbar = scroll.0.borrow().base_handle.clone();
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let scope_key = review_scope_key(scope);
         div()
             .relative()
@@ -1093,12 +1101,14 @@ impl ChroShell {
                     SharedString::from(format!("review-file-list-{scope_key}")),
                     rows.len(),
                     move |range, _window, cx| {
-                        shell.update(cx, |shell, cx| {
-                            rows[range]
-                                .iter()
-                                .map(|row| shell.change_list_row(scope, row, &model, busy, cx))
-                                .collect::<Vec<_>>()
-                        })
+                        shell
+                            .update(cx, |shell, cx| {
+                                rows[range]
+                                    .iter()
+                                    .map(|row| shell.change_list_row(scope, row, &model, busy, cx))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|_| Vec::new())
                     },
                 )
                 .track_scroll(&scroll)
@@ -1346,14 +1356,14 @@ impl ChroShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(scope) = self.active_review_scope() else {
+        let Some(scope) = self.active_review_scope(cx) else {
             return self.resource_empty_state(
                 self.text(T::SourceControl),
                 "No repository selected",
                 "Open a project or session worktree to inspect changes.",
             );
         };
-        let review = self.review_store.shared_state(scope);
+        let review = self.workspace_store.read(cx).reviews().shared_state(scope);
         if review.snapshot.repository_missing {
             return self.resource_empty_state(
                 self.text(T::SourceControl),
@@ -1397,12 +1407,6 @@ impl ChroShell {
             .map(|status| status.conflicted_files.clone())
             .unwrap_or_default();
         let commit_input = self.review_commit_inputs.get(&scope).cloned();
-        let commit_message = commit_input
-            .as_ref()
-            .map(|input| input.read(cx).content().to_string())
-            .unwrap_or_default();
-        let can_commit = model.staged_count > 0 && !commit_message.trim().is_empty() && !busy;
-        let commit_message_value = commit_message.clone();
         let target_ahead = review
             .snapshot
             .branch_status
@@ -1499,18 +1503,6 @@ impl ChroShell {
                     )
                     .when(!all_changes, |toolbar| {
                         toolbar
-                            .document_child(self.review_action_button(
-                                scope,
-                                ReviewActionButtonSpec {
-                                    id: format!("review-commit-{}", review_scope_key(scope)),
-                                    icon_name: "check",
-                                    tooltip: "Commit",
-                                    count: None,
-                                    disabled: !can_commit,
-                                    action: Rc::new(ReviewAction::Commit(commit_message)),
-                                },
-                                cx,
-                            ))
                             .document_child(self.review_action_button(
                                 scope,
                                 ReviewActionButtonSpec {
@@ -1790,37 +1782,18 @@ impl ChroShell {
             })
             .when(!all_changes, |panel| {
                 panel.when_some(commit_input, |panel, input| {
-                    let node = {
-                        let focus_input = input.clone();
-                        let value_input = input.clone();
-                        super::accessibility::painted::PaintedNode::text_input(
-                            "Commit message",
-                            commit_message_value.clone(),
-                            move |_shell, window, cx| {
-                                focus_input.read(cx).focus_handle().focus(window, cx)
-                            },
-                            move |_shell, value, _window, cx| {
-                                value_input.update(cx, |input, cx| input.set_content(value, cx))
-                            },
-                        )
-                        .focused(input.read(cx).focus_handle().is_focused(window))
-                    };
-                    panel.document_child(
-                        self.accessible(
-                            format!("review-commit-message-{}", review_scope_key(scope)),
-                            node,
-                            input_chrome(&input, cx)
-                                .mx(px(10.0))
-                                .mb(px(8.0))
-                                .min_h(px(44.0))
-                                .max_h(px(64.0))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(p::hover())
-                                .document_child(input),
-                        ),
-                    )
+                    panel.document_child(self.commit_box(
+                        CommitBoxModel {
+                            scope,
+                            input,
+                            staged_count: model.staged_count,
+                            busy,
+                            has_conflicts: !conflict_files.is_empty(),
+                            committing: review.active_operation == Some(ReviewOperation::Commit),
+                        },
+                        window,
+                        cx,
+                    ))
                 })
             })
             .when_some(review.active_operation, |panel, operation| {
@@ -2096,7 +2069,7 @@ impl ChroShell {
     }
 
     pub(super) fn file_tree_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(scope) = self.active_workspace_scope() else {
+        let Some(scope) = self.active_workspace_scope(cx) else {
             return self.resource_empty_state(
                 self.text(T::FilesPanelTitle),
                 "No workspace",
@@ -2112,8 +2085,9 @@ impl ChroShell {
             }
             backend_protocol::WorkspaceScope::Project(project_id) => {
                 let name = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == project_id)
                     .map(|project| project.name.clone())
@@ -2141,7 +2115,9 @@ impl ChroShell {
         };
         let changed = self.changed_file_tree(scope);
         let state = self
-            .workspace_trees
+            .workspace_store
+            .read(cx)
+            .trees()
             .get(&scope)
             .unwrap_or(&WorkspaceTreeState::NotLoaded);
         let import_progress =
@@ -2149,7 +2125,9 @@ impl ChroShell {
                 .iter()
                 .find_map(|(request_id, operation)| match operation {
                     WorkspaceFileOperation::ImportExternalFiles { files, .. } => Some((
-                        self.workspace_file_operation_progress
+                        self.workspace_store
+                            .read(cx)
+                            .file_operation_progress()
                             .get(request_id)
                             .cloned(),
                         files.len(),
@@ -2257,7 +2235,7 @@ impl ChroShell {
                                 if event.standard_click() {
                                     let scope =
                                         backend_protocol::WorkspaceScope::Project(project_id);
-                                    let parent = shell.selected_workspace_parent(scope);
+                                    let parent = shell.selected_workspace_parent(scope, cx);
                                     shell.file_tree_context_menu = Some(FileTreeContextMenu {
                                         mode: FileTreeMenuMode::NewFile,
                                         scope,
@@ -2291,6 +2269,7 @@ impl ChroShell {
                                 if event.standard_click() {
                                     let parent = shell.selected_workspace_parent(
                                         backend_protocol::WorkspaceScope::Project(project_id),
+                                        cx,
                                     );
                                     shell.create_workspace_directory(project_id, &parent, cx);
                                 }
@@ -2318,9 +2297,9 @@ impl ChroShell {
                         if event.standard_click() {
                             shell.file_tree_expanded.remove(&scope);
                             if let Some(state) = shell.file_tree_list_states.borrow().get(&scope) {
-                                state.reset(shell.file_tree_rows(scope).len());
+                                state.reset(shell.file_tree_rows(scope, cx).len());
                             }
-                            shell.persist_file_tree_expansion(scope);
+                            shell.persist_file_tree_expansion(scope, cx);
                             cx.notify();
                         }
                     }))
@@ -2393,7 +2372,7 @@ impl ChroShell {
                 )
                 .into_any_element(),
             (_, WorkspaceTreeState::Ready(_)) | (true, _) => {
-                let rows = self.file_tree_rows(scope);
+                let rows = self.file_tree_rows(scope, cx);
                 self.file_tree_reveals
                     .borrow_mut()
                     .entry(scope)
@@ -2419,7 +2398,7 @@ impl ChroShell {
                         .into_any_element()
                 } else {
                     let list_state = self.file_tree_list_state(scope, rows.len());
-                    let shell = cx.entity();
+                    let shell = cx.weak_entity();
                     div()
                         .id("file-tree-scroll")
                         .relative()
@@ -2429,7 +2408,9 @@ impl ChroShell {
                         .document_child(
                             list(list_state.clone(), move |index, _window, cx| {
                                 let row = rows[index].clone();
-                                shell.update(cx, |shell, cx| shell.file_tree_row(scope, row, cx))
+                                shell
+                                    .update(cx, |shell, cx| shell.file_tree_row(scope, row, cx))
+                                    .unwrap_or_else(|_| div().into_any_element())
                             })
                             .size_full()
                             .px(px(4.0)),
@@ -2542,7 +2523,7 @@ impl ChroShell {
             tooltip.clone_from(error);
         }
         let is_directory = row.is_directory;
-        let decoration = self.file_tree_decoration(scope, &row.relative_path, is_directory);
+        let decoration = self.file_tree_decoration(scope, &row.relative_path, is_directory, cx);
         let decoration_presentation = decoration.map(file_tree_decoration_presentation);
         let name_color = decoration_presentation
             .filter(|_| !is_directory)
@@ -2583,7 +2564,9 @@ impl ChroShell {
             .into_iter()
             .map(|path| {
                 let directory = self
-                    .workspace_trees
+                    .workspace_store
+                    .read(cx)
+                    .trees()
                     .get(&scope)
                     .and_then(|state| match state {
                         WorkspaceTreeState::Ready(tree) => tree.node(&path),
@@ -3015,7 +2998,9 @@ impl ChroShell {
         };
         let query = self.file_search_input.read(cx).content().to_string();
         let state = self
-            .project_searches
+            .workspace_store
+            .read(cx)
+            .project_searches()
             .get(&project_id)
             .cloned()
             .unwrap_or(ProjectSearchState::Idle);
@@ -3025,7 +3010,7 @@ impl ChroShell {
             .focus_handle()
             .is_focused(window);
         let suggestions = if input_focused {
-            self.file_search_suggestions(&query)
+            self.file_search_suggestions(&query, cx)
         } else {
             Vec::new()
         };
@@ -4324,7 +4309,7 @@ mod accessibility_tests {
             cx.update(|_, cx| {
                 let shell = shell.read(cx);
                 let query = shell.file_search_input.read(cx).content().to_string();
-                shell.file_search_suggestions(&query)
+                shell.file_search_suggestions(&query, cx)
             })
         };
 
@@ -4367,7 +4352,9 @@ mod accessibility_tests {
         assert_eq!(
             cx.update(|_, cx| shell
                 .read(cx)
-                .project_folder_suggestions
+                .workspace_store
+                .read(cx)
+                .project_folder_suggestions()
                 .get(&project)
                 .cloned()),
             Some(FolderSuggestions {

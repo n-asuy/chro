@@ -268,7 +268,7 @@ impl GitCli {
 
     /// Run a read-only git command and return stdout on success. Routes through
     /// the hardened `exec_git` chokepoint (timeout + kill + `GIT_OPTIONAL_LOCKS=0`).
-    fn git<I, S>(&self, cwd: &Path, args: I) -> Result<String, GitCliError>
+    pub(crate) fn git<I, S>(&self, cwd: &Path, args: I) -> Result<String, GitCliError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -378,7 +378,7 @@ impl GitCli {
             _ => {
                 return Err(GitCliError::CommandFailed(
                     String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                ))
+                ));
             }
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -403,20 +403,6 @@ impl GitCli {
     pub fn prune_worktrees(&self, repo_path: &Path) -> Result<(), GitCliError> {
         self.run(repo_path, &["worktree", "prune"])?;
         Ok(())
-    }
-
-    pub fn has_staged_changes(&self, repo_path: &Path) -> Result<bool, GitCliError> {
-        let output = process::std_command("git")
-            .current_dir(repo_path)
-            .args(["diff", "--cached", "--quiet"])
-            .output()?;
-        match output.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => Err(GitCliError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            )),
-        }
     }
 
     /// Compute the merge base of two refs.
@@ -488,69 +474,6 @@ impl GitCli {
     /// Create a commit with the given message
     pub fn commit(&self, repo_path: &Path, message: &str) -> Result<(), GitCliError> {
         self.run(repo_path, &["commit", "-m", message])?;
-        Ok(())
-    }
-
-    /// Remove the commit message `merge --squash` stages for the next commit.
-    /// Only called when that commit is not going to happen; failures are not
-    /// worth surfacing because the file is advisory.
-    fn discard_pending_merge_message(&self, repo_path: &Path) {
-        for name in ["SQUASH_MSG", "MERGE_MSG"] {
-            if let Ok(raw) = self.git(repo_path, ["rev-parse", "--git-path", name]) {
-                let path = Path::new(raw.trim()).to_path_buf();
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    repo_path.join(path)
-                };
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
-    pub fn merge_squash_commit(
-        &self,
-        repo_path: &Path,
-        base_branch: &str,
-        task_branch: &str,
-        message: &str,
-    ) -> Result<String, GitCliError> {
-        self.run(repo_path, &["checkout", base_branch])?;
-        self.run(repo_path, &["reset", "--hard", base_branch])?;
-        let merge_result = process::std_command("git")
-            .current_dir(repo_path)
-            .args(["merge", "--squash", task_branch])
-            .output()?;
-        if !merge_result.status.success() {
-            let _ = process::std_command("git")
-                .current_dir(repo_path)
-                .args(["merge", "--abort"])
-                .status();
-            return Err(GitCliError::CommandFailed(
-                String::from_utf8_lossy(&merge_result.stderr).to_string(),
-            ));
-        }
-        // A branch can be ahead in commits yet identical in content (its work
-        // reached the base by another route, e.g. a rebase or a pull). The
-        // squash then stages nothing, and committing would fail with an
-        // unrelated-looking error. Report the no-op for what it is, and drop
-        // the message `--squash` left behind so the checkout is untouched.
-        if !self.has_staged_changes(repo_path)? {
-            self.discard_pending_merge_message(repo_path);
-            return Err(GitCliError::NothingToCommit);
-        }
-        self.run(repo_path, &["commit", "-m", message])?;
-        let (stdout, _) = self.run(repo_path, &["rev-parse", "HEAD"])?;
-        Ok(stdout.trim().to_string())
-    }
-
-    pub fn update_ref(
-        &self,
-        repo_path: &Path,
-        reference: &str,
-        sha: &str,
-    ) -> Result<(), GitCliError> {
-        self.run(repo_path, &["update-ref", reference, sha])?;
         Ok(())
     }
 
@@ -1188,42 +1111,6 @@ locked
             rev_parse(&remote, "refs/heads/ch/inferred"),
             rev_parse(&work, "HEAD")
         );
-    }
-
-    /// A branch whose commits are already contained in the base by content
-    /// (rebased away, or landed via the remote) squashes into an empty index.
-    /// That is "nothing to merge", not a broken repository: `git commit` would
-    /// exit non-zero with an empty stderr and the failure would be reported as
-    /// an unrelated repository error.
-    #[test]
-    fn merge_squash_reports_nothing_to_commit_when_branch_is_already_upstream() {
-        let (_tmp, _remote, work) = remote_and_clone();
-        let cli = GitCli::new();
-
-        // The task branch adds a file...
-        git(&work, &["checkout", "-b", "ch/already-landed"]);
-        write(&work, "feature.txt", "feature\n");
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-m", "feature work"]);
-
-        // ...and the very same content reaches main independently, so the two
-        // branches differ in commits but not in tree.
-        git(&work, &["checkout", "main"]);
-        write(&work, "feature.txt", "feature\n");
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-m", "same content, other commit"]);
-
-        let before = rev_parse(&work, "HEAD");
-        let result = cli.merge_squash_commit(&work, "main", "ch/already-landed", "squash");
-
-        assert!(
-            matches!(result, Err(GitCliError::NothingToCommit)),
-            "expected NothingToCommit, got {result:?}"
-        );
-        // The base branch must be left exactly where it was: no empty commit,
-        // and no half-prepared commit message waiting in the checkout.
-        assert_eq!(rev_parse(&work, "HEAD"), before);
-        assert!(!work.join(".git/SQUASH_MSG").exists());
     }
 
     /// Git reports some failures (`commit` with an empty index above all) on

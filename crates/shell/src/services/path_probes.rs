@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use ui_core::host::Tick;
 
 use backend_protocol::{PathProbe, PathProbeScope};
+
+use super::delta::MapDelta;
 
 type Key = (PathProbeScope, String);
 const CAPACITY: usize = 2048;
@@ -14,6 +16,8 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 pub(super) struct PathProbeCache {
     entries: HashMap<Key, Entry>,
     clock: u64,
+    /// Probes whose answer the window can see changed since the last feed.
+    changed: HashSet<Key>,
 }
 
 struct Entry {
@@ -22,6 +26,14 @@ struct Entry {
     retry_at: Option<Tick>,
     failures: u32,
     accessed: u64,
+}
+
+impl Entry {
+    /// What the window sees: a completed probe's answer (`None` for a miss);
+    /// nothing while the probe is pending or failed, since that is unknown.
+    fn visible(&self) -> Option<Option<PathProbe>> {
+        self.completed.map(|_| self.result.clone())
+    }
 }
 
 impl PathProbeCache {
@@ -40,6 +52,9 @@ impl PathProbeCache {
             if entry.result.is_some() || !ready {
                 return false;
             }
+            if entry.completed.is_some() {
+                self.changed.insert(key);
+            }
             entry.result = None;
             entry.completed = None;
             entry.retry_at = None;
@@ -52,7 +67,13 @@ impl PathProbeCache {
                 .min_by_key(|(_, entry)| entry.accessed)
                 .map(|(key, _)| key.clone())
             {
-                self.entries.remove(&oldest);
+                if self
+                    .entries
+                    .remove(&oldest)
+                    .is_some_and(|entry| entry.completed.is_some())
+                {
+                    self.changed.insert(oldest);
+                }
             }
         }
         self.entries.insert(
@@ -70,15 +91,22 @@ impl PathProbeCache {
 
     pub(super) fn publish(&mut self, key: Key, result: PathProbe, now: Tick) {
         if let Some(entry) = self.entries.get_mut(&key) {
+            let before = entry.visible();
             entry.result = result.exists.then_some(result);
             entry.completed = Some(now);
             entry.retry_at = None;
             entry.failures = 0;
+            if entry.visible() != before {
+                self.changed.insert(key);
+            }
         }
     }
 
     pub(super) fn fail(&mut self, key: &Key, now: Tick) {
         if let Some(entry) = self.entries.get_mut(key) {
+            if entry.completed.is_some() {
+                self.changed.insert(key.clone());
+            }
             entry.result = None;
             entry.completed = None;
             entry.failures = entry.failures.saturating_add(1);
@@ -101,12 +129,15 @@ impl PathProbeCache {
             .collect()
     }
 
-    pub(super) fn snapshot(&self) -> HashMap<Key, Option<PathProbe>> {
-        self.entries
-            .iter()
-            // Absence is unknown; only a completed probe can be a miss.
-            .filter(|(_, entry)| entry.completed.is_some())
-            .map(|(key, entry)| (key.clone(), entry.result.clone()))
+    /// The probes whose visible answer changed since the last call: the
+    /// answer, or `None` when the probe became unknown again.
+    pub(super) fn take_changes(&mut self) -> MapDelta<Key, Option<PathProbe>> {
+        self.changed
+            .drain()
+            .map(|key| {
+                let visible = self.entries.get(&key).and_then(Entry::visible);
+                (key, visible)
+            })
             .collect()
     }
 }
@@ -121,11 +152,28 @@ mod tests {
         let key = (scope, "out/shot.png".to_string());
         let now = Tick(1_000_000);
         assert!(cache.reserve(key.clone(), now));
-        assert!(!cache.snapshot().contains_key(&key));
+        assert!(
+            cache.take_changes().is_empty(),
+            "a pending probe is unknown"
+        );
         cache.fail(&key, now);
-        assert!(!cache.snapshot().contains_key(&key));
+        assert!(cache.take_changes().is_empty(), "a failed probe is unknown");
         cache.publish(key.clone(), missing_probe(), now);
-        assert!(matches!(cache.snapshot().get(&key), Some(None)));
+        assert_eq!(
+            cache.take_changes(),
+            HashMap::from([(key.clone(), Some(None))])
+        );
+        cache.publish(key.clone(), missing_probe(), now);
+        assert!(
+            cache.take_changes().is_empty(),
+            "the same answer is no change"
+        );
+        assert!(cache.reserve(key.clone(), now.saturating_add(MISS_TTL)));
+        assert_eq!(
+            cache.take_changes(),
+            HashMap::from([(key, None)]),
+            "an expired miss is unknown again"
+        );
     }
 
     fn missing_probe() -> PathProbe {

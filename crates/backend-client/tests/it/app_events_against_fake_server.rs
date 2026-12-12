@@ -4,7 +4,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use backend_client::{AppEventStreamEvent, BackendClient, UiEventKind};
+use backend_client::{AppEventStreamEvent, UiEventKind};
 use server_contract::{LogEntry, UiEventPayload};
 
 async fn app_events(ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -25,7 +25,7 @@ async fn app_events(ws: WebSocketUpgrade) -> impl IntoResponse {
 }
 
 async fn recv(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEventStreamEvent>,
+    rx: &mut backend_api::rt::sync::mpsc::UnboundedReceiver<AppEventStreamEvent>,
 ) -> AppEventStreamEvent {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -35,20 +35,25 @@ async fn recv(
 
 #[tokio::test]
 async fn typed_app_event_stream_keeps_ui_kind_and_lossless_data() {
-    let router = Router::new().route("/rpc/events", get(app_events));
-    let (addr, _server) = super::support::serve(router).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let router = Router::new().route("/rpc/events", get(app_events));
+            let (addr, _server) = super::support::serve(router).await;
 
-    let client = BackendClient::new(addr);
-    let mut events = client.subscribe_app_events();
-    assert_eq!(
-        recv(&mut events).await,
-        AppEventStreamEvent::Connected { reconnected: false }
-    );
-    assert_eq!(
-        recv(&mut events).await,
-        AppEventStreamEvent::Entry(LogEntry::UiEvent(UiEventPayload {
-            kind: UiEventKind::OpenSettings,
-            data: Some(serde_json::json!({"section": "agents"})),
-        }))
-    );
+            let client = backend_client::native_client(addr);
+            let mut events = client.subscribe_app_events();
+            assert_eq!(
+                recv(&mut events).await,
+                AppEventStreamEvent::Connected { reconnected: false }
+            );
+            assert_eq!(
+                recv(&mut events).await,
+                AppEventStreamEvent::Entry(LogEntry::UiEvent(UiEventPayload {
+                    kind: UiEventKind::OpenSettings,
+                    data: Some(serde_json::json!({"section": "agents"})),
+                }))
+            );
+        })
+        .await;
 }

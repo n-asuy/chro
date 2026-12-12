@@ -1,4 +1,4 @@
-//! Platform-aware command invocation.
+//! Shared executor process creation and platform-aware CLI invocation.
 //!
 //! A resolved CLI path is not always directly spawnable. On Windows,
 //! `CreateProcessW` (which backs `std::process::Command`) can launch `.exe`
@@ -28,7 +28,98 @@ use std::path::PathBuf;
 
 use crate::executors::ExecutorError;
 
-/// A command invocation already adjusted for the host platform.
+use crate::{command::CommandParts, env::EnvPolicy};
+
+/// Explicit stream ownership for both interactive agents and one-shot helpers.
+pub struct StdioPlan {
+    pub stdin: std::process::Stdio,
+    pub stdout: std::process::Stdio,
+    pub stderr: std::process::Stdio,
+}
+
+impl StdioPlan {
+    pub fn piped() -> Self {
+        Self {
+            stdin: std::process::Stdio::piped(),
+            stdout: std::process::Stdio::piped(),
+            stderr: std::process::Stdio::piped(),
+        }
+    }
+
+    pub fn output() -> Self {
+        Self {
+            stdin: std::process::Stdio::null(),
+            ..Self::piped()
+        }
+    }
+
+    pub fn rpc_helper() -> Self {
+        Self {
+            stderr: std::process::Stdio::null(),
+            ..Self::piped()
+        }
+    }
+}
+
+/// Resolve a manifest-backed command (or an explicit base-command override)
+/// and start it through the only executor process-creation boundary.
+pub async fn spawn_agent(
+    command: CommandParts,
+    cwd: Option<&std::path::Path>,
+    env: EnvPolicy,
+    stdio: StdioPlan,
+) -> Result<command_group::AsyncGroupChild, ExecutorError> {
+    let invocation = command.into_executable().await?;
+    spawn_resolved(invocation, cwd, env, stdio)
+}
+
+/// Already-known executables, used by login-shell discovery to avoid calling
+/// the resolver recursively. They still cross the same process boundary.
+pub(crate) fn spawn_resolved(
+    invocation: Invocation,
+    cwd: Option<&std::path::Path>,
+    env: EnvPolicy,
+    stdio: StdioPlan,
+) -> Result<command_group::AsyncGroupChild, ExecutorError> {
+    let executable = invocation.program;
+    let invocation = prepare_invocation(executable.clone(), invocation.args)?;
+    let mut command = process::tokio_command(&invocation.program);
+    command
+        .args(invocation.args)
+        .kill_on_drop(true)
+        .stdin(stdio.stdin)
+        .stdout(stdio.stdout)
+        .stderr(stdio.stderr);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    env.apply(&mut command);
+    // npm shims often keep their runtime beside the CLI. Use the original
+    // executable's directory, rather than cmd.exe's, after shim normalization.
+    if let Some(parent) = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let mut entries = vec![parent.to_path_buf()];
+        let configured_path = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.map(std::ffi::OsStr::to_owned));
+        if let Some(path) = configured_path.unwrap_or_else(|| std::env::var_os("PATH")) {
+            entries.extend(std::env::split_paths(&path));
+        }
+        if let Ok(path) = std::env::join_paths(entries) {
+            command.env("PATH", path);
+        }
+    }
+    process::group(&mut command)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(ExecutorError::Io)
+}
+
+/// An executable and its arguments, also used for the normalized invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub program: PathBuf,
@@ -140,6 +231,123 @@ fn comspec_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_policy_removes_owner_credentials_and_only_sessions_receive_identity() {
+        use crate::env::{ExecutionEnv, RepoContext, SESSION_IDENTITY_ENV};
+        let mut env = ExecutionEnv::new(RepoContext::default(), false, String::new());
+        for key in ["CHRO_API_TOKEN", "CHRO_OWNER_TOKEN"]
+            .into_iter()
+            .chain(SESSION_IDENTITY_ENV)
+        {
+            env.insert(key, "profile-secret");
+        }
+        env.insert("NO_COLOR", "profile-color");
+        for (policy, session, color) in [
+            (EnvPolicy::session(&env), true, "profile-color"),
+            (EnvPolicy::shared(&env), false, "profile-color"),
+            (EnvPolicy::helper(), false, "default-color"),
+        ] {
+            let output = spawn_agent(
+                CommandParts::new("/bin/sh".into(), vec!["-c".into(), "env".into()]),
+                None,
+                policy.defaults(&[("NO_COLOR", "default-color")]),
+                StdioPlan::output(),
+            )
+            .await
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+            assert!(output.status.success());
+            let vars: std::collections::HashMap<_, _> = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            for key in ["CHRO_API_TOKEN", "CHRO_OWNER_TOKEN"] {
+                assert!(!vars.contains_key(key), "{key}");
+            }
+            for key in SESSION_IDENTITY_ENV {
+                assert_eq!(
+                    vars.get(key).copied(),
+                    session.then_some("profile-secret"),
+                    "{key}"
+                );
+            }
+            assert_eq!(vars.get("NO_COLOR").copied(), Some(color));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolved_cli_directory_precedes_the_explicit_profile_path() {
+        let output = spawn_agent(
+            CommandParts::new(
+                "/bin/sh".into(),
+                vec!["-c".into(), r#"printf '%s' "$PATH""#.into()],
+            ),
+            None,
+            EnvPolicy::helper().set("PATH", "/profile-bin"),
+            StdioPlan::output(),
+        )
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "/bin:/profile-bin"
+        );
+    }
+
+    #[test]
+    fn helper_identity_filter_is_case_insensitive_for_windows_environments() {
+        let mut env =
+            crate::env::ExecutionEnv::new(crate::env::RepoContext::default(), false, String::new());
+        env.insert("chro_session_token", "secret");
+        env.insert("chro_api_token", "secret");
+        let mut command = process::tokio_command("agent");
+        EnvPolicy::shared(&env).apply(&mut command);
+        assert!(
+            !command
+                .as_std()
+                .get_envs()
+                .any(
+                    |(key, value)| (key == "chro_session_token" || key == "chro_api_token")
+                        && value.is_some()
+                )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_always_creates_a_process_group_and_kills_the_child_on_drop() {
+        use nix::{
+            sys::signal::kill,
+            unistd::{Pid, getpgid},
+        };
+        let mut child = spawn_agent(
+            CommandParts::new("/bin/sleep".into(), vec!["60".into()]),
+            None,
+            EnvPolicy::helper(),
+            StdioPlan::output(),
+        )
+        .await
+        .unwrap();
+        let pid = Pid::from_raw(child.inner().id().unwrap() as i32);
+        assert_eq!(getpgid(Some(pid)).unwrap(), pid);
+        drop(child);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while kill(pid, None).is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped helper must be killed and reaped");
+    }
 
     fn comspec() -> PathBuf {
         PathBuf::from(r"C:\Windows\System32\cmd.exe")

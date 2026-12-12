@@ -11,8 +11,7 @@
 pub mod health;
 pub mod quiesce;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,10 +26,15 @@ pub enum OpsState {
     Quiesced,
     /// The server did not answer.
     ServerDown,
+    QuiesceRequested,
+    QuiesceBusy,
+    QuiesceUnknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthReport {
+    #[serde(default)]
+    pub quiesce_state: QuiesceState,
     pub state: OpsState,
     /// Whether the chro server answered its own health check.
     pub server_healthy: bool,
@@ -41,23 +45,31 @@ pub struct HealthReport {
     pub memory_available_bytes: Option<u64>,
 }
 
-/// Whether the machine is currently held still.
-///
-/// Kept as shared state rather than derived from the server, because the point
-/// of quiescing is to be able to answer even when the server is unresponsive.
+pub use server_contract::QuiesceState;
+
+#[derive(Default)]
+struct QuiesceShared {
+    state: Mutex<QuiesceState>,
+    operation: tokio::sync::Mutex<()>,
+}
+
 #[derive(Clone, Default)]
-pub struct Quiesced(Arc<AtomicBool>);
+pub struct Quiesced(Arc<QuiesceShared>);
 
 impl Quiesced {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+    pub fn state(&self) -> QuiesceState {
+        self.0.state.lock().expect("quiesce state poisoned").clone()
     }
 
-    pub fn set(&self, value: bool) {
-        self.0.store(value, Ordering::SeqCst);
+    pub(crate) fn set(&self, state: QuiesceState) {
+        *self.0.state.lock().expect("quiesce state poisoned") = state;
+    }
+
+    pub(crate) async fn operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.operation.lock().await
     }
 }

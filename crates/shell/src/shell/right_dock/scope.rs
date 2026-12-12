@@ -5,10 +5,6 @@ use ui_core::i18n::{Locale, TranslationKey as T};
 use crate::palette as p;
 use crate::shell::{ChroShell, GalleryGridLayout};
 
-pub(in crate::shell) fn default_commit_message(now: chrono::DateTime<chrono::Local>) -> String {
-    format!("backup: {}", now.format("%Y-%m-%d %H:%M:%S"))
-}
-
 pub(in crate::shell) fn review_scope_key(scope: backend_protocol::GitScope) -> String {
     match scope {
         backend_protocol::GitScope::Project(project_id) => format!("project-{project_id}"),

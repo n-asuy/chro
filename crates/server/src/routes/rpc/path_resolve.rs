@@ -22,7 +22,7 @@ use axum::{
     response::Response,
 };
 use filesystem::{FilesystemError, WorkspaceBinaryFile, WorkspaceFile};
-use runtime::{ProjectFileService, Runtime, RuntimeError};
+use local_runtime::{ProjectFileService, RuntimeError};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
@@ -264,8 +264,8 @@ fn normalize_separators(path: &str, windows: bool) -> std::borrow::Cow<'_, str> 
 /// Read a binary file (image, video, PDF, …) referenced by `raw`, resolving it
 /// against `candidates` and falling back to a direct read for genuinely
 /// external absolute paths.
-pub(crate) async fn read_binary_resolving<R: Runtime>(
-    service: &ProjectFileService<'_, R>,
+pub(crate) async fn read_binary_resolving(
+    service: &ProjectFileService<'_>,
     raw: &str,
     candidates: &[&str],
 ) -> Result<WorkspaceBinaryFile, RuntimeError> {
@@ -356,8 +356,8 @@ pub(crate) async fn stream_binary_response(
 
 /// Read a text file referenced by `raw`, resolving it against `candidates` and
 /// falling back to a direct read for genuinely external absolute paths.
-pub(crate) async fn read_text_resolving<R: Runtime>(
-    service: &ProjectFileService<'_, R>,
+pub(crate) async fn read_text_resolving(
+    service: &ProjectFileService<'_>,
     raw: &str,
     candidates: &[&str],
 ) -> Result<WorkspaceFile, RuntimeError> {

@@ -1,25 +1,23 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use approvals::Approvals;
-use async_trait::async_trait;
 use config::{Config, ConfigService};
 use db::types::RunStatus;
 use db::DBService;
-use events::MsgStore;
-use events::{EventResources, EventService};
+use events::EventService;
 use executors::ExecutorConfigs;
 use file_search_cache::FileSearchCache;
 use filesystem::FilesystemService;
 use futures::stream::BoxStream;
-use futures::{stream, StreamExt};
+use futures::{future::BoxFuture, stream, StreamExt};
 use git::GitService;
 use image::ImageService;
 use log_types::LogEntry;
-use runtime::{container::ContainerService, MsgStoreMap, Runtime, RuntimeError, RuntimeOptions};
+use thiserror::Error;
 use tokio::sync::RwLock;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::info;
@@ -28,27 +26,109 @@ use worktree::WorktreeManager;
 
 mod archived_worktree_limit;
 mod automation_scheduler;
+pub mod automations;
 pub mod cloud;
+pub mod commit_message;
 mod container;
-pub use container::{CloudResolution, CloudResultChanges, CloudResultChoice};
+pub use container::{
+    CloudResolution, CloudResultChanges, CloudResultChoice, ContainerError, RunContext, RunDriver,
+    RunEnd, RunLog,
+};
 pub mod credentials;
+pub mod execution;
 mod housekeeping;
 pub(crate) mod log_writer;
 mod merge_auto_archive;
+pub mod perf;
 pub mod remote_host;
 mod run_replay;
+pub mod session_context;
 mod session_processes;
 pub mod session_tokens;
+pub mod session_turns;
+pub mod tasks;
 mod transcript;
+mod turn_admission;
+pub mod workspace;
 mod worktree_reclaim;
 pub use archived_worktree_limit::{
     ArchivedWorktreeLimit, ArchivedWorktreeReport, ArchivedWorktreeUsage, KeepReason, KeptWorktree,
 };
 use container::LocalContainerService;
+pub use execution::ExecutionStartParams;
 use housekeeping::spawn_housekeeping_tasks;
 pub use merge_auto_archive::{
     GhCli, MergeArchiveOutcome, MergeAutoArchive, PullRequestSource, PullRequestState,
 };
+pub use session_turns::{SendOutcome, WhenBusy};
+pub use tasks::{
+    ExecutionSessionStart, ForkOutcome, ForkWorkspace, MergeOutcome, MessageOptions, RebaseOutcome,
+    SendTaskMessageParams, SessionDeletePlan, StartExecutionSessionParams, TaskMessageMode,
+    TaskMessageStart, TaskRunBranchStatus, TaskRunTaskProject, TaskRunWithTask, TaskService,
+};
+pub use workspace::{canonicalize_path, ProjectFileService};
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeOptions {
+    pub db_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    #[error(transparent)]
+    Git(#[from] git::GitServiceError),
+    #[error(transparent)]
+    Worktree(#[from] worktree::WorktreeError),
+    #[error(transparent)]
+    Image(#[from] image::ImageError),
+    #[error(transparent)]
+    Filesystem(#[from] filesystem::FilesystemError),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+    #[error(transparent)]
+    Events(#[from] events::EventError),
+    #[error(transparent)]
+    FileSearch(#[from] file_search_cache::FileSearchError),
+    #[error(transparent)]
+    Skills(#[from] skills::SkillError),
+    #[error(transparent)]
+    Container(#[from] ContainerError),
+    #[error("task run not found: {0}")]
+    TaskRunNotFound(Uuid),
+    #[error("bad request: {0}")]
+    BadRequest(&'static str),
+    /// Input that failed validation, with the reason for the person who sent it.
+    #[error("invalid input: {0}")]
+    Invalid(String),
+    #[error("not found: {0}")]
+    NotFound(&'static str),
+    #[error("unsupported operation: {0}")]
+    Unsupported(&'static str),
+    /// A turn is already in flight and the caller refused to queue behind it.
+    #[error("session is busy: a turn is already in flight")]
+    SessionBusy,
+    /// A change to the session's queue was based on a queue that has since
+    /// changed (a message started, arrived or was withdrawn).
+    #[error("the session's queue changed; reload it and try again")]
+    QueueChanged,
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+pub type MsgStoreMap = Arc<RwLock<HashMap<Uuid, Arc<events::MsgStore>>>>;
+
+/// The most recent user prompt and assistant reply for a task, used by the
+/// sidebar hover preview to show the last conversation turn. Either side is
+/// `None` when that message type has not been produced yet.
+#[derive(Debug, Default, Clone)]
+pub struct LastExchange {
+    pub user: Option<String>,
+    pub assistant: Option<String>,
+}
 
 /// Event emitted when a file or directory in the workspace changes.
 #[derive(Debug, Clone)]
@@ -138,7 +218,6 @@ fn stream_shared_entries(
 
 #[derive(Clone)]
 pub struct LocalRuntime {
-    user_id: String,
     db: DBService,
     git: GitService,
     worktree: WorktreeManager,
@@ -146,17 +225,13 @@ pub struct LocalRuntime {
     filesystem: FilesystemService,
     config: Arc<RwLock<Config>>,
     config_service: ConfigService,
-    msg_stores: MsgStoreMap,
     events: EventService,
-    approvals: Approvals<MsgStore>,
+    approvals: Approvals,
     file_search_cache: Arc<FileSearchCache>,
     normalized_log_cache: Arc<RwLock<NormalizedLogReplayCache>>,
     container: LocalContainerService,
     worktree_watchers: filesystem::WorktreeWatcherService,
     git_state_watchers: filesystem::GitStateWatcherService,
-    /// Repos whose search cache is already invalidated by a git-state
-    /// subscription; guards against spawning duplicate listeners.
-    search_cache_watches: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     /// Directory holding the resolved database. Roots that must stay stable
     /// for every process sharing this database (like the chats root) are
     /// derived from it rather than from build-time paths.
@@ -167,6 +242,20 @@ pub struct LocalRuntime {
 }
 
 impl LocalRuntime {
+    /// Close turn admission and count every pending, running or settling run.
+    pub async fn quiesce(&self) -> Result<server_contract::QuiesceAcknowledgement, RuntimeError> {
+        self.container
+            .supervisor()
+            .quiesce()
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// Reopen turn admission after an abandoned instance stop.
+    pub async fn resume(&self) -> server_contract::ResumeAcknowledgement {
+        self.container.supervisor().resume().await
+    }
+
     /// Persistent root for general-purpose ("scratch") chats, next to the
     /// database so every build sharing that database agrees on it. Each chat
     /// runs in a per-task subfolder underneath.
@@ -181,22 +270,17 @@ impl LocalRuntime {
     ) -> std::io::Result<bool> {
         self.container.run_logs_mention(run_ids, texts).await
     }
-    /// Whether `path` lies in a checkout a cloud turn holds: its state was sent
-    /// to the machine and the result comes back into it, so it takes no writes.
-    pub fn cloud_holds(&self, path: &std::path::Path) -> bool {
-        self.container.cloud_holds(path)
-    }
     pub async fn resolve_cloud_result(
         &self,
         run_id: Uuid,
         choice: CloudResultChoice,
-    ) -> Result<CloudResolution, runtime::container::ContainerError> {
+    ) -> Result<CloudResolution, ContainerError> {
         self.container.resolve_cloud_result(run_id, choice).await
     }
     pub async fn cloud_result_changes(
         &self,
         run_id: Uuid,
-    ) -> Result<CloudResultChanges, runtime::container::ContainerError> {
+    ) -> Result<CloudResultChanges, ContainerError> {
         self.container.cloud_result_changes(run_id).await
     }
 
@@ -230,21 +314,6 @@ impl LocalRuntime {
     pub fn cloud_repository_root(&self) -> PathBuf {
         self.container.cloud_repository_root()
     }
-    /// Keep `run_id` open with no agent: a live log store that starts with
-    /// the run's logged conversation, replayed as for a finished run, and the
-    /// orphan sweep treats it as running. Only a parity fixture's server
-    /// holds runs.
-    pub async fn hold_run(&self, run_id: Uuid) -> Result<(), RuntimeError> {
-        let raw = self.container.fetch_logs(run_id).await?;
-        let run = db::models::TaskRun::find_by_id(self.db.pool(), run_id).await?;
-        let history =
-            tokio::task::spawn_blocking(move || run_replay::replay_run(run.as_ref(), &raw))
-                .await
-                .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
-        self.container.hold_run(run_id, history).await;
-        Ok(())
-    }
-
     pub async fn cloud_run_active(&self, run_id: Uuid) -> bool {
         self.container.cloud_run_active(run_id).await
     }
@@ -276,11 +345,11 @@ impl LocalRuntime {
     }
 }
 
-#[async_trait]
-impl Runtime for LocalRuntime {
-    async fn bootstrap(options: RuntimeOptions) -> Result<Self, RuntimeError> {
-        let RuntimeOptions { user_id, db_path } = options;
-        let event_resources = EventResources::new();
+impl LocalRuntime {
+    /// Open the database and every service, and start the background
+    /// housekeeping.
+    pub async fn bootstrap(options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        let RuntimeOptions { db_path } = options;
 
         let resolved_db_path = db_path.clone().unwrap_or_else(DBService::default_path);
         let logs_dir = resolved_db_path
@@ -288,50 +357,40 @@ impl Runtime for LocalRuntime {
             .unwrap_or_else(|| Path::new("."))
             .join("logs");
 
-        analytics::dev::record_startup("db_hook_pool_open_started");
-        let hook_service = if let Some(ref path) = db_path {
+        analytics::dev::record_startup("db_primary_pool_open_started");
+        let db = if let Some(ref path) = db_path {
             DBService::new_with_path(path).await?
         } else {
             DBService::new().await?
         };
-        analytics::dev::record_startup("db_hook_pool_open_finished");
-        let hook = EventService::create_hook(&event_resources, hook_service.clone());
-        analytics::dev::record_startup("db_primary_pool_open_started");
-        let db = if let Some(ref path) = db_path {
-            DBService::new_with_path_and_hook(path, hook).await?
-        } else {
-            DBService::new_with_hook(hook).await?
-        };
         analytics::dev::record_startup("db_primary_pool_open_finished");
 
         let git = GitService::new();
-        let worktree = WorktreeManager::new(None);
+        let worktree = WorktreeManager::new(None, db.pool().clone());
         let image = ImageService::new(db.pool().clone())?;
         let filesystem = FilesystemService::new();
         let config_path = Self::resolve_config_path();
         let config_service = ConfigService::new(config_path);
         let config = Arc::new(RwLock::new(config_service.load()?));
-        let msg_stores = Arc::new(RwLock::new(HashMap::new()));
-        let approvals = Approvals::new(msg_stores.clone());
-        let file_search_cache = Arc::new(FileSearchCache::new());
+        let events = EventService::new(db.clone());
+        let approvals = Approvals::new(db.clone());
         let normalized_log_cache = Arc::new(RwLock::new(NormalizedLogReplayCache::default()));
-        let events = EventService::new(db.clone(), event_resources);
-        analytics::dev::record_startup("event_hydrate_started");
-        events.hydrate().await?;
-        analytics::dev::record_startup("event_hydrate_finished");
         let worktree_watchers = filesystem::WorktreeWatcherService::default();
         let git_state_watchers = filesystem::GitStateWatcherService::default();
+        let file_search_cache = Arc::new(FileSearchCache::new(
+            Arc::new(worktree_watchers.clone()),
+            git_state_watchers.clone(),
+        ));
         let container = LocalContainerService::new(
             db.clone(),
             git.clone(),
-            msg_stores.clone(),
             config.clone(),
             approvals.clone(),
+            events.clone(),
             logs_dir,
             worktree_watchers.clone(),
         );
         let runtime = Self {
-            user_id,
             db,
             git,
             worktree,
@@ -339,7 +398,6 @@ impl Runtime for LocalRuntime {
             filesystem,
             config,
             config_service: config_service.clone(),
-            msg_stores,
             events,
             approvals,
             file_search_cache,
@@ -347,7 +405,6 @@ impl Runtime for LocalRuntime {
             container,
             worktree_watchers,
             git_state_watchers,
-            search_cache_watches: Arc::new(std::sync::Mutex::new(HashSet::new())),
             session_sweeper: session_processes::SessionSweeper::default(),
             archived_worktree_limit: ArchivedWorktreeLimit::default(),
             merge_auto_archive: MergeAutoArchive::default(),
@@ -358,134 +415,64 @@ impl Runtime for LocalRuntime {
         };
 
         runtime.start_background_housekeeping();
-
-        // Settle from the broker's completion moment: when a run finishes
-        // (after its auto-commit), the delegating session gets its handoff
-        // edge and wake, and the finished session takes its next queued
-        // message. Wired here because the container cannot depend on the
-        // runtime it lives in.
-        {
-            let hook_runtime = runtime.clone();
-            runtime
-                .container
-                .set_run_finished_hook(Arc::new(move |run_id| {
-                    let hook_runtime = hook_runtime.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = runtime::TaskService::new(&hook_runtime)
-                            .settle_after_run(run_id)
-                            .await
-                        {
-                            tracing::warn!(
-                                %run_id,
-                                error = %err,
-                                "post-run settlement failed"
-                            );
-                        }
-                        // The agent may have opened a pull request (`gh pr
-                        // create`): track it so its mark and the archive
-                        // after its merge work.
-                        if let Err(err) = hook_runtime
-                            .merge_auto_archive
-                            .discover_pull_request(&hook_runtime, run_id, &GhCli::default())
-                            .await
-                        {
-                            tracing::warn!(
-                                %run_id,
-                                error = %err,
-                                "pull request discovery failed"
-                            );
-                        }
-                    });
-                }))
-                .await;
-        }
-
-        // Early-wake half of the same loop: when a delegated child suspends on
-        // an approval, rouse the delegating session so it can respond. Without
-        // this the gated child never completes and the barrier above never
-        // fires.
-        {
-            let hook_runtime = runtime.clone();
-            runtime
-                .container
-                .set_approval_pending_hook(Arc::new(move |run_id, approval_id, tool_name| {
-                    let hook_runtime = hook_runtime.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = runtime::TaskService::new(&hook_runtime)
-                            .notify_delegation_approval_pending(run_id, approval_id, tool_name)
-                            .await
-                        {
-                            tracing::warn!(
-                                %run_id,
-                                error = %err,
-                                "delegation approval-pending wake failed"
-                            );
-                        }
-                    });
-                }))
-                .await;
-        }
-
+        runtime.start_delegation_waker();
         Ok(runtime)
     }
 
-    fn user_id(&self) -> &str {
-        &self.user_id
-    }
-
-    fn config(&self) -> &Arc<RwLock<Config>> {
+    pub fn config(&self) -> &Arc<RwLock<Config>> {
         &self.config
     }
 
-    fn db(&self) -> &DBService {
+    pub fn db(&self) -> &DBService {
         &self.db
     }
 
-    fn git(&self) -> &GitService {
+    pub fn git(&self) -> &GitService {
         &self.git
     }
 
-    fn worktree(&self) -> &WorktreeManager {
+    pub fn worktree(&self) -> &WorktreeManager {
         &self.worktree
     }
 
-    fn image(&self) -> &ImageService {
+    pub fn image(&self) -> &ImageService {
         &self.image
     }
 
-    fn filesystem(&self) -> &FilesystemService {
+    pub fn filesystem(&self) -> &FilesystemService {
         &self.filesystem
     }
 
-    fn msg_stores(&self) -> &MsgStoreMap {
-        &self.msg_stores
+    /// The live store of every run that has one.
+    pub fn msg_stores(&self) -> &MsgStoreMap {
+        self.container.supervisor().stores()
     }
 
-    fn events(&self) -> &EventService {
+    pub fn events(&self) -> &EventService {
         &self.events
     }
 
-    fn approvals(&self) -> &Approvals<MsgStore> {
+    pub fn approvals(&self) -> &Approvals {
         &self.approvals
     }
 
-    fn file_search_cache(&self) -> &Arc<FileSearchCache> {
+    pub fn file_search_cache(&self) -> &Arc<FileSearchCache> {
         &self.file_search_cache
     }
 
-    fn ensure_search_cache_watch(&self, repo_path: &Path) {
-        self.ensure_search_cache_watch_inner(repo_path);
-    }
-
-    fn container(&self) -> &(dyn ContainerService + Send + Sync) {
-        &self.container
-    }
-
-    fn held_by_cloud_turn(&self, path: &std::path::Path) -> bool {
+    /// Whether `path` lies in a checkout a cloud turn holds: its state went to
+    /// the cloud machine and the turn's result comes back into it, so nothing
+    /// else may write there until the turn ends.
+    pub fn held_by_cloud_turn(&self, path: &std::path::Path) -> bool {
         self.container.cloud_holds(path)
     }
 
-    fn check_remote_host(&self, host: server_contract::RemoteHostId) -> Result<(), RuntimeError> {
+    /// Whether a session can start on the remote host `host`: the host is
+    /// configured here and turned on.
+    pub fn check_remote_host(
+        &self,
+        host: server_contract::RemoteHostId,
+    ) -> Result<(), RuntimeError> {
         let record = self
             .remote_hosts()
             .get(host)
@@ -499,12 +486,18 @@ impl Runtime for LocalRuntime {
         Ok(())
     }
 
-    fn session_archived(&self, task_id: Uuid) {
+    /// The session was just archived: stop the background processes its
+    /// agents started (dev servers, browsers, watchers). Archiving keeps the
+    /// worktree, and a process left running in it would keep the archive
+    /// limit from ever reclaiming it.
+    pub fn session_archived(&self, task_id: Uuid) {
         tracing::debug!(%task_id, "session archived; sweeping its processes");
         self.session_sweeper.wake();
     }
 
-    fn session_merged(&self, task_id: Uuid) {
+    /// The session's work just merged (chro's own merge, or its pull request
+    /// was seen merged). The runtime may archive it, per the user's setting.
+    pub fn session_merged(&self, task_id: Uuid) {
         let runtime = self.clone();
         tokio::spawn(async move {
             match runtime
@@ -520,14 +513,13 @@ impl Runtime for LocalRuntime {
         });
     }
 
-    async fn search_repository(
+    pub async fn search_repository(
         &self,
         repo_path: &Path,
         needle: &str,
         limit: usize,
     ) -> Result<Vec<PathBuf>, RuntimeError> {
         let options = file_search_cache::SearchOptions::new(limit);
-        self.ensure_search_cache_watch_inner(repo_path);
         let hits = self
             .file_search_cache
             .search(repo_path, needle, options)
@@ -538,7 +530,8 @@ impl Runtime for LocalRuntime {
             .collect())
     }
 
-    async fn append_logs(
+    /// Add entries to a run's log.
+    pub async fn append_logs(
         &self,
         task_run_id: Uuid,
         entries: &[LogEntry],
@@ -553,38 +546,73 @@ impl Runtime for LocalRuntime {
         Ok(())
     }
 
-    async fn fetch_logs(&self, task_run_id: Uuid) -> Result<Vec<LogEntry>, RuntimeError> {
+    /// Fetch the entire log history of a run.
+    pub async fn fetch_logs(&self, task_run_id: Uuid) -> Result<Vec<LogEntry>, RuntimeError> {
         self.container
             .fetch_logs(task_run_id)
             .await
             .map_err(RuntimeError::from)
     }
 
-    async fn release_task_run(&self, task_run_id: Uuid) {
-        self.container.release_task_run(task_run_id).await;
+    /// Launch the run `params` names. Its row exists (pending) with its
+    /// session; the runtime's supervisor owns it from here.
+    pub async fn start_execution(&self, params: ExecutionStartParams) -> Result<(), RuntimeError> {
+        self.container
+            .start(self.clone(), params)
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// Ask a run to stop. The returned future resolves once the run is
+    /// terminal: its process gone and its end recorded. A run still
+    /// provisioning is cancelled before it launches.
+    pub async fn stop_run(
+        &self,
+        task_run_id: Uuid,
+    ) -> Result<BoxFuture<'static, ()>, RuntimeError> {
+        self.container
+            .supervisor()
+            .stop(task_run_id)
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// A run whose provisioning failed before it launched: it fails with
+    /// `reason`, which is all its conversation can show.
+    pub async fn fail_unlaunched_run(&self, task_run_id: Uuid, reason: &str) {
+        self.container
+            .supervisor()
+            .fail_unlaunched(task_run_id, reason)
+            .await;
+    }
+
+    /// Register a run about to execute: its live log store first (clients
+    /// follow a run's log as soon as its row reaches them, before it
+    /// launches), then its row, pending, which puts its task in progress.
+    pub async fn register_run(&self, run: &db::models::TaskRun) -> Result<(), RuntimeError> {
+        self.container
+            .supervisor()
+            .register(run)
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// Drop the in-memory state of a run that will not execute: its session
+    /// was deleted, or its provisioning failed. Streams following its log end;
+    /// the log file stays on disk.
+    pub async fn release_task_run(&self, task_run_id: Uuid) {
+        self.container.supervisor().release(task_run_id).await;
         self.normalized_log_cache.write().await.remove(&task_run_id);
     }
 
-    async fn stream_logs(
+    /// Stream a run's log: live while it runs, else its replayed
+    /// conversation.
+    pub async fn stream_logs(
         &self,
         task_run_id: Uuid,
     ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, RuntimeError> {
-        let store = {
-            let map = self.msg_stores.read().await;
-            map.get(&task_run_id).cloned()
-        };
-
-        if let Some(store) = store {
-            return Ok(store
-                .history_plus_stream()
-                .filter(|entry| {
-                    futures::future::ready(matches!(
-                        entry,
-                        LogEntry::JsonPatch(_) | LogEntry::Finished
-                    ))
-                })
-                .map(Ok)
-                .boxed());
+        if let Some(live) = self.container.live_log_stream(task_run_id).await {
+            return Ok(live);
         }
 
         let run = db::models::TaskRun::find_by_id(self.db.pool(), task_run_id)
@@ -616,14 +644,29 @@ impl Runtime for LocalRuntime {
             return Ok(stream::iter([Ok(LogEntry::Finished)]).boxed());
         }
 
+        // The run's approvals are stored apart from its log; the replay
+        // carries them as the live stream did.
+        let approvals = self
+            .approvals
+            .list_for_run(task_run_id)
+            .await
+            .map_err(|error| RuntimeError::Other(error.into()))?
+            .into_iter()
+            .map(|record| record.patch())
+            .collect::<Vec<_>>();
+
         // Normalization is CPU-bound and proportional to the log size (up to
         // MAX_RUN_LOG_BYTES), so it runs on the blocking pool: on the async
         // workers, concurrent replays starved live log streams and each other,
         // delaying a replay's first byte by tens of seconds under load.
-        let entries =
-            tokio::task::spawn_blocking(move || run_replay::replay_run(run.as_ref(), &raw_entries))
-                .await
-                .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
+        let entries = tokio::task::spawn_blocking(move || {
+            let mut entries = run_replay::replay_run(run.as_ref(), &raw_entries);
+            let end = entries.len().saturating_sub(1);
+            entries.splice(end..end, approvals);
+            entries
+        })
+        .await
+        .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
 
         // Shared, never copied: a replay can be hundreds of MB, and the cache
         // and the stream must not each hold their own copy.
@@ -637,25 +680,6 @@ impl Runtime for LocalRuntime {
 
         Ok(stream_shared_entries(entries))
     }
-
-    async fn task_transcript_markdown(&self, task_id: Uuid) -> Result<String, RuntimeError> {
-        self.task_transcript_markdown(task_id).await
-    }
-
-    async fn task_last_exchange(
-        &self,
-        task_id: Uuid,
-    ) -> Result<runtime::LastExchange, RuntimeError> {
-        self.task_last_exchange(task_id).await
-    }
-
-    async fn task_session_exchange(
-        &self,
-        task_id: Uuid,
-        session_id: Uuid,
-    ) -> Result<Option<runtime::LastExchange>, RuntimeError> {
-        self.task_session_exchange(task_id, session_id).await
-    }
 }
 
 impl LocalRuntime {
@@ -664,7 +688,7 @@ impl LocalRuntime {
     /// and persist it. A default that runs here is the person's choice, from
     /// the app or `chro settings`, and is kept. Detection looks agents up on
     /// `PATH`, so a server runs this only after merging the login-shell
-    /// `PATH`; it is kept out of [`Runtime::bootstrap`] for that reason.
+    /// `PATH`; it is kept out of [`LocalRuntime::bootstrap`] for that reason.
     pub async fn apply_recommended_executor_profile(&self) -> Result<(), RuntimeError> {
         analytics::dev::record_startup("executor_profile_detect_started");
         let configs = ExecutorConfigs::get_cached();
@@ -693,6 +717,108 @@ impl LocalRuntime {
         Ok(())
     }
 
+    /// Run `params`' run with a driver of the caller's own, on this
+    /// computer, under the same supervision as every run.
+    pub async fn start_run_with(
+        &self,
+        params: ExecutionStartParams,
+        driver: Box<dyn RunDriver>,
+    ) -> Result<(), RuntimeError> {
+        self.container
+            .supervisor()
+            .start(
+                self.clone(),
+                params,
+                server_contract::ExecutionLocation::Computer,
+                driver,
+            )
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// A run's conversation as its persisted log replays it, ending with
+    /// `Finished`.
+    pub async fn replay_run_log(&self, run_id: Uuid) -> Result<Vec<LogEntry>, RuntimeError> {
+        let raw = self.container.fetch_logs(run_id).await?;
+        let run = db::models::TaskRun::find_by_id(self.db.pool(), run_id).await?;
+        tokio::task::spawn_blocking(move || run_replay::replay_run(run.as_ref(), &raw))
+            .await
+            .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))
+    }
+
+    /// At startup: fail the runs an earlier process left running, settle
+    /// their sessions and close the approvals they waited on. The server
+    /// calls this once, before it starts automations.
+    pub async fn cleanup_orphan_executions(&self) -> Result<(), RuntimeError> {
+        self.container
+            .supervisor()
+            .sweep_orphans()
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    pub async fn stream_diff(
+        &self,
+        task_run_id: Uuid,
+        stats_only: bool,
+    ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, RuntimeError> {
+        self.container
+            .stream_diff(task_run_id, stats_only)
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    pub async fn stream_diff_scoped(
+        &self,
+        task_run_id: Uuid,
+        stats_only: bool,
+        scope: log_types::DiffScope,
+    ) -> Result<BoxStream<'static, Result<LogEntry, std::io::Error>>, RuntimeError> {
+        self.container
+            .stream_diff_scoped(task_run_id, stats_only, scope)
+            .await
+            .map_err(RuntimeError::from)
+    }
+
+    /// Early-wake half of the delegation loop: when a delegated child's run
+    /// asks for an approval, rouse the delegating session so it can answer.
+    /// Without this the gated child never completes and the completion
+    /// barrier never fires.
+    fn start_delegation_waker(&self) {
+        let runtime = self.clone();
+        let mut approvals = self.approvals.subscribe();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let record = match approvals.recv().await {
+                    Ok(record) => record,
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "delegation waker missed approval changes");
+                        continue;
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if record.status != approvals::ApprovalStatus::Pending {
+                    continue;
+                }
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    let run_id = record.request.task_run_id;
+                    if let Err(err) = TaskService::new(&runtime)
+                        .notify_delegation_approval_pending(
+                            run_id,
+                            record.request.id,
+                            record.request.tool_name,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%run_id, error = %err, "delegation approval-pending wake failed");
+                    }
+                });
+            }
+        });
+    }
+
     /// Credentials of the turns currently running. The operator API resolves
     /// an agent's bearer token through this.
     pub fn session_tokens(&self) -> &session_tokens::SessionTokens {
@@ -713,7 +839,7 @@ impl LocalRuntime {
     }
 
     /// Start firing scheduled automations. The server calls this once, after
-    /// [`Runtime::cleanup_orphan_executions`]: a run started before it would
+    /// [`LocalRuntime::cleanup_orphan_executions`]: a run started before it would
     /// be taken for an orphan and failed.
     pub fn start_automations(&self) {
         automation_scheduler::spawn_automation_scheduler(self.clone());
@@ -767,6 +893,11 @@ impl LocalRuntime {
         self.config.read().await.clone()
     }
 
+    /// Reads the config in place, for a caller that needs only part of it.
+    pub async fn read_config<R>(&self, read: impl FnOnce(&Config) -> R) -> R {
+        read(&*self.config.read().await)
+    }
+
     /// Raw worktree file change batches (dotfiles included), backed by the
     /// shared per-worktree watcher. Used by notification streams whose
     /// consumers care about dotfile paths too (e.g. `.claude/**` datasets).
@@ -774,7 +905,15 @@ impl LocalRuntime {
         &self,
         worktree_path: PathBuf,
     ) -> tokio::sync::broadcast::Receiver<filesystem::WorktreeEventBatch> {
-        self.worktree_watchers.subscribe(worktree_path)
+        self.worktree_watchers
+            .subscribe(worktree_path)
+            .into_events()
+    }
+
+    /// The shared per-worktree watcher registry, for caches that keep their
+    /// own root subscriptions.
+    pub fn worktree_events(&self) -> Arc<dyn filesystem::WorktreeEventSource> {
+        Arc::new(self.worktree_watchers.clone())
     }
 
     /// Git metadata state events for the worktree, or `None` when it is not a
@@ -792,107 +931,16 @@ impl LocalRuntime {
         &self.git_state_watchers
     }
 
-    /// Keep `repo_path`'s file-search index fresh. On the first call per repo,
-    /// spawn two listeners:
-    /// - a git-state listener that refreshes the git-history ranking when this
-    ///   worktree's HEAD moves (branch switch, commit; other worktrees' branch
-    ///   moves are not HEAD moves here), deferred by the cache until HEAD
-    ///   settles; the files a switch changes reach the index through the
-    ///   worktree listener, so this never walks, and
-    /// - a worktree file listener that queues a rebuild when uncommitted
-    ///   creates/deletes/renames (or `.gitignore` edits) change the set of
-    ///   file names, so a file an agent just wrote is searchable immediately
-    ///   instead of after the next commit or cache TTL.
-    fn ensure_search_cache_watch_inner(&self, repo_path: &Path) {
-        {
-            let mut watched = self.search_cache_watches.lock().unwrap();
-            if !watched.insert(repo_path.to_path_buf()) {
-                return;
-            }
-            analytics::dev::record(analytics::dev::DevEvent::backend(
-                "search_cache_watch_started",
-                serde_json::json!({"root": repo_path, "roots": watched.len()}),
-            ));
-        }
-
-        use tokio::sync::broadcast::error::RecvError;
-
-        let cache = self.file_search_cache.clone();
-        let watchers = self.git_state_watchers.clone();
-        let repo = repo_path.to_path_buf();
-        tokio::spawn(async move {
-            // Git dir resolution reads the filesystem; keep it off the workers.
-            let subscription = tokio::task::spawn_blocking({
-                let repo = repo.clone();
-                move || watchers.subscribe(&repo)
-            })
-            .await
-            .ok()
-            .flatten();
-            let Some(mut subscription) = subscription else {
-                return;
-            };
-
-            loop {
-                match subscription.receiver.recv().await {
-                    Ok(batch) => {
-                        if subscription
-                            .relevant_kinds(&batch)
-                            .contains(&filesystem::GitStateEventKind::HeadMoved)
-                        {
-                            cache.invalidate_history(&repo);
-                        }
-                    }
-                    // Events were dropped; assume HEAD may have moved. File
-                    // changes reach the index through the worktree listener,
-                    // so only the history side needs refreshing.
-                    Err(RecvError::Lagged(_)) => cache.invalidate_history(&repo),
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
-
-        let cache = self.file_search_cache.clone();
-        let worktree_watchers = self.worktree_watchers.clone();
-        let repo = repo_path.to_path_buf();
-        tokio::spawn(async move {
-            let mut receiver = worktree_watchers.subscribe(repo.clone());
-            loop {
-                match receiver.recv().await {
-                    Ok(batch) => {
-                        let changes = batch
-                            .iter()
-                            .map(|event| file_search_cache::WorktreeChange {
-                                kind: match event.kind {
-                                    filesystem::WorktreeEventKind::Created => {
-                                        file_search_cache::WorktreeChangeKind::Created
-                                    }
-                                    filesystem::WorktreeEventKind::Modified => {
-                                        file_search_cache::WorktreeChangeKind::Modified
-                                    }
-                                    filesystem::WorktreeEventKind::Deleted => {
-                                        file_search_cache::WorktreeChangeKind::Deleted
-                                    }
-                                },
-                                relative_path: event.relative_path.clone(),
-                            })
-                            .collect::<Vec<_>>();
-                        cache.note_worktree_changes(&repo, &changes);
-                    }
-                    Err(RecvError::Lagged(_)) => cache.invalidate(&repo),
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        });
-    }
-
     /// Subscribe to workspace file change events, mapped into the workspace-tree
     /// shape (dotfiles hidden). Backed by the shared per-worktree watcher.
     pub fn subscribe_workspace_file_events(
         &self,
         workspace_path: PathBuf,
     ) -> BoxStream<'static, WorkspaceFileEvent> {
-        let receiver = self.worktree_watchers.subscribe(workspace_path);
+        let receiver = self
+            .worktree_watchers
+            .subscribe(workspace_path)
+            .into_events();
         BroadcastStream::new(receiver)
             .flat_map(|result| {
                 let events = match result {

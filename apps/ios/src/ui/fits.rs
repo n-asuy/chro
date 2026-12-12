@@ -1,4 +1,4 @@
-//! The first of two layouts that fits (SwiftUI's `ViewThatFits(in: .horizontal)`):
+//! The first of two layouts that fits horizontally:
 //! the wide one while the row has room for it, otherwise the narrow one. The
 //! element starts at the narrow width and grows to the wide one only from the
 //! row's free space, ahead of spacers, so siblings keep their natural widths

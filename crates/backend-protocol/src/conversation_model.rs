@@ -8,183 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use server_contract::{Run, RunId, RunStatus, TaskSession};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolResultValueType {
-    Markdown,
-    Json,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResult {
-    #[serde(rename = "type")]
-    pub result_type: ToolResultValueType,
-    pub value: Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CommandExitStatus {
-    ExitCode { code: i32 },
-    Success { success: bool },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct CommandRunResult {
-    #[serde(default)]
-    pub exit_status: Option<CommandExitStatus>,
-    #[serde(default)]
-    pub output: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NormalizedEntryError {
-    SetupRequired,
-    MalformedToolCall,
-    ApiError,
-    Other,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ToolStatus {
-    #[default]
-    Created,
-    Success,
-    Failed,
-    Denied {
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    PendingApproval {
-        approval_id: String,
-        requested_at: String,
-        timeout_at: String,
-    },
-    TimedOut,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TodoItem {
-    pub content: String,
-    pub status: String,
-    #[serde(default)]
-    pub priority: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum FileChange {
-    Write {
-        content: String,
-    },
-    Delete,
-    Rename {
-        new_path: String,
-    },
-    Edit {
-        unified_diff: String,
-        has_line_numbers: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ActionType {
-    FileRead {
-        path: String,
-    },
-    FileEdit {
-        path: String,
-        #[serde(default)]
-        changes: Vec<FileChange>,
-    },
-    CommandRun {
-        command: String,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        result: Option<CommandRunResult>,
-    },
-    Search {
-        query: String,
-    },
-    WebFetch {
-        url: String,
-    },
-    Tool {
-        tool_name: String,
-        #[serde(default)]
-        arguments: Option<Value>,
-        #[serde(default)]
-        result: Option<ToolResult>,
-    },
-    TaskCreate {
-        description: String,
-    },
-    PlanPresentation {
-        plan: String,
-    },
-    TodoManagement {
-        todos: Vec<TodoItem>,
-        operation: String,
-    },
-    Other {
-        description: String,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NormalizedEntryType {
-    UserMessage,
-    UserFeedback {
-        denied_tool: String,
-    },
-    AssistantMessage,
-    ToolUse {
-        tool_name: String,
-        action_type: Box<ActionType>,
-        status: ToolStatus,
-    },
-    SystemMessage,
-    ErrorMessage {
-        #[serde(default)]
-        error_type: Option<NormalizedEntryError>,
-    },
-    Thinking,
-    Loading,
-    NextAction {
-        failed: bool,
-        execution_processes: usize,
-        needs_setup: bool,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NormalizedEntry {
-    #[serde(default)]
-    pub timestamp: Option<String>,
-    #[serde(rename = "type")]
-    pub entry_type: NormalizedEntryType,
-    #[serde(default)]
-    pub content: String,
-    #[serde(default)]
-    pub metadata: Option<Value>,
-}
+pub use log_types::{
+    ActionType, CommandExitStatus, CommandRunResult, FileChange, NormalizedEntry,
+    NormalizedEntryError, NormalizedEntryType, TodoItem, ToolResult, ToolResultValueType,
+    ToolStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayEntryKind {
@@ -604,6 +435,7 @@ mod tests {
     fn run(value: u128, status: RunStatus, created_at: i64) -> Run {
         let created_at = Utc.timestamp_opt(created_at, 0).unwrap();
         Run {
+            stop_requested_at: None,
             id: run_id(value),
             slug: None,
             task_id: server_contract::TaskId::from_uuid(Uuid::from_u128(99)),
@@ -858,5 +690,38 @@ mod tests {
             strip_markdown_markers("**Read** *the* _next_ ~~step~~"),
             "Read the next step"
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_ownership_tests {
+    #[test]
+    fn normalized_schema_is_owned_by_log_types() {
+        assert_eq!(
+            std::any::type_name::<super::NormalizedEntry>(),
+            "log_types::normalized::NormalizedEntry"
+        );
+    }
+
+    #[test]
+    fn unknown_nested_log_variants_keep_the_original_json() {
+        let value = serde_json::json!({
+            "type": "NORMALIZED_ENTRY",
+            "content": {
+                "type": {
+                    "type": "tool_use",
+                    "tool_name": "future_tool",
+                    "action_type": {"action": "future_action", "details": {"revision": 7}},
+                    "status": {"status": "future_status", "detail": "retained"}
+                },
+                "content": "A future tool call"
+            }
+        });
+        let rows = super::display_entries_from_log_document(
+            server_contract::RunId::from_uuid(uuid::Uuid::nil()),
+            std::slice::from_ref(&value),
+        );
+        assert_eq!(rows[0].wire.as_ref(), &value);
+        assert!(rows[0].normalized().is_some());
     }
 }

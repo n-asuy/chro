@@ -1,6 +1,6 @@
-//! Glyphs beyond lucide (SwiftUI app: DesignSystem/Icons.swift): session
-//! icons, the status and leading markers of a session row, the activity
-//! glyph, agent logos, the chro symbol and the solid folder.
+//! Glyphs beyond lucide: session icons, the status and leading markers of a
+//! session row, the activity glyph, agent logos, the chro symbol and the solid
+//! folder.
 use crate::screens::sessions::layout::{Badge, LeadingMarker, StatusMarker};
 use crate::services::composer::AgentKind;
 use crate::theme::{Palette, TextStyle, TextStyled};
@@ -117,7 +117,7 @@ pub fn agent_logo(agent: &AgentKind, size: f32, color: Hsla) -> AnyElement {
     match agent.raw() {
         "CLAUDE_CODE" => img(png(
             &CLAUDE,
-            include_bytes!("../../ChroMobile/Resources/Assets.xcassets/Brand/agent-claude.imageset/agent-claude.png"),
+            include_bytes!("../../assets/brand/agent-claude.png"),
         ))
         .size(px(size))
         .flex_none()
@@ -134,9 +134,7 @@ pub fn agent_logo(agent: &AgentKind, size: f32, color: Hsla) -> AnyElement {
 pub fn chro_symbol(size: f32) -> impl IntoElement {
     img(png(
         &CHRO_SYMBOL,
-        include_bytes!(
-            "../../ChroMobile/Resources/Assets.xcassets/Brand/chro-symbol.imageset/chro-symbol.png"
-        ),
+        include_bytes!("../../assets/brand/chro-symbol.png"),
     ))
     .size(px(size))
     .flex_none()

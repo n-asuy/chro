@@ -10,7 +10,7 @@ rust-version.workspace = true
 default = ["native"]
 # Filesystem and process-environment services: profile directories, the
 # settings file, legacy layout migration, shell hooks and tool detection.
-native = ["dep:anyhow", "dep:directories", "dep:tempfile"]
+native = ["dep:anyhow", "dep:directories", "dep:tempfile", "dep:rusqlite"]
 
 [dependencies]
 ui-core.workspace = true
@@ -22,3 +22,4 @@ tracing.workspace = true
 anyhow = { workspace = true, optional = true }
 directories = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
+rusqlite = { version = "0.32.1", features = ["backup", "bundled"], optional = true }

@@ -35,18 +35,19 @@ pub(in crate::shell) struct ConflictTrayView {
 const TRAY_TUCK: f32 = 16.0;
 
 impl ChroShell {
-    fn conflict_source(&self, tab_id: TabId) -> Option<ConflictSource<'_>> {
+    fn conflict_source<'a>(&'a self, tab_id: TabId, cx: &'a App) -> Option<ConflictSource<'a>> {
         let task_id = self.task_id_for_tab(tab_id)?;
-        let task = self.session_state.backend_task(task_id)?;
+        let task = self.sessions.read(cx).backend_task(task_id)?;
         let scratch = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .any(|project| project.id == task.project_id && project.is_general);
-        let run_id = self.selected_run_id_for_tab(tab_id)?;
-        let run = self.run_by_id(run_id)?;
+        let run_id = self.selected_run_id_for_tab(tab_id, cx)?;
+        let run = self.run_by_id(run_id, cx)?;
         let scope = backend_protocol::GitScope::Run(run_id);
-        let review = self.review_store.state(scope)?;
+        let review = self.workspace_store.read(cx).reviews().state(scope)?;
         let status = review.snapshot.branch_status.as_ref()?;
         Some(ConflictSource {
             scope,
@@ -62,12 +63,16 @@ impl ChroShell {
         })
     }
 
-    pub(in crate::shell) fn conflict_tray_view(&self, tab_id: TabId) -> Option<ConflictTrayView> {
-        let source = self.conflict_source(tab_id)?;
+    pub(in crate::shell) fn conflict_tray_view(
+        &self,
+        tab_id: TabId,
+        cx: &App,
+    ) -> Option<ConflictTrayView> {
+        let source = self.conflict_source(tab_id, cx)?;
         let conflict = session_conflict(
             source.scratch,
             source.status,
-            self.tab_is_sending(tab_id),
+            self.tab_is_sending(tab_id, cx),
             source.busy,
         )?;
         let operation = self.text(conflict.operation);
@@ -106,7 +111,7 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, Option<AnyElement>)> {
-        let view = self.conflict_tray_view(tab_id)?;
+        let view = self.conflict_tray_view(tab_id, cx)?;
         let actionable = view.actionable;
         let expanded = view.total > 0 && self.conflict_files_expanded.contains(&tab_id);
         let menu_open = self.conflict_menu == Some(tab_id);
@@ -303,7 +308,7 @@ impl ChroShell {
             menu_open.then_some(()),
             POPUP_DURATION,
             |()| {
-                let editor_shell = cx.entity();
+                let editor_shell = cx.weak_entity();
                 let diff_shell = editor_shell.clone();
                 let abort_shell = editor_shell.clone();
                 div()
@@ -325,7 +330,7 @@ impl ChroShell {
                         move |event, _window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                editor_shell.update(cx, |shell, cx| {
+                                let _ = editor_shell.update(cx, |shell, cx| {
                                     shell.open_conflict_editor(tab_id, cx);
                                 });
                             }
@@ -339,7 +344,7 @@ impl ChroShell {
                         move |event, _window, cx| {
                             if event.standard_click() {
                                 cx.stop_propagation();
-                                diff_shell.update(cx, |shell, cx| {
+                                let _ = diff_shell.update(cx, |shell, cx| {
                                     shell.show_conflicts_in_diff(tab_id, None, cx);
                                 });
                             }
@@ -370,7 +375,7 @@ impl ChroShell {
                             .on_click(move |event: &ClickEvent, _window, cx| {
                                 if event.standard_click() && actionable {
                                     cx.stop_propagation();
-                                    abort_shell.update(cx, |shell, cx| {
+                                    let _ = abort_shell.update(cx, |shell, cx| {
                                         shell.abort_session_conflicts(tab_id, cx);
                                     });
                                 }
@@ -413,7 +418,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.conflict_menu = None;
-        let Some(run_id) = self.selected_run_id_for_tab(tab_id) else {
+        let Some(run_id) = self.selected_run_id_for_tab(tab_id, cx) else {
             return;
         };
         self.open_review_diff(backend_protocol::GitScope::Run(run_id), path, cx);
@@ -425,7 +430,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.conflict_menu = None;
-        let Some(view) = self.conflict_tray_view(tab_id) else {
+        let Some(view) = self.conflict_tray_view(tab_id, cx) else {
             return;
         };
         if view.actionable {
@@ -442,13 +447,13 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let prompt = {
-            let Some(source) = self.conflict_source(tab_id) else {
+            let Some(source) = self.conflict_source(tab_id, cx) else {
                 return;
             };
             let Some(conflict) = session_conflict(
                 source.scratch,
                 source.status,
-                self.tab_is_sending(tab_id),
+                self.tab_is_sending(tab_id, cx),
                 source.busy,
             ) else {
                 return;
@@ -471,8 +476,8 @@ impl ChroShell {
         self.conflict_menu = None;
         cx.notify();
         let path = self
-            .selected_run_id_for_tab(tab_id)
-            .and_then(|run_id| self.run_by_id(run_id))
+            .selected_run_id_for_tab(tab_id, cx)
+            .and_then(|run_id| self.run_by_id(run_id, cx))
             .and_then(|run| run.workspace_path.as_ref())
             .map(PathBuf::from);
         let Some(path) = path else {
@@ -506,13 +511,14 @@ impl ChroShell {
         parent: accesskit::NodeId,
         key: &str,
         tab_id: TabId,
-        pane_x: f64,
-        composer_y: f64,
+        composer_origin: (f64, f64),
+        cx: &App,
     ) {
         use crate::accessibility::{LogicalRect, NodeState};
         use accesskit::{Action, Role};
+        let (pane_x, composer_y) = composer_origin;
 
-        let Some(view) = self.conflict_tray_view(tab_id) else {
+        let Some(view) = self.conflict_tray_view(tab_id, cx) else {
             return;
         };
         let row_y = composer_y - 34.0;

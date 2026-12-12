@@ -49,8 +49,7 @@ impl FileStamp {
     }
 }
 
-#[cfg(test)]
-fn revision(bytes: &[u8]) -> String {
+pub(crate) fn revision(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 

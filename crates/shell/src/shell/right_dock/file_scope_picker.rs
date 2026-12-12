@@ -21,7 +21,7 @@ impl ChroShell {
             }
         } else if self.file_tree_run_all.remove(&run_id) {
             self.file_tree_changed_paths.remove(&run_id);
-            self.sync_changed_file_trees();
+            self.sync_changed_file_trees(cx);
         }
         cx.notify();
     }
@@ -213,11 +213,11 @@ impl ChroShell {
                     return;
                 }
                 shell.file_tree_scope_press_dismissed = true;
-                let entity = cx.entity();
+                let entity = cx.weak_entity();
                 cx.defer(move |cx| {
-                    entity.update(cx, |shell, _cx| {
+                    let _ = entity.update(cx, |shell, _cx| {
                         shell.file_tree_scope_press_dismissed = false
-                    })
+                    });
                 });
             }))
             .document_child(option(

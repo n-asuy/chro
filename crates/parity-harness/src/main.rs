@@ -20,10 +20,10 @@ use parity_harness::server::{database_rows, materialize_fixture, IsolatedServer,
 use parity_harness::web::{check_bundle, WebTarget};
 use parity_harness::web_suite::{run_web_suite, SettlePolicy, SystemPollClock, WebSuiteInputs};
 use parity_harness::{
-    check_workspace, contract_coverage_path, contract_inventory_path, default_paths,
-    generate_contract_coverage, generate_contract_inventory, generate_ledger, generate_source_map,
-    load_json, merge_ledger_progress, prepare_server_identity, write_pretty_json, BaselineManifest,
-    Ledger, VisualDiffThresholds,
+    check_current_contract, check_workspace, contract_coverage_path, contract_inventory_path,
+    default_paths, generate_contract_coverage, generate_contract_inventory, generate_ledger,
+    generate_source_map, load_json, merge_ledger_progress, prepare_server_identity,
+    write_pretty_json, BaselineManifest, Ledger, VisualDiffThresholds,
 };
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -40,7 +40,13 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check current packaging and the compiled wire contract.
     Check {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Compare the historical migration ledger with its pinned baseline.
+    CheckHistorical {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
@@ -261,6 +267,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
         Command::Check { root } => check(root),
+        Command::CheckHistorical { root } => check_historical(root),
         Command::CheckWindowsBinary {
             binary,
             desktop_resources,
@@ -1314,6 +1321,12 @@ fn web_suite(inputs: &WebSuiteInputs, report_path: &Path) -> Result<()> {
 
 fn check(root: PathBuf) -> Result<()> {
     packaging::check(&root)?;
+    let routes = check_current_contract()?;
+    println!("current packaging and contract: routes={routes}");
+    Ok(())
+}
+
+fn check_historical(root: PathBuf) -> Result<()> {
     let (baseline, ledger, source_map, capture) = default_paths();
     let report = check_workspace(
         &root,
@@ -1421,7 +1434,7 @@ fn prepare_server(
 fn verify_server(binary: PathBuf) -> Result<()> {
     let identity = backend_client::identity::verify_server_binary(
         &binary,
-        backend_client::IdentityPolicy::StrictBaseline,
+        backend_client::IdentityPolicy::CompatibleContract,
     )?
     .context("strict backend verification returned no identity")?;
     println!(

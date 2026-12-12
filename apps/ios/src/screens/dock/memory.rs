@@ -1,6 +1,6 @@
 //! What the Files and Search panels keep while the dock sheet is closed or
-//! replaced by one of their own sheets (SwiftUI app: Files/FilesDockState.swift;
-//! the desktop keeps the same in its files and right-dock stores).
+//! replaced by one of their own sheets (the desktop keeps the same in its files
+//! and right-dock stores).
 use crate::services::checkout::CheckoutScope;
 use crate::services::files::{ancestors, naming, search_input, FileSearchSort};
 use crate::store::Defaults;

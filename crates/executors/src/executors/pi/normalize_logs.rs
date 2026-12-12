@@ -9,8 +9,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 use events::MsgStore;
-use futures::StreamExt;
-use json_patch::Patch;
 use log_types::{
     ActionType, CommandExitStatus, CommandRunResult, ConversationPatch, EntryIndexProvider,
     FileChange, NormalizedEntry, NormalizedEntryError, NormalizedEntryType, ToolResult, ToolStatus,
@@ -18,6 +16,8 @@ use log_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::normalization::{self, Emit, Normalizer};
 
 use super::protocol::{PiEvent, PiMessage, session_id_from_state};
 
@@ -72,12 +72,6 @@ impl PiError {
     }
 }
 
-/// A single emission from the line processor.
-enum Emit {
-    Patch(Patch),
-    SessionId(String),
-}
-
 #[derive(Default)]
 struct LogState {
     assistant_idx: Option<usize>,
@@ -92,6 +86,7 @@ struct ToolCallInfo {
 }
 
 impl LogState {
+    #[cfg(test)]
     fn new() -> Self {
         Self::default()
     }
@@ -104,81 +99,49 @@ impl LogState {
     }
 }
 
-/// Stream-process the live message store into conversation patches.
-pub fn normalize_logs(msg_store: Arc<MsgStore>, _worktree_path: &Path) {
-    let history = msg_store.history();
-    let entry_index = EntryIndexProvider::start_from_history(&history);
-    tokio::spawn(async move {
-        let mut state = LogState::new();
-        let mut stream = msg_store.history_plus_stream();
-
-        while let Some(entry) = stream.next().await {
-            let line = match &entry {
-                log_types::LogEntry::Stdout(line) => line.clone(),
-                log_types::LogEntry::UserPrompt(prompt) => {
-                    let idx = entry_index.next();
-                    msg_store.push_patch(ConversationPatch::add_normalized_entry(
-                        idx,
-                        user_entry(prompt.clone()),
-                    ));
-                    continue;
-                }
-                _ => continue,
-            };
-
-            for emit in process_line(&line, &mut state, &entry_index) {
-                match emit {
-                    Emit::Patch(patch) => msg_store.push_patch(patch),
-                    Emit::SessionId(session_id) => msg_store.push_session_id(session_id),
-                }
-            }
-        }
-    });
+struct PiNormalizer {
+    state: LogState,
+    entry_index: EntryIndexProvider,
 }
 
-/// Reconstruct conversation patches from persisted log entries (history replay).
+impl Normalizer for PiNormalizer {
+    fn process(&mut self, entry: &log_types::LogEntry) -> Vec<Emit> {
+        match entry {
+            log_types::LogEntry::Stdout(line) => {
+                process_line(line, &mut self.state, &self.entry_index)
+            }
+            log_types::LogEntry::UserPrompt(prompt) => {
+                vec![Emit::Patch(ConversationPatch::add_normalized_entry(
+                    self.entry_index.next(),
+                    user_entry(prompt.clone()),
+                ))]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Stream-process the live message store into conversation patches.
+pub fn normalize_logs(msg_store: Arc<MsgStore>, _worktree_path: &Path) {
+    let normalizer = PiNormalizer {
+        state: LogState::default(),
+        entry_index: EntryIndexProvider::start_from_history(&msg_store.history()),
+    };
+    drop(normalization::live(normalizer, msg_store));
+}
+
+/// Reconstruct conversation patches from persisted log entries.
 pub fn replay_log_entries(
     entries: &[log_types::LogEntry],
     _worktree_path: &Path,
 ) -> Vec<log_types::LogEntry> {
-    let entry_index = EntryIndexProvider::new();
-    let mut state = LogState::new();
-    let mut result = log_types::ReplayLog::new();
-
-    for entry in entries {
-        let line = match entry {
-            log_types::LogEntry::Stdout(line) => line.clone(),
-            log_types::LogEntry::UserPrompt(prompt) => {
-                let idx = entry_index.next();
-                result.push(patch_entry(ConversationPatch::add_normalized_entry(
-                    idx,
-                    user_entry(prompt.clone()),
-                )));
-                continue;
-            }
-            log_types::LogEntry::Finished => {
-                result.push(log_types::LogEntry::Finished);
-                break;
-            }
-            _ => continue,
-        };
-
-        for emit in process_line(&line, &mut state, &entry_index) {
-            match emit {
-                Emit::Patch(patch) => result.push(patch_entry(patch)),
-                Emit::SessionId(session_id) => {
-                    result.push(log_types::LogEntry::SessionId(session_id))
-                }
-            }
-        }
-    }
-
-    result.into_entries()
-}
-
-fn patch_entry(patch: Patch) -> log_types::LogEntry {
-    let value = serde_json::to_value(&patch).unwrap_or(Value::Null);
-    log_types::LogEntry::JsonPatch(value)
+    normalization::replay(
+        PiNormalizer {
+            state: LogState::default(),
+            entry_index: EntryIndexProvider::new(),
+        },
+        entries,
+    )
 }
 
 /// Turn one raw protocol line into zero or more emissions.
@@ -483,6 +446,27 @@ fn content_blocks_text(value: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use log_types::extract_normalized_entry_from_patch;
+
+    #[tokio::test]
+    async fn live_and_replay_share_entry_and_terminal_handling() {
+        use log_types::LogEntry;
+        let entries = vec![
+            LogEntry::UserPrompt("hello".into()),
+            LogEntry::Stdout(r#"{"type":"response","id":"1","command":"get_state","success":true,"data":{"sessionId":"session"}}"#.into()),
+            LogEntry::Stdout(r#"{"type":"message_start","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]}}"#.into()),
+            LogEntry::Stdout(r#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Hello!"}]},"assistantMessageEvent":{}}"#.into()),
+            LogEntry::Stdout("malformed".into()),
+            LogEntry::Stdout(PiError::auth_required("sign in".into()).raw()),
+            LogEntry::Stderr("ignored stderr".into()),
+            LogEntry::Finished,
+            LogEntry::Stdout(PiError::launch_error("must not render".into()).raw()),
+        ];
+        crate::normalization::tests::assert_live_replay(&entries, || PiNormalizer {
+            state: LogState::default(),
+            entry_index: EntryIndexProvider::new(),
+        })
+        .await;
+    }
 
     fn entries(emits: Vec<Emit>) -> Vec<(usize, NormalizedEntry)> {
         emits

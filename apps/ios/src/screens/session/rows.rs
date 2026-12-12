@@ -1,6 +1,6 @@
-//! The conversation's rows (SwiftUI app: Session/ConversationTimeline.swift):
-//! the prompt card, assistant text and notices, the steps timeline with its
-//! tool rows, and the message actions under a turn's final reply.
+//! The conversation's rows: the prompt card, assistant text and notices, the
+//! steps timeline with its tool rows, and the message actions under a turn's
+//! final reply.
 use super::colors::{alpha, ConversationColors};
 use super::layout::{
     self, CollapsibleNotice, Detail, DiffLineKind, PlanTone, QuestionTranscript, RunWithLine,
@@ -309,7 +309,7 @@ fn pill_label(pill: &Attachment, colors: &ConversationColors) -> AnyElement {
 /// Comments pinned on a rendered page, as sent with a message.
 fn annotation_card(
     path: &str,
-    notes: &[super::prompt_content::PageAnnotation],
+    notes: &[domain_rules::prompt_markup::PageAnnotation],
     p: &crate::theme::Palette,
     colors: &ConversationColors,
 ) -> AnyElement {

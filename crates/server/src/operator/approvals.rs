@@ -14,7 +14,6 @@ use axum::{
     Extension, Json,
 };
 use db::models::TaskRun;
-use runtime::Runtime;
 use serde::Deserialize;
 use server_contract::operator::{
     api::{ApprovalList, ApprovalView, Decision, Respond, Responded},
@@ -44,7 +43,11 @@ pub(crate) async fn list(
         if only.is_some() && task_id != only {
             continue;
         }
-        let request = state.runtime().approvals().request(&info.approval_id).await;
+        let request = state
+            .runtime()
+            .approvals()
+            .request(&info.approval_id)
+            .await?;
         approvals.push(
             views::approval_view(
                 &state,
@@ -66,9 +69,9 @@ pub(crate) async fn show(
     let service = state.runtime().approvals();
     let status = service
         .status(&id)
-        .await
+        .await?
         .ok_or_else(|| V1Error::not_found(format!("approval {id}")))?;
-    let request = service.request(&id).await;
+    let request = service.request(&id).await?;
     Ok(V1(views::approval_view(
         &state,
         &id,
@@ -81,7 +84,7 @@ pub(crate) async fn show(
 
 /// The session an approval belongs to, while it is still known.
 async fn approval_session(state: &AppState, id: &str) -> Result<Option<Uuid>, V1Error> {
-    let Some(request) = state.runtime().approvals().request(id).await else {
+    let Some(request) = state.runtime().approvals().request(id).await? else {
         return Ok(None);
     };
     Ok(TaskRun::find_by_id(state.pool(), request.task_run_id)

@@ -1,10 +1,8 @@
-//! The one composer of the app (SwiftUI app: Home/ComposerModel.swift,
-//! ComposerView.swift, ComposerTray.swift, ComposerTextField.swift, and the
-//! photo uploads of Session/SessionModel.swift): the draft, its context
-//! references and photos, what the session runs with, and its view, the card
-//! with the execution tray above it. Home and New session use it as it is; a
-//! session's conversation gives it its queue, its Refs button and its Send /
-//! Add to queue / Stop through [`ComposerParts`].
+//! The one composer of the app: the draft, its context references and photos,
+//! what the session runs with, and its view, the card with the execution tray
+//! above it. Home and New session use it as it is; a session's conversation
+//! gives it its queue, its Refs button and its Send / Add to queue / Stop
+//! through [`ComposerParts`].
 use super::pickers::{
     BranchSheet, CheckoutSheet, ContextLevel, ContextPicker, ContextSheet, ModelSheet,
 };
@@ -816,7 +814,7 @@ impl ComposerView {
         // first drops the accessory's word, then truncates the model's name.
         // The accessory is a row item so that it can take the row's free space
         // (`ui::fits`); the spacer's 6 and the 6 before the microphone and Send
-        // keep the SwiftUI app's spacing of 8 around the spacer and between them.
+        // make a spacing of 8 around the spacer and between them.
         let mut controls = vec![div()
             .flex()
             .flex_row()
@@ -852,7 +850,7 @@ impl ComposerView {
             .into_any_element()];
         controls.extend(accessory);
         controls.push(div().flex_1().min_w(px(6.)).into_any_element());
-        // The microphone keeps the 44pt hit area of the SwiftUI app's button.
+        // The microphone keeps a 44pt hit area.
         controls.extend(
             dictation_ui::dictation_button(&self.dictation, target, deliver, cx).map(|button| {
                 div()
@@ -971,7 +969,10 @@ impl ComposerView {
                     .text_style(COMPOSER_TEXT)
                     .text_color(p.fg)
                     .child(input)
-                    .on_click(move |_, window, cx| window.focus(&focus, cx)),
+                    .on_click(move |_, window, cx| {
+                        window.focus(&focus, cx);
+                        window.request_virtual_keyboard();
+                    }),
             )
             .children(dictation_ui::dictation_live_words(
                 &self.dictation,

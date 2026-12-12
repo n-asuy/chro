@@ -1,11 +1,11 @@
-//! The images a conversation shows (SwiftUI app: ChroServices/ConversationReferences.swift
-//! images, ConversationLiveReferences.swift; desktop: markdown.tsx `AgentImage`,
+//! The images a conversation shows (desktop: markdown.tsx `AgentImage`,
 //! markdown-image-source.ts): an image an agent wrote into its reply, and an
 //! image attached to a prompt.
 use super::links::{Answer, Answers, ImageSource, PathLinks, PathTarget};
 use super::web;
 use crate::api::ApiError;
 use mobile_link::client::{RawRequest, RawResponse};
+use mobile_link::routes;
 use server_contract::operator::ErrorCode;
 use server_contract::ImageMetadataResponse;
 use std::collections::HashMap;
@@ -175,8 +175,7 @@ impl ReplyImages {
                     return Ok(None);
                 };
                 let request =
-                    RawRequest::get(RawRequest::path(&["rpc", "tasks", &session, "reply-image"]))
-                        .query("path", path);
+                    RawRequest::route(&routes::TASK_REPLY_IMAGE, &[&session]).query("path", path);
                 Ok(bytes(&self.links, request).await?.map(ReplyImage::bytes))
             }
             Origin::File(target) => self.file(target.clone()).await,
@@ -184,15 +183,17 @@ impl ReplyImages {
     }
 
     async fn file(&self, target: PathTarget) -> Result<Option<ReplyImage>, ApiError> {
-        let base = match self.links.calls().base(&target.checkout()).await {
-            Ok(base) => base,
+        let checkout = target.checkout();
+        let request = match self
+            .links
+            .calls()
+            .scoped(&routes::BINARY_FILE, &checkout, &[])
+            .await
+        {
+            Ok(request) => request.query("relative_path", &target.path),
             Err(error) if error.is(ErrorCode::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut segments = base;
-        segments.push("binary-file".into());
-        let request =
-            RawRequest::get(RawRequest::path(&segments)).query("relative_path", &target.path);
         Ok(bytes(&self.links, request).await?.map(|data| ReplyImage {
             data: Arc::new(data),
             target: Some(target),
@@ -212,12 +213,13 @@ impl ReplyImages {
 pub async fn prompt_image(links: &PathLinks, path: &str) -> Result<Option<ReplyImage>, ApiError> {
     let metadata: ImageMetadataResponse = links
         .client()
-        .json(RawRequest::get("/rpc/images/metadata").query("path", path))
+        .json(RawRequest::route(&routes::IMAGES_METADATA, &[]).query("path", path))
         .await?;
-    let Some(proxy) = metadata.proxy_url.filter(|_| metadata.exists) else {
+    let Some(id) = metadata.id.filter(|_| metadata.exists) else {
         return Ok(None);
     };
-    let Some(data) = bytes(links, RawRequest::get(&proxy)).await? else {
+    let request = RawRequest::route(&routes::IMAGE_FILE, &[&id.to_string()]);
+    let Some(data) = bytes(links, request).await? else {
         return Ok(None);
     };
     Ok(Some(ReplyImage {

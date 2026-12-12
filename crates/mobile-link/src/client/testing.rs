@@ -3,8 +3,10 @@
 //! handler. Everything runs on the caller's tokio runtime, so tests may pause
 //! time and let deadlines and the reconnect schedule run instantly.
 use super::*;
+use crate::wire::{self, binary, method};
 use crate::{
-    Action, Context, Endpoint, HostKey, Kind, Offer, Offers, Registry, Responder, WireMessage,
+    Action, Context, Endpoint, HostKey, Kind, Offer, Offers, Registry, Responder, Scope,
+    WireMessage,
 };
 use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
@@ -46,31 +48,12 @@ pub fn streaming(id: &str, result: Value) -> Value {
 
 /// The binary frames of a reply body, as the host splits it.
 pub fn binary_reply(id: &str, status: u16, content_type: &str, body: &[u8]) -> Answer {
-    let chunks: Vec<&[u8]> = if body.is_empty() {
-        vec![&[]]
-    } else {
-        body.chunks(768 * 1024).collect()
+    let head = binary::ReplyHead {
+        status,
+        content_type: content_type.into(),
+        content_length: body.len(),
     };
-    let count = chunks.len();
-    let frames = chunks
-        .into_iter()
-        .enumerate()
-        .map(|(seq, chunk)| {
-            let mut header = Map::new();
-            header.insert("id".into(), json!(id));
-            header.insert("seq".into(), json!(seq));
-            header.insert("final".into(), json!(seq == count - 1));
-            if seq == 0 {
-                header.insert("ok".into(), json!(true));
-                header.insert(
-                    "result".into(),
-                    json!({"status": status, "contentType": content_type, "contentLength": body.len()}),
-                );
-            }
-            super::wire::binary::encode(&header, chunk)
-        })
-        .collect();
-    Answer::Binary(frames)
+    Answer::Binary(binary::frames(id, head.envelope(), body))
 }
 
 /// The id the default handler gives the subscription of request `id`.
@@ -83,24 +66,24 @@ pub fn subscription_id(request_id: &str) -> String {
 /// `pairing.exchangeTicket` is always served by the registry itself.
 pub fn default_answer(request: &Received) -> Vec<Answer> {
     match request.method.as_str() {
-        "runtime.clientCapabilities.update" => vec![ok(
+        method::CAPABILITIES_UPDATE => vec![ok(
             &request.id,
-            json!({"capabilities": [MESSAGE_PARTS_CAPABILITY], "apiGeneration": API_GENERATION}),
+            json!({"capabilities": [wire::MESSAGE_PARTS_CAPABILITY], "apiGeneration": wire::API_GENERATION}),
         )],
-        "status.get" => vec![ok(
+        method::STATUS => vec![ok(
             &request.id,
             json!({
-                "apiGeneration": API_GENERATION,
-                "capabilities": ["pairing.ticket-exchange.v1"],
+                "apiGeneration": wire::API_GENERATION,
+                "capabilities": [wire::TICKET_EXCHANGE_CAPABILITY],
                 "machineName": "Desk",
                 "version": "0.1.0",
             }),
         )],
-        "subscribe" => vec![Answer::Envelope(streaming(
+        method::SUBSCRIBE => vec![Answer::Envelope(streaming(
             &request.id,
             json!({"type": "ready", "subscriptionId": subscription_id(&request.id)}),
         ))],
-        "subscribe.unsubscribe" => vec![ok(&request.id, json!({}))],
+        method::UNSUBSCRIBE => vec![ok(&request.id, json!({}))],
         _ => vec![err(
             &request.id,
             "forbidden",
@@ -163,6 +146,7 @@ impl FakeDesk {
                 &host,
                 "ws://desk:6768",
                 "Phone",
+                &Scope::ALL,
                 now_ms(),
                 false,
             )
@@ -341,7 +325,7 @@ impl FakeDesk {
                         kind: Kind::Binary,
                         bytes,
                     } => {
-                        let Ok((header, chunk)) = super::wire::binary::decode(&bytes) else {
+                        let Ok((header, chunk)) = binary::decode(&bytes) else {
                             continue;
                         };
                         let (first, mut body) = upload

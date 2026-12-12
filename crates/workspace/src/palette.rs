@@ -1,11 +1,11 @@
-//! Pure command-palette ranking and cursor state. Rendering and backend DTOs
-//! stay outside this module so the same navigation rules can be exercised by
-//! mouse, keyboard, and future accessibility actions.
+//! The desktop's command-palette items and cursor state. Which items show,
+//! and in what order, is the shared ranking in `domain_rules::palette`;
+//! rendering and backend DTOs stay outside this module so the same
+//! navigation rules can be exercised by mouse, keyboard, and accessibility
+//! actions.
 
-pub const ATTENTION_MAX: usize = 5;
-pub const RECENT_MAX: usize = 15;
-pub const PROJECT_RESULTS_MAX: usize = 8;
-pub const SESSION_RESULTS_MAX: usize = 50;
+pub use domain_rules::palette::PaletteSectionId;
+use domain_rules::palette::{rank_palette, Attention, PaletteEntry, PaletteSessionKey};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteCommand {
@@ -60,27 +60,6 @@ impl PaletteItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaletteSectionId {
-    Commands,
-    Attention,
-    Recent,
-    Projects,
-    Sessions,
-}
-
-impl PaletteSectionId {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Commands => "Commands",
-            Self::Attention => "Attention",
-            Self::Recent => "Recent",
-            Self::Projects => "Projects",
-            Self::Sessions => "Sessions",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteSection {
     pub id: PaletteSectionId,
@@ -93,152 +72,42 @@ pub fn build_palette_sections(
     projects: &[PaletteProject],
     sessions: &[PaletteSession],
 ) -> Vec<PaletteSection> {
-    let query = query.trim().to_lowercase();
-    let sections = if query.is_empty() {
-        browse_sections(commands, sessions)
-    } else {
-        search_sections(&query, commands, projects, sessions)
-    };
-    sections
-        .into_iter()
-        .filter(|section| !section.items.is_empty())
-        .collect()
-}
-
-fn browse_sections(
-    commands: &[PaletteCommand],
-    sessions: &[PaletteSession],
-) -> Vec<PaletteSection> {
-    let commands = commands.iter().cloned().map(PaletteItem::Command).collect();
-    let mut needs_input = sessions
+    let command_labels: Vec<&str> = commands
         .iter()
-        .filter(|session| session.needs_input)
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut failed = sessions
-        .iter()
-        .filter(|session| !session.needs_input && session.failed)
-        .cloned()
-        .collect::<Vec<_>>();
-    needs_input.append(&mut failed);
-    needs_input.truncate(ATTENTION_MAX);
-    let attention_ids = needs_input
-        .iter()
-        .map(|session| session.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    let recent = sessions
-        .iter()
-        .filter(|session| !attention_ids.contains(session.id.as_str()))
-        .take(RECENT_MAX)
-        .cloned()
-        .map(PaletteItem::Session)
+        .map(|command| command.label.as_str())
         .collect();
-
-    vec![
-        PaletteSection {
-            id: PaletteSectionId::Commands,
-            items: commands,
-        },
-        PaletteSection {
-            id: PaletteSectionId::Attention,
-            items: needs_input.into_iter().map(PaletteItem::Session).collect(),
-        },
-        PaletteSection {
-            id: PaletteSectionId::Recent,
-            items: recent,
-        },
-    ]
-}
-
-fn search_sections(
-    query: &str,
-    commands: &[PaletteCommand],
-    projects: &[PaletteProject],
-    sessions: &[PaletteSession],
-) -> Vec<PaletteSection> {
-    let commands = commands
+    let project_names: Vec<&str> = projects
         .iter()
-        .filter(|command| contains(&command.label, query))
-        .cloned()
-        .map(PaletteItem::Command)
+        .map(|project| project.name.as_str())
         .collect();
-    let projects = rank_top(
-        projects,
-        |project| {
-            if prefixed(&project.name, query) {
-                2
-            } else if contains(&project.name, query) {
-                1
-            } else {
-                0
-            }
-        },
-        PROJECT_RESULTS_MAX,
-    )
-    .into_iter()
-    .map(PaletteItem::Project)
-    .collect();
-    let sessions = rank_top(
-        sessions,
-        |session| {
-            if prefixed(&session.title, query) {
-                3
-            } else if contains(&session.title, query) {
-                2
-            } else if session
-                .project_name
-                .as_deref()
-                .is_some_and(|project| contains(project, query))
-            {
-                1
-            } else {
-                0
-            }
-        },
-        SESSION_RESULTS_MAX,
-    )
-    .into_iter()
-    .map(PaletteItem::Session)
-    .collect();
-
-    vec![
-        PaletteSection {
-            id: PaletteSectionId::Commands,
-            items: commands,
-        },
-        PaletteSection {
-            id: PaletteSectionId::Projects,
-            items: projects,
-        },
-        PaletteSection {
-            id: PaletteSectionId::Sessions,
-            items: sessions,
-        },
-    ]
-}
-
-fn contains(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().contains(needle)
-}
-
-fn prefixed(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().starts_with(needle)
-}
-
-fn rank_top<T: Clone>(items: &[T], score: impl Fn(&T) -> u8, limit: usize) -> Vec<T> {
-    let mut ranked = items
+    let session_keys: Vec<PaletteSessionKey<'_>> = sessions
         .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let score = score(item);
-            (score > 0).then(|| (score, index, item.clone()))
+        .map(|session| PaletteSessionKey {
+            title: &session.title,
+            project_name: session.project_name.as_deref(),
+            attention: if session.needs_input {
+                Some(Attention::NeedsInput)
+            } else if session.failed {
+                Some(Attention::Failed)
+            } else {
+                None
+            },
         })
-        .collect::<Vec<_>>();
-    ranked.sort_by_key(|(score, index, _)| (std::cmp::Reverse(*score), *index));
-    ranked
+        .collect();
+    rank_palette(query, &command_labels, &project_names, &session_keys)
         .into_iter()
-        .take(limit)
-        .map(|(_, _, item)| item)
+        .map(|section| PaletteSection {
+            id: section.id,
+            items: section
+                .entries
+                .into_iter()
+                .map(|entry| match entry {
+                    PaletteEntry::Command(index) => PaletteItem::Command(commands[index].clone()),
+                    PaletteEntry::Project(index) => PaletteItem::Project(projects[index].clone()),
+                    PaletteEntry::Session(index) => PaletteItem::Session(sessions[index].clone()),
+                })
+                .collect(),
+        })
         .collect()
 }
 

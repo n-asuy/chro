@@ -1,6 +1,6 @@
-//! The session list's sheets (SwiftUI app: Sessions/SessionListSheets.swift):
-//! the sort, "Open another project", a project's archive, a project's menu
-//! and colour, and a session row's menu (the desktop's context menus).
+//! The session list's sheets: the sort, "Open another project", a project's
+//! archive, a project's menu and colour, and a session row's menu (the
+//! desktop's context menus).
 use super::layout::relative_time;
 use super::list::tool_button;
 use super::removal::text as removal_text;

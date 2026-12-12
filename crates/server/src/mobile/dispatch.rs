@@ -47,7 +47,6 @@ use axum::{
     Router,
 };
 use futures::StreamExt;
-use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use server_contract::operator::routes::HEADER_REQUEST_ID;
 use tokio::{
@@ -58,10 +57,18 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use mobile_link::wire::{
+    self,
+    binary::{self, Assembly},
+    method, CapabilitiesParams, ErrorCode, Reply, ReplyError, ReplyMeta, RequestParams,
+    SubscribeParams, SubscriptionEvent, TicketParams, UnsubscribeParams, UploadPart,
+    API_GENERATION, HOST_CAPABILITIES, MAX_BINARY_REPLY_BYTES, MAX_JSON_REPLY_BYTES,
+    MESSAGE_PARTS_CAPABILITY, UNKNOWN_ID,
+};
+use mobile_link::Scope;
+
 use super::{
     allowlist,
-    binary::{self, Assembly},
-    envelope::{ErrorCode, RpcError, RpcReply, RpcRequest, UNKNOWN_ID},
     link::{DeviceGrant, DeviceLink, Standing},
 };
 use crate::{
@@ -70,26 +77,6 @@ use crate::{
     ApiError, AppState, MAX_IMAGE_UPLOAD_BYTES,
 };
 
-/// The device API generation. Raised only when a listed endpoint changes
-/// incompatibly; adding endpoints keeps it. The schema lock records it and
-/// refuses an incompatible change that does not raise it (`schema_lock`).
-pub(crate) const API_GENERATION: u64 = 1;
-/// A device that declares this takes a stream message too large for one reply as
-/// ordered `{type:"part", text, final}` replies whose texts join to the message.
-pub(crate) const MESSAGE_PARTS_CAPABILITY: &str = "stream.message-parts.v1";
-/// The host serves `/streams/session-list` and `GET /rpc/session-list`
-/// (architecture doc §27). Phones without it read `/streams/tasks`.
-pub(crate) const SESSION_LIST_CAPABILITY: &str = "sessions.list-window.v1";
-/// Capabilities the server advertises in `status.get`.
-pub(crate) const CAPABILITIES: &[&str] = &[
-    "pairing.ticket-exchange.v1",
-    MESSAGE_PARTS_CAPABILITY,
-    SESSION_LIST_CAPABILITY,
-];
-/// Largest JSON reply, before encryption and base64.
-pub(crate) const MAX_JSON_REPLY_BYTES: usize = 4 * 1024 * 1024;
-/// Largest binary reply, across all its chunks.
-pub(crate) const MAX_BINARY_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// Largest stream message sent in parts.
 pub(crate) const MAX_STREAM_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Text of one part: escaped into its reply (at most six bytes per byte) it stays
@@ -233,7 +220,7 @@ impl DeviceSession {
             .is_ok()
     }
 
-    async fn reply(&self, reply: RpcReply) {
+    async fn reply(&self, reply: Reply) {
         self.send(Outbound::Text(reply.to_json())).await;
     }
 }
@@ -248,17 +235,49 @@ impl Drop for DeviceSession {
 
 /// Marks a response the device gate refused, so the dispatcher can tell it
 /// from a handler's own 403.
-#[derive(Debug, Clone, Copy)]
-struct DeviceForbidden;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceForbidden {
+    /// The endpoint is not on the allowlist.
+    NotListed,
+    /// The device was not granted the scope the endpoint needs.
+    MissingScope(Scope),
+}
 
-async fn device_gate(request: Request, next: Next) -> Response {
-    let permitted = request
+/// The scopes the requesting device was granted at pairing.
+#[derive(Debug, Clone)]
+struct GrantedScopes(Vec<Scope>);
+
+/// Mark `request` as a call of the device `grant` belongs to: who it is,
+/// and the scopes the gate checks.
+pub(crate) fn admit(request: &mut Request, grant: &DeviceGrant) {
+    request.extensions_mut().insert(DeviceAdmission {
+        device_id: grant.device_id,
+    });
+    request
+        .extensions_mut()
+        .insert(GrantedScopes(grant.scopes.clone()));
+}
+
+/// Why the device gate refuses `request`, if it does.
+fn refusal(request: &Request) -> Option<DeviceForbidden> {
+    let entry = request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|matched| allowlist::permits(request.method(), matched.as_str()));
-    if !permitted {
+        .and_then(|matched| allowlist::entry(request.method(), matched.as_str()));
+    let Some(entry) = entry else {
+        return Some(DeviceForbidden::NotListed);
+    };
+    let granted = request.extensions().get::<GrantedScopes>();
+    entry
+        .scope
+        .filter(|scope| !granted.is_some_and(|granted| granted.0.contains(scope)))
+        .map(DeviceForbidden::MissingScope)
+}
+
+async fn device_gate(request: Request, next: Next) -> Response {
+    if let Some(refusal) = refusal(&request) {
         let mut response = StatusCode::FORBIDDEN.into_response();
-        response.extensions_mut().insert(DeviceForbidden);
+        response.extensions_mut().insert(refusal);
         return response;
     }
     next.run(request).await
@@ -340,13 +359,13 @@ impl Dispatcher {
     /// Handle one opened text frame. Returns once the request is accepted;
     /// `request` calls keep running on their own task.
     pub(crate) async fn on_text(&self, session: &Arc<DeviceSession>, plaintext: &[u8]) {
-        let request = match serde_json::from_slice::<RpcRequest>(plaintext) {
+        let request = match serde_json::from_slice::<wire::Request>(plaintext) {
             Ok(request) => request,
             Err(err) => {
                 session
-                    .reply(RpcReply::failure(
+                    .reply(failure(
                         UNKNOWN_ID,
-                        RpcError::new(ErrorCode::BadRequest, format!("not a request: {err}")),
+                        ReplyError::new(ErrorCode::BadRequest, format!("not a request: {err}")),
                     ))
                     .await;
                 return;
@@ -354,32 +373,30 @@ impl Dispatcher {
         };
         if request.id.is_empty() {
             session
-                .reply(RpcReply::failure(
+                .reply(failure(
                     UNKNOWN_ID,
-                    RpcError::new(ErrorCode::BadRequest, "request id must not be empty"),
+                    ReplyError::new(ErrorCode::BadRequest, "request id must not be empty"),
                 ))
                 .await;
             return;
         }
         if !token_matches(&request.device_token, &session.grant.token) {
             session
-                .reply(RpcReply::failure(
+                .reply(failure(
                     request.id,
-                    RpcError::new(ErrorCode::Unauthorized, "Device token mismatch"),
+                    ReplyError::new(ErrorCode::Unauthorized, "Device token mismatch"),
                 ))
                 .await;
             return;
         }
         let id = request.id.clone();
         let outcome = match request.method.as_str() {
-            "runtime.clientCapabilities.update" => {
-                self.update_capabilities(session, request.params)
-            }
-            "status.get" => Ok(self.status(session)),
-            "pairing.exchangeTicket" => self.exchange_ticket(session, request.params).await,
-            "request" => {
+            method::CAPABILITIES_UPDATE => self.update_capabilities(session, request.params),
+            method::STATUS => Ok(self.status(session)),
+            method::EXCHANGE_TICKET => self.exchange_ticket(session, request.params).await,
+            method::REQUEST => {
                 match require_api(session).and_then(|_| parse::<RequestParams>(request.params)) {
-                    Ok(params) if params.upload.is_some() => Err(RpcError::new(
+                    Ok(params) if params.upload.is_some() => Err(ReplyError::new(
                         ErrorCode::InvalidArgument,
                         "uploads travel in binary frames",
                     )),
@@ -390,23 +407,23 @@ impl Dispatcher {
                     Err(err) => Err(err),
                 }
             }
-            "subscribe" => match require_api(session) {
+            method::SUBSCRIBE => match require_api(session) {
                 Ok(()) => {
                     self.subscribe(session, id, request.params).await;
                     return;
                 }
                 Err(err) => Err(err),
             },
-            "subscribe.unsubscribe" => self.unsubscribe(session, request.params),
-            other => Err(RpcError::new(
+            method::UNSUBSCRIBE => self.unsubscribe(session, request.params),
+            other => Err(ReplyError::new(
                 ErrorCode::MethodNotFound,
                 format!("no method {other}"),
             )),
         };
         session
             .reply(match outcome {
-                Ok(result) => RpcReply::success(id, result),
-                Err(error) => RpcReply::failure(id, error),
+                Ok(result) => success(id, result),
+                Err(error) => failure(id, error),
             })
             .await;
     }
@@ -417,9 +434,9 @@ impl Dispatcher {
             Ok(decoded) => decoded,
             Err(err) => {
                 session
-                    .reply(RpcReply::failure(
+                    .reply(failure(
                         UNKNOWN_ID,
-                        RpcError::new(ErrorCode::BadRequest, err.0),
+                        ReplyError::new(ErrorCode::BadRequest, err.0),
                     ))
                     .await;
                 return;
@@ -429,9 +446,9 @@ impl Dispatcher {
             Ok(position) => position,
             Err(err) => {
                 session
-                    .reply(RpcReply::failure(
+                    .reply(failure(
                         UNKNOWN_ID,
-                        RpcError::new(ErrorCode::BadRequest, err.0),
+                        ReplyError::new(ErrorCode::BadRequest, err.0),
                     ))
                     .await;
                 return;
@@ -444,13 +461,13 @@ impl Dispatcher {
                     self.spawn_request(session, id.clone(), params, Some(assembly.body))
                 });
                 if let Err(error) = spawned {
-                    session.reply(RpcReply::failure(id, error)).await;
+                    session.reply(failure(id, error)).await;
                 }
             }
             Ok(None) => {}
             Err(error) => {
                 session.uploads.lock().unwrap().remove(&id);
-                session.reply(RpcReply::failure(id, error)).await;
+                session.reply(failure(id, error)).await;
             }
         }
     }
@@ -462,9 +479,10 @@ impl Dispatcher {
         session: &Arc<DeviceSession>,
         header: Map<String, Value>,
         chunk: &[u8],
-        position: &binary::ChunkPosition,
-    ) -> Result<Option<Assembly>, RpcError> {
-        let invalid = |err: binary::BinaryFrameError| RpcError::new(ErrorCode::BadRequest, err.0);
+        position: &binary::Position,
+    ) -> Result<Option<Assembly>, ReplyError> {
+        let invalid =
+            |err: mobile_link::wire::WireError| ReplyError::new(ErrorCode::BadRequest, err.0);
         let mut uploads = session.uploads.lock().unwrap();
         if position.seq == 0 {
             let token = header
@@ -472,32 +490,33 @@ impl Dispatcher {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !token_matches(token, &session.grant.token) {
-                return Err(RpcError::new(
+                return Err(ReplyError::new(
                     ErrorCode::Unauthorized,
                     "Device token mismatch",
                 ));
             }
-            if header.get("method").and_then(Value::as_str) != Some("request") {
-                return Err(RpcError::new(
+            if header.get("method").and_then(Value::as_str) != Some(method::REQUEST) {
+                return Err(ReplyError::new(
                     ErrorCode::MethodNotFound,
                     "binary frames carry only request uploads",
                 ));
             }
             require_api(session)?;
             if uploads.contains_key(&position.id) {
-                return Err(RpcError::new(
+                return Err(ReplyError::new(
                     ErrorCode::BadRequest,
                     format!("upload {} already started", position.id),
                 ));
             }
             if uploads.len() >= MAX_PENDING_UPLOADS {
-                return Err(RpcError::new(
+                return Err(ReplyError::new(
                     ErrorCode::RuntimeBusy,
                     "too many uploads in flight",
                 ));
             }
             let assembly =
-                Assembly::start(header, chunk, MAX_IMAGE_UPLOAD_BYTES).map_err(invalid)?;
+                Assembly::start(header, chunk, position.is_final, MAX_IMAGE_UPLOAD_BYTES)
+                    .map_err(invalid)?;
             if position.is_final {
                 return Ok(Some(assembly));
             }
@@ -505,12 +524,14 @@ impl Dispatcher {
             return Ok(None);
         }
         let assembly = uploads.get_mut(&position.id).ok_or_else(|| {
-            RpcError::new(
+            ReplyError::new(
                 ErrorCode::BadRequest,
                 format!("no upload {} in progress", position.id),
             )
         })?;
-        assembly.push(position.seq, chunk).map_err(invalid)?;
+        assembly
+            .push(position.seq, chunk, position.is_final)
+            .map_err(invalid)?;
         if position.is_final {
             return Ok(uploads.remove(&position.id));
         }
@@ -521,12 +542,12 @@ impl Dispatcher {
         &self,
         session: &Arc<DeviceSession>,
         params: Value,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, ReplyError> {
         let params: CapabilitiesParams = parse(params)?;
         if params.api_generation != API_GENERATION {
-            return Err(RpcError {
+            return Err(ReplyError {
                 data: json!({ "apiGeneration": API_GENERATION }),
-                ..RpcError::new(
+                ..ReplyError::new(
                     ErrorCode::IncompatibleApi,
                     format!(
                         "this chro speaks device API generation {API_GENERATION}, the app {}; update the older side",
@@ -537,14 +558,14 @@ impl Dispatcher {
         }
         *session.client_capabilities.lock().unwrap() = params.client_capabilities;
         session.api_declared.store(true, Ordering::Release);
-        Ok(json!({ "apiGeneration": API_GENERATION, "capabilities": CAPABILITIES }))
+        Ok(json!({ "apiGeneration": API_GENERATION, "capabilities": HOST_CAPABILITIES }))
     }
 
     fn status(&self, session: &Arc<DeviceSession>) -> Value {
         let identity = self.inner.state.identity();
         json!({
             "apiGeneration": API_GENERATION,
-            "capabilities": CAPABILITIES,
+            "capabilities": HOST_CAPABILITIES,
             "machineName": self.inner.machine_name,
             "version": env!("CARGO_PKG_VERSION"),
             "runtimeId": identity.runtime_id,
@@ -556,16 +577,16 @@ impl Dispatcher {
         &self,
         session: &Arc<DeviceSession>,
         params: Value,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Value, ReplyError> {
         let params: TicketParams = parse(params)?;
         if !is_device_token(&params.device_token) {
-            return Err(RpcError::new(
+            return Err(ReplyError::new(
                 ErrorCode::InvalidArgument,
                 "deviceToken must be 48 to 128 lowercase hex characters",
             ));
         }
         if !session.grant.is_ticket {
-            return Err(RpcError::coded(
+            return Err(ReplyError::coded(
                 "not_a_ticket",
                 "only a connection opened with the QR ticket can exchange it",
             ));
@@ -575,10 +596,10 @@ impl Dispatcher {
         let exchanged =
             tokio::task::spawn_blocking(move || link.exchange_ticket(&grant, &params.device_token))
                 .await
-                .map_err(|err| RpcError::new(ErrorCode::Internal, err.to_string()))?;
+                .map_err(|err| ReplyError::new(ErrorCode::Internal, err.to_string()))?;
         match exchanged {
             Ok(device_id) => Ok(json!({ "deviceId": device_id })),
-            Err(err) => Err(RpcError::coded(err.code, err.message)),
+            Err(err) => Err(ReplyError::coded(err.code, err.message)),
         }
     }
 
@@ -591,12 +612,12 @@ impl Dispatcher {
         id: String,
         params: RequestParams,
         upload: Option<Vec<u8>>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), ReplyError> {
         let limits = self.inner.limits;
         let own = Arc::clone(&session.requests)
             .try_acquire_owned()
             .map_err(|_| {
-                RpcError::new(
+                ReplyError::new(
                     ErrorCode::RuntimeBusy,
                     format!(
                         "at most {} requests run at once per connection",
@@ -607,7 +628,7 @@ impl Dispatcher {
         let shared = Arc::clone(&self.inner.requests)
             .try_acquire_owned()
             .map_err(|_| {
-                RpcError::new(
+                ReplyError::new(
                     ErrorCode::RuntimeBusy,
                     format!("at most {} device requests run at once", limits.requests),
                 )
@@ -639,16 +660,16 @@ impl Dispatcher {
         params: RequestParams,
         upload: Option<Vec<u8>>,
     ) -> Vec<Outbound> {
-        let fail = |error: RpcError| vec![Outbound::Text(RpcReply::failure(id, error).to_json())];
+        let fail = |error: ReplyError| vec![Outbound::Text(failure(id, error).to_json())];
         let changes_state = params.method != "GET";
-        let request = match build_http_request(session.grant.device_id, params, upload) {
+        let request = match build_http_request(&session.grant, params, upload) {
             Ok(request) => request,
             Err(error) => return fail(error),
         };
         // The device's standing was checked when the frame arrived; a
         // change may have waited behind other frames since.
-        if changes_state && !self.still_standing(&session.grant).await {
-            return fail(RpcError::new(
+        if changes_state && !self.still_standing(&session.grant) {
+            return fail(ReplyError::new(
                 ErrorCode::Unauthorized,
                 "this device is no longer paired",
             ));
@@ -665,21 +686,16 @@ impl Dispatcher {
         match answered {
             Ok(Ok(frames)) => frames,
             Ok(Err(error)) => fail(error),
-            Err(_) => fail(RpcError::new(
+            Err(_) => fail(ReplyError::new(
                 ErrorCode::DeadlineExceeded,
                 format!("no answer within {} seconds", deadline.as_secs_f64()),
             )),
         }
     }
 
-    /// Whether `grant` still holds, read from the registry off the async
-    /// workers. Fails closed.
-    async fn still_standing(&self, grant: &DeviceGrant) -> bool {
-        let link = Arc::clone(&self.inner.link);
-        let grant = grant.clone();
-        tokio::task::spawn_blocking(move || link.standing(&grant))
-            .await
-            .is_ok_and(|standing| standing == Standing::Active)
+    /// Whether `grant` still holds in the registry.
+    fn still_standing(&self, grant: &DeviceGrant) -> bool {
+        self.inner.link.standing(grant) == Standing::Active
     }
 
     async fn subscribe(&self, session: &Arc<DeviceSession>, id: String, params: Value) {
@@ -690,15 +706,17 @@ impl Dispatcher {
         let source = match opened {
             Ok(source) => source,
             Err(error) => {
-                session.reply(RpcReply::failure(id, error)).await;
+                session.reply(failure(id, error)).await;
                 return;
             }
         };
         let subscription_id = Uuid::new_v4().to_string();
         session
-            .reply(RpcReply::streamed(
+            .reply(streamed(
                 &id,
-                json!({ "type": "ready", "subscriptionId": subscription_id }),
+                SubscriptionEvent::Ready {
+                    subscription_id: subscription_id.clone(),
+                },
             ))
             .await;
 
@@ -721,9 +739,9 @@ impl Dispatcher {
         &self,
         session: &DeviceSession,
         params: SubscribeParams,
-    ) -> Result<StreamSource, RpcError> {
+    ) -> Result<StreamSource, ReplyError> {
         if session.subscription_count() >= MAX_SUBSCRIPTIONS {
-            return Err(RpcError::new(
+            return Err(ReplyError::new(
                 ErrorCode::RuntimeBusy,
                 format!("at most {MAX_SUBSCRIPTIONS} subscriptions per connection"),
             ));
@@ -735,7 +753,7 @@ impl Dispatcher {
             .collect::<Result<HashMap<_, _>, _>>()?;
         match StreamSource::resolve(&self.inner.state, &params.stream, &stream_params).await {
             Ok(Some(source)) => Ok(source),
-            Ok(None) => Err(RpcError::new(
+            Ok(None) => Err(ReplyError::new(
                 ErrorCode::NotFound,
                 format!("no stream {}", params.stream),
             )),
@@ -743,7 +761,11 @@ impl Dispatcher {
         }
     }
 
-    fn unsubscribe(&self, session: &Arc<DeviceSession>, params: Value) -> Result<Value, RpcError> {
+    fn unsubscribe(
+        &self,
+        session: &Arc<DeviceSession>,
+        params: Value,
+    ) -> Result<Value, ReplyError> {
         let params: UnsubscribeParams = parse(params)?;
         match session
             .subscriptions
@@ -755,7 +777,7 @@ impl Dispatcher {
                 handle.abort();
                 Ok(json!({}))
             }
-            None => Err(RpcError::new(
+            None => Err(ReplyError::new(
                 ErrorCode::NotFound,
                 format!("no subscription {}", params.subscription_id),
             )),
@@ -777,9 +799,12 @@ async fn forward(
             Err(error) => {
                 tracing::warn!(subscription_id, error = %error.message, "phone stream ended");
                 session
-                    .reply(RpcReply::streamed(
+                    .reply(streamed(
                         request_id,
-                        json!({ "type": "end", "subscriptionId": subscription_id, "error": error }),
+                        SubscriptionEvent::End {
+                            subscription_id: subscription_id.to_owned(),
+                            error: Some(error),
+                        },
                     ))
                     .await;
                 return;
@@ -792,9 +817,12 @@ async fn forward(
         }
     }
     session
-        .reply(RpcReply::streamed(
+        .reply(streamed(
             request_id,
-            json!({ "type": "end", "subscriptionId": subscription_id }),
+            SubscriptionEvent::End {
+                subscription_id: subscription_id.to_owned(),
+                error: None,
+            },
         ))
         .await;
 }
@@ -806,11 +834,14 @@ fn stream_replies(
     subscription_id: &str,
     text: String,
     takes_parts: bool,
-) -> Result<Vec<String>, RpcError> {
+) -> Result<Vec<String>, ReplyError> {
     let data = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()));
-    let reply = RpcReply::streamed(
+    let reply = streamed(
         request_id,
-        json!({ "type": "message", "subscriptionId": subscription_id, "data": data }),
+        SubscriptionEvent::Message {
+            subscription_id: subscription_id.to_owned(),
+            data,
+        },
     )
     .to_json();
     if reply.len() <= MAX_JSON_REPLY_BYTES {
@@ -822,7 +853,7 @@ fn stream_replies(
         MAX_JSON_REPLY_BYTES
     };
     if !takes_parts || text.len() > limit {
-        return Err(RpcError::new(
+        return Err(ReplyError::new(
             ErrorCode::ReplyTooLarge,
             format!("a stream message exceeded {limit} bytes"),
         ));
@@ -833,9 +864,13 @@ fn stream_replies(
         .into_iter()
         .enumerate()
         .map(|(index, part)| {
-            RpcReply::streamed(
+            streamed(
                 request_id,
-                json!({ "type": "part", "subscriptionId": subscription_id, "text": part, "final": index == last }),
+                SubscriptionEvent::Part {
+                    subscription_id: subscription_id.to_owned(),
+                    text: part.to_owned(),
+                    last: index == last,
+                },
             )
             .to_json()
         })
@@ -858,21 +893,40 @@ fn split_on_char_boundaries(text: &str, max: usize) -> Vec<&str> {
     parts
 }
 
-fn require_api(session: &DeviceSession) -> Result<(), RpcError> {
+/// Who answers, on every reply.
+fn meta() -> ReplyMeta {
+    ReplyMeta {
+        runtime_id: crate::operator::meta().runtime_id,
+    }
+}
+
+fn success(id: impl Into<String>, result: Value) -> Reply {
+    Reply::success(id, result, meta())
+}
+
+fn failure(id: impl Into<String>, error: ReplyError) -> Reply {
+    Reply::failure(id, error, meta())
+}
+
+fn streamed(id: &str, event: SubscriptionEvent) -> Reply {
+    Reply::streamed(id, &event, meta())
+}
+
+fn require_api(session: &DeviceSession) -> Result<(), ReplyError> {
     if session.api_declared.load(Ordering::Acquire) {
         Ok(())
     } else {
-        Err(RpcError::new(
+        Err(ReplyError::new(
             ErrorCode::IncompatibleApi,
             "declare the device API generation with runtime.clientCapabilities.update first",
         ))
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, ReplyError> {
     let params = if params.is_null() { json!({}) } else { params };
     serde_json::from_value(params)
-        .map_err(|err| RpcError::new(ErrorCode::InvalidArgument, err.to_string()))
+        .map_err(|err| ReplyError::new(ErrorCode::InvalidArgument, err.to_string()))
 }
 
 fn token_matches(presented: &str, expected: &str) -> bool {
@@ -891,98 +945,39 @@ fn is_device_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn scalar(value: &Value) -> Result<String, RpcError> {
+fn scalar(value: &Value) -> Result<String, ReplyError> {
     match value {
         Value::String(text) => Ok(text.clone()),
         Value::Number(number) => Ok(number.to_string()),
         Value::Bool(flag) => Ok(flag.to_string()),
-        other => Err(RpcError::new(
+        other => Err(ReplyError::new(
             ErrorCode::InvalidArgument,
             format!("parameters must be strings, numbers or booleans, not {other}"),
         )),
     }
 }
 
-fn api_error(err: ApiError) -> RpcError {
+fn api_error(err: ApiError) -> ReplyError {
     match err {
         ApiError::NotFound | ApiError::Sqlx(sqlx::Error::RowNotFound) => {
-            RpcError::new(ErrorCode::NotFound, "not found")
+            ReplyError::new(ErrorCode::NotFound, "not found")
         }
-        ApiError::BadRequest(message) => RpcError::new(ErrorCode::InvalidArgument, message),
-        other => RpcError::new(ErrorCode::Internal, other.to_string()),
+        ApiError::BadRequest(message) => ReplyError::new(ErrorCode::InvalidArgument, message),
+        other => ReplyError::new(ErrorCode::Internal, other.to_string()),
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CapabilitiesParams {
-    client_capabilities: Vec<String>,
-    api_generation: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TicketParams {
-    device_token: String,
-}
-
-/// `request` parameters.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RequestParams {
-    /// `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.
-    pub method: String,
-    /// The URI path as sent on the wire: segments percent-encoded, no query.
-    pub path: String,
-    /// Query parameters; arrays repeat the key.
-    #[serde(default)]
-    pub query: Map<String, Value>,
-    /// JSON body.
-    #[serde(default)]
-    pub body: Option<Value>,
-    /// Makes a mutating `/v1` call safe to retry.
-    #[serde(default)]
-    pub request_id: Option<String>,
-    /// For uploads (binary frames only): the multipart part the body becomes.
-    #[serde(default)]
-    pub upload: Option<UploadPart>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct UploadPart {
-    pub field: String,
-    pub file_name: String,
-    pub content_type: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SubscribeParams {
-    /// A stream template, e.g. `/streams/tasks/:task_id/runs`.
-    stream: String,
-    /// Path and query parameters by name.
-    #[serde(default)]
-    params: Map<String, Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UnsubscribeParams {
-    subscription_id: String,
-}
-
 /// The `request` parameters of a finished upload's first header.
-fn upload_request(mut header: Map<String, Value>) -> Result<RequestParams, RpcError> {
+fn upload_request(mut header: Map<String, Value>) -> Result<RequestParams, ReplyError> {
     let params: RequestParams = parse(header.remove("params").unwrap_or(Value::Null))?;
     if params.upload.is_none() {
-        return Err(RpcError::new(
+        return Err(ReplyError::new(
             ErrorCode::InvalidArgument,
             "a binary request needs params.upload",
         ));
     }
     if params.body.is_some() {
-        return Err(RpcError::new(
+        return Err(ReplyError::new(
             ErrorCode::InvalidArgument,
             "an upload's body is the binary payload",
         ));
@@ -993,11 +988,11 @@ fn upload_request(mut header: Map<String, Value>) -> Result<RequestParams, RpcEr
 const MULTIPART_BOUNDARY: &str = "chro-device-upload-7f3c2b9e";
 
 fn build_http_request(
-    device_id: Uuid,
+    grant: &DeviceGrant,
     params: RequestParams,
     upload: Option<Vec<u8>>,
-) -> Result<Request, RpcError> {
-    let invalid = |message: String| RpcError::new(ErrorCode::InvalidArgument, message);
+) -> Result<Request, ReplyError> {
+    let invalid = |message: String| ReplyError::new(ErrorCode::InvalidArgument, message);
     let method = match params.method.as_str() {
         "GET" => Method::GET,
         "POST" => Method::POST,
@@ -1063,16 +1058,14 @@ fn build_http_request(
         }
     };
     let mut request = builder.body(body).map_err(|err| invalid(err.to_string()))?;
-    request
-        .extensions_mut()
-        .insert(DeviceAdmission { device_id });
+    admit(&mut request, grant);
     Ok(request)
 }
 
-fn multipart_body(part: &UploadPart, bytes: &[u8]) -> Result<Vec<u8>, RpcError> {
+fn multipart_body(part: &UploadPart, bytes: &[u8]) -> Result<Vec<u8>, ReplyError> {
     let safe = |value: &str| !value.contains(['"', '\r', '\n']);
     if !safe(&part.field) || !safe(&part.file_name) || !safe(&part.content_type) {
-        return Err(RpcError::new(
+        return Err(ReplyError::new(
             ErrorCode::InvalidArgument,
             "upload field, fileName and contentType must not contain quotes or line breaks",
         ));
@@ -1110,11 +1103,19 @@ fn is_text(content_type: &str) -> bool {
 /// Turn a router response into reply frames: JSON as one text reply
 /// `{status, body}`, text as `{status, contentType, text}`, anything else
 /// (and text too large for one reply) as binary frames.
-async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, RpcError> {
-    if response.extensions().get::<DeviceForbidden>().is_some() {
-        return Err(RpcError::new(
+async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, ReplyError> {
+    if let Some(refusal) = response.extensions().get::<DeviceForbidden>() {
+        return Err(ReplyError::new(
             ErrorCode::Forbidden,
-            "this endpoint is not available to paired devices",
+            match refusal {
+                DeviceForbidden::NotListed => {
+                    "this endpoint is not available to paired devices".to_owned()
+                }
+                DeviceForbidden::MissingScope(scope) => format!(
+                    "this device was not granted {} when it was paired",
+                    scope.as_str()
+                ),
+            },
         ));
     }
     let status = response.status().as_u16();
@@ -1126,7 +1127,7 @@ async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, RpcError>
     let bytes = axum::body::to_bytes(response.into_body(), MAX_BINARY_REPLY_BYTES)
         .await
         .map_err(|_| {
-            RpcError::new(
+            ReplyError::new(
                 ErrorCode::ReplyTooLarge,
                 format!("the reply exceeds {MAX_BINARY_REPLY_BYTES} bytes"),
             )
@@ -1134,19 +1135,19 @@ async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, RpcError>
 
     if bytes.is_empty() {
         return Ok(vec![Outbound::Text(
-            RpcReply::success(id, json!({ "status": status, "body": Value::Null })).to_json(),
+            success(id, json!({ "status": status, "body": Value::Null })).to_json(),
         )]);
     }
     if content_type.as_deref().is_some_and(is_json) {
         if bytes.len() > MAX_JSON_REPLY_BYTES {
-            return Err(RpcError::new(
+            return Err(ReplyError::new(
                 ErrorCode::ReplyTooLarge,
                 format!("the reply exceeds {MAX_JSON_REPLY_BYTES} bytes"),
             ));
         }
         if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
             return Ok(vec![Outbound::Text(
-                RpcReply::success(id, json!({ "status": status, "body": body })).to_json(),
+                success(id, json!({ "status": status, "body": body })).to_json(),
             )]);
         }
     }
@@ -1154,7 +1155,7 @@ async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, RpcError>
     if content_type.as_deref().is_some_and(is_text) && bytes.len() <= MAX_JSON_REPLY_BYTES {
         if let Ok(text) = std::str::from_utf8(&bytes) {
             return Ok(vec![Outbound::Text(
-                RpcReply::success(
+                success(
                     id,
                     json!({ "status": status, "contentType": content_type, "text": text }),
                 )
@@ -1162,17 +1163,12 @@ async fn answer(id: &str, response: Response) -> Result<Vec<Outbound>, RpcError>
             )]);
         }
     }
-    let mut first = Map::new();
-    first.insert("ok".into(), json!(true));
-    first.insert(
-        "result".into(),
-        json!({
-            "status": status,
-            "contentType": content_type.unwrap_or_else(|| "application/octet-stream".into()),
-            "contentLength": bytes.len(),
-        }),
-    );
-    Ok(binary::reply_frames(id, first, &bytes)
+    let head = binary::ReplyHead {
+        status,
+        content_type: content_type.unwrap_or_else(|| "application/octet-stream".into()),
+        content_length: bytes.len(),
+    };
+    Ok(binary::frames(id, head.envelope(), &bytes)
         .into_iter()
         .map(Outbound::Binary)
         .collect())
@@ -1234,6 +1230,16 @@ mod tests {
         assert!(!is_text("image/png"));
     }
 
+    fn grant(device_id: Uuid) -> DeviceGrant {
+        DeviceGrant {
+            device_id,
+            token: String::new(),
+            revision: 1,
+            is_ticket: false,
+            scopes: Scope::ALL.to_vec(),
+        }
+    }
+
     fn params(value: Value) -> RequestParams {
         serde_json::from_value(value).unwrap()
     }
@@ -1242,7 +1248,7 @@ mod tests {
     fn requests_carry_the_device_admission_and_encoded_query() {
         let device_id = Uuid::new_v4();
         let request = build_http_request(
-            device_id,
+            &grant(device_id),
             params(json!({
                 "method": "GET",
                 "path": "/rpc/projects/p/search",
@@ -1273,7 +1279,8 @@ mod tests {
             json!({"method": "GET", "path": "/v1/sta tus"}),
             json!({"method": "GET", "path": "/v1/status", "query": {"x": {"y": 1}}}),
         ] {
-            let error = build_http_request(Uuid::nil(), params(bad.clone()), None).unwrap_err();
+            let error =
+                build_http_request(&grant(Uuid::nil()), params(bad.clone()), None).unwrap_err();
             assert_eq!(error.code, "invalid_argument", "{bad}");
         }
     }
@@ -1281,7 +1288,7 @@ mod tests {
     #[test]
     fn uploads_become_one_multipart_part() {
         let request = build_http_request(
-            Uuid::nil(),
+            &grant(Uuid::nil()),
             params(json!({
                 "method": "POST",
                 "path": "/rpc/images/upload",

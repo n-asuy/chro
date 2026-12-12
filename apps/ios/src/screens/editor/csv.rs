@@ -1,8 +1,7 @@
-//! The spreadsheet editor of `.csv` / `.tsv` (SwiftUI app:
-//! Editor/CSVFileView.swift; csv-editor.tsx): a sticky header row, tap a
-//! cell to select it, tap it again to edit; the More sheet adds and deletes
-//! rows and columns. Edits save through the text document. The table rules
-//! are the desktop's `editor_view::CsvGrid`.
+//! The spreadsheet editor of `.csv` / `.tsv` (csv-editor.tsx): a sticky header
+//! row, tap a cell to select it, tap it again to edit; the More sheet adds and
+//! deletes rows and columns. Edits save through the text document. The table
+//! rules are the desktop's `editor_view::CsvGrid`.
 use super::document::{Document, Phase};
 use super::{editor_status, file_nav_bar};
 use crate::screens::dock::Panels;

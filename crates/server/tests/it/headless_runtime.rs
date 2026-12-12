@@ -81,3 +81,17 @@ async fn a_debug_server_writes_its_assets_under_chro_asset_dir() {
         })
         .await;
 }
+
+#[test]
+fn headless_recording_under_parallel_load() {
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    a_debug_server_writes_its_assets_under_chro_asset_dir();
+                    standalone_boot_needs_no_api_token_and_records_the_whole_surface();
+                }
+            });
+        }
+    });
+}

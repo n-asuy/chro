@@ -6,7 +6,6 @@ use axum::{
     Json,
 };
 use config::settings::{self as registry, Kind, Setting, SettingError, SETTINGS};
-use runtime::Runtime;
 use server_contract::operator::api::{SetSetting, SettingKind, SettingList, SettingView};
 
 use super::{V1Error, V1Result, V1};

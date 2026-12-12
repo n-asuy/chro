@@ -1,6 +1,5 @@
-//! The settings building blocks (settings-section.tsx, settings-row.tsx; the
-//! SwiftUI app's SettingsComponents.swift) and the sheet chrome the settings
-//! and system sheets share.
+//! The settings building blocks (settings-section.tsx, settings-row.tsx) and
+//! the sheet chrome the settings and system sheets share.
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::{icon, text};
 use gpui::{
@@ -31,8 +30,8 @@ pub fn select_border(p: &Palette) -> Hsla {
     faded(p.border, 0.6)
 }
 
-/// Inter's own line height (ascender plus descender), which SwiftUI's `Text`
-/// uses where a style names none; GPUI's default is 1.618.
+/// Inter's own line height (ascender plus descender), used where a style
+/// names none; GPUI's default is 1.618.
 pub const NATURAL_LINE_HEIGHT: f32 = 1.21;
 
 /// The root of a settings or system screen: lines at Inter's own height.

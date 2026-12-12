@@ -1,8 +1,6 @@
-//! What a reply's text names, on the session screen (SwiftUI app:
-//! Session/ReplyImages.swift, Diagrams/DiagramBlock.swift, DiagramViewer.swift,
-//! Files/PathLinks.swift, Session/SessionSheets.swift `PromptImageViewer`):
-//! path links that open the file or the dock, the images a reply shows, its
-//! Mermaid diagrams, and the full-screen viewers of an image and a diagram.
+//! What a reply's text names, on the session screen: path links that open the
+//! file or the dock, the images a reply shows, its Mermaid diagrams, and the
+//! full-screen viewers of an image and a diagram.
 use super::colors::alpha;
 use super::markdown::ReplyHost;
 use super::SessionScreen;
@@ -660,6 +658,7 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
             .flex()
             .flex_col()
             .bg(gpui::black())
+            .occlude()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -767,6 +766,7 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
                 .absolute()
                 .inset_0()
                 .bg(ground)
+                .occlude()
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()

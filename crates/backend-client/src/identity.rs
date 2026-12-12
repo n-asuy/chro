@@ -4,34 +4,12 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const SERVER_IDENTITY_ENV: &str = "CHRO_GPUI_SERVER_IDENTITY";
-const BASELINE_JSON: &str = include_str!("../data/baseline.json");
-
 pub use backend_protocol::identity::{
     IdentityPolicy, ServerIdentityManifest, VerifiedServerIdentity,
 };
-
-#[derive(Debug, Deserialize)]
-struct Baseline {
-    schema_version: u32,
-    source: BaselineSource,
-    contract: BaselineContract,
-}
-
-#[derive(Debug, Deserialize)]
-struct BaselineSource {
-    commit: String,
-    server_version: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct BaselineContract {
-    revision: String,
-    fingerprint_sha256: String,
-}
 
 pub fn manifest_path_for(binary: &Path) -> Result<PathBuf> {
     if let Ok(path) = std::env::var(SERVER_IDENTITY_ENV) {
@@ -71,17 +49,15 @@ pub fn verify_server_binary(
         return Ok(None);
     }
 
-    let baseline: Baseline = serde_json::from_str(BASELINE_JSON).context("decode baseline JSON")?;
-    if baseline.schema_version != 1 {
-        bail!(
-            "unsupported embedded baseline schema {}",
-            baseline.schema_version
-        );
-    }
     let manifest_path = manifest_path_for(binary)?;
+    // Manifests attest an optional packaged binary. Protocol admission is
+    // always checked on the authenticated running server, embedded or external.
+    if !manifest_path.exists() && std::env::var_os(SERVER_IDENTITY_ENV).is_none() {
+        return Ok(None);
+    }
     let manifest_bytes = std::fs::read(&manifest_path).with_context(|| {
         format!(
-            "required backend identity manifest not found: {}; prepare the pinned server before launch",
+            "could not read backend identity manifest: {}",
             manifest_path.display()
         )
     })?;
@@ -98,29 +74,11 @@ pub fn verify_server_binary(
             manifest.schema_version
         );
     }
-    if manifest.source_commit != baseline.source.commit {
+    if manifest.contract_revision != server_contract::CONTRACT_REV {
         bail!(
-            "backend source revision mismatch: expected {}, got {}",
-            baseline.source.commit,
-            manifest.source_commit
-        );
-    }
-    if manifest.server_version != baseline.source.server_version {
-        bail!(
-            "backend version mismatch: expected {}, got {}",
-            baseline.source.server_version,
-            manifest.server_version
-        );
-    }
-    if manifest.contract_revision != baseline.contract.revision
-        || manifest.contract_fingerprint_sha256 != baseline.contract.fingerprint_sha256
-    {
-        bail!(
-            "backend contract mismatch: expected {} ({}), got {} ({})",
-            baseline.contract.revision,
-            baseline.contract.fingerprint_sha256,
-            manifest.contract_revision,
-            manifest.contract_fingerprint_sha256
+            "backend contract mismatch: expected {}, got {}",
+            server_contract::CONTRACT_REV,
+            manifest.contract_revision
         );
     }
 
@@ -202,15 +160,11 @@ mod tests {
     fn verified_fixture() -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let baseline: Baseline = serde_json::from_str(BASELINE_JSON).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let binary = directory.path().join("chro-server");
         std::fs::write(
             &binary,
-            format!(
-                "#!/bin/sh\nprintf 'chro {}\\n'\n",
-                baseline.source.server_version
-            ),
+            format!("#!/bin/sh\nprintf 'chro {}\\n'\n", "0.1.999".to_owned()),
         )
         .unwrap();
         let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
@@ -219,10 +173,10 @@ mod tests {
 
         let manifest = ServerIdentityManifest {
             schema_version: 1,
-            source_commit: baseline.source.commit,
-            server_version: baseline.source.server_version,
-            contract_revision: baseline.contract.revision,
-            contract_fingerprint_sha256: baseline.contract.fingerprint_sha256,
+            source_commit: "a-current-source-commit".into(),
+            server_version: "0.1.999".to_owned(),
+            contract_revision: server_contract::CONTRACT_REV.into(),
+            contract_fingerprint_sha256: "not-a-version-whitelist".into(),
             binary_sha256: sha256_file(&binary).unwrap(),
         };
         std::fs::write(
@@ -280,18 +234,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn strict_policy_accepts_only_the_pinned_executable_and_manifest() {
+    fn compatible_policy_accepts_current_contract_from_any_release() {
         let (_directory, binary) = verified_fixture();
-        let identity = verify_server_binary(&binary, IdentityPolicy::StrictBaseline)
+        let identity = verify_server_binary(&binary, IdentityPolicy::CompatibleContract)
             .unwrap()
             .unwrap();
         assert_eq!(identity.binary_sha256, sha256_file(&binary).unwrap());
-        assert_eq!(identity.server_version, "0.1.47");
+        assert_eq!(identity.server_version, "0.1.999");
     }
 
     #[cfg(unix)]
     #[test]
-    fn strict_policy_rejects_a_source_revision_mismatch() {
+    fn compatible_policy_accepts_a_different_source_revision() {
         let (_directory, binary) = verified_fixture();
         let manifest_path = binary.with_file_name("chro-server.identity.json");
         let mut manifest: ServerIdentityManifest =
@@ -299,17 +253,20 @@ mod tests {
         manifest.source_commit = "0000000000000000000000000000000000000000".into();
         std::fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 
-        let error = verify_server_binary(&binary, IdentityPolicy::StrictBaseline).unwrap_err();
-        assert!(error.to_string().contains("source revision mismatch"));
+        assert!(
+            verify_server_binary(&binary, IdentityPolicy::CompatibleContract)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn strict_policy_rejects_a_modified_executable() {
+    fn compatible_policy_rejects_a_modified_executable() {
         let (_directory, binary) = verified_fixture();
-        std::fs::write(&binary, "#!/bin/sh\nprintf 'chro 0.1.47\\n'\n# changed\n").unwrap();
+        std::fs::write(&binary, "#!/bin/sh\nprintf 'chro 0.1.999\\n'\n# changed\n").unwrap();
 
-        let error = verify_server_binary(&binary, IdentityPolicy::StrictBaseline).unwrap_err();
+        let error = verify_server_binary(&binary, IdentityPolicy::CompatibleContract).unwrap_err();
         assert!(error.to_string().contains("binary checksum mismatch"));
     }
 }

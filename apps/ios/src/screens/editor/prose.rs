@@ -1,10 +1,9 @@
-//! The prose layout of Markdown and text (SwiftUI app: Editor/
-//! ProseFileView.swift, PropertiesBlock.swift and FileDiagram.swift; the
-//! mock's `proseEditor`, the desktop's live-preview editor): the title that
-//! renames the file, the frontmatter properties, and the body where each
-//! line renders until it is tapped, then edits as its Markdown source. The
-//! lines of a diagram render as one. The properties' code button swaps to
-//! the source layout, the whole file in the code editor.
+//! The prose layout of Markdown and text (the mock's `proseEditor`, the
+//! desktop's live-preview editor): the title that renames the file, the
+//! frontmatter properties, and the body where each line renders until it is
+//! tapped, then edits as its Markdown source. The lines of a diagram render as
+//! one. The properties' code button swaps to the source layout, the whole file
+//! in the code editor.
 use super::document::{Document, Phase, DEFAULT_FONT_SIZE};
 use super::text_view::{Layout, TextView};
 use super::{editor_status, file_nav_bar, tool_button};

@@ -6,7 +6,7 @@ for `apps/desktop`, its local `packaging/` directory, and this repository's
 and its credential requirement were removed. Since 2026-12-09 the workspace
 gate runs through `scripts/ci-rust-workspace.sh` and Windows packaging checks
 signatures through `scripts/verify-windows-signature.ps1`, and the release
-signs Windows builds through Azure Artifact Signing, as in the repository. The snapshots are read as text
+signs Windows builds through Azure Artifact Signing and updater files through `scripts/sign-updater.sh`, as in the repository. The snapshots are read as text
 by the packaging policy regression test; they are never executed.
 
 The test copies these inputs to a temporary repository and verifies that

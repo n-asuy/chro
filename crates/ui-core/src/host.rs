@@ -28,6 +28,7 @@ use futures::Stream;
 
 #[cfg(feature = "contract-tests")]
 pub mod contract_tests;
+pub mod traffic;
 
 pub type HostFuture<T> = Pin<Box<dyn Future<Output = Result<T, HostError>> + 'static>>;
 pub type HostStream<T> = Pin<Box<dyn Stream<Item = Result<T, HostError>> + 'static>>;

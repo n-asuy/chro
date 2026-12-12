@@ -24,32 +24,13 @@ use tokio::{
     sync::{Mutex, oneshot},
 };
 
-use crate::executors::{ExecutorError, ExecutorExitResult};
+use crate::executors::{ExecutorError, OutcomeSender, RunOutcome};
 
 #[derive(Debug)]
 pub enum PendingResponse {
     Result(Value),
     Error(JSONRPCError),
     Shutdown,
-}
-
-#[derive(Clone)]
-pub struct ExitSignalSender {
-    inner: Arc<Mutex<Option<oneshot::Sender<ExecutorExitResult>>>>,
-}
-
-impl ExitSignalSender {
-    pub fn new(sender: oneshot::Sender<ExecutorExitResult>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Some(sender))),
-        }
-    }
-
-    pub async fn send_exit_signal(&self, result: ExecutorExitResult) {
-        if let Some(sender) = self.inner.lock().await.take() {
-            let _ = sender.send(result);
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -62,11 +43,15 @@ pub struct JsonRpcPeer {
 impl JsonRpcPeer {
     /// Streams are taken as trait objects rather than process pipes so the peer
     /// can be driven over an in-memory pair in tests.
+    ///
+    /// The turn's outcome is reported when a notification ends it. Output
+    /// that ends first (end of file, a read error, a callback failure)
+    /// reports nothing: the agent stopped without finishing its turn.
     pub fn spawn(
         stdin: impl AsyncWrite + Send + Unpin + 'static,
         stdout: impl AsyncRead + Send + Unpin + 'static,
         callbacks: Arc<dyn JsonRpcCallbacks>,
-        exit_tx: ExitSignalSender,
+        outcome: OutcomeSender,
     ) -> Self {
         let peer = Self {
             stdin: Arc::new(Mutex::new(Box::new(stdin))),
@@ -133,11 +118,12 @@ impl JsonRpcPeer {
                                     .on_notification(&reader_peer, line, notification)
                                     .await
                                 {
-                                    Ok(true) => break,
-                                    Ok(false) => {}
-                                    Err(_) => {
+                                    Ok(Some(ended)) => {
+                                        outcome.report(ended);
                                         break;
                                     }
+                                    Ok(None) => {}
+                                    Err(_) => break,
                                 }
                             }
                             Err(_) => {
@@ -154,7 +140,7 @@ impl JsonRpcPeer {
                 }
             }
 
-            exit_tx.send_exit_signal(ExecutorExitResult::Success).await;
+            drop(outcome);
             let _ = reader_peer.shutdown().await;
         });
 
@@ -273,12 +259,114 @@ pub trait JsonRpcCallbacks: Send + Sync {
         error: &JSONRPCError,
     ) -> Result<(), ExecutorError>;
 
+    /// Handle a notification. `Some` ends the turn with that outcome.
     async fn on_notification(
         &self,
         peer: &JsonRpcPeer,
         raw: &str,
         notification: JSONRPCNotification,
-    ) -> Result<bool, ExecutorError>;
+    ) -> Result<Option<RunOutcome>, ExecutorError>;
 
     async fn on_non_json(&self, _raw: &str) -> Result<(), ExecutorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    use super::*;
+    use crate::executors::{OutcomeSender, RunOutcome};
+
+    /// Ends the turn on a `turn/completed` notification and logs nothing.
+    struct EndsOnTurnCompleted;
+
+    #[async_trait]
+    impl JsonRpcCallbacks for EndsOnTurnCompleted {
+        async fn on_request(
+            &self,
+            _peer: &JsonRpcPeer,
+            _raw: &str,
+            _request: JSONRPCRequest,
+        ) -> Result<(), ExecutorError> {
+            Ok(())
+        }
+
+        async fn on_response(
+            &self,
+            _peer: &JsonRpcPeer,
+            _raw: &str,
+            _response: &JSONRPCResponse,
+        ) -> Result<(), ExecutorError> {
+            Ok(())
+        }
+
+        async fn on_error(
+            &self,
+            _peer: &JsonRpcPeer,
+            _raw: &str,
+            _error: &JSONRPCError,
+        ) -> Result<(), ExecutorError> {
+            Ok(())
+        }
+
+        async fn on_notification(
+            &self,
+            _peer: &JsonRpcPeer,
+            _raw: &str,
+            notification: JSONRPCNotification,
+        ) -> Result<Option<RunOutcome>, ExecutorError> {
+            Ok((notification.method == "turn/completed").then_some(RunOutcome::Succeeded))
+        }
+
+        async fn on_non_json(&self, _raw: &str) -> Result<(), ExecutorError> {
+            Ok(())
+        }
+    }
+
+    fn start() -> (tokio::io::DuplexStream, crate::executors::OutcomeReceiver) {
+        let (agent_stdout, peer_stdout) = duplex(4096);
+        let (peer_stdin, _agent_stdin) = duplex(4096);
+        let (outcome, receiver) = OutcomeSender::channel();
+        JsonRpcPeer::spawn(
+            peer_stdin,
+            peer_stdout,
+            Arc::new(EndsOnTurnCompleted),
+            outcome,
+        );
+        (agent_stdout, receiver)
+    }
+
+    #[tokio::test]
+    async fn output_ending_before_the_turn_completes_reports_no_outcome() {
+        let (mut agent_stdout, receiver) = start();
+        agent_stdout
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        drop(agent_stdout);
+
+        let reported = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("the reader must finish at end of output");
+        assert!(
+            reported.is_err(),
+            "end of output is not a verdict, got {reported:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_notification_reports_its_outcome() {
+        let (mut agent_stdout, receiver) = start();
+        agent_stdout
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{}}\n")
+            .await
+            .unwrap();
+
+        let reported = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("the verdict must arrive");
+        assert_eq!(reported, Ok(RunOutcome::Succeeded));
+    }
 }

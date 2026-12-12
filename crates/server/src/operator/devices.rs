@@ -114,6 +114,7 @@ mod tests {
             paired_at: 0,
             last_seen_at: None,
             last_source: None,
+            scopes: Vec::new(),
         }
     }
 

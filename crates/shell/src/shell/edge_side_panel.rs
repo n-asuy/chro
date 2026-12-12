@@ -277,7 +277,12 @@ impl EdgeSidePanel {
 }
 
 impl ChroShell {
-    pub(super) fn dock_edge_panel_frame(&mut self, window: &Window, force: bool) {
+    pub(super) fn dock_edge_panel_frame(
+        &mut self,
+        window: &Window,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let card_shown = matches!(
             self.edge.panel,
             crate::edge::model::Panel::Session(_)
@@ -290,7 +295,7 @@ impl ChroShell {
         let was_open = self.session_cards.side_panel.is_open();
         SidePanelHistory::keep_beside(&mut self.session_cards.side_panel.history, card.as_ref());
         if was_open && !self.session_cards.side_panel.is_open() {
-            self.reset_edge_side_panel();
+            self.reset_edge_side_panel(cx);
         }
         let panel_open = self.session_cards.side_panel.is_open();
         if force || self.session_cards.side_panel.docked_open != Some(panel_open) {
@@ -337,7 +342,14 @@ impl ChroShell {
             }
         }
     }
-    pub(super) fn check_edge_native_failure(&mut self, cx: &mut Context<Self>) {
+    /// The panel's file, shown in a viewer that cannot read it, goes to its
+    /// own app. The diff view reads it through the diff instead.
+    pub(super) fn edge_panel_file_failed(
+        &mut self,
+        resource: &FileResourceKey,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.session_cards.side_panel.rendered_mode == Some(FileViewMode::Diff) {
             return;
         }
@@ -346,26 +358,27 @@ impl ChroShell {
         else {
             return;
         };
+        if self.file_resource(&path, Some(run)).as_ref() != Some(resource) {
+            return;
+        }
+        self.edge_hand_off(&path, error, cx);
+        cx.notify();
+    }
+
+    /// The image the panel shows already failed to load.
+    fn check_edge_panel_image(&mut self, cx: &mut Context<Self>) {
+        let Some(SidePanelTarget::File { run, path, .. }) =
+            self.session_cards.side_panel.current().cloned()
+        else {
+            return;
+        };
         let Some(resource) = self.file_resource(&path, Some(run)) else {
             return;
         };
-        let error = self
-            .file_native_views
-            .borrow()
-            .get(&resource)
-            .and_then(|v| v.take_error())
-            .or_else(|| {
-                self.file_codemirror_sessions
-                    .get(&resource)
-                    .and_then(|s| s.native_view.take_error())
-            })
-            .or_else(|| match self.file_image_states.get(&resource) {
-                Some(FileImageState::Failed { error, .. }) => Some(error.clone()),
-                _ => None,
-            });
-        if let Some(error) = error {
-            self.edge_hand_off(&path, &error, cx);
-            cx.notify();
+        if let Some(FileImageState::Failed { error, .. }) =
+            self.file_image_states.get(&resource).cloned()
+        {
+            self.edge_panel_file_failed(&resource, &error, cx);
         }
     }
     /// The session the edge card shows, typed like the runs that own targets.
@@ -379,16 +392,18 @@ impl ChroShell {
         if closed {
             self.session_cards.side_panel.request += 1;
             self.api.set_panel_diff_scope(None);
+            self.release_unused_documents(cx);
             cx.notify();
         }
         closed
     }
-    pub(super) fn reset_edge_side_panel(&mut self) {
+    pub(super) fn reset_edge_side_panel(&mut self, cx: &mut Context<Self>) {
         self.session_cards.side_panel.history = None;
         self.session_cards.side_panel.handoffs.clear();
         self.session_cards.side_panel.request += 1;
         self.session_cards.side_panel.notice = None;
         self.api.set_panel_diff_scope(None);
+        self.release_unused_documents(cx);
     }
     /// A file or folder named in the card's conversation.
     pub(super) fn edge_open_file(
@@ -425,7 +440,7 @@ impl ChroShell {
         let run = run.or_else(|| {
             self.session_cards
                 .active_card
-                .and_then(|id| self.selected_run_id_for_tab(id))
+                .and_then(|id| self.selected_run_id_for_tab(id, cx))
         });
         let Some(run) = run else {
             self.session_cards.side_panel.notice =
@@ -435,7 +450,7 @@ impl ChroShell {
         };
         let (path, line, column) = crate::open_target::position(input.trim());
         let absolute = match resolve_panel_path(self.file_resource(path, Some(run)), |resource| {
-            self.local_file_resource_path(&resource)
+            self.local_file_resource_path(&resource, cx)
         }) {
             Ok(path) => path,
             Err(error) => {
@@ -448,7 +463,7 @@ impl ChroShell {
         let absolute = absolute.to_string_lossy().into_owned();
         // The backend says whether the target is a folder and where it really
         // is; a file whose type its name does not tell is read from the start.
-        let task = self.run_by_id(run).map(|run| run.task_id);
+        let task = self.run_by_id(run, cx).map(|run| run.task_id);
         let backend = self.backend();
         let host = self.host.clone();
         cx.spawn(async move |shell, cx| {
@@ -664,7 +679,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let absolute = match resolve_panel_path(self.file_resource(&path, Some(run)), |resource| {
-            self.local_file_resource_path(&resource)
+            self.local_file_resource_path(&resource, cx)
         }) {
             Ok(path) => path,
             Err(error) => {
@@ -698,7 +713,11 @@ impl ChroShell {
         let card = self.edge_card_session();
         // The session whose run the target reads through; the card's own
         // while that run is not loaded.
-        let Some(owner) = self.run_by_id(target.run()).map(|run| run.task_id).or(card) else {
+        let Some(owner) = self
+            .run_by_id(target.run(), cx)
+            .map(|run| run.task_id)
+            .or(card)
+        else {
             return;
         };
         let side_panel = &mut self.session_cards.side_panel;
@@ -725,6 +744,7 @@ impl ChroShell {
         let Some(target) = self.session_cards.side_panel.current().cloned() else {
             return;
         };
+        self.check_edge_panel_image(cx);
         self.api
             .set_panel_diff_scope(Some((target.run(), target.scope())));
         let kind = match target {
@@ -764,7 +784,8 @@ impl ChroShell {
         } else {
             self.session_cards.side_panel.tab = Some(Tab::new(kind));
         }
-        self.ensure_open_file_documents();
+        self.release_unused_documents(cx);
+        self.ensure_open_file_documents(cx);
         self.ensure_workbooks(cx);
         self.ensure_open_file_images(cx);
         cx.notify();
@@ -786,6 +807,7 @@ impl ChroShell {
         &self,
         path: &str,
         run: Option<backend_protocol::RunId>,
+        cx: &App,
     ) -> bool {
         let Some(SidePanelTarget::File {
             run: shown_run,
@@ -800,7 +822,7 @@ impl ChroShell {
         }
         let (path, _, _) = crate::open_target::position(path);
         self.file_resource(path, run)
-            .and_then(|r| self.local_file_resource_path(&r))
+            .and_then(|r| self.local_file_resource_path(&r, cx))
             .is_some_and(|path| {
                 normalize_execution_path(&path.to_string_lossy()) == normalize_execution_path(shown)
             })
@@ -849,8 +871,13 @@ impl ChroShell {
             .into_any_element()
     }
     /// The relative path of a file in its run's worktree, as the diff names it.
-    fn edge_panel_worktree_path(&self, run: backend_protocol::RunId, path: &str) -> Option<String> {
-        self.run_by_id(run)
+    fn edge_panel_worktree_path(
+        &self,
+        run: backend_protocol::RunId,
+        path: &str,
+        cx: &App,
+    ) -> Option<String> {
+        self.run_by_id(run, cx)
             .and_then(|r| r.workspace_path.as_deref())
             .and_then(|root| relative_to_workspace_root(path, root))
     }
@@ -874,11 +901,11 @@ impl ChroShell {
                 let branch = self
                     .edge_current_task()
                     .and_then(|id| id.parse().ok())
-                    .and_then(|id| self.task_for_ui(id))
+                    .and_then(|id| self.sessions.read(cx).display_task(id))
                     .and_then(|task| task.branch)
                     .unwrap_or_default();
                 let target = self
-                    .run_by_id(run)
+                    .run_by_id(run, cx)
                     .and_then(|run| run.target_branch.clone())
                     .unwrap_or_default();
                 self.text_with(
@@ -898,7 +925,7 @@ impl ChroShell {
             }
             Some(diffs) => {
                 let has_workspace = self
-                    .run_by_id(run)
+                    .run_by_id(run, cx)
                     .is_some_and(|r| r.workspace_path.is_some());
                 let list = edge_change_list(
                     &mut self.session_cards.side_panel.changes,
@@ -909,7 +936,7 @@ impl ChroShell {
                 let (rows, scroll) = (list.rows.clone(), list.scroll.clone());
                 let (added, deleted) = crate::session_card::diff_stat_labels(list.totals);
                 let scrollbar = scroll.0.borrow().base_handle.clone();
-                let shell = cx.entity();
+                let shell = cx.weak_entity();
                 div()
                     .size_full()
                     .flex()
@@ -937,14 +964,16 @@ impl ChroShell {
                                     "edge-change-list",
                                     rows.len(),
                                     move |range, _window, cx| {
-                                        shell.update(cx, |shell, cx| {
-                                            rows[range]
-                                                .iter()
-                                                .map(|row| {
-                                                    shell.edge_change_row(run, scope, row, cx)
-                                                })
-                                                .collect::<Vec<_>>()
-                                        })
+                                        shell
+                                            .update(cx, |shell, cx| {
+                                                rows[range]
+                                                    .iter()
+                                                    .map(|row| {
+                                                        shell.edge_change_row(run, scope, row, cx)
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_else(|_| Vec::new())
                                     },
                                 )
                                 .track_scroll(&scroll)
@@ -1075,7 +1104,7 @@ impl ChroShell {
                 ..
             } => {
                 let resource = self.file_resource(path, Some(*run));
-                let relative = self.edge_panel_worktree_path(*run, path);
+                let relative = self.edge_panel_worktree_path(*run, path, cx);
                 let diffs = self.api.panel_diffs(*run, *scope);
                 let loading = relative.is_some() && diffs.is_none();
                 let diff = relative.as_ref().and_then(|relative| {
@@ -1090,7 +1119,9 @@ impl ChroShell {
                 let mode = crate::open_target::current_mode(&modes, entry.mode);
                 self.session_cards.side_panel.rendered_mode = Some(mode);
                 if mode != FileViewMode::Diff {
-                    let state = resource.as_ref().and_then(|r| self.file_documents.get(r));
+                    let state = resource
+                        .as_ref()
+                        .and_then(|r| self.documents.read(cx).get(r));
                     let failure = match state {
                         Some(FileDocumentState::Failed(error)) => Some(error.clone()),
                         _ => None,
@@ -1273,7 +1304,7 @@ impl ChroShell {
         let Some(task) = self
             .edge_current_task()
             .and_then(|id| id.parse().ok())
-            .and_then(|id| self.task_for_ui(id))
+            .and_then(|id| self.sessions.read(cx).display_task(id))
         else {
             return;
         };

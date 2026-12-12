@@ -103,8 +103,9 @@ impl Render for ChroShell {
                 .active_project()
                 .and_then(|active| active.server_project_id)
                 .and_then(|id| {
-                    self.session_state
-                        .backend_projects
+                    self.sessions
+                        .read(cx)
+                        .backend_projects()
                         .iter()
                         .find(|project| project.id == id)
                 })
@@ -116,7 +117,11 @@ impl Render for ChroShell {
                 .and_then(|tab| match &tab.kind {
                     TabKind::Session {
                         task_id: Some(id), ..
-                    } => self.task_for_ui(*id).map(|task| task.title),
+                    } => self
+                        .sessions
+                        .read(cx)
+                        .display_task(*id)
+                        .map(|task| task.title),
                     TabKind::File { .. } => Some(tab.title.clone()),
                     _ => None,
                 });
@@ -139,7 +144,7 @@ impl Render for ChroShell {
             self.ensure_archived_limit_blur(window, cx);
             self.ensure_empty_pane_composers(cx);
             self.sync_inbox(cx);
-            self.sync_directory_requests();
+            self.sync_directory_requests(cx);
         }
         self.document_selection.borrow_mut().begin_frame();
         let _document_scope = DocumentScope::enter(self.document_selection.clone());
@@ -164,7 +169,6 @@ impl Render for ChroShell {
                 self.ensure_created_entry_rename(window, cx);
                 self.ensure_active_file_tree_path(cx);
                 self.ensure_file_title_focus_out_subscriptions(window, cx);
-                self.ensure_review_commit_focus_subscriptions(window, cx);
                 let pending_find_requests = self
                     .pending_codemirror_find_requests
                     .drain()
@@ -173,9 +177,9 @@ impl Render for ChroShell {
                     self.open_file_editor_find(resource, window, cx);
                 }
                 self.ensure_browser_sessions(cx);
-                self.ensure_cdp_browser_sessions(cx);
                 self.ensure_terminal_sessions(cx);
                 self.ensure_open_galleries();
+                self.sync_followed_feeds();
                 self.ensure_approval_focus_notifications(window, cx);
                 self.ensure_launch_inputs(window, cx);
                 self.record_navigation_location();
@@ -185,7 +189,7 @@ impl Render for ChroShell {
                     render_activity,
                 );
                 let work_started = self.metrics.work_started();
-                let snapshot = self.api_snapshot();
+                let snapshot = self.api_snapshot(cx);
                 self.metrics
                     .finish_work(work_started, "api-snapshot", render_activity);
                 let work_started = self.metrics.work_started();
@@ -419,6 +423,9 @@ impl Render for ChroShell {
                 .on_action(cx.listener(Self::on_menu_toggle_fullscreen))
                 .on_action(cx.listener(Self::on_menu_minimize_window))
                 .on_action(cx.listener(Self::on_menu_zoom_window))
+                .on_action(cx.listener(Self::on_menu_zoom_in))
+                .on_action(cx.listener(Self::on_menu_zoom_out))
+                .on_action(cx.listener(Self::on_menu_reset_zoom))
                 .on_action(cx.listener(Self::on_open_project_window))
                 .on_drop(cx.listener(|shell, paths: &ExternalPaths, window, cx| {
                     let Some(tab_id) = shell.global_file_drop_target(window, cx) else {
@@ -516,7 +523,7 @@ impl Render for ChroShell {
                     "palette",
                     self.should_render_command_palette().then(|| {
                         (
-                            self.palette_sections(),
+                            self.palette_sections(cx),
                             self.workspace.command_palette.active_index,
                         )
                     }),

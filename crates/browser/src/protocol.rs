@@ -1,7 +1,5 @@
 //! Typed CDP payload helpers and the recipes' shared constants.
 
-use serde::{Deserialize, Serialize};
-
 /// URL schemes that are not real user pages. Ported from a reference CDP
 /// daemon's internal-scheme list; used to skip the omnibox popup and devtools
 /// targets when choosing a page to attach to.
@@ -16,39 +14,6 @@ pub const INTERNAL_PREFIXES: &[&str] = &[
 /// True if `url` points at an internal Chrome surface rather than a real page.
 pub fn is_internal_url(url: &str) -> bool {
     INTERNAL_PREFIXES.iter().any(|p| url.starts_with(p))
-}
-
-/// A page target, as reported by `Target.getTargets`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TabInfo {
-    #[serde(rename = "targetId")]
-    pub target_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub url: String,
-}
-
-/// `Page.screencastFrame.metadata` — the geometry needed to map a click on the
-/// painted frame back to CSS pixels in the page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScreencastMetadata {
-    #[serde(rename = "offsetTop", default)]
-    pub offset_top: f64,
-    #[serde(rename = "pageScaleFactor", default = "one")]
-    pub page_scale_factor: f64,
-    #[serde(rename = "deviceWidth", default)]
-    pub device_width: f64,
-    #[serde(rename = "deviceHeight", default)]
-    pub device_height: f64,
-    #[serde(rename = "scrollOffsetX", default)]
-    pub scroll_offset_x: f64,
-    #[serde(rename = "scrollOffsetY", default)]
-    pub scroll_offset_y: f64,
-}
-
-fn one() -> f64 {
-    1.0
 }
 
 /// A keyboard key resolved to the CDP fields listeners inspect. Ported from a

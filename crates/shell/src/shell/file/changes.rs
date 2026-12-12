@@ -1,10 +1,11 @@
 //! Change markers and the Changes view of an open file. Both compare the file
 //! against the base version its scope's diff tab shows.
 
+use super::surface_events::SurfaceSource;
 use super::*;
 
 impl ChroShell {
-    pub(super) fn file_change_base(&self, resource: &FileResourceKey) -> Option<String> {
+    pub(super) fn file_change_base(&self, resource: &FileResourceKey, cx: &App) -> Option<String> {
         if !self.file_editor_sessions.contains_key(resource)
             || (!self.file_codemirror_sessions.contains_key(resource)
                 && !self.has_native_editor(resource))
@@ -19,7 +20,7 @@ impl ChroShell {
                 backend_protocol::GitScope::Run(run_id)
             }
         };
-        let review = self.review_store.state(git_scope)?;
+        let review = self.workspace_store.read(cx).reviews().state(git_scope)?;
         let (diffs, loading) = match resource.scope {
             backend_protocol::WorkspaceScope::Run(_) => (
                 &review.live_run_diffs,
@@ -30,7 +31,7 @@ impl ChroShell {
                 review.load_state != crate::review_state::ReviewLoadState::Ready,
             ),
         };
-        let disk_text = match self.file_documents.get(resource) {
+        let disk_text = match self.documents.read(cx).get(resource) {
             Some(FileDocumentState::Ready(file)) => Some(file.content.as_str()),
             _ => None,
         };
@@ -40,10 +41,10 @@ impl ChroShell {
         )
     }
 
-    pub(super) fn file_has_changes(&self, resource: &FileResourceKey) -> bool {
-        self.file_change_base(resource)
+    pub(super) fn file_has_changes(&self, resource: &FileResourceKey, cx: &App) -> bool {
+        self.file_change_base(resource, cx)
             .zip(self.file_editor_sessions.get(resource))
-            .is_some_and(|(base, editor)| base != editor.buffer.content())
+            .is_some_and(|(base, editor)| base != editor.doc().buffer.content())
     }
 
     /// Whether the Changes view has taken the place of the file's editor.
@@ -64,13 +65,13 @@ impl ChroShell {
     // `cx` builds and updates the native editor, which only native targets have.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn show_file_changes(&mut self, resource: &FileResourceKey, cx: &mut Context<Self>) -> bool {
-        let Some(original) = self.file_change_base(resource) else {
+        let Some(original) = self.file_change_base(resource, cx) else {
             return false;
         };
         let Some(text) = self
             .file_editor_sessions
             .get(resource)
-            .map(|editor| editor.buffer.content())
+            .map(|editor| editor.doc().buffer.content())
         else {
             return false;
         };
@@ -81,11 +82,18 @@ impl ChroShell {
             native.changes = Some((view, original));
             return true;
         }
+        if !self.file_codemirror_sessions.contains_key(resource) {
+            return false;
+        }
+        let native_view = self.surface_slot(SurfaceSource::CodeMirror(
+            resource.clone(),
+            CodeMirrorSurface::Changes,
+        ));
         let Some(session) = self.file_codemirror_sessions.get_mut(resource) else {
             return false;
         };
         session.changes = Some(FileChangesView {
-            native_view: crate::surface_slot::SurfaceSlot::new(),
+            native_view,
             ready: false,
             initial_text: text,
             initial_original: original.clone(),
@@ -150,10 +158,10 @@ impl ChroShell {
         let bases = self
             .file_codemirror_sessions
             .keys()
-            .map(|resource| (resource.clone(), self.file_change_base(resource)))
+            .map(|resource| (resource.clone(), self.file_change_base(resource, cx)))
             .collect::<Vec<_>>();
         for (resource, base) in bases {
-            let differs = self.file_has_changes(&resource);
+            let differs = self.file_has_changes(&resource, cx);
             let Some(session) = self.file_codemirror_sessions.get_mut(&resource) else {
                 continue;
             };
@@ -207,9 +215,9 @@ impl ChroShell {
     ) -> Option<AnyElement> {
         let shown = self.file_changes_shown(resource);
         let differs = || {
-            let base = self.file_change_base(resource)?;
+            let base = self.file_change_base(resource, cx)?;
             let editor = self.file_editor_sessions.get(resource)?;
-            Some(base != editor.buffer.content())
+            Some(base != editor.doc().buffer.content())
         };
         if !shown && differs() != Some(true) {
             return None;
@@ -301,8 +309,9 @@ impl ChroShell {
             .changes
             .as_ref()?;
         let editor_config = self
-            .settings_state
-            .editor_config
+            .settings
+            .read(cx)
+            .editor()
             .current()
             .cloned()
             .unwrap_or_default();

@@ -12,6 +12,7 @@ use std::{
 };
 
 use chrono::Utc;
+use mobile_link::Scope;
 use uuid::Uuid;
 
 use super::link::{
@@ -104,12 +105,14 @@ struct FakeDevice {
     is_ticket: bool,
     name: String,
     last_source: Option<SourceClass>,
+    scopes: Vec<Scope>,
 }
 
 #[derive(Default)]
 struct Registry {
     devices: HashMap<Uuid, FakeDevice>,
     offers: Vec<(String, bool)>,
+    offer_scopes: Vec<Vec<Scope>>,
 }
 
 #[derive(Clone, Default)]
@@ -118,8 +121,13 @@ pub(crate) struct FakeLink {
 }
 
 impl FakeLink {
-    /// Register a paired device holding `token`.
+    /// Register a paired device holding `token` and every scope.
     pub(crate) fn pair(&self, token: &str, is_ticket: bool) -> Uuid {
+        self.pair_scoped(token, is_ticket, &Scope::ALL)
+    }
+
+    /// Register a paired device holding `token` and `scopes`.
+    pub(crate) fn pair_scoped(&self, token: &str, is_ticket: bool, scopes: &[Scope]) -> Uuid {
         let id = Uuid::new_v4();
         self.registry.lock().unwrap().devices.insert(
             id,
@@ -128,6 +136,7 @@ impl FakeLink {
                 is_ticket,
                 name: "Test phone".into(),
                 last_source: None,
+                scopes: scopes.to_vec(),
             },
         );
         id
@@ -178,6 +187,11 @@ impl FakeLink {
     pub(crate) fn offers(&self) -> Vec<(String, bool)> {
         self.registry.lock().unwrap().offers.clone()
     }
+
+    /// The scopes every offer issued grants.
+    pub(crate) fn offer_scopes(&self) -> Vec<Vec<Scope>> {
+        self.registry.lock().unwrap().offer_scopes.clone()
+    }
 }
 
 struct FakeResponder {
@@ -220,6 +234,7 @@ impl Responder for FakeResponder {
                     token,
                     revision: 1,
                     is_ticket: device.is_ticket,
+                    scopes: device.scopes.clone(),
                 };
                 let sealed_reply = channel.seal(FrameKind::Text, b"authenticated");
                 Ok(Authenticated {
@@ -285,12 +300,15 @@ impl DeviceLink for FakeLink {
         Ok(grant.device_id)
     }
 
-    fn issue_offer(&self, endpoint: &str, rotate: bool) -> Result<IssuedOffer, LinkError> {
-        self.registry
-            .lock()
-            .unwrap()
-            .offers
-            .push((endpoint.to_string(), rotate));
+    fn issue_offer(
+        &self,
+        endpoint: &str,
+        scopes: &[Scope],
+        rotate: bool,
+    ) -> Result<IssuedOffer, LinkError> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.offers.push((endpoint.to_string(), rotate));
+        registry.offer_scopes.push(scopes.to_vec());
         Ok(IssuedOffer {
             pairing_url: format!("chro://pair?code={endpoint}"),
             qr_svg: "<svg/>".into(),
@@ -311,6 +329,7 @@ impl DeviceLink for FakeLink {
                 paired_at: now_ms(),
                 last_seen_at: device.last_source.map(|_| now_ms()),
                 last_source: device.last_source,
+                scopes: device.scopes.clone(),
             })
             .collect())
     }

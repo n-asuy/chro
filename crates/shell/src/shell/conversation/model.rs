@@ -21,7 +21,7 @@ impl ConversationModel {
     pub(in crate::shell) fn apply_feed(
         &mut self,
         entries: HashMap<TaskId, Arc<Vec<backend_protocol::DisplayEntry>>>,
-        streams: HashMap<TaskId, ConversationStreamState>,
+        streams: crate::services::MapDelta<TaskId, ConversationStreamState>,
     ) {
         let mut changed = false;
         for (task, entries) in &entries {
@@ -41,10 +41,32 @@ impl ConversationModel {
             self.images = self.images_by_task.values().flatten().cloned().collect();
         }
     }
+
+    /// Drops the transcripts, and their images, of tasks the feed released.
+    pub(in crate::shell) fn forget(&mut self, tasks: &[TaskId]) {
+        if tasks.is_empty() {
+            return;
+        }
+        self.inner.forget(tasks);
+        let previous_tasks = self.images_by_task.len();
+        self.images_by_task.retain(|task, _| !tasks.contains(task));
+        if self.images_by_task.len() != previous_tasks {
+            self.images = self.images_by_task.values().flatten().cloned().collect();
+        }
+    }
 }
 
 pub(in crate::shell) fn local_image_paths(model: &ConversationModel) -> &HashSet<String> {
     &model.images
+}
+
+impl ConversationModel {
+    /// Whether the transcript of `task` shows any of `paths`.
+    pub(in crate::shell) fn shows_any_image(&self, task: TaskId, paths: &HashSet<String>) -> bool {
+        self.images_by_task
+            .get(&task)
+            .is_some_and(|images| !images.is_disjoint(paths))
+    }
 }
 
 fn image_paths(entries: &[backend_protocol::DisplayEntry]) -> HashSet<String> {
@@ -180,18 +202,18 @@ mod tests {
     }
 
     #[test]
-    fn feed_merges_dirty_tasks_but_replaces_stream_snapshot() {
+    fn feed_merges_dirty_tasks_and_changed_streams() {
         let first = TaskId::from_uuid(Uuid::from_u128(1));
         let second = TaskId::from_uuid(Uuid::from_u128(2));
         let mut model = ConversationModel::default();
 
         model.apply_feed(
             HashMap::from([(first, transcript(1, "first"))]),
-            HashMap::from([(first, ConversationStreamState::Loading)]),
+            HashMap::from([(first, Some(ConversationStreamState::Loading))]),
         );
         model.apply_feed(
             HashMap::from([(second, transcript(2, "second"))]),
-            HashMap::from([(second, ConversationStreamState::Ready)]),
+            HashMap::from([(second, Some(ConversationStreamState::Ready))]),
         );
 
         assert_eq!(
@@ -210,7 +232,11 @@ mod tests {
                 .map(|entry| entry.content.as_str()),
             Some("second")
         );
-        assert!(model.stream(first).is_none());
+        assert_eq!(
+            model.stream(first),
+            Some(&ConversationStreamState::Loading),
+            "a stream the feed does not name keeps its state"
+        );
         assert!(matches!(
             model.stream(second),
             Some(ConversationStreamState::Ready)

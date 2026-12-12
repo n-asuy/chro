@@ -1,10 +1,7 @@
-//! Headless browser engine: a thin, native CDP layer over a real Chrome.
-//!
-//! This crate owns one CDP WebSocket to Chrome and emits the recipes the
-//! renderer/agent use to drive the page — navigation, coordinate input, tab
-//! management, and a screencast frame stream. It performs no broadcasting and
-//! holds no session registry; that lifecycle lives one layer up in the server's
-//! `browser_session` module.
+//! The parity harness's Chrome driver: a thin, native CDP layer over a real
+//! Chrome. It owns one CDP WebSocket and offers the recipes the web parity
+//! suite drives a page with: navigation, coordinate clicks, typing, key
+//! presses, screenshots and raw page-scoped commands. The app does not use it.
 //!
 //! The CDP know-how (WS discovery across Chrome 136/144/147, real-page
 //! selection, per-session domain enablement, stale-session re-attach, the key
@@ -25,7 +22,6 @@ use tokio::sync::broadcast;
 
 pub use error::{BrowserError, Result};
 pub use launch::LaunchConfig;
-pub use protocol::{ScreencastMetadata, TabInfo};
 pub use transport::{CdpClient, CdpEvent};
 
 use launch::ChromeProcess;
@@ -49,20 +45,8 @@ impl MouseButton {
     }
 }
 
-impl std::str::FromStr for MouseButton {
-    type Err = ();
-    fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        match s {
-            "left" => Ok(MouseButton::Left),
-            "middle" => Ok(MouseButton::Middle),
-            "right" => Ok(MouseButton::Right),
-            _ => Err(()),
-        }
-    }
-}
-
-/// A page's current address, used to paint the renderer's URL bar.
-#[derive(Debug, Clone, serde::Serialize)]
+/// The attached page's target, address and title.
+#[derive(Debug, Clone)]
 pub struct PageState {
     pub target_id: String,
     pub url: String,
@@ -100,8 +84,7 @@ impl Browser {
         Ok(browser)
     }
 
-    /// The underlying CDP connection, for subscribing to the raw event stream
-    /// (screencast frames, navigation) one layer up.
+    /// The underlying CDP connection, for raw commands and events.
     pub fn cdp(&self) -> CdpClient {
         self.cdp.clone()
     }
@@ -127,45 +110,6 @@ impl Browser {
     pub async fn navigate(&self, url: &str) -> Result<()> {
         self.send_page("Page.navigate", json!({ "url": url }))
             .await?;
-        Ok(())
-    }
-
-    /// Go back one entry in the page's navigation history (no-op at the start).
-    pub async fn go_back(&self) -> Result<()> {
-        self.navigate_history(-1).await
-    }
-
-    /// Go forward one entry in the page's navigation history (no-op at the end).
-    pub async fn go_forward(&self) -> Result<()> {
-        self.navigate_history(1).await
-    }
-
-    /// Move `delta` entries through navigation history via
-    /// `Page.navigateToHistoryEntry`. Out-of-range moves are silently ignored,
-    /// matching browser back/forward button semantics.
-    async fn navigate_history(&self, delta: i64) -> Result<()> {
-        let history = self
-            .send_page("Page.getNavigationHistory", json!({}))
-            .await?;
-        let current = history
-            .get("currentIndex")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let Some(entries) = history.get("entries").and_then(Value::as_array) else {
-            return Ok(());
-        };
-        let target = current + delta;
-        if target < 0 || target as usize >= entries.len() {
-            return Ok(());
-        }
-        let Some(entry_id) = entries[target as usize].get("id").and_then(Value::as_i64) else {
-            return Ok(());
-        };
-        self.send_page(
-            "Page.navigateToHistoryEntry",
-            json!({ "entryId": entry_id }),
-        )
-        .await?;
         Ok(())
     }
 
@@ -255,91 +199,6 @@ impl Browser {
         Ok(())
     }
 
-    /// Wheel scroll at viewport coordinates.
-    pub async fn scroll(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
-        self.send_page(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    // --- tabs ---
-
-    /// List every page target (browser-level call).
-    pub async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
-        let result = self.cdp.send("Target.getTargets", json!({}), None).await?;
-        let infos = result
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(infos
-            .into_iter()
-            .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-            .filter_map(|t| serde_json::from_value::<TabInfo>(t).ok())
-            .collect())
-    }
-
-    /// Activate `target_id`, attach to it, and make it the engine's driven page.
-    pub async fn switch_tab(&self, target_id: &str) -> Result<()> {
-        self.cdp
-            .send(
-                "Target.activateTarget",
-                json!({ "targetId": target_id }),
-                None,
-            )
-            .await?;
-        let result = self
-            .cdp
-            .send(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-                None,
-            )
-            .await?;
-        let session_id = str_field(&result, "sessionId");
-        if session_id.is_empty() {
-            return Err(BrowserError::UnexpectedResponse {
-                method: "Target.attachToTarget".into(),
-                detail: "missing sessionId".into(),
-            });
-        }
-        self.set_attached(session_id.clone(), target_id.to_string());
-        enable_default_domains(&self.cdp, &session_id).await;
-        Ok(())
-    }
-
-    /// Open a new tab. Created blank then navigated, mirroring the reference
-    /// daemon: passing the URL to `createTarget` races attach.
-    pub async fn new_tab(&self, url: &str) -> Result<String> {
-        let result = self
-            .cdp
-            .send("Target.createTarget", json!({ "url": "about:blank" }), None)
-            .await?;
-        let target_id = str_field(&result, "targetId");
-        if target_id.is_empty() {
-            return Err(BrowserError::UnexpectedResponse {
-                method: "Target.createTarget".into(),
-                detail: "missing targetId".into(),
-            });
-        }
-        self.switch_tab(&target_id).await?;
-        if url != "about:blank" {
-            self.navigate(url).await?;
-        }
-        Ok(target_id)
-    }
-
-    /// Close a tab (browser-level call).
-    pub async fn close_tab(&self, target_id: &str) -> Result<()> {
-        self.cdp
-            .send("Target.closeTarget", json!({ "targetId": target_id }), None)
-            .await?;
-        Ok(())
-    }
-
     // --- visual ---
 
     /// One-shot PNG screenshot of the viewport, base64-encoded (the form CDP
@@ -349,46 +208,6 @@ impl Browser {
             .send_page("Page.captureScreenshot", json!({ "format": "png" }))
             .await?;
         Ok(str_field(&result, "data"))
-    }
-
-    /// Begin streaming JPEG frames as `Page.screencastFrame` events. Each frame
-    /// MUST be acked via [`Browser::ack_screencast`] or Chrome stops sending.
-    pub async fn start_screencast(
-        &self,
-        max_width: u32,
-        max_height: u32,
-        quality: u32,
-    ) -> Result<()> {
-        self.send_page(
-            "Page.startScreencast",
-            json!({
-                "format": "jpeg",
-                "quality": quality,
-                "maxWidth": max_width,
-                "maxHeight": max_height,
-                "everyNthFrame": 1,
-            }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Stop the screencast.
-    pub async fn stop_screencast(&self) -> Result<()> {
-        self.send_page("Page.stopScreencast", json!({})).await?;
-        Ok(())
-    }
-
-    /// Acknowledge a received screencast frame. `frame_session_id` is the
-    /// integer carried in the frame event's `sessionId` — distinct from the
-    /// flat CDP session.
-    pub async fn ack_screencast(&self, frame_session_id: i64) -> Result<()> {
-        self.send_page(
-            "Page.screencastFrameAck",
-            json!({ "sessionId": frame_session_id }),
-        )
-        .await?;
-        Ok(())
     }
 
     /// Explicit shutdown: kill Chrome. Also runs on drop.
@@ -488,8 +307,8 @@ async fn attach_first_page(cdp: &CdpClient) -> Result<Attached> {
 }
 
 /// Enable Page/DOM/Runtime/Network on a fresh session. Each new flat session
-/// starts with all domains disabled, so without this the screencast and
-/// navigation events never fire (daemon.py `_enable_default_domains`). Run
+/// starts with all domains disabled, so without this the load and console
+/// events never fire (daemon.py `_enable_default_domains`). Run
 /// concurrently so the worst case is one round trip, not four. Best-effort:
 /// an individual enable failure is logged, not fatal.
 async fn enable_default_domains(cdp: &CdpClient, session_id: &str) {

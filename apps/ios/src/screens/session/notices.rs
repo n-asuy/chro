@@ -1,6 +1,4 @@
-//! The notices around the conversation (SwiftUI app: Session/SessionPromptArea.swift
-//! `CleanedWorkspaceNotice`, `ConflictBannerView`; Session/CloudResultCard.swift;
-//! Session/ConversationTimeline.swift `ForkBoundary`, `DigestSummary`).
+//! The notices around the conversation.
 use super::colors::alpha;
 use super::SessionScreen;
 use crate::services::conversation::cloud_result::{self, CloudResultChoice, CloudResultState};

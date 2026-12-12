@@ -20,7 +20,6 @@ native-surface = [
 
 [dependencies]
 gpui.workspace = true
-fluid-ui.workspace = true
 ui-core.workspace = true
 serde_json.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use backend_protocol::{Task, TaskId};
 
-use crate::session_grouping::{derive_session_state, SessionState};
+use crate::session_run_state::SessionActivity;
 
 /// Where a row sits in a section's delegation tree. A flat list is all
 /// top-level rows; with nesting on, a delegated session sits under the session
@@ -46,10 +46,8 @@ pub struct SessionRowsOptions<'a> {
     /// Delegating sessions whose nested sessions are hidden.
     pub collapsed: &'a HashSet<TaskId>,
     pub rank: SessionTreeRank,
-}
-
-fn needs_input(task: &Task) -> bool {
-    derive_session_state(task) == SessionState::NeedsInput
+    /// What each session is doing (the shell's session projection).
+    pub activity: &'a dyn Fn(&Task) -> SessionActivity,
 }
 
 struct DelegationForest {
@@ -162,13 +160,15 @@ pub fn build_session_rows(tasks: &[Task], options: &SessionRowsOptions<'_>) -> V
                 expanded,
                 shown_running_children: if expanded {
                     kids.iter()
-                        .filter(|&&kid| tasks[kid].active_session_id.is_some())
+                        .filter(|&&kid| (options.activity)(&tasks[kid]).is_busy())
                         .count()
                 } else {
                     0
                 },
                 hidden_needs_input: !expanded
-                    && hidden.iter().any(|&index| needs_input(&tasks[index])),
+                    && hidden
+                        .iter()
+                        .any(|&index| (options.activity)(&tasks[index]).needs_input()),
             },
         });
         if expanded {
@@ -198,9 +198,10 @@ pub struct SessionRowsPreview {
 pub fn preview_session_rows(
     rows: &[SessionListRow],
     is_active: impl Fn(&Task) -> bool,
+    activity: impl Fn(&Task) -> SessionActivity,
 ) -> SessionRowsPreview {
     let tasks = rows.iter().map(|row| row.task.clone()).collect::<Vec<_>>();
-    let preview = crate::session_grouping::preview_sessions(&tasks, is_active);
+    let preview = crate::session_grouping::preview_sessions(&tasks, is_active, &activity);
     if preview.hidden_count == 0 {
         return SessionRowsPreview {
             visible: rows.to_vec(),
@@ -237,7 +238,7 @@ pub fn preview_session_rows(
         // shown. A child hidden by this fold still belongs in that badge.
         let mut shown_running = HashMap::<TaskId, usize>::new();
         for row in &visible {
-            if row.nesting.depth > 0 && row.task.active_session_id.is_some() {
+            if row.nesting.depth > 0 && activity(&row.task).is_busy() {
                 if let Some(parent) = row.task.delegated_from_id {
                     *shown_running.entry(parent).or_default() += 1;
                 }
@@ -273,11 +274,12 @@ pub enum SessionSubline<'a> {
 /// session that delegated it skips the delegation: its position says it.
 pub fn session_subline<'a>(
     task: &'a Task,
+    activity: SessionActivity,
     project_label: Option<&'a str>,
     nested_under_delegator: bool,
 ) -> Option<SessionSubline<'a>> {
     let note = task.note.as_deref().map(SessionSubline::Note);
-    if task.active_session_id.is_some() && note.is_some() {
+    if activity.is_busy() && note.is_some() {
         return note;
     }
     if let Some(summary) = &task.last_summary {
@@ -302,6 +304,7 @@ pub fn session_subline<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_run_state::task_activity;
     use backend_protocol::{ProjectId, TaskStatus};
     use chrono::{TimeZone, Utc};
     use uuid::Uuid;
@@ -317,7 +320,7 @@ mod tests {
         ]);
         tasks[8].awaiting_input = true;
         let rows = nested(&tasks, &HashSet::new(), SessionTreeRank::Root);
-        let preview = preview_session_rows(&rows, |_| false);
+        let preview = preview_session_rows(&rows, |_| false, task_activity);
         assert_eq!(preview.hidden_count, 2);
         assert_eq!(
             preview
@@ -328,7 +331,7 @@ mod tests {
             ["t0", "t1", "t2", "t3", "t4", "lead", "mid", "leaf"]
         );
         assert_eq!(preview.visible[7].nesting.depth, 2);
-        let focused = preview_session_rows(&rows, |task| task.id == id("leaf"));
+        let focused = preview_session_rows(&rows, |task| task.id == id("leaf"), task_activity);
         assert_eq!(focused.visible, preview.visible);
     }
 
@@ -339,7 +342,7 @@ mod tests {
         blocked.awaiting_input = true;
         tasks.extend([task("lead"), blocked, task("tail")]);
         let rows = nested(&tasks, &collapsed(&["lead"]), SessionTreeRank::Root);
-        let preview = preview_session_rows(&rows, |_| false);
+        let preview = preview_session_rows(&rows, |_| false, task_activity);
         assert_eq!(preview.hidden_count, 2);
         assert_eq!(preview.visible.last().unwrap().task.id, id("lead"));
         assert_eq!(preview.visible.last().unwrap().nesting.descendant_count, 1);
@@ -354,10 +357,10 @@ mod tests {
         tasks.extend([task("lead"), running, task("tail1"), task("tail2")]);
         let rows = nested(&tasks, &HashSet::new(), SessionTreeRank::Root);
         assert_eq!(rows[4].nesting.shown_running_children, 1);
-        let preview = preview_session_rows(&rows, |_| false);
+        let preview = preview_session_rows(&rows, |_| false, task_activity);
         assert_eq!(preview.hidden_count, 3);
         assert_eq!(preview.visible[4].nesting.shown_running_children, 0);
-        let focused = preview_session_rows(&rows, |task| task.id == id("running"));
+        let focused = preview_session_rows(&rows, |task| task.id == id("running"), task_activity);
         assert_eq!(focused.visible[4].nesting.shown_running_children, 1);
     }
 
@@ -373,12 +376,13 @@ mod tests {
                     nest: false,
                     collapsed: &HashSet::new(),
                     rank: SessionTreeRank::Root,
+                    activity: &task_activity,
                 },
             );
             for active in 0..=count {
                 let focused = |task: &Task| task.id == id(&format!("t{active}"));
-                let old = crate::session_grouping::preview_sessions(&tasks, focused);
-                let new = preview_session_rows(&rows, focused);
+                let old = crate::session_grouping::preview_sessions(&tasks, focused, task_activity);
+                let new = preview_session_rows(&rows, focused, task_activity);
                 assert_eq!(new.hidden_count, old.hidden_count);
                 assert_eq!(
                     new.visible
@@ -402,6 +406,7 @@ mod tests {
     fn task(name: &str) -> Task {
         let at = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
         Task {
+            title_pinned: false,
             id: id(name),
             slug: None,
             project_id: ProjectId::from_uuid(Uuid::from_u128(1)),
@@ -454,6 +459,7 @@ mod tests {
                 nest: true,
                 collapsed,
                 rank,
+                activity: &task_activity,
             },
         )
     }
@@ -473,6 +479,7 @@ mod tests {
                 nest: false,
                 collapsed: &none,
                 rank: SessionTreeRank::Root,
+                activity: &task_activity,
             },
         );
         assert_eq!(outline(&rows), ["a", "b"]);
@@ -609,7 +616,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&running, None, false),
+            session_subline(&running, task_activity(&running), None, false),
             Some(SessionSubline::Note("running tests"))
         );
     }
@@ -622,7 +629,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&idle, None, false),
+            session_subline(&idle, task_activity(&idle), None, false),
             Some(SessionSubline::Summary("fixed it"))
         );
     }
@@ -635,7 +642,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&noted, Some("repo"), false),
+            session_subline(&noted, task_activity(&noted), Some("repo"), false),
             Some(SessionSubline::Note("waiting on review"))
         );
     }
@@ -648,7 +655,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&summarized, Some("repo"), false),
+            session_subline(&summarized, task_activity(&summarized), Some("repo"), false),
             Some(SessionSubline::Summary("Done"))
         );
         let forked = Task {
@@ -657,7 +664,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&forked, Some("repo"), false),
+            session_subline(&forked, task_activity(&forked), Some("repo"), false),
             Some(SessionSubline::Forked("Parent"))
         );
         let delegated = Task {
@@ -665,14 +672,17 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&delegated, Some("repo"), false),
+            session_subline(&delegated, task_activity(&delegated), Some("repo"), false),
             Some(SessionSubline::Delegated("Lead"))
         );
         assert_eq!(
-            session_subline(&task("a"), Some("repo"), false),
+            session_subline(&task("a"), task_activity(&task("a")), Some("repo"), false),
             Some(SessionSubline::Project("repo"))
         );
-        assert_eq!(session_subline(&task("a"), None, false), None);
+        assert_eq!(
+            session_subline(&task("a"), task_activity(&task("a")), None, false),
+            None
+        );
     }
 
     #[test]
@@ -681,13 +691,16 @@ mod tests {
             delegated_from_title: Some("Lead".into()),
             ..task("a")
         };
-        assert_eq!(session_subline(&delegated, None, true), None);
+        assert_eq!(
+            session_subline(&delegated, task_activity(&delegated), None, true),
+            None
+        );
         let forked = Task {
             forked_from_title: Some("Parent".into()),
             ..delegated
         };
         assert_eq!(
-            session_subline(&forked, None, true),
+            session_subline(&forked, task_activity(&forked), None, true),
             Some(SessionSubline::Forked("Parent"))
         );
     }

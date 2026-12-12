@@ -7,7 +7,6 @@
 //! - `health`: Health check endpoint
 
 use axum::{routing::get, Json, Router};
-use serde_json::json;
 
 use crate::{operator, AppState};
 
@@ -16,7 +15,6 @@ pub(crate) mod git_http;
 pub(crate) mod rpc;
 pub(crate) mod stream_sources;
 pub(crate) mod streams;
-pub(crate) mod streams_browser;
 
 /// Every endpoint behind the owner credential: `/health`, the app's `/rpc`
 /// and `/streams`, and the cloud session transfer under `/git`. The HTTP
@@ -29,10 +27,7 @@ pub(crate) fn protected_routes() -> Router<AppState> {
         .merge(rpc::sessions_router())
         .nest("/rpc", rpc::router())
         .nest("/git", git_http::router())
-        .nest(
-            "/streams",
-            streams::router().merge(streams_browser::router()),
-        )
+        .nest("/streams", streams::router())
 }
 
 /// Every API endpoint the server answers, bound to `state`: the protected
@@ -44,8 +39,8 @@ pub(crate) fn api_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+async fn health() -> Json<server_contract::HealthResponse> {
+    Json(server_contract::HealthResponse::current())
 }
 
 #[cfg(test)]

@@ -4,14 +4,23 @@ use crate::review_state::ReviewSnapshot;
 
 use super::ReviewAction;
 
+/// One review refresh. Without `include_diffs` it skips the working and
+/// branch diffs and marks the snapshot so the store keeps the last ones.
 pub(super) async fn load_review_snapshot(
     client: &Backend,
     scope: backend_protocol::GitScope,
+    include_diffs: bool,
 ) -> anyhow::Result<ReviewSnapshot> {
     let status = client.git_status(scope);
     let decorated = client.git_decorated_tree(scope);
     let working_query = backend_protocol::DiffQuery::default();
-    let working = client.git_diff(scope, &working_query);
+    let working = async {
+        if include_diffs {
+            client.git_diff(scope, &working_query).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
     let branch_status = async {
         match scope {
             backend_protocol::GitScope::Run(run_id) => {
@@ -34,7 +43,8 @@ pub(super) async fn load_review_snapshot(
         Err(error) => snapshot.record_failure("Changed files tree", error),
     }
     match working {
-        Ok(diffs) => snapshot.working_diffs = diffs.diffs,
+        Ok(Some(diffs)) => snapshot.working_diffs = diffs.diffs,
+        Ok(None) => snapshot.diffs_omitted = true,
         Err(error) => snapshot.record_failure("Working diff", error),
     }
     match branch_status {
@@ -66,7 +76,7 @@ pub(super) async fn load_review_snapshot(
             .as_ref()
             .and_then(|status| status.target_branch.clone()),
     };
-    if let Some(base) = snapshot.base_branch.clone() {
+    if let Some(base) = snapshot.base_branch.clone().filter(|_| include_diffs) {
         match client
             .git_diff(scope, &backend_protocol::DiffQuery { base: Some(base) })
             .await

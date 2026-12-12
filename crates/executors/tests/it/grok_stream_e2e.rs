@@ -72,6 +72,10 @@ async fn prompt_travels_on_argv_and_transcript_normalizes() {
         .await
         .expect("fake grok never exited");
     let _ = spawned.child.terminate().await;
+    let executors::TurnReport::Protocol(outcome) = spawned.report else {
+        panic!("grok reports its turn's outcome from its result line");
+    };
+    assert_eq!(outcome.await, Ok(executors::RunOutcome::Succeeded));
 
     let argv = argv(&argv_file);
     assert!(

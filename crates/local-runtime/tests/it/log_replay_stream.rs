@@ -1,8 +1,8 @@
 use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use futures::StreamExt;
 use local_runtime::LocalRuntime;
+use local_runtime::TaskService;
 use log_types::LogEntry;
-use runtime::{Runtime, TaskService};
 use uuid::Uuid;
 
 async fn insert_run(runtime: &LocalRuntime) -> Uuid {
@@ -88,7 +88,7 @@ async fn a_live_run_streams_from_the_moment_its_row_exists() {
     );
 
     // A run that ends without ever launching still ends its followers.
-    runtime.cancel_execution(run.id).await.unwrap();
+    runtime.stop_run(run.id).await.unwrap().await;
     let rest: Vec<LogEntry> = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         followed.map(Result::unwrap).collect(),

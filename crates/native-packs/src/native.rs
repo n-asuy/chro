@@ -1,7 +1,9 @@
 //! Native-library admission. Content verification alone is insufficient: the
 //! platform signature must also bind executable code to the running publisher.
-use crate::{Kind, VerifiedArtifact};
-use anyhow::{ensure, Result};
+use crate::VerifiedArtifact;
+#[cfg(target_os = "macos")]
+use anyhow::ensure;
+use anyhow::Result;
 
 pub struct Library {
     library: libloading::Library,
@@ -11,10 +13,6 @@ impl Library {
     /// Verify the held file again, validate its native signature, then map that
     /// descriptor. Only native artifacts can be loaded; models are data.
     pub fn open(artifact: VerifiedArtifact) -> Result<Self> {
-        ensure!(
-            matches!(artifact.metadata().kind, Kind::Syntax | Kind::SpeechEngine),
-            "A data pack is not executable"
-        );
         artifact.verify_again()?;
         let path = platform::admit(&artifact)?;
         // SAFETY: authenticated inventory, full held-file digest, matching
@@ -281,55 +279,11 @@ mod platform {
     }
 }
 
-#[cfg(windows)]
-mod platform {
-    use super::*;
-    use std::path::{Path, PathBuf};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    }
-    pub(super) fn admit(artifact: &VerifiedArtifact) -> Result<PathBuf> {
-        let mut buffer = vec![0_u16; 32768];
-        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-        ensure!(
-            length > 0 && (length as usize) < buffer.len(),
-            "Cannot resolve trusted system directory"
-        );
-        let system = PathBuf::from(String::from_utf16(&buffer[..length as usize])?);
-        // The verified file remains open without write/delete sharing throughout
-        // certificate validation and LoadLibraryEx, preventing path replacement.
-        let status=process::std_command(system.join("WindowsPowerShell/v1.0/powershell.exe"))
-            .args(["-NoProfile","-NonInteractive","-Command",r#"
-$ErrorActionPreference='Stop'
-$hostSignature=Get-AuthenticodeSignature -LiteralPath $env:CHRO_NATIVE_PACK_HOST
-$packSignature=Get-AuthenticodeSignature -LiteralPath $env:CHRO_NATIVE_PACK_CANDIDATE
-if ($hostSignature.Status -ne 'Valid' -or $packSignature.Status -ne 'Valid') { exit 1 }
-if (-not $hostSignature.SignerCertificate -or -not $packSignature.SignerCertificate) { exit 2 }
-if ($hostSignature.SignerCertificate.Thumbprint -ne $packSignature.SignerCertificate.Thumbprint) { exit 3 }
-exit 0
-"#])
-            .env("CHRO_NATIVE_PACK_HOST",std::env::current_exe()?)
-            .env("CHRO_NATIVE_PACK_CANDIDATE",artifact.path())
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()?;
-        ensure!(status.success(), "Native pack publisher signature mismatch");
-        Ok(artifact.path().into())
-    }
-    pub(super) unsafe fn map(path: &Path) -> Result<libloading::Library> {
-        // Search only the library's verified directory and System32, never CWD
-        // or an inherited agent PATH. Packs must be self-contained otherwise.
-        Ok(
-            unsafe { libloading::os::windows::Library::load_with_flags(path, 0x100 | 0x800) }?
-                .into(),
-        )
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(target_os = "macos"))]
 mod platform {
     use super::*;
     pub(super) fn admit(_artifact: &VerifiedArtifact) -> Result<std::path::PathBuf> {
-        anyhow::bail!("Native code signing is supported on the desktop release platforms only")
+        anyhow::bail!("Native speech engines are supported on macOS only")
     }
     pub(super) unsafe fn map(path: &std::path::Path) -> Result<libloading::Library> {
         Ok(unsafe { libloading::Library::new(path) }?)

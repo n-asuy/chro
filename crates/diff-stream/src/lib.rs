@@ -7,13 +7,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
+        atomic::{AtomicUsize, Ordering},
+        Arc, RwLock,
     },
     time::Duration,
 };
 
-use filesystem::WorktreeEventBatch;
+use filesystem::{WorktreeEvent, WorktreeSubscription};
 use futures::StreamExt;
 use git::{CommitId, DiffTarget, GitService, GitServiceError};
 use log_types::LogEntry;
@@ -22,7 +22,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
 };
-use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_CUMULATIVE_DIFF_BYTES: usize = 16 * 1024 * 1024;
 const DIFF_STREAM_CHANNEL_CAPACITY: usize = 1024;
@@ -36,8 +36,6 @@ const REBASE_SETTLE_MAX_POLLS: u32 = 40; // 40 * 500ms = 20s ceiling
 pub enum DiffStreamError {
     #[error(transparent)]
     Git(#[from] GitServiceError),
-    #[error(transparent)]
-    Join(#[from] tokio::task::JoinError),
 }
 
 /// Closes a diff stream's initial snapshot: an empty JSON Patch.
@@ -133,9 +131,9 @@ impl BaseSource {
 
 pub struct DiffStreamHandle {
     stream: futures::stream::BoxStream<'static, Result<LogEntry, io::Error>>,
-    watcher_task: Option<JoinHandle<()>>,
+    producer: JoinHandle<()>,
     #[cfg(test)]
-    completed_passes: Option<mpsc::UnboundedReceiver<()>>,
+    completed_passes: mpsc::UnboundedReceiver<()>,
 }
 
 impl futures::Stream for DiffStreamHandle {
@@ -151,29 +149,7 @@ impl futures::Stream for DiffStreamHandle {
 
 impl Drop for DiffStreamHandle {
     fn drop(&mut self) {
-        if let Some(handle) = self.watcher_task.take() {
-            handle.abort();
-        }
-    }
-}
-
-impl DiffStreamHandle {
-    fn new(
-        stream: futures::stream::BoxStream<'static, Result<LogEntry, io::Error>>,
-        watcher_task: Option<JoinHandle<()>>,
-    ) -> Self {
-        Self {
-            stream,
-            watcher_task,
-            #[cfg(test)]
-            completed_passes: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_completed_passes(mut self, passes: mpsc::UnboundedReceiver<()>) -> Self {
-        self.completed_passes = Some(passes);
-        self
+        self.producer.abort();
     }
 }
 
@@ -187,14 +163,26 @@ impl Drop for PassCompletion {
     }
 }
 
-struct DiffWatcherContext {
+/// Whether a pass's messages reached the consumer.
+enum Delivery {
+    Delivered,
+    /// The consumer is gone; the producer stops.
+    Closed,
+}
+
+/// The stream's single producer. It sends the initial snapshot, then every
+/// later update, in order, through one bounded channel whose receiver the
+/// consumer already holds, so a large snapshot is paced by the consumer
+/// instead of stalling before the stream is handed out.
+struct DiffProducer {
     git_service: GitService,
     worktree_path: PathBuf,
     base: BaseSource,
     /// Last base the client's diff was computed against. When a recompute
     /// resolves a different base (e.g. after a rebase), every file's diff can
-    /// change, so the recompute is upgraded to a full pass.
-    last_base: Mutex<CommitId>,
+    /// change, so the recompute is upgraded to a full pass. Set by the
+    /// snapshot.
+    last_base: Option<CommitId>,
     cumulative_bytes: Arc<AtomicUsize>,
     full_sent_paths: Arc<RwLock<HashSet<String>>>,
     /// Diff keys currently present in the client document. Lets a full recompute
@@ -202,77 +190,164 @@ struct DiffWatcherContext {
     /// base, which the per-path change list cannot see.
     reported_paths: Arc<RwLock<HashSet<String>>>,
     stats_only: bool,
-    /// Guards against spawning more than one rebase-settle poller at a time.
-    rebase_poll_active: AtomicBool,
     tx: mpsc::Sender<Result<LogEntry, io::Error>>,
     #[cfg(test)]
     completed_passes: mpsc::UnboundedSender<()>,
 }
 
-impl DiffWatcherContext {
+/// An in-progress rebase being waited out: when to look again and how many
+/// more looks remain.
+struct RebaseWait {
+    next_poll: tokio::time::Instant,
+    polls_left: u32,
+}
+
+impl DiffProducer {
+    /// Wait for the watcher, read the snapshot, then apply every change the
+    /// watcher reports. Changes made while the snapshot was read are queued
+    /// on the subscription and replayed by the loop.
+    async fn run(mut self, mut events: WorktreeSubscription) {
+        if events.ready().await.is_err() {
+            tracing::warn!(
+                worktree = %self.worktree_path.display(),
+                "diff stream has no live watcher; serving its snapshot only"
+            );
+        }
+        if matches!(self.send_snapshot().await, Delivery::Closed) {
+            return;
+        }
+
+        let mut rebase: Option<RebaseWait> = None;
+        loop {
+            let poll_at = rebase.as_ref().map(|wait| wait.next_poll);
+            let changed_paths = tokio::select! {
+                received = events.recv() => match received {
+                    Ok(batch) => {
+                        if batch.iter().any(WorktreeEvent::is_resync) {
+                            Vec::new()
+                        } else if batch.is_empty() {
+                            continue;
+                        } else {
+                            batch.iter().map(|event| event.relative_path.clone()).collect()
+                        }
+                    }
+                    // Fell behind the watcher; recompute the full diff so the
+                    // client never observes a stale tree.
+                    Err(broadcast::error::RecvError::Lagged(_)) => Vec::new(),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                () = tokio::time::sleep_until(poll_at.unwrap_or_else(tokio::time::Instant::now)),
+                    if poll_at.is_some() =>
+                {
+                    // Git may clear its rebase metadata without a trailing
+                    // file event, so the settled diff is recomputed here.
+                    let wait = rebase.take().expect("polled only while waiting");
+                    if self.rebase_in_progress().await {
+                        if wait.polls_left > 1 {
+                            rebase = Some(RebaseWait {
+                                next_poll: tokio::time::Instant::now() + REBASE_SETTLE_POLL,
+                                polls_left: wait.polls_left - 1,
+                            });
+                        }
+                        continue;
+                    }
+                    Vec::new()
+                }
+            };
+            match self.handle_change(changed_paths).await {
+                Pass::Sent(Delivery::Delivered) => {}
+                Pass::Sent(Delivery::Closed) => return,
+                Pass::RebaseInProgress => {
+                    rebase.get_or_insert_with(|| RebaseWait {
+                        next_poll: tokio::time::Instant::now() + REBASE_SETTLE_POLL,
+                        polls_left: REBASE_SETTLE_MAX_POLLS,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The initial diff against the resolved base, closed by
+    /// [`snapshot_complete`].
+    async fn send_snapshot(&mut self) -> Delivery {
+        #[cfg(test)]
+        let _completion = PassCompletion(self.completed_passes.clone());
+        let resolved = {
+            let git_service = self.git_service.clone();
+            let base = self.base.clone();
+            tokio::task::spawn_blocking(move || base.resolve(&git_service)).await
+        };
+        let base_commit = match resolved {
+            Ok(Ok(commit)) => commit,
+            Ok(Err(err)) => return self.fail(err.to_string()).await,
+            Err(err) => return self.fail(err.to_string()).await,
+        };
+        self.last_base = Some(base_commit);
+        match self.diff_pass(base_commit, Vec::new(), true).await {
+            Ok(mut messages) => {
+                messages.push(snapshot_complete());
+                self.send(messages).await
+            }
+            Err(message) => self.fail(message).await,
+        }
+    }
+
     /// Recompute and stream diffs for the given changed paths. An empty list
-    /// forces a full recompute (used when the event stream lagged or the base
-    /// moved). Returns false when the receiver is gone and the watcher should
-    /// stop.
-    async fn handle_change(self: &Arc<Self>, changed_paths: Vec<String>) -> bool {
+    /// forces a full recompute (used when the event stream lagged, the watcher
+    /// asked for a resync, or a rebase settled).
+    async fn handle_change(&mut self, changed_paths: Vec<String>) -> Pass {
         #[cfg(test)]
         let _completion = PassCompletion(self.completed_passes.clone());
         // A live merge-base recomputed against a half-rebased worktree would
-        // momentarily show the base branch's commits as the run's changes. Skip
-        // while a rebase is in progress and arrange a recompute once it settles
-        // (Git may clear its metadata without a trailing file event).
-        if self.base.is_merge_base() {
-            let in_progress = {
-                let git = self.git_service.clone();
-                let wp = self.worktree_path.clone();
-                tokio::task::spawn_blocking(move || git.is_rebase_in_progress(&wp).unwrap_or(false))
-                    .await
-                    .unwrap_or(false)
-            };
-            if in_progress {
-                self.spawn_rebase_settle_poller();
-                return !self.tx.is_closed();
-            }
+        // momentarily show the base branch's commits as the run's changes.
+        if self.base.is_merge_base() && self.rebase_in_progress().await {
+            return Pass::RebaseInProgress;
         }
 
         // Resolve the base for this pass. On failure keep the last known base so
         // a transient git error degrades to a stale-but-consistent diff rather
         // than killing the stream.
-        let base_commit = {
+        let resolved = {
             let git_service = self.git_service.clone();
             let base = self.base.clone();
-            let resolved = tokio::task::spawn_blocking(move || base.resolve(&git_service))
+            tokio::task::spawn_blocking(move || base.resolve(&git_service))
                 .await
                 .ok()
-                .and_then(Result::ok);
-            match resolved {
-                Some(commit) => commit,
-                None => *self.last_base.lock().unwrap(),
-            }
+                .and_then(Result::ok)
+        };
+        let Some(base_commit) = resolved.or(self.last_base) else {
+            return Pass::Sent(self.fail("diff base could not be resolved".into()).await);
         };
 
         // A moved base invalidates every path, so force a full recompute.
-        let base_moved = {
-            let mut last = self.last_base.lock().unwrap();
-            let moved = last.as_oid() != base_commit.as_oid();
-            *last = base_commit;
-            moved
-        };
+        let base_moved = self
+            .last_base
+            .is_none_or(|last| last.as_oid() != base_commit.as_oid());
+        self.last_base = Some(base_commit);
         let full_recompute = base_moved || changed_paths.is_empty();
         let paths = if full_recompute {
             Vec::new()
         } else {
             changed_paths
         };
+        match self.diff_pass(base_commit, paths, full_recompute).await {
+            Ok(messages) => Pass::Sent(self.send(messages).await),
+            Err(message) => Pass::Sent(self.fail(message).await),
+        }
+    }
 
+    async fn diff_pass(
+        &self,
+        base_commit: CommitId,
+        paths: Vec<String>,
+        full_recompute: bool,
+    ) -> Result<Vec<LogEntry>, String> {
         let git_service = self.git_service.clone();
         let worktree_path = self.worktree_path.clone();
         let cumulative = self.cumulative_bytes.clone();
         let full_sent = self.full_sent_paths.clone();
         let reported = self.reported_paths.clone();
         let stats_only = self.stats_only;
-        let tx = self.tx.clone();
-
         match tokio::task::spawn_blocking(move || {
             process_file_changes(
                 &git_service,
@@ -288,188 +363,75 @@ impl DiffWatcherContext {
         })
         .await
         {
-            Ok(Ok(messages)) => send_messages(&tx, messages).await,
-            Ok(Err(err)) => {
-                tracing::error!("diff processing error: {err}");
-                send_error(&tx, err.to_string()).await;
-                false
-            }
-            Err(join_err) => {
-                tracing::error!("diff processing task join error: {join_err}");
-                send_error(&tx, format!("diff processing task join error: {join_err}")).await;
-                false
-            }
+            Ok(Ok(messages)) => Ok(messages),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(join_err) => Err(format!("diff processing task join error: {join_err}")),
         }
     }
 
-    /// Poll until an in-progress rebase clears, then force one full recompute so
-    /// the post-rebase (re-anchored) diff is delivered even if Git emitted no
-    /// trailing file event. At most one poller runs at a time.
-    fn spawn_rebase_settle_poller(self: &Arc<Self>) {
-        if self
-            .rebase_poll_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let ctx = self.clone();
-        tokio::spawn(async move {
-            for _ in 0..REBASE_SETTLE_MAX_POLLS {
-                tokio::time::sleep(REBASE_SETTLE_POLL).await;
-                if ctx.tx.is_closed() {
-                    break;
-                }
-                let git = ctx.git_service.clone();
-                let wp = ctx.worktree_path.clone();
-                let still = tokio::task::spawn_blocking(move || {
-                    git.is_rebase_in_progress(&wp).unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false);
-                if !still {
-                    ctx.rebase_poll_active.store(false, Ordering::Release);
-                    ctx.handle_change(Vec::new()).await;
-                    return;
-                }
+    async fn rebase_in_progress(&self) -> bool {
+        let git = self.git_service.clone();
+        let worktree = self.worktree_path.clone();
+        tokio::task::spawn_blocking(move || git.is_rebase_in_progress(&worktree).unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn send(&self, messages: Vec<LogEntry>) -> Delivery {
+        for message in messages {
+            if self.tx.send(Ok(message)).await.is_err() {
+                return Delivery::Closed;
             }
-            ctx.rebase_poll_active.store(false, Ordering::Release);
-        });
+        }
+        Delivery::Delivered
+    }
+
+    /// Report a failed pass and end the stream.
+    async fn fail(&self, message: String) -> Delivery {
+        tracing::error!(worktree = %self.worktree_path.display(), "diff stream failed: {message}");
+        let _ = self.tx.send(Err(io::Error::other(message))).await;
+        Delivery::Closed
     }
 }
 
-pub async fn create(
+enum Pass {
+    Sent(Delivery),
+    RebaseInProgress,
+}
+
+/// Open a live diff stream for `worktree_path` against `base`. Returns at
+/// once; the snapshot (closed by [`snapshot_complete`]) and every later
+/// update arrive on the returned stream, in order. A failure to compute the
+/// snapshot arrives as the stream's error item.
+pub fn create(
     git_service: GitService,
     worktree_path: PathBuf,
     base: BaseSource,
     stats_only: bool,
-    events: broadcast::Receiver<WorktreeEventBatch>,
-) -> Result<DiffStreamHandle, DiffStreamError> {
-    // Resolve the initial base. Both this and every later recompute go through
-    // the same resolver so the diff stays anchored on the live merge-base.
-    let base_commit = {
-        let git_service = git_service.clone();
-        let base = base.clone();
-        tokio::task::spawn_blocking(move || base.resolve(&git_service)).await??
-    };
-
-    // Computing the initial worktree diff is a synchronous git2 operation that
-    // can be slow on large changesets. Offload it so opening a diff stream never
-    // blocks an async worker thread.
-    let initial_diffs = {
-        let git_service = git_service.clone();
-        let worktree_path = worktree_path.clone();
-        tokio::task::spawn_blocking(move || {
-            git_service.get_diffs(
-                DiffTarget::Worktree {
-                    worktree_path: &worktree_path,
-                    base_commit,
-                },
-                None,
-            )
-        })
-        .await??
-    };
-
-    let cumulative = Arc::new(AtomicUsize::new(0));
-    let full_sent_paths = Arc::new(RwLock::new(HashSet::new()));
-    let reported_paths = Arc::new(RwLock::new(HashSet::new()));
-    let mut entries = Vec::with_capacity(initial_diffs.len());
-    for mut diff in initial_diffs {
-        let key = diff.path_key().map(|p| p.to_string());
-        apply_stream_omit_policy(&mut diff, &cumulative, stats_only);
-        if let Some(path) = key {
-            reported_paths.write().unwrap().insert(path.clone());
-            if !diff.content_omitted {
-                full_sent_paths.write().unwrap().insert(path);
-            }
-        }
-        entries.push(diff_to_entry(diff));
-    }
-    entries.push(snapshot_complete());
-
+    events: WorktreeSubscription,
+) -> DiffStreamHandle {
     let (tx, rx) = mpsc::channel::<Result<LogEntry, io::Error>>(DIFF_STREAM_CHANNEL_CAPACITY);
-    if !send_messages(&tx, entries).await {
-        return Ok(DiffStreamHandle::new(ReceiverStream::new(rx).boxed(), None));
-    }
-
     #[cfg(test)]
     let (completed_passes, passes) = mpsc::unbounded_channel();
-    #[cfg(test)]
-    let _ = completed_passes.send(()); // Initial snapshot is already queued.
-    let ctx = Arc::new(DiffWatcherContext {
-        git_service: git_service.clone(),
-        worktree_path: worktree_path.clone(),
+    let producer = DiffProducer {
+        git_service,
+        worktree_path,
         base,
-        last_base: Mutex::new(base_commit),
-        cumulative_bytes: cumulative.clone(),
-        full_sent_paths: full_sent_paths.clone(),
-        reported_paths: reported_paths.clone(),
+        last_base: None,
+        cumulative_bytes: Arc::new(AtomicUsize::new(0)),
+        full_sent_paths: Arc::new(RwLock::new(HashSet::new())),
+        reported_paths: Arc::new(RwLock::new(HashSet::new())),
         stats_only,
-        rebase_poll_active: AtomicBool::new(false),
-        tx: tx.clone(),
+        tx,
         #[cfg(test)]
         completed_passes,
-    });
-
-    let watcher_task = tokio::spawn(async move {
-        let mut stream = BroadcastStream::new(events);
-        while let Some(result) = stream.next().await {
-            match result {
-                Ok(batch) => {
-                    let force_full_recompute =
-                        batch.iter().any(|event| event.relative_path.is_empty());
-                    let changed_paths: Vec<String> = batch
-                        .iter()
-                        .map(|event| event.relative_path.clone())
-                        .filter(|path| !path.is_empty())
-                        .collect();
-                    if force_full_recompute {
-                        if !ctx.handle_change(Vec::new()).await {
-                            return;
-                        }
-                        continue;
-                    }
-                    if changed_paths.is_empty() {
-                        continue;
-                    }
-                    if !ctx.handle_change(changed_paths).await {
-                        return;
-                    }
-                }
-                Err(_lagged) => {
-                    // Fell behind the watcher; recompute the full diff so the
-                    // client never observes a stale tree.
-                    if !ctx.handle_change(Vec::new()).await {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    drop(tx);
-
-    let handle = DiffStreamHandle::new(ReceiverStream::new(rx).boxed(), Some(watcher_task));
-    #[cfg(test)]
-    let handle = handle.with_completed_passes(passes);
-    Ok(handle)
-}
-
-async fn send_messages(
-    tx: &mpsc::Sender<Result<LogEntry, io::Error>>,
-    messages: Vec<LogEntry>,
-) -> bool {
-    for msg in messages {
-        if tx.send(Ok(msg)).await.is_err() {
-            return false;
-        }
+    };
+    DiffStreamHandle {
+        stream: ReceiverStream::new(rx).boxed(),
+        producer: tokio::spawn(producer.run(events)),
+        #[cfg(test)]
+        completed_passes: passes,
     }
-    true
-}
-
-async fn send_error(tx: &mpsc::Sender<Result<LogEntry, io::Error>>, message: String) {
-    let _ = tx.send(Err(io::Error::other(message))).await;
 }
 
 fn diff_to_entry(diff: Diff) -> LogEntry {
@@ -616,7 +578,16 @@ fn process_file_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filesystem::{Readiness, WorktreeEventBatch, WorktreeFeed};
     use std::sync::Arc as StdArc;
+
+    /// A feed whose watcher is already live, and a subscription on it.
+    fn live_feed() -> (WorktreeFeed, WorktreeSubscription) {
+        let feed = WorktreeFeed::new();
+        let subscription = feed.subscribe();
+        feed.set_readiness(Readiness::Live);
+        (feed, subscription)
+    }
 
     #[test]
     fn session_baseline_policy() {
@@ -893,7 +864,7 @@ mod tests {
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "feature work"]);
 
-        let (tx, rx) = broadcast::channel::<WorktreeEventBatch>(64);
+        let (feed, events) = live_feed();
         let mut handle = create(
             GitService::new(),
             dir.clone(),
@@ -903,10 +874,8 @@ mod tests {
                 target: "main".to_string(),
             },
             false,
-            rx,
-        )
-        .await
-        .unwrap();
+            events,
+        );
 
         let initial = collect_diff_set(&mut handle).await;
         assert!(
@@ -928,7 +897,7 @@ mod tests {
             relative_path: "feature.txt".to_string(),
             is_dir: false,
         }]);
-        tx.send(batch).unwrap();
+        feed.publish(batch);
 
         let after = collect_diff_set(&mut handle).await;
         assert!(
@@ -951,7 +920,7 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         init_project(&dir);
 
-        let (tx, rx) = broadcast::channel::<WorktreeEventBatch>(64);
+        let (feed, events) = live_feed();
         let mut handle = create(
             GitService::new(),
             dir.clone(),
@@ -961,10 +930,8 @@ mod tests {
                 target: "main".to_string(),
             },
             false,
-            rx,
-        )
-        .await
-        .unwrap();
+            events,
+        );
         assert!(collect_diff_set(&mut handle).await.is_empty());
 
         // Simulate an in-progress rebase the way Git marks it, then make a
@@ -976,7 +943,7 @@ mod tests {
             relative_path: "gated.txt".to_string(),
             is_dir: false,
         }]);
-        tx.send(batch).unwrap();
+        feed.publish(batch);
 
         let during = collect_diff_set(&mut handle).await;
         assert!(
@@ -1008,13 +975,10 @@ mod tests {
     /// A pass publishes its completion only after every message is queued.
     async fn collect_messages(handle: &mut DiffStreamHandle) -> Vec<LogEntry> {
         use futures::FutureExt as _;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            handle.completed_passes.as_mut().unwrap().recv(),
-        )
-        .await
-        .expect("diff pass must finish")
-        .expect("diff pass observer must remain open");
+        tokio::time::timeout(Duration::from_secs(5), handle.completed_passes.recv())
+            .await
+            .expect("diff pass must finish")
+            .expect("diff pass observer must remain open");
         let mut out = Vec::new();
         while let Some(Some(entry)) = handle.next().now_or_never() {
             out.push(entry.expect("diff pass must not fail"));
@@ -1031,7 +995,7 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         init_project(&dir);
 
-        let (_tx, rx) = broadcast::channel::<WorktreeEventBatch>(64);
+        let (_feed, events) = live_feed();
         let mut handle = create(
             GitService::new(),
             dir.clone(),
@@ -1041,10 +1005,8 @@ mod tests {
                 target: "main".to_string(),
             },
             false,
-            rx,
-        )
-        .await
-        .unwrap();
+            events,
+        );
 
         let first = tokio::time::timeout(Duration::from_secs(5), handle.next())
             .await
@@ -1067,7 +1029,7 @@ mod tests {
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "feature work"]);
 
-        let (_tx, rx) = broadcast::channel::<WorktreeEventBatch>(64);
+        let (_feed, events) = live_feed();
         let mut handle = create(
             GitService::new(),
             dir.clone(),
@@ -1077,10 +1039,8 @@ mod tests {
                 target: "main".to_string(),
             },
             false,
-            rx,
-        )
-        .await
-        .unwrap();
+            events,
+        );
 
         let messages = collect_messages(&mut handle).await;
         let marker_index = messages
@@ -1097,5 +1057,132 @@ mod tests {
             messages.len() - 1,
             "marker closes the snapshot"
         );
+    }
+
+    /// Read the stream up to the snapshot-complete marker and return the
+    /// paths it added.
+    async fn snapshot_paths(handle: &mut DiffStreamHandle) -> HashSet<String> {
+        let mut paths = HashSet::new();
+        loop {
+            let entry = tokio::time::timeout(Duration::from_secs(20), handle.next())
+                .await
+                .expect("the snapshot must keep flowing")
+                .expect("the stream must stay open")
+                .expect("snapshot entries are not errors");
+            if is_snapshot_complete(&entry) {
+                return paths;
+            }
+            apply_diff_entry(&mut paths, entry);
+        }
+    }
+
+    /// The stream is handed out before the snapshot is produced, so a
+    /// snapshot larger than the channel flows at the consumer's pace instead
+    /// of filling the channel with nobody reading it.
+    #[tokio::test]
+    async fn a_snapshot_larger_than_the_channel_reaches_the_consumer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        init_project(&dir);
+        let count = DIFF_STREAM_CHANNEL_CAPACITY + 100;
+        for n in 0..count {
+            write(&dir, &format!("file-{n}.txt"), "content\n");
+        }
+
+        let (_feed, events) = live_feed();
+        let mut handle = tokio::time::timeout(Duration::from_secs(5), async {
+            create(
+                GitService::new(),
+                dir.clone(),
+                BaseSource::MergeBase {
+                    repo_path: dir.clone(),
+                    branch: "feature".to_string(),
+                    target: "main".to_string(),
+                },
+                true,
+                events,
+            )
+        })
+        .await
+        .expect("opening a stream must not wait for its snapshot");
+
+        assert_eq!(snapshot_paths(&mut handle).await.len(), count);
+    }
+
+    /// The snapshot is read only once the watcher is live, so a change made
+    /// while the watcher is still starting is part of it rather than lost
+    /// between the snapshot and the first event.
+    #[tokio::test]
+    async fn the_snapshot_waits_for_the_watcher_to_be_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        init_project(&dir);
+
+        let feed = WorktreeFeed::new();
+        let mut handle = create(
+            GitService::new(),
+            dir.clone(),
+            BaseSource::MergeBase {
+                repo_path: dir.clone(),
+                branch: "feature".to_string(),
+                target: "main".to_string(),
+            },
+            false,
+            feed.subscribe(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), handle.next())
+                .await
+                .is_err(),
+            "no snapshot may be read before the watcher is live"
+        );
+
+        write(
+            &dir,
+            "during-startup.txt",
+            "written before the watcher was live\n",
+        );
+        feed.set_readiness(Readiness::Live);
+        let snapshot = snapshot_paths(&mut handle).await;
+        assert!(snapshot.contains("during-startup.txt"), "got {snapshot:?}");
+    }
+
+    /// A batch queued while the snapshot was read is replayed afterwards.
+    #[tokio::test]
+    async fn changes_queued_during_the_snapshot_are_replayed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        init_project(&dir);
+
+        let (feed, events) = live_feed();
+        let mut handle = create(
+            GitService::new(),
+            dir.clone(),
+            BaseSource::MergeBase {
+                repo_path: dir.clone(),
+                branch: "feature".to_string(),
+                target: "main".to_string(),
+            },
+            false,
+            events,
+        );
+        // Queued before the producer has necessarily read anything.
+        write(&dir, "late.txt", "late\n");
+        let batch: WorktreeEventBatch = StdArc::new(vec![filesystem::WorktreeEvent {
+            kind: filesystem::WorktreeEventKind::Created,
+            relative_path: "late.txt".to_string(),
+            is_dir: false,
+        }]);
+        feed.publish(batch);
+
+        let mut paths = snapshot_paths(&mut handle).await;
+        while !paths.contains("late.txt") {
+            let entry = tokio::time::timeout(Duration::from_secs(5), handle.next())
+                .await
+                .expect("the queued change must be replayed")
+                .expect("the stream must stay open")
+                .expect("replayed entries are not errors");
+            apply_diff_entry(&mut paths, entry);
+        }
     }
 }

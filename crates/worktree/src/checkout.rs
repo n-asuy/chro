@@ -24,37 +24,35 @@ use crate::{
 /// Register `worktree_path` for `branch` and fill it with the branch's files,
 /// as `git worktree add <path> <branch>` does before its hook. On failure the
 /// worktree may be registered and partly written; the caller removes it.
-pub(crate) async fn add_worktree(
-    repo_path: &Path,
-    worktree_path: &Path,
-    branch: &str,
-) -> Result<(), WorktreeError> {
-    let repo = repo_path.to_path_buf();
-    let worktree = worktree_path.to_path_buf();
-    let branch = branch.to_string();
-    tokio::task::spawn_blocking(move || add_worktree_blocking(&repo, &worktree, &branch))
-        .await
-        .map_err(|err| WorktreeError::Join(err.to_string()))?
-}
-
 /// Run the post-checkout hook `git worktree add` runs after a checkout and
 /// `--no-checkout` skips: a null old head, the new head and the branch flag.
-pub(crate) async fn run_post_checkout_hook(worktree_path: &Path) -> Result<(), WorktreeError> {
-    let worktree = worktree_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let head = String::from_utf8_lossy(&git(&worktree, &["rev-parse", "HEAD"], None)?)
-            .trim()
-            .to_string();
-        let null = "0".repeat(head.len());
-        let args = ["hook", "run", "--ignore-missing", "post-checkout", "--"];
-        let args = args.into_iter().chain([null.as_str(), head.as_str(), "1"]);
-        git(&worktree, &args.collect::<Vec<_>>(), None).map(|_| ())
-    })
-    .await
-    .map_err(|err| WorktreeError::Join(err.to_string()))?
+pub(crate) fn run_post_checkout_hook_blocking(worktree: &Path) -> Result<(), WorktreeError> {
+    let head = String::from_utf8_lossy(&git(worktree, &["rev-parse", "HEAD"], None)?)
+        .trim()
+        .to_string();
+    let null = "0".repeat(head.len());
+    git(
+        worktree,
+        &[
+            "hook",
+            "run",
+            "--ignore-missing",
+            "post-checkout",
+            "--",
+            &null,
+            &head,
+            "1",
+        ],
+        None,
+    )
+    .map(|_| ())
 }
 
-fn add_worktree_blocking(repo: &Path, worktree: &Path, branch: &str) -> Result<(), WorktreeError> {
+pub(crate) fn add_worktree_blocking(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+) -> Result<(), WorktreeError> {
     let worktree_arg = worktree
         .to_str()
         .ok_or_else(|| WorktreeError::InvalidArgument("worktree path is not UTF-8".into()))?;

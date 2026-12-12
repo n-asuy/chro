@@ -1307,6 +1307,35 @@ fn sha256_path(path: &Path) -> Result<String> {
     Ok(hex_digest(&digest))
 }
 
+/// Validate the compiled contract without a historical checkout or ledger.
+pub fn check_current_contract() -> Result<usize> {
+    let catalog = server_contract::catalog();
+    anyhow::ensure!(
+        catalog.schema_version == SCHEMA_VERSION,
+        "unsupported current contract schema"
+    );
+    anyhow::ensure!(
+        catalog.contract_revision == server_contract::CONTRACT_REV,
+        "current contract revision mismatch"
+    );
+    anyhow::ensure!(!catalog.routes.is_empty(), "current contract is empty");
+    let mut keys = BTreeSet::new();
+    for route in &catalog.routes {
+        anyhow::ensure!(
+            route.path.starts_with('/') && !route.handler.is_empty(),
+            "incomplete current route {}",
+            route.path
+        );
+        anyhow::ensure!(
+            keys.insert((route.method.as_str(), &route.path)),
+            "duplicate current route {} {}",
+            route.method.as_str(),
+            route.path
+        );
+    }
+    Ok(keys.len())
+}
+
 pub fn check_workspace(
     root: &Path,
     plan_path: &Path,

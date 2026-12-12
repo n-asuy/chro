@@ -16,9 +16,11 @@ edge-parity = []
 parity-probe = []
 
 [dependencies]
+backend-api.workspace = true
 ui-core.workspace = true
 accesskit.workspace = true
 workspace.workspace = true
+domain-rules.workspace = true
 backend-protocol.workspace = true
 server-contract.workspace = true
 gpui.workspace = true
@@ -74,6 +76,7 @@ editor-view.workspace = true
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+backend-api = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 ui-core = { workspace = true, features = ["contract-tests"] }

@@ -92,7 +92,7 @@ impl ChroShell {
     ) {
         let seed = seed.unwrap_or_default();
         let mut draft_seed = DraftSeed::new(
-            new_automation_project(seed.project_id, &self.session_state.backend_projects),
+            new_automation_project(seed.project_id, self.sessions.read(cx).backend_projects()),
             self.clock.environment().timezone,
         );
         draft_seed.prompt = seed.prompt;
@@ -111,7 +111,7 @@ impl ChroShell {
     ) {
         let Some(task) = self
             .task_id_for_tab(tab_id)
-            .and_then(|task| self.task_for_ui(task))
+            .and_then(|task| self.sessions.read(cx).display_task(task))
         else {
             return;
         };
@@ -155,10 +155,10 @@ impl ChroShell {
         self.automations.row_menu = None;
         self.automations.chip_menu = None;
         self.composer_tools_menu = None;
-        if self.automation_project_is_scratch(draft.project_id) {
+        if self.automation_project_is_scratch(draft.project_id, cx) {
             draft.use_worktree = false;
         }
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let prompt = PromptInput::build(cx, self.text(T::AutomationPromptPlaceholder));
         {
             let change = shell.clone();
@@ -172,7 +172,7 @@ impl ChroShell {
                 input.set_content(content, cx);
                 input.set_on_change(move |value, _window, cx| {
                     let value = value.to_owned();
-                    change.update(cx, |shell, cx| {
+                    let _ = change.update(cx, |shell, cx| {
                         if let Some(dialog) = shell.automations.dialog.as_mut() {
                             dialog.draft.prompt = value;
                         }
@@ -180,7 +180,7 @@ impl ChroShell {
                     });
                 });
                 input.set_on_submit(move |_value, _window, cx| {
-                    submit.update(cx, |shell, cx| shell.submit_automation_dialog(cx));
+                    let _ = submit.update(cx, |shell, cx| shell.submit_automation_dialog(cx));
                 });
             });
         }
@@ -192,7 +192,7 @@ impl ChroShell {
                 input.set_content(value, cx);
                 input.set_on_change(move |value, _window, cx| {
                     let value = value.to_owned();
-                    change.update(cx, |shell, cx| {
+                    let _ = change.update(cx, |shell, cx| {
                         if let Some(dialog) = shell.automations.dialog.as_mut() {
                             field.write(&mut dialog.draft, &value);
                         }
@@ -242,10 +242,11 @@ impl ChroShell {
     }
 
     /// Scratch chats have no repository, so there is no worktree to choose.
-    fn automation_project_is_scratch(&self, project: Option<ProjectId>) -> bool {
+    fn automation_project_is_scratch(&self, project: Option<ProjectId>, cx: &App) -> bool {
         project.is_some_and(|id| {
-            self.session_state
-                .backend_projects
+            self.sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .any(|project| project.id == id && project.is_general)
         })
@@ -262,11 +263,10 @@ impl ChroShell {
             let zone = dialog.draft.timezone.clone();
             self.request_zone_names([zone], cx);
         }
-        let scratch = self
-            .automations
-            .dialog
-            .as_ref()
-            .is_some_and(|dialog| self.automation_project_is_scratch(dialog.draft.project_id));
+        let scratch =
+            self.automations.dialog.as_ref().is_some_and(|dialog| {
+                self.automation_project_is_scratch(dialog.draft.project_id, cx)
+            });
         if let Some(dialog) = self.automations.dialog.as_mut().filter(|_| scratch) {
             dialog.draft.use_worktree = false;
         }
@@ -708,7 +708,7 @@ impl ChroShell {
 
     fn location_group(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Div {
         let draft = &dialog.draft;
-        let mut projects: Vec<_> = self.session_state.backend_projects.iter().collect();
+        let mut projects: Vec<_> = self.sessions.read(cx).backend_projects().iter().collect();
         projects.sort_by(|a, b| {
             a.is_general
                 .cmp(&b.is_general)
@@ -727,7 +727,7 @@ impl ChroShell {
             .map(|project| project_label(project))
             .unwrap_or_default();
         let ids: Vec<ProjectId> = projects.iter().map(|project| project.id).collect();
-        let scratch = self.automation_project_is_scratch(draft.project_id);
+        let scratch = self.automation_project_is_scratch(draft.project_id, cx);
         let use_worktree = draft.use_worktree;
         let new_session = draft.new_session_each_run;
         dialog_group(vec![
@@ -831,11 +831,13 @@ impl ChroShell {
     fn agent_group(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Div {
         let profile = dialog.draft.executor_profile.clone();
         let default_name = self.text(T::AutomationDefaultValue).to_owned();
-        let mut agents = self.available_executors();
+        let mut agents = self.agents.read(cx).available_executors();
         if agents.is_empty() {
             agents = BaseCodingAgent::ALL.to_vec();
         }
         let app_default = self
+            .agents
+            .read(cx)
             .global_executor_profile()
             .map(|profile| profile.executor);
         let default_label = match app_default {
@@ -858,7 +860,7 @@ impl ChroShell {
             .unwrap_or(default_label);
         let agent_ids = agents.clone();
 
-        let catalog = self.runtime_models();
+        let catalog = self.agents.read(cx).runtime_models();
         let models: Vec<runtime_options::ModelOption> = profile
             .as_ref()
             .map(|p| {
@@ -944,7 +946,7 @@ impl ChroShell {
                         let model = index
                             .checked_sub(1)
                             .map(|model| model_values[model].clone());
-                        let catalog = shell.runtime_models();
+                        let catalog = shell.agents.read(cx).runtime_models();
                         shell.update_automation_draft(cx, |draft| {
                             if let Some(profile) = draft.executor_profile.as_mut() {
                                 profile.model = model;
@@ -1210,7 +1212,9 @@ mod tests {
                 }))
                 .expect("a project");
                 let id = chats.id;
-                shell.session_state.backend_projects.push(chats);
+                shell
+                    .sessions
+                    .update(cx, |sessions, cx| sessions.upsert_project(chats, cx));
                 assert_eq!(
                     shell
                         .workspace

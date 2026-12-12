@@ -1,8 +1,8 @@
 //! Joining dictated words with the text around them (the desktop's
 //! transcript-text.ts and the caret insertion of prompt-editor-store.ts).
 //!
-//! Offsets are counted in characters (grapheme clusters), as the SwiftUI app
-//! counts them, so a caret read from a text field lands where it was.
+//! Offsets are counted in characters (grapheme clusters), so a caret read from
+//! a text field lands where it was.
 
 /// The space to put between text and what follows it, if any. Scripts
 /// written without spaces between words (kana, Han, Thai) and their

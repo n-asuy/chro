@@ -803,6 +803,7 @@ impl ToolbarDrag {
 
 /// One permission-free sample of global input: the pointer in screen
 /// points, the modifier state, the primary button and Escape.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
     pub cursor: (f32, f32),
     pub keys: super::option_tap::KeyState,
@@ -999,6 +1000,10 @@ impl Notices {
             self.shown = self.waiting.pop_front();
             self.until = Some(now + 4000);
         }
+    }
+    /// A notice waits to show, or the shown one times out.
+    pub fn pending(&self) -> bool {
+        self.until.is_some() || !self.waiting.is_empty()
     }
     pub fn hold(&mut self, held: bool, now: u64) {
         if self.shown.is_some() && self.until.is_none() != held {
@@ -1420,6 +1425,10 @@ impl Delays {
     }
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+    /// A hover close or a collapse is due later.
+    pub fn armed(&self) -> bool {
+        self.hover_left.is_some() || self.collapse_at.is_some()
     }
     pub fn poll(&mut self, now: u64, transient: bool, can_collapse: bool) -> DelayActions {
         let mut action = DelayActions::default();

@@ -8,7 +8,7 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use backend_client::{BackendClient, ProjectId, StreamEvent, TaskDraftEventValue, TaskId};
+use backend_client::{ProjectId, StreamEvent, TaskDraftEventValue, TaskId};
 
 #[derive(Clone, Default)]
 struct ServerState {
@@ -66,7 +66,9 @@ async fn task_drafts(
     })
 }
 
-async fn recv(events: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) -> StreamEvent {
+async fn recv(
+    events: &mut backend_api::rt::sync::mpsc::UnboundedReceiver<StreamEvent>,
+) -> StreamEvent {
     tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
         .expect("task draft event within deadline")
@@ -75,44 +77,49 @@ async fn recv(events: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) ->
 
 #[tokio::test]
 async fn project_scoped_task_drafts_reconnect_with_a_fresh_typed_snapshot() {
-    let state = ServerState::default();
-    let router = Router::new()
-        .route("/streams/task-drafts", get(task_drafts))
-        .with_state(state.clone());
-    let (address, _server) = super::support::serve(router).await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _driver_runtime = backend_api::test_support::install_tokio();
+            let state = ServerState::default();
+            let router = Router::new()
+                .route("/streams/task-drafts", get(task_drafts))
+                .with_state(state.clone());
+            let (address, _server) = super::support::serve(router).await;
 
-    let project_id = ProjectId::from_uuid(uuid::Uuid::from_u128(10));
-    let task_id = TaskId::from_uuid(uuid::Uuid::from_u128(11));
-    let client = BackendClient::new(address);
-    let mut events = client.subscribe_task_drafts(project_id);
+            let project_id = ProjectId::from_uuid(uuid::Uuid::from_u128(10));
+            let task_id = TaskId::from_uuid(uuid::Uuid::from_u128(11));
+            let client = backend_client::native_client(address);
+            let mut events = client.subscribe_task_drafts(project_id);
 
-    let first = match recv(&mut events).await {
-        StreamEvent::Snapshot(document) => document,
-        other => panic!("expected initial draft snapshot, got {other:?}"),
-    };
-    let first = first.collection_as::<TaskDraftEventValue>("task_drafts");
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].project_id, project_id);
-    assert_eq!(first[0].draft.task_id, task_id);
-    assert_eq!(first[0].draft.prompt.as_deref(), Some("before reconnect"));
+            let first = match recv(&mut events).await {
+                StreamEvent::Snapshot(document) => document,
+                other => panic!("expected initial draft snapshot, got {other:?}"),
+            };
+            let first = first.collection_as::<TaskDraftEventValue>("task_drafts");
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].project_id, project_id);
+            assert_eq!(first[0].draft.task_id, task_id);
+            assert_eq!(first[0].draft.prompt.as_deref(), Some("before reconnect"));
 
-    assert!(matches!(
-        recv(&mut events).await,
-        StreamEvent::Disconnected(_)
-    ));
-    let reconnected = match recv(&mut events).await {
-        StreamEvent::Snapshot(document) => document,
-        other => panic!("expected fresh snapshot after reconnect, got {other:?}"),
-    };
-    let reconnected = reconnected.collection_as::<TaskDraftEventValue>("task_drafts");
-    assert_eq!(reconnected.len(), 1);
-    assert_eq!(
-        reconnected[0].draft.prompt.as_deref(),
-        Some("after reconnect")
-    );
-    assert_eq!(state.connections.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        state.project_queries.lock().unwrap().as_slice(),
-        [project_id.to_string(), project_id.to_string()]
-    );
+            assert!(matches!(
+                recv(&mut events).await,
+                StreamEvent::Disconnected(_)
+            ));
+            let reconnected = match recv(&mut events).await {
+                StreamEvent::Snapshot(document) => document,
+                other => panic!("expected fresh snapshot after reconnect, got {other:?}"),
+            };
+            let reconnected = reconnected.collection_as::<TaskDraftEventValue>("task_drafts");
+            assert_eq!(reconnected.len(), 1);
+            assert_eq!(
+                reconnected[0].draft.prompt.as_deref(),
+                Some("after reconnect")
+            );
+            assert_eq!(state.connections.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                state.project_queries.lock().unwrap().as_slice(),
+                [project_id.to_string(), project_id.to_string()]
+            );
+        })
+        .await;
 }

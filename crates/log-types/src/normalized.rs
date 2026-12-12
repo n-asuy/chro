@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Result type for tool execution values.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolResultValueType {
     Markdown,
@@ -12,7 +12,7 @@ pub enum ToolResultValueType {
 }
 
 /// Tool result with typed value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
     #[serde(rename = "type")]
     pub result_type: ToolResultValueType,
@@ -37,7 +37,7 @@ impl ToolResult {
 }
 
 /// Exit status of a command.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CommandExitStatus {
     ExitCode { code: i32 },
@@ -46,7 +46,7 @@ pub enum CommandExitStatus {
 
 /// Result of a command execution. Built with [`CommandRunResult::new`], which
 /// bounds the output an entry carries.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CommandRunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,10 +68,12 @@ pub enum NormalizedEntryError {
     /// one-click retry.
     ApiError,
     Other,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The type of normalized entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NormalizedEntryType {
     /// User input message
@@ -89,7 +91,10 @@ pub enum NormalizedEntryType {
     /// System message (initialization, model info, etc.)
     SystemMessage,
     /// Error message
-    ErrorMessage { error_type: NormalizedEntryError },
+    ErrorMessage {
+        #[serde(default = "default_error_type")]
+        error_type: NormalizedEntryError,
+    },
     /// Thinking/reasoning block
     Thinking,
     /// Loading state
@@ -100,15 +105,18 @@ pub enum NormalizedEntryType {
         execution_processes: usize,
         needs_setup: bool,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 /// A normalized entry representing a single piece of agent conversation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(rename = "type")]
     pub entry_type: NormalizedEntryType,
+    #[serde(default)]
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
@@ -142,7 +150,7 @@ pub fn should_suppress_system_message(content: &str) -> bool {
 }
 
 /// Status of a tool execution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolStatus {
     /// Tool call created, awaiting result
@@ -165,10 +173,12 @@ pub enum ToolStatus {
     },
     /// Approval timed out
     TimedOut,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A TODO item from TodoWrite.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
     pub content: String,
     pub status: String,
@@ -177,7 +187,7 @@ pub struct TodoItem {
 }
 
 /// Describes what action a tool is performing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActionType {
     /// Reading a file
@@ -222,10 +232,12 @@ pub enum ActionType {
     },
     /// Other/unknown action
     Other { description: String },
+    #[serde(other)]
+    Unknown,
 }
 
 /// Represents a file change (edit or write).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum FileChange {
     /// Create a file if it doesn't exist, and overwrite its content.
@@ -241,6 +253,10 @@ pub enum FileChange {
         /// Whether line numbers in the hunks are reliable.
         has_line_numbers: bool,
     },
+}
+
+fn default_error_type() -> NormalizedEntryError {
+    NormalizedEntryError::Other
 }
 
 #[cfg(test)]

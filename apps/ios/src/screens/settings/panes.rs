@@ -1,5 +1,4 @@
-//! General, Appearance, Workspace, Editor and Notifications (the SwiftUI
-//! app's SettingsPanes.swift).
+//! General, Appearance, Workspace, Editor and Notifications.
 use super::components::{error_line, select_button, switch, GhostButton, Row, Section};
 use super::{apply_theme, beta, dictation, SettingsSheet};
 use crate::screens::system::{open_settings_with, run_notifications};

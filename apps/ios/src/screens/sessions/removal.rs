@@ -1,5 +1,4 @@
-//! Archive and delete with their confirmations (session-removal.tsx; SwiftUI
-//! app: ChroServices/SessionRemoval.swift and Sessions/SessionRemovalDialogs.swift).
+//! Archive and delete with their confirmations (session-removal.tsx).
 //!
 //! Archive hides a session and keeps everything, so an idle one archives at
 //! once and the toast offers undo; only a running one asks first, because

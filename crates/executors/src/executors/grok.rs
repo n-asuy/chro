@@ -8,6 +8,7 @@
 //! are recognized there as a dialect. Sessions resume with `--resume` and fork
 //! with `--resume --fork-session`, both verified against grok 1.0.5.
 
+use crate::agent_spec::AgentExecutionExt;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,18 +26,20 @@ use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
         AppendPrompt, AvailabilityInfo, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
-        claude::{ClaudeLogProcessor, HistoryStrategy},
+        TurnReport,
+        claude::{self, ClaudeLogProcessor, HistoryStrategy},
         codex::ReasoningEffort,
+        report_from_stdout,
     },
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
 };
 
 /// Returns the Grok CLI config directory (`GROK_HOME`, else `~/.grok`).
 pub fn grok_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::GROK)
+    crate::BaseCodingAgent::Grok.spec().config_home()
 }
 
 /// Grok CLI agent configuration.
@@ -119,34 +122,29 @@ impl Grok {
         args.push(prompt);
 
         let command_parts = self.build_command_builder()?.build_follow_up(&args)?;
-        let Invocation {
-            program: program_path,
-            args,
-        } = command_parts.into_resolved().await?;
-
         tracing::info!(
-            program = %program_path.display(),
             current_dir = %current_dir.display(),
             is_follow_up = !follow_up_args.is_empty(),
             "[Grok::spawn_internal] spawning headless grok --single"
         );
-
-        let mut process = process::tokio_command(&program_path);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args)
-            .env("NO_COLOR", "1");
-        env.apply_to_command(&mut process);
-
-        let child = process::group(&mut process).spawn()?;
+        let mut child = spawn_agent(
+            command_parts,
+            Some(current_dir),
+            EnvPolicy::session(env).defaults(&[("NO_COLOR", "1")]),
+            StdioPlan::output(),
+        )
+        .await?;
+        // The turn's `result` line, in the same dialect as Claude Code's,
+        // says how it ended.
+        let report = TurnReport::Protocol(report_from_stdout(
+            &mut child,
+            "grok",
+            claude::control::result_line_outcome,
+        )?);
 
         Ok(SpawnedChild {
             child: child.into(),
-            exit_signal: None,
+            report,
             cancel: None,
             stop_grace: None,
         })
@@ -216,7 +214,7 @@ impl StandardCodingAgentExecutor for Grok {
 
     /// MCP servers live under `[mcp_servers.<name>]` in the CLI's config.
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        grok_home().map(|home| home.join("config.toml"))
+        crate::BaseCodingAgent::Grok.spec().mcp_config_path()
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {

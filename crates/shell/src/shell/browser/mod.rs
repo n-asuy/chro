@@ -1,10 +1,38 @@
-//! Browser tab state, rendering, and input forwarding.
-
-mod protocol;
-
-pub(super) use protocol::*;
+//! Browser tabs: a native web view per tab, its address bar and toolbar.
 
 use super::*;
+
+/// The address a typed entry opens: a URL as written, a bare host over
+/// https, and anything else as a web search.
+pub(in crate::shell) fn normalize_browser_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return "about:blank".into();
+    }
+    let explicit_scheme = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-'))
+    });
+    if explicit_scheme || trimmed.starts_with("about:") {
+        return trimmed.into();
+    }
+    if !trimmed.chars().any(char::is_whitespace) && trimmed.contains('.') {
+        return format!("https://{trimmed}");
+    }
+    let mut query = String::with_capacity(trimmed.len());
+    for byte in trimmed.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            query.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(query, "%{byte:02X}");
+        }
+    }
+    format!("https://www.google.com/search?q={query}")
+}
 
 impl ChroShell {
     pub(super) fn ensure_browser_sessions(&mut self, cx: &mut Context<Self>) {
@@ -33,328 +61,70 @@ impl ChroShell {
             }
             let initial_url = normalize_browser_url(initial_url.as_deref().unwrap_or_default());
             let address_input = crate::input_chrome::build_text_input(cx, "Enter URL…");
-            let shell = cx.entity();
+            let shell = cx.weak_entity();
             address_input.update(cx, |input, cx| {
-                if initial_url != "about:blank" {
-                    input.set_content(initial_url.clone(), cx);
-                }
+                input.set_content(address_text(&initial_url), cx);
                 input.set_on_submit(move |address, _window, cx| {
                     let address = address.to_string();
-                    shell.update(cx, |shell, cx| shell.navigate_browser(tab_id, &address, cx));
+                    let _ =
+                        shell.update(cx, |shell, cx| shell.navigate_browser(tab_id, &address, cx));
+                });
+            });
+            let native_view = crate::surface_slot::SurfaceSlot::new();
+            let shell = cx.weak_entity();
+            native_view.set_listener(move |event, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.apply_browser_surface_event(tab_id, event, cx)
                 });
             });
             self.browser_sessions.insert(
                 tab_id,
                 BrowserPaneSession {
                     address_input,
-                    native_view: crate::surface_slot::SurfaceSlot::new(),
-                    history: vec![initial_url],
-                    cursor: 0,
-                    last_error: None,
+                    native_view,
+                    surface_url: initial_url,
+                    error: None,
+                    page_scale: 1.0,
                 },
             );
         }
     }
-}
 
-impl ChroShell {
-    pub(super) fn ensure_cdp_browser_sessions(&mut self, cx: &mut Context<Self>) {
-        let tabs = self
-            .workspace
-            .layout
-            .tabs()
-            .into_iter()
-            .filter_map(|tab| match &tab.kind {
-                TabKind::CdpBrowser { browser_id, url } => Some((tab.id, *browser_id, url.clone())),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let live = tabs
-            .iter()
-            .map(|(tab_id, _, _)| *tab_id)
-            .collect::<HashSet<_>>();
-        self.cdp_browser_sessions
-            .retain(|tab_id, _| live.contains(tab_id));
-        for (tab_id, browser_id, initial_url) in tabs {
-            if browser_id.is_none() {
-                self.workspace.layout.set_tab_kind(
-                    tab_id,
-                    TabKind::CdpBrowser {
-                        browser_id: Some(BrowserViewId::new()),
-                        url: initial_url.clone(),
-                    },
-                );
-            }
-            if self.cdp_browser_sessions.contains_key(&tab_id) {
-                continue;
-            }
-            let initial_url = initial_url
-                .as_deref()
-                .map(normalize_browser_url)
-                .filter(|url| url != "about:blank");
-            let address_input = crate::input_chrome::build_text_input(cx, "Enter URL…");
-            let shell = cx.entity();
-            let address_editing = Rc::new(Cell::new(false));
-            let address_syncing = Rc::new(Cell::new(false));
-            address_input.update(cx, |input, cx| {
-                if let Some(initial_url) = &initial_url {
-                    input.set_content(initial_url.clone(), cx);
+    /// Follows what the tab's web view reports: the address it shows, from
+    /// the user's navigation, a link, a redirect or its own history, and a
+    /// page that failed to load.
+    fn apply_browser_surface_event(
+        &mut self,
+        tab_id: TabId,
+        event: &ui_core::host::SurfaceEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.browser_sessions.get_mut(&tab_id) else {
+            return;
+        };
+        match event {
+            ui_core::host::SurfaceEvent::Url(url) => {
+                session.error = None;
+                let text = address_text(url);
+                session
+                    .address_input
+                    .update(cx, |input, cx| input.set_content(text, cx));
+                if self.update_browser_tab_url(tab_id, url.clone()) {
+                    self.persist_workspace_ui();
                 }
-                let editing = address_editing.clone();
-                let syncing = address_syncing.clone();
-                input.set_on_change(move |_address, _window, _cx| {
-                    if !syncing.get() {
-                        editing.set(true);
-                    }
-                });
-                let editing = address_editing.clone();
-                input.set_on_submit(move |address, _window, cx| {
-                    editing.set(false);
-                    shell.update(cx, |shell, cx| {
-                        shell.navigate_cdp_browser(tab_id, address.as_ref(), cx)
-                    });
-                });
-            });
-            let headless = true;
-            self.cdp_browser_sessions.insert(
-                tab_id,
-                CdpBrowserPaneSession {
-                    address_input,
-                    address_editing,
-                    address_syncing,
-                    launch_url: initial_url,
-                    headless,
-                    restart_nonce: 0,
-                    status: CdpBrowserStatus {
-                        state: CdpBrowserConnectionState::Connecting,
-                        error: None,
-                        page: None,
-                        tabs: Vec::new(),
-                        headless,
-                    },
-                    frame: None,
-                    frame_dimensions: None,
-                    frame_metadata: None,
-                    bounds: Rc::new(RefCell::new(None)),
-                    last_viewport: Rc::new(RefCell::new(None)),
-                    focus: cx.focus_handle(),
-                },
-            );
+                cx.notify();
+            }
+            ui_core::host::SurfaceEvent::Error(error) => {
+                session.error = Some(error.clone());
+                cx.notify();
+            }
+            ui_core::host::SurfaceEvent::Focused => self.focus_surface_tabs(vec![tab_id], cx),
+            _ => {}
         }
-        self.sync_cdp_browser_desired();
     }
 
-    pub(super) fn sync_cdp_browser_desired(&self) {
-        let desired = self
-            .cdp_browser_sessions
-            .iter()
-            .map(|(tab_id, session)| {
-                (
-                    tab_id.0,
-                    CdpBrowserSpec {
-                        initial_url: session.launch_url.clone(),
-                        headless: session.headless,
-                        restart_nonce: session.restart_nonce,
-                    },
-                )
-            })
-            .collect();
-        self.api.sync_cdp_browser_sessions(desired);
-    }
-
-    pub(super) fn send_cdp_browser_command(
-        &self,
-        tab_id: TabId,
-        command: backend_protocol::BrowserInboundFrame,
-    ) {
-        if self
-            .cdp_browser_sessions
-            .get(&tab_id)
-            .is_none_or(|session| session.status.state != CdpBrowserConnectionState::Open)
-        {
-            return;
-        }
-        self.api.request_cdp_browser_command(tab_id.0, command);
-    }
-
-    pub(super) fn handle_cdp_browser_mouse_down(
-        &mut self,
-        tab_id: TabId,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.cdp_browser_sessions.get(&tab_id) else {
-            return;
-        };
-        let Some((x, y)) = cdp_browser_page_coordinates(
-            event.position,
-            *session.bounds.borrow(),
-            session.frame_dimensions,
-            session.frame_metadata.as_ref(),
-        ) else {
-            return;
-        };
-        session.focus.focus(window, cx);
-        let button = match event.button {
-            MouseButton::Left => "left",
-            MouseButton::Middle => "middle",
-            MouseButton::Right => "right",
-            MouseButton::Navigate(_) => return,
-        };
-        self.send_cdp_browser_command(
-            tab_id,
-            backend_protocol::BrowserInboundFrame::Click {
-                x,
-                y,
-                button: Some(button.into()),
-                clicks: Some(event.click_count.max(1).min(u32::MAX as usize) as u32),
-            },
-        );
-        window.prevent_default();
-        cx.stop_propagation();
-    }
-
-    pub(super) fn handle_cdp_browser_scroll(
-        &mut self,
-        tab_id: TabId,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.cdp_browser_sessions.get(&tab_id) else {
-            return;
-        };
-        let Some((x, y)) = cdp_browser_page_coordinates(
-            event.position,
-            *session.bounds.borrow(),
-            session.frame_dimensions,
-            session.frame_metadata.as_ref(),
-        ) else {
-            return;
-        };
-        let delta = event.delta.pixel_delta(px(20.0));
-        self.send_cdp_browser_command(
-            tab_id,
-            backend_protocol::BrowserInboundFrame::Scroll {
-                x,
-                y,
-                // GPUI scroll offsets move the document in the opposite
-                // direction from DOM WheelEvent deltas expected by CDP.
-                dx: -f64::from(f32::from(delta.x)),
-                dy: -f64::from(f32::from(delta.y)),
-            },
-        );
-        window.prevent_default();
-        cx.stop_propagation();
-    }
-
-    pub(super) fn handle_cdp_browser_key_down(
-        &mut self,
-        tab_id: TabId,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) =
-            cdp_browser_key_name(&event.keystroke.key, event.keystroke.key_char.as_deref())
-        else {
-            return;
-        };
-        let modifiers = cdp_browser_modifier_bits(event.keystroke.modifiers);
-        self.send_cdp_browser_command(
-            tab_id,
-            backend_protocol::BrowserInboundFrame::Key {
-                key,
-                modifiers: Some(modifiers),
-            },
-        );
-        window.prevent_default();
-        cx.stop_propagation();
-    }
-
-    pub(super) fn navigate_cdp_browser(
-        &mut self,
-        tab_id: TabId,
-        raw: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let url = normalize_browser_url(raw);
-        let Some(session) = self.cdp_browser_sessions.get(&tab_id) else {
-            return;
-        };
-        // TextInput invokes on_submit from inside its own entity update. A
-        // synchronous set_content here would re-enter that entity and abort
-        // the process in GPUI, so normalize the visible address next frame.
-        let address_input = session.address_input.clone();
-        let address_syncing = session.address_syncing.clone();
-        let normalized_address = url.clone();
-        cx.defer(move |cx| {
-            address_syncing.set(true);
-            address_input.update(cx, |input, cx| input.set_content(normalized_address, cx));
-            address_syncing.set(false);
-        });
-        self.update_cdp_browser_tab_url(tab_id, url.clone());
-        self.send_cdp_browser_command(
-            tab_id,
-            backend_protocol::BrowserInboundFrame::Navigate { url },
-        );
-        self.persist_workspace_ui();
-        cx.notify();
-    }
-
-    pub(super) fn update_cdp_browser_tab_url(&mut self, tab_id: TabId, url: String) -> bool {
-        let browser_id = self.workspace.layout.tab(tab_id).and_then(|tab| {
-            let TabKind::CdpBrowser { browser_id, .. } = tab.kind else {
-                return None;
-            };
-            browser_id
-        });
-        self.workspace.layout.set_tab_kind(
-            tab_id,
-            TabKind::CdpBrowser {
-                browser_id: browser_id.or_else(|| Some(BrowserViewId::new())),
-                url: Some(url),
-            },
-        )
-    }
-
-    pub(super) fn toggle_cdp_browser_headless(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(session) = self.cdp_browser_sessions.get_mut(&tab_id) else {
-            return;
-        };
-        session.headless = !session.headless;
-        session.launch_url = session
-            .status
-            .page
-            .as_ref()
-            .map(|page| page.url.clone())
-            .filter(|url| !url.starts_with("about:"));
-        session.restart_nonce = session.restart_nonce.wrapping_add(1);
-        session.status.state = CdpBrowserConnectionState::Connecting;
-        session.status.error = None;
-        self.sync_cdp_browser_desired();
-        cx.notify();
-    }
-
-    pub(super) fn reconnect_cdp_browser(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(session) = self.cdp_browser_sessions.get_mut(&tab_id) else {
-            return;
-        };
-        session.launch_url = session
-            .status
-            .page
-            .as_ref()
-            .map(|page| page.url.clone())
-            .filter(|url| !url.starts_with("about:"));
-        session.restart_nonce = session.restart_nonce.wrapping_add(1);
-        session.status.state = CdpBrowserConnectionState::Connecting;
-        session.status.error = None;
-        self.sync_cdp_browser_desired();
-        cx.notify();
-    }
-
-    pub(super) fn update_browser_tab_url(&mut self, tab_id: TabId, url: String) {
+    /// Records `url` as the tab's address; whether it changed.
+    fn update_browser_tab_url(&mut self, tab_id: TabId, url: String) -> bool {
         let browser_id = self.workspace.layout.tab(tab_id).and_then(|tab| {
             let TabKind::Browser { browser_id, .. } = tab.kind else {
                 return None;
@@ -367,7 +137,7 @@ impl ChroShell {
                 browser_id: browser_id.or_else(|| Some(BrowserViewId::new())),
                 url: Some(url),
             },
-        );
+        )
     }
 
     pub(super) fn navigate_browser(&mut self, tab_id: TabId, raw: &str, cx: &mut Context<Self>) {
@@ -375,68 +145,46 @@ impl ChroShell {
         let Some(session) = self.browser_sessions.get_mut(&tab_id) else {
             return;
         };
-        session.history.truncate(session.cursor + 1);
-        if session.history.last().map(String::as_str) != Some(url.as_str()) {
-            session.history.push(url.clone());
-            session.cursor = session.history.len() - 1;
-        }
         session.native_view.navigate(url.clone());
-        session.last_error = None;
+        session.surface_url = url.clone();
+        session.error = None;
         let address_input = session.address_input.clone();
-        let normalized_address = if url == "about:blank" {
-            String::new()
-        } else {
-            url.clone()
-        };
-        cx.defer(move |cx| {
-            address_input.update(cx, |input, cx| input.set_content(normalized_address, cx));
-        });
-        self.update_browser_tab_url(tab_id, url);
-        self.persist_workspace_ui();
+        let text = address_text(&url);
+        // The address bar submits from inside its own update.
+        cx.defer(move |cx| address_input.update(cx, |input, cx| input.set_content(text, cx)));
+        if self.update_browser_tab_url(tab_id, url) {
+            self.persist_workspace_ui();
+        }
         cx.notify();
     }
 
-    pub(super) fn step_browser_history(
+    /// Back, Forward and Reload act on the web view's own history; the
+    /// address it then shows arrives as a reported URL.
+    pub(super) fn apply_browser_toolbar_action(
         &mut self,
         tab_id: TabId,
-        delta: isize,
+        action: BrowserToolbarAction,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.browser_sessions.get_mut(&tab_id) else {
             return;
         };
-        let next = session.cursor.saturating_add_signed(delta);
-        if next >= session.history.len() || next == session.cursor {
-            return;
-        }
-        session.cursor = next;
-        let url = session.current_url().to_string();
-        session.native_view.navigate(url.clone());
-        session.last_error = None;
-        session.address_input.update(cx, |input, cx| {
-            input.set_content(
-                if url == "about:blank" {
-                    String::new()
-                } else {
-                    url.clone()
-                },
-                cx,
-            )
+        session.native_view.command(match action {
+            BrowserToolbarAction::Back => ui_core::host::SurfaceCommand::Back,
+            BrowserToolbarAction::Forward => ui_core::host::SurfaceCommand::Forward,
+            BrowserToolbarAction::Reload => ui_core::host::SurfaceCommand::Reload,
         });
-        self.update_browser_tab_url(tab_id, url);
-        self.persist_workspace_ui();
+        session.error = None;
         cx.notify();
     }
+}
 
-    pub(super) fn reload_browser(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(session) = self.browser_sessions.get_mut(&tab_id) else {
-            return;
-        };
-        session
-            .native_view
-            .command(ui_core::host::SurfaceCommand::Reload);
-        session.last_error = None;
-        cx.notify();
+/// What the address bar shows for `url`: nothing for a blank page.
+fn address_text(url: &str) -> String {
+    if url == "about:blank" {
+        String::new()
+    } else {
+        url.to_owned()
     }
 }
 
@@ -447,7 +195,6 @@ impl ChroShell {
         id: &'static str,
         icon_name: &'static str,
         action: BrowserToolbarAction,
-        disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -458,22 +205,13 @@ impl ChroShell {
             .items_center()
             .justify_center()
             .rounded(px(4.0))
-            .text_color(if disabled { p::chevron() } else { p::muted() })
-            .when(!disabled, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p::hover()).text_color(p::text()))
-                    .on_click(cx.listener(move |shell, _event, _window, cx| match action {
-                        BrowserToolbarAction::Back => shell.step_browser_history(tab_id, -1, cx),
-                        BrowserToolbarAction::Forward => shell.step_browser_history(tab_id, 1, cx),
-                        BrowserToolbarAction::Reload => shell.reload_browser(tab_id, cx),
-                    }))
-            })
-            .child(icon(
-                icon_name,
-                14.0,
-                if disabled { p::chevron() } else { p::muted() },
-            ))
+            .text_color(p::muted())
+            .cursor_pointer()
+            .hover(|style| style.bg(p::hover()).text_color(p::text()))
+            .on_click(cx.listener(move |shell, _event, _window, cx| {
+                shell.apply_browser_toolbar_action(tab_id, action, cx)
+            }))
+            .child(icon(icon_name, 14.0, p::muted()))
             .into_any_element()
     }
 
@@ -487,15 +225,9 @@ impl ChroShell {
         };
         let address_input = session.address_input.clone();
         let native_view = session.native_view.clone();
-        let current_url = session.current_url().to_string();
-        let can_go_back = session.can_go_back();
-        let can_go_forward = session.can_go_forward();
-        let last_error = session
-            .last_error
-            .clone()
-            .or_else(|| session.native_view.error());
-        let runtime_url = native_view.current_url();
-        let surface_url = current_url.clone();
+        let surface_url = session.surface_url.clone();
+        let error = session.error.clone();
+        let page_scale = session.page_scale;
 
         div()
             .size_full()
@@ -518,7 +250,6 @@ impl ChroShell {
                         "browser-back",
                         "arrow-left",
                         BrowserToolbarAction::Back,
-                        !can_go_back,
                         cx,
                     ))
                     .child(self.browser_toolbar_button(
@@ -526,7 +257,6 @@ impl ChroShell {
                         "browser-forward",
                         "chevron-right",
                         BrowserToolbarAction::Forward,
-                        !can_go_forward,
                         cx,
                     ))
                     .child(self.browser_toolbar_button(
@@ -534,7 +264,6 @@ impl ChroShell {
                         "browser-reload",
                         "refresh-cw",
                         BrowserToolbarAction::Reload,
-                        false,
                         cx,
                     ))
                     .child(
@@ -551,7 +280,31 @@ impl ChroShell {
                             .bg(p::card_bg())
                             .px(px(7.0))
                             .child(address_input),
-                    ),
+                    )
+                    // Like a browser's zoom indicator: shown only off 100%,
+                    // and a click returns the page to its own size.
+                    .when(page_scale != 1.0, |bar| {
+                        bar.child(
+                            div()
+                                .id(SharedString::from(format!("browser-zoom-{tab_id}")))
+                                .h(px(24.0))
+                                .px(px(7.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(p::muted())
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p::card_bg()).text_color(p::text()))
+                                .on_click(cx.listener(move |shell, _event, _window, cx| {
+                                    if let Some(session) = shell.browser_sessions.get_mut(&tab_id) {
+                                        session.page_scale = 1.0;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(crate::pane_zoom::percent_label(page_scale)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -566,16 +319,16 @@ impl ChroShell {
                             .child(native_view.clone().element(
                                 ui_core::host::SurfaceSpec {
                                     kind: ui_core::host::SurfaceKind::Browser,
-                                    resource: surface_url.clone(),
+                                    resource: surface_url,
                                     init_script: None,
-                                    scale: 1.0,
+                                    scale: page_scale,
                                     rotation_degrees: 0,
                                 },
                                 self.host.clone(),
                                 self.surface_mount.clone(),
                             )),
                     )
-                    .when_some(last_error, |body, error| {
+                    .when_some(error, |body, error| {
                         body.child(
                             div()
                                 .absolute()
@@ -590,415 +343,105 @@ impl ChroShell {
                         )
                     }),
             )
-            .child(
-                div()
-                    .h(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(10.0))
-                    .border_t_1()
-                    .border_color(p::card_border())
-                    .text_size(px(9.5))
-                    .text_color(p::muted())
-                    .child(runtime_url.unwrap_or(current_url)),
-            )
             .into_any_element()
     }
+}
 
-    pub(super) fn cdp_browser_toolbar_button(
-        &self,
-        tab_id: TabId,
-        id: &'static str,
-        icon_name: &'static str,
-        command: Option<backend_protocol::BrowserInboundFrame>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let disabled = command.is_none();
-        div()
-            .id(SharedString::from(format!("{id}-{tab_id}")))
-            .size(px(24.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .text_color(p::alpha(0xffffff, if disabled { 0.25 } else { 0.5 }))
-            .when_some(command, |button, command| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(p::alpha(0xffffff, 0.05))
-                            .text_color(p::alpha(0xffffff, 0.8))
-                    })
-                    .on_click(cx.listener(move |shell, _event, _window, _cx| {
-                        shell.send_cdp_browser_command(tab_id, command.clone())
-                    }))
-            })
-            .child(icon(
-                icon_name,
-                14.0,
-                p::alpha(0xffffff, if disabled { 0.25 } else { 0.5 }),
-            ))
-            .into_any_element()
-    }
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
 
-    pub(super) fn cdp_browser_headless_button(
-        &self,
-        tab_id: TabId,
-        id: &'static str,
-        headless: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let color = if headless {
-            p::alpha(0xffffff, 0.5)
-        } else {
-            gpui::rgb(0x38bdf8)
-        };
-        div()
-            .id(SharedString::from(format!("{id}-{tab_id}")))
-            .size(px(24.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .text_color(color)
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(p::alpha(0xffffff, 0.05))
-                    .text_color(p::alpha(0xffffff, 0.8))
-            })
-            .on_click(cx.listener(move |shell, _event, _window, cx| {
-                shell.toggle_cdp_browser_headless(tab_id, cx)
-            }))
-            .child(icon(
-                if headless { "monitor" } else { "eye-off" },
-                14.0,
-                color,
-            ))
-            .into_any_element()
-    }
+    use ui_core::host::{Handle, SurfaceCommand, SurfaceEvent, SurfaceKind};
 
-    pub(super) fn cdp_browser_content(&self, tab_id: TabId, cx: &mut Context<Self>) -> AnyElement {
-        let Some(session) = self.cdp_browser_sessions.get(&tab_id) else {
-            return self.resource_empty_state(
-                "CDP Browser",
-                "Starting browser…",
-                "The remote screencast session is being prepared.",
-            );
-        };
-        let address_input = session.address_input.clone();
-        let status = session.status.clone();
-        let headless = session.headless;
-        let frame = session.frame.clone();
-        let focus = session.focus.clone();
-        let bounds_store = session.bounds.clone();
-        let viewport_store = session.last_viewport.clone();
-        let shell = cx.entity();
-        let current_target = status.page.as_ref().map(|page| page.target_id.clone());
-        let reload =
-            status
-                .page
-                .as_ref()
-                .map(|page| backend_protocol::BrowserInboundFrame::Navigate {
-                    url: page.url.clone(),
-                });
-        let show_overlay = matches!(
-            status.state,
-            CdpBrowserConnectionState::Closed | CdpBrowserConnectionState::Error
-        );
-        let tabs = (status.tabs.len() > 1).then(|| {
-            status
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(index, tab)| {
-                    let active = current_target.as_deref() == Some(tab.target_id.as_str());
-                    let switch_target = tab.target_id.clone();
-                    let close_target = tab.target_id.clone();
-                    let label = if !tab.title.trim().is_empty() {
-                        tab.title.clone()
-                    } else if !tab.url.trim().is_empty() {
-                        tab.url.clone()
-                    } else {
-                        "Untitled".into()
-                    };
-                    let group = SharedString::from(format!("cdp-tab-group-{tab_id}-{index}"));
-                    div()
-                        .id(("cdp-browser-tab", index))
-                        .group(group.clone())
-                        .max_w(px(180.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(p::alpha(0xffffff, if active { 0.15 } else { 0.05 }))
-                        .text_color(p::alpha(0xffffff, if active { 0.9 } else { 0.55 }))
-                        .when(!active, |row| {
-                            row.hover(|style| style.bg(p::alpha(0xffffff, 0.1)))
-                        })
-                        .child(
-                            div()
-                                .id(("cdp-browser-switch-tab", index))
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |shell, _event, _window, _cx| {
-                                    shell.send_cdp_browser_command(
-                                        tab_id,
-                                        backend_protocol::BrowserInboundFrame::SwitchTab {
-                                            target_id: switch_target.clone(),
-                                        },
-                                    )
-                                }))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .id(("cdp-browser-close-tab", index))
-                                .size(px(14.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(group, |style| style.opacity(1.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.send_cdp_browser_command(
-                                        tab_id,
-                                        backend_protocol::BrowserInboundFrame::CloseTab {
-                                            target_id: close_target.clone(),
-                                        },
-                                    )
-                                }))
-                                .child(icon("x", 12.0, p::alpha(0xffffff, 0.55))),
-                        )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>()
+    use super::*;
+    use crate::shell::test_host::{open_fixture_project, open_window_with_surfaces, TestHost};
+
+    fn draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
         });
+        cx.run_until_parked();
+    }
 
-        let paint_bounds = bounds_store.clone();
-        let paint_viewport = viewport_store.clone();
-        let resize_shell = shell.clone();
-        let surface = div()
-            .id(SharedString::from(format!("cdp-browser-surface-{tab_id}")))
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(gpui::rgb(0x0a0a0a))
-            .track_focus(&focus)
-            .on_key_down(cx.listener(move |shell, event, window, cx| {
-                shell.handle_cdp_browser_key_down(tab_id, event, window, cx)
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event, window, cx| {
-                    shell.handle_cdp_browser_mouse_down(tab_id, event, window, cx)
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |shell, event, window, cx| {
-                    shell.handle_cdp_browser_mouse_down(tab_id, event, window, cx)
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |shell, event, window, cx| {
-                    shell.handle_cdp_browser_mouse_down(tab_id, event, window, cx)
-                }),
-            )
-            .on_scroll(cx.listener(move |shell, event, window, cx| {
-                shell.handle_cdp_browser_scroll(tab_id, event, window, cx)
-            }))
-            .when_some(frame, |surface, frame| {
-                surface.child(
-                    crate::user_images::user_img(frame)
-                        .live()
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .id("browser-stream-frame"),
-                )
+    /// Opens a browser tab and shows it, so the host created its surface.
+    /// Returns the tab and the index and handle of its surface.
+    fn open_browser(
+        shell: &Entity<ChroShell>,
+        host: &TestHost,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (TabId, usize, Handle) {
+        open_fixture_project(shell, cx);
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.open_browser_tab(cx)));
+        cx.run_until_parked();
+        draw(cx);
+        let tab_id = cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .active_surface_tab()
+                .map(|tab| tab.id)
+                .expect("the browser tab is active")
+        });
+        let index = host
+            .created_surfaces()
+            .iter()
+            .position(|spec| spec.kind == SurfaceKind::Browser)
+            .expect("the browser tab shows a browser surface");
+        (tab_id, index, Handle(index as u64 + 1))
+    }
+
+    #[gpui::test]
+    fn back_and_forward_go_to_the_browser_surface(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        let (tab_id, _, handle) = open_browser(&shell, &host, cx);
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_browser_toolbar_action(tab_id, BrowserToolbarAction::Back, cx);
+                shell.apply_browser_toolbar_action(tab_id, BrowserToolbarAction::Forward, cx);
             })
-            .child(
-                canvas(
-                    |_bounds, _window, _cx| {},
-                    move |bounds, _measurement, window, cx| {
-                        *paint_bounds.borrow_mut() = Some(bounds);
-                        let scale = window.scale_factor();
-                        let viewport = (
-                            (f32::from(bounds.size.width) * scale).floor().max(1.0) as u32,
-                            (f32::from(bounds.size.height) * scale).floor().max(1.0) as u32,
-                        );
-                        if *paint_viewport.borrow() != Some(viewport) {
-                            *paint_viewport.borrow_mut() = Some(viewport);
-                            resize_shell.update(cx, |shell, _cx| {
-                                shell.send_cdp_browser_command(
-                                    tab_id,
-                                    backend_protocol::BrowserInboundFrame::Resize {
-                                        width: viewport.0,
-                                        height: viewport.1,
-                                    },
-                                );
-                            });
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
+        });
+        cx.run_until_parked();
+
+        let history = host
+            .surface_commands()
+            .into_iter()
+            .filter(|(id, command)| {
+                *id == handle && matches!(command, SurfaceCommand::Back | SurfaceCommand::Forward)
+            })
+            .map(|(_, command)| command)
+            .collect::<Vec<_>>();
+        assert_eq!(history, [SurfaceCommand::Back, SurfaceCommand::Forward]);
+    }
+
+    #[gpui::test]
+    fn the_address_bar_shows_the_address_the_surface_reports(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        let (tab_id, index, _) = open_browser(&shell, &host, cx);
+
+        host.report(
+            index,
+            SurfaceEvent::Url("https://example.test/after".into()),
+        );
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let session = &shell.browser_sessions[&tab_id];
+            assert_eq!(
+                session.address_input.read(cx).content(),
+                "https://example.test/after"
             );
-
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(gpui::rgb(0x0a0a0a))
-            .text_size(px(12.0))
-            .text_color(p::alpha(0xffffff, 0.85))
-            .child(
-                div()
-                    .h(px(36.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(8.0))
-                    .border_b_1()
-                    .border_color(p::alpha(0xffffff, 0.1))
-                    .bg(p::alpha(0x000000, 0.4))
-                    .child(self.cdp_browser_toolbar_button(
-                        tab_id,
-                        "cdp-browser-back",
-                        "arrow-left",
-                        Some(backend_protocol::BrowserInboundFrame::Back),
-                        cx,
-                    ))
-                    .child(self.cdp_browser_toolbar_button(
-                        tab_id,
-                        "cdp-browser-forward",
-                        "chevron-right",
-                        Some(backend_protocol::BrowserInboundFrame::Forward),
-                        cx,
-                    ))
-                    .child(self.cdp_browser_toolbar_button(
-                        tab_id,
-                        "cdp-browser-reload",
-                        "refresh-cw",
-                        reload,
-                        cx,
-                    ))
-                    .child(
-                        input_chrome(&address_input, cx)
-                            .min_w_0()
-                            .flex_1()
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .bg(p::card_bg())
-                            .px(px(8.0))
-                            .text_color(p::text())
-                            .child(address_input),
-                    )
-                    // The pinned BrowserPane intentionally exposes the launch
-                    // mode toggle on both sides of the new-tab button.
-                    .child(self.cdp_browser_headless_button(
-                        tab_id,
-                        "cdp-browser-launch-mode-ja",
-                        headless,
-                        cx,
-                    ))
-                    .child(self.cdp_browser_toolbar_button(
-                        tab_id,
-                        "cdp-browser-new-tab",
-                        "plus",
-                        Some(backend_protocol::BrowserInboundFrame::NewTab {
-                            url: Some("about:blank".into()),
-                        }),
-                        cx,
-                    ))
-                    .child(self.cdp_browser_headless_button(
-                        tab_id,
-                        "cdp-browser-launch-mode-en",
-                        headless,
-                        cx,
-                    )),
-            )
-            .when_some(tabs, |pane, tabs| {
-                pane.child(
-                    div()
-                        .id(SharedString::from(format!("cdp-browser-tabs-{tab_id}")))
-                        .h(px(28.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .horizontal_scroll()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .border_b_1()
-                        .border_color(p::alpha(0xffffff, 0.1))
-                        .bg(p::alpha(0x000000, 0.2))
-                        .children(tabs),
-                )
-            })
-            .child(surface)
-            .when(show_overlay, |pane| {
-                pane.child(
-                    div()
-                        .absolute()
-                        .top(px(48.0))
-                        .right(px(12.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(p::alpha(0xffffff, 0.1))
-                        .bg(p::alpha(0x000000, 0.8))
-                        .text_size(px(10.0))
-                        .text_color(p::alpha(0xffffff, 0.7))
-                        .child(
-                            status
-                                .error
-                                .unwrap_or_else(|| self.text(T::McpStatusDisconnected).into()),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "cdp-browser-reconnect-{tab_id}"
-                                )))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(p::alpha(0xffffff, 0.1))
-                                .text_color(p::alpha(0xffffff, 0.8))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(p::alpha(0xffffff, 0.05)))
-                                .on_click(cx.listener(move |shell, _event, _window, cx| {
-                                    shell.reconnect_cdp_browser(tab_id, cx)
-                                }))
-                                .child(self.text(T::BrowserReconnect)),
-                        ),
-                )
-            })
-            .into_any_element()
+            let Some(TabKind::Browser { url, .. }) =
+                shell.workspace.layout.tab(tab_id).map(|tab| &tab.kind)
+            else {
+                panic!("the tab is still a browser tab");
+            };
+            assert_eq!(url.as_deref(), Some("https://example.test/after"));
+        });
     }
 }

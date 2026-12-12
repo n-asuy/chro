@@ -1,8 +1,7 @@
-//! The editable text of an open file (SwiftUI app: Editor/CodeEditor.swift
-//! and the prose layout's text): the code layout draws line numbers and
-//! change bars in a gutter and highlighted monospaced text that does not
-//! wrap; the prose layout wraps proportional text to the width. Both edit in
-//! place through the platform's text input (`EntityInputHandler`), over the
+//! The editable text of an open file: the code layout draws line numbers and
+//! change bars in a gutter and highlighted monospaced text that does not wrap;
+//! the prose layout wraps proportional text to the width. Both edit in place
+//! through the platform's text input (`EntityInputHandler`), over the
 //! document's `TextBuffer` (character indices; the platform counts UTF-16).
 use super::document::Document;
 use crate::services::diff::{self};
@@ -321,6 +320,7 @@ impl TextView {
         }
         if self.document.read(cx).is_editable() {
             window.focus(&self.focus, cx);
+            window.request_virtual_keyboard();
         }
         cx.notify();
     }

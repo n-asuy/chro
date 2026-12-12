@@ -2,7 +2,7 @@ use std::{env, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use db::{models::TaskRecord, DBService};
-use runtime::Runtime;
+use events::EventService;
 use sqlx::Row;
 use tokio::{fs as async_fs, time};
 use tracing::{debug, info, warn};
@@ -46,7 +46,7 @@ async fn run_cycle(runtime: &LocalRuntime) -> Result<()> {
 
     // After cleanup, so every session sharing a reclaimed worktree is flagged
     // in the same cycle, not just the one the expiry happened to name.
-    let (runs_marked, tasks_marked) = reconcile_db_flags(runtime.db()).await?;
+    let (runs_marked, tasks_marked) = reconcile_db_flags(runtime.db(), runtime.events()).await?;
     if runs_marked > 0 || tasks_marked > 0 {
         info!(runs_marked, tasks_marked, "reconciled worktree metadata");
     }
@@ -72,13 +72,16 @@ async fn run_cycle(runtime: &LocalRuntime) -> Result<()> {
 }
 
 /// Flag every run and session whose recorded worktree is gone from disk.
-pub(crate) async fn reconcile_db_flags(db: &DBService) -> Result<(u64, u64)> {
-    let runs = mark_missing_task_runs(db).await?;
-    let tasks = mark_missing_task_records(db).await?;
+pub(crate) async fn reconcile_db_flags(
+    db: &DBService,
+    events: &EventService,
+) -> Result<(u64, u64)> {
+    let runs = mark_missing_task_runs(db, events).await?;
+    let tasks = mark_missing_task_records(db, events).await?;
     Ok((runs, tasks))
 }
 
-async fn mark_missing_task_runs(db: &DBService) -> Result<u64> {
+async fn mark_missing_task_runs(db: &DBService, events: &EventService) -> Result<u64> {
     let rows = sqlx::query(TASK_RUN_QUERY).fetch_all(db.pool()).await?;
 
     let mut updated = 0u64;
@@ -93,6 +96,7 @@ async fn mark_missing_task_runs(db: &DBService) -> Result<u64> {
             .bind(id)
             .execute(db.pool())
             .await?;
+            events.run_changed(id).await;
             updated += 1;
         }
     }
@@ -100,7 +104,7 @@ async fn mark_missing_task_runs(db: &DBService) -> Result<u64> {
     Ok(updated)
 }
 
-async fn mark_missing_task_records(db: &DBService) -> Result<u64> {
+async fn mark_missing_task_records(db: &DBService, events: &EventService) -> Result<u64> {
     let rows = sqlx::query(TASK_RECORD_QUERY).fetch_all(db.pool()).await?;
 
     let mut updated = 0u64;
@@ -110,6 +114,7 @@ async fn mark_missing_task_records(db: &DBService) -> Result<u64> {
         let path = PathBuf::from(path);
         if async_fs::metadata(&path).await.is_err() {
             TaskRecord::mark_worktree_deleted(db.pool(), id, false).await?;
+            events.task_changed(id).await;
             updated += 1;
         }
     }
@@ -125,20 +130,18 @@ async fn cleanup_expired_worktrees(runtime: &LocalRuntime) -> Result<usize> {
     let mut removed = 0usize;
     for (worktree_path, git_repo_path) in expired {
         let path = PathBuf::from(&worktree_path);
-        if !runtime.worktree().is_within_base_dir(&path) {
-            continue;
-        }
         let repo_path = PathBuf::from(&git_repo_path);
 
         match runtime
             .worktree()
-            .cleanup_worktree(&path, Some(&repo_path))
+            .cleanup_expired_worktree(&path, &repo_path)
             .await
         {
-            Ok(_) => {
+            Ok(true) => {
                 removed += 1;
                 info!(path = %path.display(), "cleaned up expired worktree");
             }
+            Ok(false) => {}
             Err(err) => {
                 warn!(path = %path.display(), error = %err, "failed to cleanup expired worktree");
             }

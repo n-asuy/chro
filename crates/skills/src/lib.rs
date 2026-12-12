@@ -373,30 +373,14 @@ fn parse_skill_file(
 }
 
 fn split_frontmatter(raw: &str) -> (HashMap<String, String>, &str) {
-    let mut metadata = HashMap::new();
-    if !raw.starts_with("---\n") {
-        return (metadata, raw);
-    }
-
-    let rest = &raw[4..];
-    let Some(end) = rest.find("\n---") else {
-        return (metadata, raw);
+    let Some((yaml, body)) = document::frontmatter::split(raw) else {
+        return (HashMap::new(), raw);
     };
-    let frontmatter = &rest[..end];
-    for line in frontmatter.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        metadata.insert(key.to_string(), value.to_string());
-    }
-
-    let body_start = 4 + end + "\n---".len();
-    let body = raw[body_start..].trim_start_matches(['\r', '\n']);
+    let metadata = document::frontmatter::parse_mapping(yaml)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.as_str()?.to_owned(), value.as_str()?.to_owned())))
+        .collect();
     (metadata, body)
 }
 
@@ -500,6 +484,18 @@ fn source_rank(source: SkillSource) -> usize {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn skill_metadata_uses_yaml_and_complete_delimiter_lines() {
+        let (metadata, body) = split_frontmatter("---\r\nname: Example\r\ndescription: >-\r\n  First line\r\n  second line\r\n---\r\n# Body");
+        assert_eq!(
+            metadata.get("description").map(String::as_str),
+            Some("First line second line")
+        );
+        assert_eq!(body, "# Body");
+        let invalid = "---\nname: Example\n---suffix\nBody";
+        assert_eq!(split_frontmatter(invalid), (HashMap::new(), invalid));
+    }
 
     fn write_skill(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel).join(SKILL_FILE_NAME);

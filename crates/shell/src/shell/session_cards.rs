@@ -34,6 +34,8 @@ struct InboxProjection {
 
 struct InboxProjectionSnapshot {
     tasks: Rc<Vec<backend_protocol::Task>>,
+    /// The session store's activity fingerprint the states were read at.
+    activities: u64,
     viewed: Option<serde_json::Value>,
     quiet: HashSet<TaskId>,
     sessions: Rc<Vec<InboxSession>>,
@@ -43,12 +45,14 @@ impl InboxProjection {
     fn get(
         &self,
         tasks: &Rc<Vec<backend_protocol::Task>>,
+        activities: u64,
         viewed: Option<&serde_json::Value>,
         quiet: &HashSet<TaskId>,
         derive: impl FnOnce() -> Vec<InboxSession>,
     ) -> Rc<Vec<InboxSession>> {
         if let Some(last) = self.last.borrow().as_ref() {
             if Rc::ptr_eq(&last.tasks, tasks)
+                && last.activities == activities
                 && last.viewed.as_ref() == viewed
                 && &last.quiet == quiet
             {
@@ -58,6 +62,7 @@ impl InboxProjection {
         let sessions = Rc::new(derive());
         *self.last.borrow_mut() = Some(InboxProjectionSnapshot {
             tasks: tasks.clone(),
+            activities,
             viewed: viewed.cloned(),
             quiet: quiet.clone(),
             sessions: sessions.clone(),
@@ -76,12 +81,12 @@ mod projection_tests {
         let tasks = Rc::new(Vec::new());
         let quiet = HashSet::new();
         let visits = Cell::new(0);
-        let first = projection.get(&tasks, None, &quiet, || {
+        let first = projection.get(&tasks, 0, None, &quiet, || {
             visits.set(visits.get() + 1);
             Vec::new()
         });
         for _ in 0..360 {
-            let next = projection.get(&tasks, None, &quiet, || {
+            let next = projection.get(&tasks, 0, None, &quiet, || {
                 visits.set(visits.get() + 1);
                 Vec::new()
             });
@@ -91,7 +96,7 @@ mod projection_tests {
     }
 
     #[test]
-    fn inbox_attention_refreshes_for_read_marks_quiet_runs_and_task_feeds() {
+    fn inbox_attention_refreshes_for_read_marks_quiet_runs_task_feeds_and_activities() {
         let projection = InboxProjection::default();
         let tasks = Rc::new(Vec::new());
         let mut quiet = HashSet::new();
@@ -101,18 +106,20 @@ mod projection_tests {
             visits.set(visits.get() + 1);
             Vec::new()
         };
-        projection.get(&tasks, None, &quiet, derive);
-        projection.get(&tasks, Some(&viewed), &quiet, derive);
-        projection.get(&tasks, Some(&viewed.clone()), &quiet, derive);
+        projection.get(&tasks, 0, None, &quiet, derive);
+        projection.get(&tasks, 0, Some(&viewed), &quiet, derive);
+        projection.get(&tasks, 0, Some(&viewed.clone()), &quiet, derive);
         assert_eq!(visits.get(), 2, "equal read marks share the projection");
         viewed["session"] = serde_json::json!("2026-12-05T00:00:01Z");
-        projection.get(&tasks, Some(&viewed), &quiet, derive);
+        projection.get(&tasks, 0, Some(&viewed), &quiet, derive);
         quiet.insert(TaskId::from_uuid(Uuid::from_u128(1)));
-        projection.get(&tasks, Some(&viewed), &quiet, derive);
+        projection.get(&tasks, 0, Some(&viewed), &quiet, derive);
         let next_feed = Rc::new(Vec::new());
-        projection.get(&next_feed, Some(&viewed), &quiet, derive);
-        projection.get(&next_feed, None, &quiet, derive);
+        projection.get(&next_feed, 0, Some(&viewed), &quiet, derive);
+        projection.get(&next_feed, 0, None, &quiet, derive);
         assert_eq!(visits.get(), 6);
+        projection.get(&next_feed, 1, None, &quiet, derive);
+        assert_eq!(visits.get(), 7, "a changed activity refreshes the states");
     }
 }
 impl SessionCards {
@@ -190,19 +197,24 @@ impl ChroShell {
                 .and_then(|id| self.card_surface(id))
                 .is_none_or(|surface| surface.target != target)
         {
-            self.reset_edge_side_panel();
+            self.reset_edge_side_panel(cx);
         }
         let key = (scope.to_owned(), target);
         if !self.session_cards.surfaces.contains_key(&key) {
             let (task_id, title) = match target {
                 SessionCardTarget::Session(id) => (
                     Some(id),
-                    self.task_for_ui(id).map(|t| t.title).unwrap_or_default(),
+                    self.sessions
+                        .read(cx)
+                        .display_task(id)
+                        .map(|t| t.title)
+                        .unwrap_or_default(),
                 ),
                 SessionCardTarget::NewSession(id) => (
                     None,
-                    self.session_state
-                        .backend_projects
+                    self.sessions
+                        .read(cx)
+                        .backend_projects()
                         .iter()
                         .find(|p| p.id == id)
                         .map(|p| p.name.clone())
@@ -240,7 +252,9 @@ impl ChroShell {
                 T::InboxReplyPlaceholder,
                 &[(
                     "title",
-                    self.task_for_ui(id)
+                    self.sessions
+                        .read(cx)
+                        .display_task(id)
                         .map(|t| t.title)
                         .unwrap_or_default()
                         .as_str(),
@@ -268,8 +282,8 @@ impl ChroShell {
             self.api.select_task(id);
         }
         let run = self
-            .selected_run_id_for_tab(tab_id)
-            .filter(|_| !self.tab_worktree_cleaned_up(tab_id));
+            .selected_run_id_for_tab(tab_id, cx)
+            .filter(|_| !self.tab_worktree_cleaned_up(tab_id, cx));
         self.api.set_card_stats_scope(scope, run);
         self.sync_execution_options(cx);
         tab_id
@@ -303,19 +317,21 @@ impl ChroShell {
     pub(in crate::shell) fn inbox_sessions(
         &self,
         order: crate::inbox::SessionOrder,
+        cx: &App,
     ) -> Rc<Vec<InboxSession>> {
         let (tasks, projection) = match order {
             crate::inbox::SessionOrder::Indicator => (
-                self.sidebar_visible_tasks_unordered(),
+                self.sidebar_visible_tasks_unordered(cx),
                 &self.session_cards.inbox_indicator,
             ),
             crate::inbox::SessionOrder::Pager => (
-                self.sidebar_visible_tasks(),
+                self.sidebar_visible_tasks(cx),
                 &self.session_cards.inbox_pager,
             ),
         };
         projection.get(
             &tasks,
+            self.sessions.read(cx).revision(),
             self.draft_ui_state
                 .get(crate::session_read_state::STORAGE_KEY),
             self.automations.store.quiet_session_ids(),
@@ -328,6 +344,7 @@ impl ChroShell {
                             id: task.id,
                             state: crate::inbox::session_state(
                                 task,
+                                self.session_activity(task, cx),
                                 crate::session_read_state::last_viewed_at(
                                     &self.draft_ui_state,
                                     &id,
@@ -340,8 +357,9 @@ impl ChroShell {
                     .collect::<Vec<_>>();
                 crate::inbox::order_sessions(
                     &mut sessions,
-                    self.session_state
-                        .backend_tasks
+                    self.sessions
+                        .read(cx)
+                        .backend_tasks()
                         .iter()
                         .map(|task| (task.id, task.created_at)),
                     order,
@@ -376,29 +394,31 @@ impl ChroShell {
             self.prepare_session_card("inbox", SessionCardTarget::NewSession(project), cx);
             return;
         }
-        let sessions = self.inbox_sessions(crate::inbox::SessionOrder::Pager);
+        let sessions = self.inbox_sessions(crate::inbox::SessionOrder::Pager, cx);
         let existing = self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
             .map(|t| t.id)
             .collect();
         self.inbox_panel.pager.sync(&sessions, &existing);
         if let Some(id) = self.inbox_panel.pager.cursor {
             self.prepare_session_card("inbox", SessionCardTarget::Session(id), cx);
-            self.mark_card_viewed(id);
+            self.mark_card_viewed(id, cx);
         }
     }
-    pub(in crate::shell) fn mark_card_viewed(&mut self, id: TaskId) {
+    pub(in crate::shell) fn mark_card_viewed(&mut self, id: TaskId, cx: &App) {
         if !self.drafts_hydrated {
             return;
         }
-        let Some(task) = self.task_for_ui(id) else {
+        let Some(task) = self.sessions.read(cx).display_task(id) else {
             return;
         };
-        if task.active_session_id.is_some()
-            || !matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
-        {
+        if !matches!(
+            self.session_activity(&task, cx),
+            SessionActivity::Idle(SessionOutcome::Completed | SessionOutcome::Failed)
+        ) {
             return;
         }
         if crate::session_read_state::has_viewed_since(
@@ -492,8 +512,8 @@ impl ChroShell {
         let composing = self
             .composers
             .values()
-            .chain(self.session_state.approval_other_inputs.values())
-            .chain(self.session_state.title_edit_inputs.values())
+            .chain(self.session_ui.approval_other_inputs.values())
+            .chain(self.session_ui.title_edit_inputs.values())
             .chain(self.composer_setting_search_inputs.values())
             .chain(std::iter::once(&self.feedback_input))
             .any(|i| i.read(cx).focus_handle().is_focused(window) && i.read(cx).is_composing());
@@ -579,11 +599,7 @@ impl ChroShell {
         task: &backend_protocol::Task,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let marker = crate::session_read_state::marker(
-            task,
-            crate::session_read_state::last_viewed_at(&self.draft_ui_state, &task.id.to_string()),
-            self.automations.store.is_quiet(task.id),
-        );
+        let marker = self.session_marker(task, cx);
         // A session an automation runs in shows a clock in either mode, so
         // the tree tells scheduled sessions apart at a glance; the unread
         // badge sits on the clock's corner.
@@ -617,7 +633,7 @@ impl ChroShell {
             .session_cards
             .surfaces
             .get(&key)
-            .is_some_and(|s| !self.is_unsent_session_draft(&s.tab));
+            .is_some_and(|s| !self.is_unsent_session_draft(&s.tab, cx));
         if started {
             if let Some(surface) = self.session_cards.surfaces.remove(&key) {
                 self.session_cards.surfaces.insert(
@@ -630,11 +646,11 @@ impl ChroShell {
             }
         }
         let tab_id = self.prepare_session_card(scope, SessionCardTarget::NewSession(project), cx);
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let window_handle = self.window_handle;
         cx.defer(move |cx| {
             let _ = window_handle.update(cx, |_, window, app| {
-                shell.update(app, |shell, cx| {
+                let _ = shell.update(app, |shell, cx| {
                     if let Some(input) = shell.composers.get(&tab_id) {
                         input.read(cx).focus_handle().focus(window, cx);
                     }
@@ -818,9 +834,10 @@ impl ChroShell {
         &self,
         task: &backend_protocol::Task,
         run_id: Option<backend_protocol::RunId>,
+        cx: &App,
     ) -> crate::session_card::SessionSummary {
-        let state = crate::inbox::card_state(task);
-        let run = run_id.and_then(|id| self.run_by_id(id));
+        let state = crate::inbox::card_state(self.session_activity(task, cx));
+        let run = run_id.and_then(|id| self.run_by_id(id, cx));
         crate::session_card::SessionSummary {
             title: task.title.clone(),
             icon_name: self.api.task_icon(task.id),
@@ -836,8 +853,9 @@ impl ChroShell {
                 .to_owned(),
             ),
             project_name: self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| project.id == task.project_id)
                 .map(|project| project.name.clone()),
@@ -868,10 +886,12 @@ impl ChroShell {
         };
         let task = self
             .task_id_for_tab(tab_id)
-            .and_then(|id| self.task_for_ui(id));
+            .and_then(|id| self.sessions.read(cx).display_task(id));
         let mut summary = task
             .as_ref()
-            .map(|task| self.session_card_summary(task, self.selected_run_id_for_tab(tab_id)))
+            .map(|task| {
+                self.session_card_summary(task, self.selected_run_id_for_tab(tab_id, cx), cx)
+            })
             .unwrap_or_else(|| crate::session_card::SessionSummary {
                 title: surface.tab.title.clone(),
                 ..Default::default()
@@ -955,8 +975,8 @@ impl ChroShell {
         ));
         // What the session changed; nothing while it changed nothing.
         let changes = task.as_ref().map(|task| task.id).zip(
-            self.selected_run_id_for_tab(tab_id)
-                .filter(|_| !self.tab_worktree_cleaned_up(tab_id))
+            self.selected_run_id_for_tab(tab_id, cx)
+                .filter(|_| !self.tab_worktree_cleaned_up(tab_id, cx))
                 .filter(|run| self.api.card_file_count(*run) > 0),
         );
         if let Some((task_id, run)) = changes {
@@ -1094,7 +1114,7 @@ impl ChroShell {
                     .child(body),
             );
         if cover.is_none() {
-            card = card.child(self.composer_area(tab_id, controls.accessory, cx));
+            card = card.child(self.composer_area(tab_id, controls.accessory, None, cx));
         }
         if controls.enter {
             card.with_animation(
@@ -1113,7 +1133,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = crate::inbox::unread_count(
-            &self.inbox_sessions(crate::inbox::SessionOrder::Indicator),
+            &self.inbox_sessions(crate::inbox::SessionOrder::Indicator, cx),
             self.inbox_panel.open.then_some(&self.inbox_panel.pager),
         );
         // The edge's coloured ring belongs to edge tiles. The main window
@@ -1207,7 +1227,11 @@ impl ChroShell {
             let id = self.task_id_for_tab(tab_id);
             let project = self.card_surface(tab_id).and_then(|s| match s.target {
                 SessionCardTarget::NewSession(id) => Some(id),
-                SessionCardTarget::Session(id) => self.task_for_ui(id).map(|t| t.project_id),
+                SessionCardTarget::Session(id) => self
+                    .sessions
+                    .read(cx)
+                    .display_task(id)
+                    .map(|t| t.project_id),
             });
             let accessory = div()
                 .flex()
@@ -1231,7 +1255,7 @@ impl ChroShell {
                     move |s, _, w, cx| {
                         s.close_inbox(w, cx);
                         if let Some(id) = id {
-                            if let Some(t) = s.task_for_ui(id) {
+                            if let Some(t) = s.sessions.read(cx).display_task(id) {
                                 s.open_session(id, t.title, cx);
                             }
                         }
@@ -1253,7 +1277,7 @@ impl ChroShell {
                     // session opens on its Git panel.
                     on_open_changes: Rc::new(|s, task_id, _, w, cx| {
                         s.close_inbox(w, cx);
-                        if let Some(task) = s.task_for_ui(task_id) {
+                        if let Some(task) = s.sessions.read(cx).display_task(task_id) {
                             s.open_session(task_id, task.title, cx);
                         }
                         s.workspace.chrome.right_dock.active_panel =
@@ -1515,12 +1539,14 @@ mod retarget_tests {
         cx: &mut gpui::VisualTestContext,
     ) -> backend_protocol::ProjectId {
         cx.update(|_, cx| {
-            shell.update(cx, |shell, _| {
-                let mut project = shell.session_state.backend_projects[0].clone();
+            shell.update(cx, |shell, cx| {
+                let mut project = shell.sessions.read(cx).backend_projects()[0].clone();
                 project.id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(0x5eed));
                 project.name = "Second".into();
                 project.git_repo_path = "/second".into();
-                shell.session_state.backend_projects.push(project.clone());
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.upsert_project(project.clone(), cx)
+                });
                 project.id
             })
         })
@@ -1609,11 +1635,16 @@ mod retarget_tests {
         cx.update(|_, cx| {
             let shell = shell.read(cx);
             assert!(
-                !shell.tab_is_sending(fresh),
+                !shell.tab_is_sending(fresh, cx),
                 "the new card accepts a prompt"
             );
             assert!(
-                shell.session_state.pending_prompts.contains_key(&sent),
+                shell
+                    .sessions
+                    .read(cx)
+                    .local()
+                    .pending_prompts
+                    .contains_key(&sent),
                 "the sent prompt keeps its card"
             );
             assert!(shell.card_surface(sent).is_some(), "the sent card stays");

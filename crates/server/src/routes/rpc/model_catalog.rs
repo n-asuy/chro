@@ -80,22 +80,21 @@ async fn query(agent: BaseCodingAgent) -> Result<Vec<AgentModelOption>, String> 
             if !has_key && !has_auth {
                 return Err("Grok is not authenticated".into());
             }
-            let invocation = CommandBuilder::for_manifest(&cli_manifest::GROK)
+            let command = CommandBuilder::for_manifest(&cli_manifest::GROK)
                 .extend_params(["models"])
                 .build_initial()
-                .map_err(|e| e.to_string())?
-                .into_resolved()
-                .await
                 .map_err(|e| e.to_string())?;
-            let output = process::tokio_command(invocation.program)
-                .args(invocation.args)
-                .env("NO_COLOR", "1")
-                .env("TERM", "dumb")
-                .kill_on_drop(true)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await
-                .map_err(|e| e.to_string())?;
+            let child = executors::spawn::spawn_agent(
+                command,
+                None,
+                executors::env::EnvPolicy::helper()
+                    .set("NO_COLOR", "1")
+                    .set("TERM", "dumb"),
+                executors::spawn::StdioPlan::output(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
             if !output.status.success() {
                 return Err("grok models failed".into());
             }
@@ -137,7 +136,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agent = BaseCodingAgent::Codex;
         let fallback = load(dir.path(), agent);
-        assert_eq!(fallback.len(), 8);
+        assert_eq!(fallback.len(), 9);
         let mut models = vec![fallback[0].clone()];
         models[0].value = "future-model".into();
         models[0].effort_levels.push("future-effort".into());
@@ -148,7 +147,7 @@ mod tests {
             models
         );
         assert_eq!(finish_refresh(dir.path(), agent, Ok(Vec::new())), models);
-        assert_eq!(load(dir.path(), BaseCodingAgent::Grok).len(), 2);
+        assert_eq!(load(dir.path(), BaseCodingAgent::Grok).len(), 3);
         assert!(save(dir.path(), agent, &[]).is_err());
         assert_eq!(load(dir.path(), agent), models);
         let path = dir.path().join("models-Codex.json");

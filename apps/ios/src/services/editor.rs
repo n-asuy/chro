@@ -1,10 +1,9 @@
-//! Opened files: reading and saving text, media bytes and note links
-//! (SwiftUI app: ChroServices `EditorService`, ChroDomain `FileViewerKind`).
+//! Opened files: reading and saving text, media bytes and note links.
 //!
 //! | call | endpoint |
 //! |---|---|
 //! | `read` | `GET …/file?relative_path=` |
-//! | `write` | `PUT …/file` `{relative_path, content}` |
+//! | `write` | `PUT …/file` `{relative_path, content, expected_revision}` |
 //! | `read_binary` | `GET …/binary-file?relative_path=` |
 //! | `resolve` | `GET …/resolve-file?name=` |
 //! | `read_asset` | `GET …/asset/<path>` (the HTML preview's document and its files) |
@@ -14,10 +13,10 @@
 use super::checkout::{CheckoutScope, PanelCalls};
 use super::Client;
 use crate::api::ApiError;
-use mobile_link::client::{HttpMethod, RawRequest, RawResponse};
+use mobile_link::client::{RawRequest, RawResponse};
+use mobile_link::routes;
 use serde::Deserialize;
-use serde_json::json;
-use server_contract::ProjectFileEnvelope;
+use server_contract::{ProjectFileEnvelope, WriteProjectFileRequest};
 
 /// A text file as `GET …/file` returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,37 +124,35 @@ impl EditorService {
         self.calls.client()
     }
 
-    async fn segments(&self, scope: &CheckoutScope, verb: &str) -> Result<Vec<String>, ApiError> {
-        let mut segments = self.calls.base(scope).await?;
-        segments.push(verb.into());
-        Ok(segments)
-    }
-
     /// A text file; a refusal carries the server's text (`path does not exist`, ...).
     pub async fn read(&self, path: &str, scope: &CheckoutScope) -> Result<TextFile, ApiError> {
-        let segments = self.segments(scope, "file").await?;
+        let request = self.calls.scoped(&routes::FILE, scope, &[]).await?;
         let envelope: ProjectFileEnvelope = self
             .calls
-            .json(HttpMethod::Get, &segments, &[("relative_path", path)], None)
+            .json(request.query("relative_path", path))
             .await?;
         Ok(text_file(envelope))
     }
 
+    /// Saves `content` over the file as it was at `expected_revision` (the
+    /// revision it was read or last written at). The server refuses the
+    /// write when the file changed since, so a save never overwrites another
+    /// writer's change; `None` only for a file whose server names no revision.
     pub async fn write(
         &self,
         path: &str,
         content: &str,
+        expected_revision: Option<&str>,
         scope: &CheckoutScope,
     ) -> Result<TextFile, ApiError> {
-        let segments = self.segments(scope, "file").await?;
+        let request = self.calls.scoped(&routes::FILE_WRITE, scope, &[]).await?;
         let envelope: ProjectFileEnvelope = self
             .calls
-            .json(
-                HttpMethod::Put,
-                &segments,
-                &[],
-                Some(json!({"relative_path": path, "content": content})),
-            )
+            .json(request.body(&WriteProjectFileRequest {
+                relative_path: path.to_owned(),
+                content: content.to_owned(),
+                expected_revision: expected_revision.map(str::to_owned),
+            }))
             .await?;
         Ok(text_file(envelope))
     }
@@ -166,10 +163,8 @@ impl EditorService {
         path: &str,
         scope: &CheckoutScope,
     ) -> Result<(Vec<u8>, String), ApiError> {
-        let segments = self.segments(scope, "binary-file").await?;
-        self.calls
-            .bytes(&segments, &[("relative_path", path)])
-            .await
+        let request = self.calls.scoped(&routes::BINARY_FILE, scope, &[]).await?;
+        self.calls.bytes(request.query("relative_path", path)).await
     }
 
     /// A file of the checkout as the asset endpoint serves it to a page
@@ -182,9 +177,8 @@ impl EditorService {
         scope: &CheckoutScope,
     ) -> AssetResponse {
         let answer = async {
-            let mut segments = self.segments(scope, "asset").await?;
-            segments.extend(path.split('/').filter(|s| !s.is_empty()).map(str::to_owned));
-            let mut request = RawRequest::new(HttpMethod::Get, RawRequest::path(&segments));
+            let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let mut request = self.calls.scoped(&routes::ASSET, scope, &segments).await?;
             for (key, value) in query {
                 request = request.query(key, value);
             }
@@ -233,11 +227,8 @@ impl EditorService {
         struct Resolved {
             relative_path: Option<String>,
         }
-        let segments = self.segments(scope, "resolve-file").await?;
-        let resolved: Resolved = self
-            .calls
-            .json(HttpMethod::Get, &segments, &[("name", reference)], None)
-            .await?;
+        let request = self.calls.scoped(&routes::RESOLVE_FILE, scope, &[]).await?;
+        let resolved: Resolved = self.calls.json(request.query("name", reference)).await?;
         Ok(resolved.relative_path)
     }
 
@@ -245,12 +236,7 @@ impl EditorService {
     pub async fn line_height(&self) -> Result<f32, ApiError> {
         let preferences: serde_json::Value = self
             .calls
-            .json(
-                HttpMethod::Get,
-                &["rpc", "preferences", "editor"],
-                &[],
-                None,
-            )
+            .json(RawRequest::route(&routes::PREFERENCES_EDITOR, &[]))
             .await?;
         preferences["editor"]["line_height"]
             .as_f64()
@@ -279,6 +265,7 @@ fn text_file(envelope: ProjectFileEnvelope) -> TextFile {
 mod tests {
     use super::*;
     use crate::services::checkout::testing::*;
+    use serde_json::json;
     use server_contract::operator::ErrorCode;
 
     #[test]
@@ -308,7 +295,7 @@ mod tests {
                 ("PUT", "/rpc/task-runs/r/file") => {
                     assert_eq!(
                         body,
-                        &json!({"relative_path": "src/a.ts", "content": "two"})
+                        &json!({"relative_path": "src/a.ts", "content": "two", "expected_revision": "r2"})
                     );
                     reply(200, file("two"))
                 }
@@ -329,7 +316,7 @@ mod tests {
         assert_eq!(missing.message, "path does not exist");
         assert_eq!(
             editor
-                .write("src/a.ts", "two", &scope)
+                .write("src/a.ts", "two", read.revision.as_deref(), &scope)
                 .await
                 .unwrap()
                 .content,

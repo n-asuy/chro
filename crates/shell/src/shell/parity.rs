@@ -108,7 +108,7 @@ fn await_quiet(
             return;
         }
         let _ = shell.update(cx, |shell, _| {
-            shell.parity.previous = Some((now, shell.feed_revision));
+            shell.parity.previous = Some((now, shell.feed.revision()));
         });
         done(cx);
     });
@@ -227,6 +227,45 @@ impl ChroShell {
                     )
                 });
             }
+            ParityInput::Scroll {
+                x,
+                y,
+                delta_y,
+                modifiers,
+            } => {
+                window.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: gpui::point(px(*x), px(*y)),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(*delta_y))),
+                        modifiers: crate::parity_probe::held_modifiers(modifiers),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
+            ParityInput::Pinch { x, y, delta } => {
+                window.dispatch_event(
+                    gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                        position: gpui::point(px(*x), px(*y)),
+                        delta: *delta,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
+            ParityInput::Capture { path } => {
+                let path = std::path::Path::new(path);
+                if !path.is_absolute() {
+                    return Err(format!("capture path {} is not absolute", path.display()));
+                }
+                window
+                    .render_to_image(cx)
+                    .map_err(|error| format!("render the window: {error}"))?
+                    .save_with_format(path, image::ImageFormat::Png)
+                    .map_err(|error| format!("write {}: {error}", path.display()))?;
+                // A capture changes nothing on screen.
+                return Ok(());
+            }
             ParityInput::ImeCommit { text } => {
                 let composer = shell
                     .read(cx)
@@ -262,7 +301,7 @@ impl ChroShell {
             std::mem::take(&mut self.parity.route_opened),
             std::mem::take(&mut self.parity.input),
             window.frame_statistics().frames,
-            self.feed_revision,
+            self.feed.revision(),
             self.hydration.is_ready(),
         );
         let window_id = window.window_handle().window_id();
@@ -638,7 +677,9 @@ mod tests {
                 );
                 let id = task.id;
                 shell.api.publish_task_record(task.clone());
-                shell.session_state.set_backend_tasks(vec![task]);
+                shell
+                    .sessions
+                    .update(cx, |sessions, cx| sessions.list_tasks(vec![task], cx));
                 shell.open_session(id, "Fix the build".into(), cx);
             })
         });
@@ -678,8 +719,8 @@ mod tests {
         let editing = cx.update(|_, cx| {
             let shell = shell.read(cx);
             let task = TaskId::from_uuid(uuid::Uuid::from_u128(7));
-            (shell.session_state.title_editing == Some(task)).then(|| {
-                shell.session_state.title_edit_inputs[&task]
+            (shell.session_ui.title_editing == Some(task)).then(|| {
+                shell.session_ui.title_edit_inputs[&task]
                     .read(cx)
                     .content()
                     .to_owned()
@@ -872,8 +913,8 @@ mod tests {
         }))
         .expect("a task");
         cx.update(|_, cx| {
-            shell.update(cx, |shell, _| {
-                Rc::make_mut(&mut shell.session_state.backend_tasks).push(task)
+            shell.update(cx, |shell, cx| {
+                Rc::make_mut(&mut shell.sessions.read(cx).backend_tasks()).push(task)
             })
         });
     }
@@ -906,7 +947,7 @@ mod tests {
             });
         };
         let can_go_back =
-            |cx: &mut VisualTestContext| cx.update(|_, cx| shell.read(cx).can_navigate_back());
+            |cx: &mut VisualTestContext| cx.update(|_, cx| shell.read(cx).can_navigate_back(cx));
         let open = |route: String, cx: &mut VisualTestContext| {
             assert!(cx.update(|window, cx| {
                 shell.update(cx, |shell, cx| shell.parity_open_route(&route, window, cx))
@@ -1225,7 +1266,7 @@ mod tests {
             (
                 shell.parity.previous,
                 window.frame_statistics().frames,
-                shell.feed_revision,
+                shell.feed.revision(),
                 shell.hydration.clone(),
             )
         });

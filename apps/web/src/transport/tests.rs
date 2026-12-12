@@ -288,7 +288,9 @@ async fn feedback_reports_an_unreachable_endpoint() {
     let events = Rc::new(EventHub::default());
     let transport =
         WebTransport::with_feedback_endpoint(events, "http://127.0.0.1:9/feedback".into());
-    let result = transport.submit_feedback(serde_json::json!({})).await;
+    let result = transport
+        .submit_feedback(serde_json::json!({"message":"hello"}))
+        .await;
     assert!(matches!(result, Err(HostError::Io(_))), "{result:?}");
 }
 

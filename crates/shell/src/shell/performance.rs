@@ -129,7 +129,7 @@ impl ChroShell {
                     shell.update(app, |shell, cx| {
                         if !shell.resize_fixture_ready(task.unwrap(), 0, window, cx)? { return Ok(false); }
                         Ok(matches!(shell.conversation_model.read(cx).stream(task.unwrap()), Some(ConversationStreamState::Ready))
-                            && (!running_scenario || shell.session_state.backend_tasks.iter().any(|record| record.id == task.unwrap() && record.active_session_id.is_some())))
+                            && (!running_scenario || shell.sessions.read(cx).backend_tasks().iter().any(|record| record.id == task.unwrap() && shell.session_activity(record, cx).is_busy())))
                     })
                 });
                 match observation {
@@ -182,15 +182,16 @@ impl ChroShell {
             let before = shell.read_with(cx, |shell, _| shell.metrics.root_frame_count()).unwrap_or(0);
             let regions_before = shell.read_with(cx,|shell,app|shell.region_render_counts(app)).unwrap_or_default();
             let models_before = shell.read_with(cx,|shell,app|shell.region_model_notification_counts(app)).unwrap_or_default();
-            let feed_revision_before = shell.read_with(cx,|shell,_|shell.feed_revision).unwrap_or(0);
+            let feed_revision_before = shell.read_with(cx,|shell,_|shell.feed.revision()).unwrap_or(0);
             let work_before = shell.read_with(cx, |shell, _| shell.metrics.frame_work_nanos()).unwrap_or(0);
             let scene_before = handle.update(cx, |_, window, _| window.frame_statistics()).unwrap_or_default();
-            let running_at_start = shell.read_with(cx, |shell, _| task.is_some_and(|task| shell.session_state.backend_tasks.iter().any(|record| record.id == task && record.active_session_id.is_some()))).unwrap_or(false);
+            let running_at_start = shell.read_with(cx, |shell, app| task.is_some_and(|task| shell.sessions.read(app).backend_tasks().iter().any(|record| record.id == task && shell.session_activity(record, app).is_busy()))).unwrap_or(false);
             let entry_count_before = shell.read_with(cx, |shell, app| task.map(|task| shell.conversation_model.read(app).entries(task).len()).unwrap_or(0)).unwrap_or(0);
             let root_work_before = shell.read_with(cx,|shell,_|(shell.root_work.preparations,shell.root_work.accessibility_publications)).unwrap_or_default();
             let render_profile_before=handle.update(cx,|_,window,_|window.render_phase_statistics()).unwrap_or_default();
             let edge_render_profile_before=perf.auxiliary_window().and_then(|edge|edge.update(cx,|_,window,_|window.render_phase_statistics()).ok()).unwrap_or_default();
             let callbacks_before = crate::metrics::idle::snapshot();
+            let stream_traffic_before = perf.stream_traffic();
             let process_cpu_before = perf.process_cpu_seconds();
             let cpu_before = perf.thread_cpu_seconds();
             let quiet_started = perf.now();
@@ -260,9 +261,9 @@ impl ChroShell {
                         });
                         }
                         dispatch_nanos+=perf.now().saturating_duration_since(dispatch_started).as_nanos();
-                        if let Ok(Some(offset)) = shell.read_with(cx, |shell, _| {
+                        if let Ok(Some(offset)) = shell.read_with(cx, |shell, app| {
                             let state = if label.starts_with("sidebar") { Some(shell.sidebar_list_state.clone()) }
-                                else if label.starts_with("file-tree") { shell.active_workspace_scope().and_then(|scope|shell.file_tree_list_states.borrow().get(&scope).cloned()) }
+                                else if label.starts_with("file-tree") { shell.active_workspace_scope(app).and_then(|scope|shell.file_tree_list_states.borrow().get(&scope).cloned()) }
                                 else {None};
                             state.map(|state|f32::from(state.scroll_px_offset_for_scrollbar().y))
                         }) { list_scroll_min = list_scroll_min.min(offset); list_scroll_max = list_scroll_max.max(offset); }
@@ -297,7 +298,7 @@ impl ChroShell {
                 let frames = shell.metrics.root_frame_count().saturating_sub(before);
                 let cpu = cpu_before.zip(cpu_after).map(|(before, after)| 100.0 * (after - before) / seconds);
                 let frame_work_ms = (frames > 0).then(|| shell.metrics.frame_work_nanos().saturating_sub(work_before) as f64 / 1_000_000.0 / frames as f64);
-                let running_at_end = task.is_some_and(|task| shell.session_state.backend_tasks.iter().any(|record| record.id == task && record.active_session_id.is_some()));
+                let running_at_end = task.is_some_and(|task| shell.sessions.read(cx).backend_tasks().iter().any(|record| record.id == task && shell.session_activity(record, cx).is_busy()));
                 let entry_count_after = task.map(|task| shell.conversation_model.read(cx).entries(task).len()).unwrap_or(0);
                 let activity_verified = !running_scenario || (running_at_start && running_at_end && entry_count_after > entry_count_before);
                 let mut report = serde_json::json!({
@@ -333,23 +334,24 @@ impl ChroShell {
                     "timing_scope":"shell construction and root layout/prepaint/paint; excludes GPU execution",
                 });
                 report["fixture_cardinality"] = serde_json::json!({
-                    "running_tasks":shell.session_state.backend_tasks.iter().filter(|task|task.active_session_id.is_some()).count(),
+                    "running_tasks":shell.sessions.read(cx).backend_tasks().iter().filter(|task|shell.session_activity(task, cx).is_busy()).count(),
                     "conversation_entries":task.map(|task|shell.conversation_model.read(cx).entries(task).len()),
                     "conversation_rows":shell.transcript_fixture_state(cx).map(|state|state.item_count()),
-                    "backend_tasks":shell.session_state.backend_tasks.len(),
-                    "sidebar_rows":shell.sidebar_rows_cached().len(),
-                    "file_tree_rows":shell.active_workspace_scope().map(|scope|shell.file_tree_rows(scope).len()),
-                    "expanded_directories":shell.active_workspace_scope().and_then(|scope|shell.file_tree_expanded.get(&scope).map(|v|v.len())),
+                    "backend_tasks":shell.sessions.read(cx).backend_tasks().len(),
+                    "sidebar_rows":shell.sidebar_rows_cached(cx).len(),
+                    "file_tree_rows":shell.active_workspace_scope(cx).map(|scope|shell.file_tree_rows(scope, cx).len()),
+                    "expanded_directories":shell.active_workspace_scope(cx).and_then(|scope|shell.file_tree_expanded.get(&scope).map(|v|v.len())),
                 });
                 report["invalidation"] = serde_json::json!({
                     "feed_revision_before":feed_revision_before,
-                    "feed_revision_after":shell.feed_revision,
+                    "feed_revision_after":shell.feed.revision(),
                     "model_notifications":shell.region_model_notification_counts(cx).into_iter().map(|(key,count)| {let before=models_before.get(&key).copied().unwrap_or(0);(key,count.saturating_sub(before))}).collect::<std::collections::BTreeMap<_,_>>(),
                 });
                 report["render_cpu_phases"]=render_phase_delta(render_profile_before,render_profile_after);
                 report["edge_render_cpu_phases"]=render_phase_delta(edge_render_profile_before,edge_render_profile_after);
                 report["idle_callbacks"] = serde_json::json!(crate::metrics::idle::delta(&callbacks_before, &crate::metrics::idle::snapshot()));
-                report["idle_callback_profile"] = serde_json::json!(perf.setting("CHRO_PERF_IDLE_CALLBACKS").unwrap_or_default());
+                report["stream_traffic"] = serde_json::json!(ui_core::host::traffic::delta(&stream_traffic_before, &perf.stream_traffic()));
+                report["idle_callback_profile"] =serde_json::json!(perf.setting("CHRO_PERF_IDLE_CALLBACKS").unwrap_or_default());
                 report["root_work"]=serde_json::json!({"preparations":shell.root_work.preparations-root_work_before.0,"accessibility_publications":shell.root_work.accessibility_publications-root_work_before.1});
                 report["tooltip"] = serde_json::json!({
                     "visible":shell.tooltip.visible().is_some(),
@@ -383,7 +385,7 @@ impl ChroShell {
             let mut failure = expected.is_none().then(|| "startup probe requires an isolated fixture project".to_string());
             let mut ready = false;
             while failure.is_none() && perf.now().saturating_duration_since(started) < Duration::from_secs(60) {
-                let observation = shell.update(cx, |shell, _cx| {
+                let observation = shell.update(cx, |shell, cx| {
                     if shell.render_error_count != 0 {
                         return Err("render boundary failed".to_string());
                     }
@@ -394,8 +396,8 @@ impl ChroShell {
                         return Err(format!("workspace restoration failed: {error}"));
                     }
                     let project = shell.workspace.active_project().and_then(|project| project.server_project_id);
-                    let tree_ready = shell.active_workspace_scope().is_some_and(|scope| {
-                        matches!(shell.workspace_trees.get(&scope), Some(WorkspaceTreeState::Ready(_)))
+                    let tree_ready = shell.active_workspace_scope(cx).is_some_and(|scope| {
+                        matches!(shell.workspace_store.read(cx).trees().get(&scope), Some(WorkspaceTreeState::Ready(_)))
                     });
                     let content_submitted = shell.metrics.launch_snapshot().milestones.iter().any(|mark| mark.name == "first_workspace_content_callback_ms");
                     Ok(shell.startup_metadata_applied && shell.drafts_hydrated
@@ -652,7 +654,12 @@ impl ChroShell {
         if !self.active_surface_tab().is_some_and(
             |tab| matches!(tab.kind, TabKind::Session { task_id: Some(id), .. } if id == task),
         ) {
-            if let Some(title) = self.task_for_ui(task).map(|task| task.title) {
+            if let Some(title) = self
+                .sessions
+                .read(cx)
+                .display_task(task)
+                .map(|task| task.title)
+            {
                 self.open_session(task, title, cx);
             }
             return Ok(false);
@@ -701,7 +708,7 @@ impl ChroShell {
             return Ok(false);
         }
         if perf.flag("CHRO_PERF_LARGE_FIXTURE") {
-            if let Some(scope) = self.active_workspace_scope() {
+            if let Some(scope) = self.active_workspace_scope(cx) {
                 if let backend_protocol::WorkspaceScope::Run(run) = scope {
                     if self.file_tree_run_all.insert(run) {
                         self.api.request_workspace_tree(scope, None, false);
@@ -712,10 +719,10 @@ impl ChroShell {
                     .entry(scope)
                     .or_default()
                     .extend((0..64).map(|i| format!("package-{i:02}")));
-                self.ensure_active_workspace_tree(false);
+                self.ensure_active_workspace_tree(false, cx);
             }
             let folds = self
-                .sidebar_rows_cached()
+                .sidebar_rows_cached(cx)
                 .iter()
                 .filter_map(|row| match row {
                     super::sidebar::SidebarRow::SessionFold {
@@ -740,10 +747,10 @@ impl ChroShell {
                 .setting("CHRO_PERF_MIN_TREE_ROWS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            if self.session_state.backend_tasks.len() < min_tasks
+            if self.sessions.read(cx).backend_tasks().len() < min_tasks
                 || self
-                    .active_workspace_scope()
-                    .is_none_or(|scope| self.file_tree_rows(scope).len() < min_rows)
+                    .active_workspace_scope(cx)
+                    .is_none_or(|scope| self.file_tree_rows(scope, cx).len() < min_rows)
             {
                 return Ok(false);
             }
@@ -753,18 +760,19 @@ impl ChroShell {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if self
-            .session_state
-            .backend_tasks
+            .sessions
+            .read(cx)
+            .backend_tasks()
             .iter()
-            .filter(|task| task.active_session_id.is_some())
+            .filter(|task| self.session_activity(task, cx).is_busy())
             .count()
             < expected_live
         {
             return Ok(false);
         }
-        let ready = self.active_workspace_scope().is_some_and(|scope| {
+        let ready = self.active_workspace_scope(cx).is_some_and(|scope| {
             matches!(
-                self.workspace_trees.get(&scope),
+                self.workspace_store.read(cx).trees().get(&scope),
                 Some(WorkspaceTreeState::Ready(_))
             )
         });
@@ -1055,7 +1063,7 @@ impl ChroShell {
         if self.sidebar_list_state.viewport_bounds().size.height <= px(200.0) {
             return Ok(Some("sidebar layout"));
         }
-        if self.sidebar_rows_cached().len() < 20 {
+        if self.sidebar_rows_cached(cx).len() < 20 {
             return Ok(Some("sidebar rows"));
         }
         Ok(None)
@@ -1129,8 +1137,8 @@ impl ChroShell {
                     metadata = window_metadata(&*perf, window);
                     window.activate_window();
                     app.activate(true);
-                    let _ = shell.update(app, |shell, _cx| {
-                        rows = shell.sidebar_rows_cached().len();
+                    let _ = shell.update(app, |shell, cx| {
+                        rows = shell.sidebar_rows_cached(cx).len();
                         bounds = Some(shell.sidebar_list_state.viewport_bounds());
                     });
                     window.refresh();
@@ -1241,12 +1249,12 @@ impl ChroShell {
                             window.dispatch_event(event, app);
                         }
                         shell
-                            .update(app, |shell, _cx| {
+                            .update(app, |shell, cx| {
                                 let list = &shell.sidebar_list_state;
                                 (
                                     -f32::from(list.scroll_px_offset_for_scrollbar().y),
                                     list.measured_heights(0..list.item_count()),
-                                    Rc::as_ptr(&shell.sidebar_rows_cached()) as usize,
+                                    Rc::as_ptr(&shell.sidebar_rows_cached(cx)) as usize,
                                 )
                             })
                             .ok()
@@ -1426,11 +1434,11 @@ impl ChroShell {
                     .and_then(|window| window.downcast::<ChroShell>())
                     .filter(|window| {
                         window
-                            .read_with(cx, |shell, _| {
+                            .read_with(cx, |shell, app| {
                                 shell.drafts_hydrated
                                     && shell.edge.database_ready
-                                    && shell.task_for_ui(task.unwrap()).is_some()
-                                    && shell.edge_platform().sample().is_some()
+                                    && shell.sessions.read(app).display_task(task.unwrap()).is_some()
+                                    && shell.edge.input.is_some()
                             })
                             .unwrap_or(false)
                     });

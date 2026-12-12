@@ -8,7 +8,8 @@
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use ignore::WalkBuilder;
+use filesystem::IgnorePolicy;
+use std::ops::ControlFlow;
 
 use crate::error::CbaseError;
 use crate::glob::DatasetMatcher;
@@ -48,36 +49,21 @@ pub fn index_project(root: &Path, dataset: &CbaseDataset) -> Result<Vec<CbaseRow
     let matcher = DatasetMatcher::new(dataset);
     let mut rows: Vec<CbaseRow> = Vec::new();
 
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .require_git(false)
-        .build();
-
-    for entry in walker.flatten() {
-        if entry.file_type().is_none_or(|ft| !ft.is_file()) {
-            continue;
+    IgnorePolicy::new(root).walk(root, |entry| {
+        if entry.ignored || !entry.metadata.is_file() {
+            return ControlFlow::Continue(());
         }
-        let path = entry.path();
+        let path = entry.path;
         let Ok(relative) = path.strip_prefix(root) else {
-            continue;
+            return ControlFlow::Continue(());
         };
         let relative_path = to_relative_string(relative);
-        if relative_path.is_empty()
-            || relative
-                .components()
-                .any(|component| component.as_os_str() == ".git")
-        {
-            continue;
-        }
         if !matcher.matches(&relative_path) {
-            continue;
+            return ControlFlow::Continue(());
         }
         // Only the leading frontmatter block is needed; never read the body.
         let Ok(values) = document::frontmatter::read_file_properties(path) else {
-            continue;
+            return ControlFlow::Continue(());
         };
         let modified_at = path
             .metadata()
@@ -91,7 +77,8 @@ pub fn index_project(root: &Path, dataset: &CbaseDataset) -> Result<Vec<CbaseRow
             modified_at,
             values,
         });
-    }
+        ControlFlow::Continue(())
+    })?;
 
     rows.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     Ok(rows)
@@ -189,5 +176,25 @@ mod tests {
         let paths: Vec<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
         assert!(paths.contains(&"visible.md"));
         assert!(!paths.iter().any(|p| p.contains("hidden")));
+    }
+
+    #[test]
+    fn index_project_obeys_the_shared_workspace_visibility_policy() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "dist/visible.md",
+            ".hidden/visible.md",
+            "node_modules/hidden.md",
+            "target/hidden.md",
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "---\ntitle: Note\n---\n").unwrap();
+        }
+        // .ignore is a tool-specific file, not a workspace visibility rule.
+        fs::write(root.join(".ignore"), "dist/\n").unwrap();
+        let rows = index_project(root, &dataset(&["**/*.md"])).unwrap();
+        let paths: Vec<_> = rows.iter().map(|row| row.file_path.as_str()).collect();
+        assert_eq!(paths, [".hidden/visible.md", "dist/visible.md"]);
     }
 }

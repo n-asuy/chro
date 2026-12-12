@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use backend_protocol::{ProjectId, Task, TaskId, TaskStatus};
 
 use crate::remote_hosts::LocationLabel;
+use crate::session_run_state::{SessionActivity, SessionOutcome};
 use chrono::{Local, TimeZone};
 use serde_json::{Map, Value};
 
@@ -110,21 +111,17 @@ const SESSION_STATE_ORDER: [SessionState; 6] = [
     SessionState::Cancelled,
 ];
 
-/// Awaiting-input wins over running; an attached executor wins over the
-/// persisted task status. Unknown future statuses remain visible as pending.
-pub fn derive_session_state(task: &Task) -> SessionState {
-    if task.awaiting_input {
-        return SessionState::NeedsInput;
-    }
-    if task.active_session_id.is_some() {
-        return SessionState::Running;
-    }
-    match task.status {
-        TaskStatus::Completed => SessionState::Completed,
-        TaskStatus::Failed => SessionState::Failed,
-        TaskStatus::Cancelled => SessionState::Cancelled,
-        TaskStatus::InProgress => SessionState::Running,
-        TaskStatus::Pending | TaskStatus::Other(_) => SessionState::Pending,
+/// The status band a session's activity puts it in. A stopping session is
+/// still running; one that has not finished a turn, or reports a status this
+/// client does not know, is pending.
+pub fn session_state_of(activity: SessionActivity) -> SessionState {
+    match activity {
+        SessionActivity::NeedsInput => SessionState::NeedsInput,
+        SessionActivity::Running | SessionActivity::Stopping => SessionState::Running,
+        SessionActivity::Idle(SessionOutcome::Completed) => SessionState::Completed,
+        SessionActivity::Idle(SessionOutcome::Failed) => SessionState::Failed,
+        SessionActivity::Idle(SessionOutcome::Archived) => SessionState::Cancelled,
+        SessionActivity::Idle(SessionOutcome::New) => SessionState::Pending,
     }
 }
 
@@ -271,6 +268,8 @@ pub struct GroupSessionsInput<'a> {
     /// Where each started session runs. A session missing here runs on this
     /// computer.
     pub environments: &'a HashMap<TaskId, LocationLabel>,
+    /// What each session is doing (the shell's session projection).
+    pub activity: &'a dyn Fn(&Task) -> SessionActivity,
 }
 
 fn state_label(labels: &GroupLabels, state: SessionState) -> String {
@@ -302,7 +301,7 @@ pub fn group_sessions(input: GroupSessionsInput<'_>) -> Vec<SessionGroup> {
             let mut buckets = HashMap::<SessionState, Vec<Task>>::new();
             for task in input.tasks {
                 buckets
-                    .entry(derive_session_state(task))
+                    .entry(session_state_of((input.activity)(task)))
                     .or_default()
                     .push(task.clone());
             }
@@ -460,14 +459,16 @@ pub struct SessionPreview {
 /// Fold a section down to its first rows. The focused session and sessions
 /// waiting on the user stay visible wherever they sit, at their original
 /// position, so folding never hides where the user is or what blocks on them.
-pub fn preview_sessions(tasks: &[Task], is_active: impl Fn(&Task) -> bool) -> SessionPreview {
+pub fn preview_sessions(
+    tasks: &[Task],
+    is_active: impl Fn(&Task) -> bool,
+    activity: impl Fn(&Task) -> SessionActivity,
+) -> SessionPreview {
     let visible = tasks
         .iter()
         .enumerate()
         .filter(|(index, task)| {
-            *index < SESSION_PREVIEW_LIMIT
-                || is_active(task)
-                || derive_session_state(task) == SessionState::NeedsInput
+            *index < SESSION_PREVIEW_LIMIT || is_active(task) || activity(task).needs_input()
         })
         .map(|(_, task)| task.clone())
         .collect::<Vec<_>>();
@@ -666,12 +667,15 @@ mod tests {
     use chrono::{DateTime, Utc};
     use uuid::Uuid;
 
+    use crate::session_run_state::task_activity;
+
     fn id(seed: u128) -> Uuid {
         Uuid::from_u128(seed)
     }
 
     fn task(seed: u128, project_seed: u128, status: TaskStatus, updated_at: &str) -> Task {
         Task {
+            title_pinned: false,
             id: TaskId::from_uuid(id(seed)),
             slug: None,
             project_id: ProjectId::from_uuid(id(project_seed)),
@@ -725,6 +729,7 @@ mod tests {
             now_millis: 0,
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &task_activity,
         });
         assert_eq!(
             groups
@@ -787,6 +792,7 @@ mod tests {
             now_millis: 0,
             labels: &labels,
             environments: &environments,
+            activity: &task_activity,
         });
         assert_eq!(
             groups
@@ -816,17 +822,30 @@ mod tests {
     }
 
     #[test]
-    fn session_state_prioritizes_input_then_live_executor_then_status() {
-        let mut sample = task(1, 101, TaskStatus::Completed, "2026-06-01T00:00:00Z");
-        sample.active_session_id = Some(id(900));
-        sample.awaiting_input = true;
-        assert_eq!(derive_session_state(&sample), SessionState::NeedsInput);
-        sample.awaiting_input = false;
-        assert_eq!(derive_session_state(&sample), SessionState::Running);
-        sample.active_session_id = None;
-        assert_eq!(derive_session_state(&sample), SessionState::Completed);
-        sample.status = TaskStatus::Other("paused_by_policy".into());
-        assert_eq!(derive_session_state(&sample), SessionState::Pending);
+    fn each_activity_has_one_status_band() {
+        for (activity, state) in [
+            (SessionActivity::NeedsInput, SessionState::NeedsInput),
+            (SessionActivity::Running, SessionState::Running),
+            (SessionActivity::Stopping, SessionState::Running),
+            (
+                SessionActivity::Idle(SessionOutcome::Completed),
+                SessionState::Completed,
+            ),
+            (
+                SessionActivity::Idle(SessionOutcome::Failed),
+                SessionState::Failed,
+            ),
+            (
+                SessionActivity::Idle(SessionOutcome::Archived),
+                SessionState::Cancelled,
+            ),
+            (
+                SessionActivity::Idle(SessionOutcome::New),
+                SessionState::Pending,
+            ),
+        ] {
+            assert_eq!(session_state_of(activity), state, "{activity:?}");
+        }
     }
 
     #[test]
@@ -882,6 +901,7 @@ mod tests {
             now_millis: 0,
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &task_activity,
         });
         assert_eq!(none[0].key, "all");
         assert_eq!(
@@ -897,6 +917,7 @@ mod tests {
             now_millis: 0,
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &task_activity,
         });
         assert_eq!(
             projects
@@ -930,6 +951,7 @@ mod tests {
             now_millis: now,
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &task_activity,
         });
         assert_eq!(
             status
@@ -947,6 +969,7 @@ mod tests {
             now_millis: now,
             labels: &labels,
             environments: &HashMap::new(),
+            activity: &task_activity,
         });
         assert_eq!(date.first().unwrap().key, "date:today");
         assert_eq!(date.last().unwrap().key, "date:older");
@@ -997,21 +1020,21 @@ mod tests {
     #[test]
     fn preview_shows_everything_when_the_list_fits() {
         let tasks = many(5);
-        let preview = preview_sessions(&tasks, none_active);
+        let preview = preview_sessions(&tasks, none_active, task_activity);
         assert_eq!(seeds(&preview.visible), seeds(&tasks));
         assert_eq!(preview.hidden_count, 0);
     }
 
     #[test]
     fn preview_never_folds_a_single_row_behind_a_control_as_tall_as_the_row() {
-        let preview = preview_sessions(&many(6), none_active);
+        let preview = preview_sessions(&many(6), none_active, task_activity);
         assert_eq!(preview.visible.len(), 6);
         assert_eq!(preview.hidden_count, 0);
     }
 
     #[test]
     fn preview_keeps_the_first_five_rows_and_counts_the_rest_as_hidden() {
-        let preview = preview_sessions(&many(9), none_active);
+        let preview = preview_sessions(&many(9), none_active, task_activity);
         assert_eq!(seeds(&preview.visible), [0, 1, 2, 3, 4]);
         assert_eq!(preview.hidden_count, 4);
     }
@@ -1019,7 +1042,7 @@ mod tests {
     #[test]
     fn preview_keeps_the_active_session_visible_in_its_original_position() {
         let active = TaskId::from_uuid(id(7));
-        let preview = preview_sessions(&many(9), |task| task.id == active);
+        let preview = preview_sessions(&many(9), |task| task.id == active, task_activity);
         assert_eq!(seeds(&preview.visible), [0, 1, 2, 3, 4, 7]);
         assert_eq!(preview.hidden_count, 3);
     }
@@ -1028,7 +1051,7 @@ mod tests {
     fn preview_keeps_sessions_waiting_on_the_user_visible() {
         let mut tasks = many(9);
         tasks[8].awaiting_input = true;
-        let preview = preview_sessions(&tasks, none_active);
+        let preview = preview_sessions(&tasks, none_active, task_activity);
         assert_eq!(seeds(&preview.visible), [0, 1, 2, 3, 4, 8]);
         assert_eq!(preview.hidden_count, 3);
     }
@@ -1036,7 +1059,7 @@ mod tests {
     #[test]
     fn preview_shows_everything_when_lifting_kept_rows_leaves_only_one_hidden() {
         let active = TaskId::from_uuid(id(6));
-        let preview = preview_sessions(&many(7), |task| task.id == active);
+        let preview = preview_sessions(&many(7), |task| task.id == active, task_activity);
         assert_eq!(preview.visible.len(), 7);
         assert_eq!(preview.hidden_count, 0);
     }

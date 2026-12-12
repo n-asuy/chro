@@ -279,6 +279,7 @@ pub(crate) mod tests {
             task_run_id: Some(id(201)),
             detail: None,
             read_at: None,
+            created_at: None,
         }
     }
 

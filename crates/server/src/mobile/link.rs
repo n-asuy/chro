@@ -12,6 +12,7 @@
 
 use std::fmt;
 
+use mobile_link::Scope;
 use uuid::Uuid;
 
 /// The two frame kinds of the encrypted link. Each has its own nonce domain,
@@ -68,6 +69,9 @@ pub(crate) struct DeviceGrant {
     /// True while the token is still the QR ticket, so the connection may
     /// exchange it for a device-chosen token.
     pub is_ticket: bool,
+    /// What the device was granted at pairing beyond reading and working in
+    /// its sessions; the dispatcher refuses endpoints that need another.
+    pub scopes: Vec<Scope>,
 }
 
 /// Whether a connection may keep talking, rechecked on every frame.
@@ -162,6 +166,7 @@ pub(crate) struct PairedDevice {
     pub last_seen_at: Option<u64>,
     /// Where the device last connected from, if it ever did.
     pub last_source: Option<SourceClass>,
+    pub scopes: Vec<Scope>,
 }
 
 /// The registry could not be read or written.
@@ -181,7 +186,8 @@ pub(crate) trait DeviceLink: Send + Sync + 'static {
     /// Start the responder for a new direct connection.
     fn responder(&self) -> Box<dyn Responder>;
 
-    /// Whether `grant` may still talk. Called on every received frame.
+    /// Whether `grant` may still talk. Called on every received frame, on
+    /// the async workers: it reads memory only.
     fn standing(&self, grant: &DeviceGrant) -> Standing;
 
     /// Replace the QR ticket a connection authenticated with by a token the
@@ -189,9 +195,14 @@ pub(crate) trait DeviceLink: Send + Sync + 'static {
     /// exchange succeeds again.
     fn exchange_ticket(&self, grant: &DeviceGrant, new_token: &str) -> Result<Uuid, TicketError>;
 
-    /// Issue an offer for `endpoint` (`ws://host:port`), reusing an unscanned
-    /// one unless `rotate`.
-    fn issue_offer(&self, endpoint: &str, rotate: bool) -> Result<IssuedOffer, LinkError>;
+    /// Issue an offer for `endpoint` (`ws://host:port`) whose device will
+    /// hold `scopes`, reusing an unscanned one unless `rotate`.
+    fn issue_offer(
+        &self,
+        endpoint: &str,
+        scopes: &[Scope],
+        rotate: bool,
+    ) -> Result<IssuedOffer, LinkError>;
 
     /// Devices that completed pairing: unscanned offers are not listed.
     fn devices(&self) -> Result<Vec<PairedDevice>, LinkError>;

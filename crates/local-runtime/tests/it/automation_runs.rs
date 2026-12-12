@@ -7,12 +7,9 @@ use db::models::{
     Automation, AutomationNotify, AutomationOutcome, AutomationRun, AutomationTrigger, CloudTurn,
     CloudTurnOutcome, ProjectRecord, TaskRecord, TaskRun,
 };
+use local_runtime::automations::{AutomationService, CreateAutomation, Schedule, UpdateAutomation};
 use local_runtime::LocalRuntime;
 use log_types::LogEntry;
-use runtime::{
-    automations::{AutomationService, CreateAutomation, Schedule, UpdateAutomation},
-    Runtime,
-};
 use uuid::Uuid;
 
 /// A runtime on its own database. The background scheduler is off unless
@@ -477,16 +474,18 @@ async fn deleting_a_session_or_project_leaves_no_dangling_automation() {
 
 /// How many "automations changed" signals the app event bus has carried.
 fn change_signals(runtime: &LocalRuntime) -> usize {
-    runtime
-        .events()
-        .msg_store()
-        .history()
-        .iter()
-        .filter(|entry| {
-            matches!(entry, LogEntry::UiEvent(payload)
-                if payload.kind == log_types::UiEventKind::AutomationsChanged)
-        })
-        .count()
+    use futures::{FutureExt, StreamExt};
+    // The UI event log delivers what it holds at once, then waits.
+    let mut events = runtime.events().ui_events();
+    let mut count = 0;
+    while let Some(Some(entry)) = events.next().now_or_never() {
+        if matches!(entry, LogEntry::UiEvent(payload)
+            if payload.kind == log_types::UiEventKind::AutomationsChanged)
+        {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[tokio::test]

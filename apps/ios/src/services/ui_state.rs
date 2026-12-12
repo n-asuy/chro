@@ -5,14 +5,13 @@
 use super::Client;
 use crate::api::ApiError;
 use chrono::{DateTime, SecondsFormat, Utc};
-use mobile_link::client::{HttpMethod, RawRequest};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::watch;
-
-pub const UI_STATE_PATH: &str = "/rpc/ui-state";
 
 /// How sessions are ordered inside each left-panel group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -216,7 +215,10 @@ impl UiStateService {
     }
 
     async fn fetch(&self) -> Result<Map<String, Value>, ApiError> {
-        let envelope: Envelope = self.client.json(RawRequest::get(UI_STATE_PATH)).await?;
+        let envelope: Envelope = self
+            .client
+            .json(RawRequest::route(&routes::UI_STATE, &[]))
+            .await?;
         Ok(envelope.ui_state)
     }
 
@@ -245,7 +247,7 @@ impl UiStateService {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.unwrap_or(Value::Null)))
             .collect();
-        let request = RawRequest::new(HttpMethod::Put, UI_STATE_PATH).body(Value::Object(payload));
+        let request = RawRequest::route(&routes::UI_STATE_UPDATE, &[]).body(&payload);
         match self.client.json::<Envelope>(request).await {
             Ok(envelope) => {
                 self.replace(envelope.ui_state);
@@ -359,10 +361,10 @@ pub(crate) mod tests {
     pub fn ui_state_desk(desk: &FakeDesk, state: Value) {
         let shared = Arc::new(Mutex::new(state));
         desk.answer(move |r| match router(r) {
-            Some(("GET", UI_STATE_PATH)) => {
+            Some(("GET", "/rpc/ui-state")) => {
                 reply(r, 200, json!({"ui_state": shared.lock().unwrap().clone()}))
             }
-            Some(("PUT", UI_STATE_PATH)) => {
+            Some(("PUT", "/rpc/ui-state")) => {
                 let mut state = shared.lock().unwrap();
                 for (key, value) in r.params["body"].as_object().unwrap() {
                     if value.is_null() {
@@ -465,10 +467,10 @@ pub(crate) mod tests {
     async fn a_refused_write_reads_the_desktop_state_again() {
         let desk = FakeDesk::new();
         desk.answer(|r| match router(r) {
-            Some(("GET", UI_STATE_PATH)) => {
+            Some(("GET", "/rpc/ui-state")) => {
                 reply(r, 200, json!({"ui_state": {keys::SORT_MODE: "name-asc"}}))
             }
-            Some(("PUT", UI_STATE_PATH)) => reply(r, 500, json!({"message": "disk full"})),
+            Some(("PUT", "/rpc/ui-state")) => reply(r, 500, json!({"message": "disk full"})),
             _ => default_answer(r),
         });
         let ui = UiStateService::new(client(&desk).await);

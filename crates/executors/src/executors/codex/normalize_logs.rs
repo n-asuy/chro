@@ -4,40 +4,33 @@
 //! normalized log entries that can be displayed in the UI.
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use approvals::ApprovalStatus;
-use codex_app_server_protocol::{
-    CommandExecutionStatus as AppCommandExecutionStatus, FileUpdateChange as AppFileUpdateChange,
-    JSONRPCNotification, JSONRPCResponse, McpToolCallStatus as AppMcpToolCallStatus,
-    PatchApplyStatus as AppPatchApplyStatus, PatchChangeKind as AppPatchChangeKind,
-    ServerNotification, ThreadItem as AppThreadItem,
-};
+use codex_app_server_protocol::{JSONRPCNotification, JSONRPCResponse};
 use codex_protocol::protocol::{
     AgentMessageDeltaEvent, AgentMessageEvent, AgentReasoningDeltaEvent, AgentReasoningEvent,
-    AgentReasoningRawContentDeltaEvent, AgentReasoningRawContentEvent,
-    AgentReasoningSectionBreakEvent, BackgroundEventEvent, ErrorEvent, EventMsg,
-    ExecCommandBeginEvent, ExecCommandEndEvent, ExecCommandOutputDeltaEvent, ExecOutputStream,
-    FileChange as CoreFileChange, McpInvocation, McpToolCallBeginEvent, McpToolCallEndEvent,
-    PatchApplyBeginEvent, PatchApplyEndEvent, PatchApplyStatus as CorePatchApplyStatus,
-    PatchApplyUpdatedEvent, StreamErrorEvent, WarningEvent, WebSearchBeginEvent, WebSearchEndEvent,
+    AgentReasoningRawContentDeltaEvent, AgentReasoningRawContentEvent, BackgroundEventEvent,
+    ErrorEvent, EventMsg, ExecCommandBeginEvent, ExecCommandEndEvent, ExecCommandOutputDeltaEvent,
+    ExecOutputStream, FileChange as CoreFileChange, McpInvocation, McpToolCallBeginEvent,
+    McpToolCallEndEvent, PatchApplyBeginEvent, PatchApplyEndEvent,
+    PatchApplyStatus as CorePatchApplyStatus, PatchApplyUpdatedEvent, StreamErrorEvent,
+    WarningEvent, WebSearchBeginEvent, WebSearchEndEvent,
 };
 use events::MsgStore;
-use futures::StreamExt;
-use lazy_static::lazy_static;
 use log_types::{
     ActionType, CommandExitStatus, CommandRunResult, ConversationPatch, EntryIndexProvider,
     FileChange as NormalizedFileChange, NormalizedEntry, NormalizedEntryError, NormalizedEntryType,
     OutputTail, ToolResult, ToolResultValueType, ToolStatus,
 };
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::client::CompatibleThreadResponse;
+use crate::normalization::{self, Emit, Normalizer};
 
 trait ToNormalizedEntry {
     fn to_normalized_entry(&self) -> NormalizedEntry;
@@ -47,6 +40,8 @@ trait ToNormalizedEntry {
 struct CodexNotificationParams {
     #[serde(rename = "msg")]
     msg: EventMsg,
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -228,7 +223,160 @@ impl ToNormalizedEntry for WebSearchState {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompatibleCollabAgentState {
+    status: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+struct CollabToolState {
+    tool: String,
+    prompt: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    receiver_thread_ids: Vec<String>,
+    agents_states: BTreeMap<String, CompatibleCollabAgentState>,
+    status: ToolStatus,
+    entry_index: usize,
+}
+
+impl ToNormalizedEntry for CollabToolState {
+    fn to_normalized_entry(&self) -> NormalizedEntry {
+        if self.tool == "spawnAgent" {
+            let description = self
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "spawnAgent".to_string());
+            return NormalizedEntry {
+                timestamp: None,
+                entry_type: NormalizedEntryType::ToolUse {
+                    tool_name: "spawn_agent".to_string(),
+                    action_type: Box::new(ActionType::TaskCreate {
+                        description: description.clone(),
+                    }),
+                    status: self.status.clone(),
+                },
+                content: format!("Task: `{description}`"),
+                metadata: None,
+            };
+        }
+
+        let tool_name = format!("subagent:{}", self.tool);
+        let mut args = serde_json::Map::new();
+        if let Some(prompt) = self.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.insert("prompt".to_string(), Value::String(prompt.to_string()));
+        }
+        if let Some(model) = self.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.insert("model".to_string(), Value::String(model.to_string()));
+        }
+        if let Some(effort) = self
+            .reasoning_effort
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            args.insert(
+                "reasoningEffort".to_string(),
+                Value::String(effort.to_string()),
+            );
+        }
+        if !self.receiver_thread_ids.is_empty() {
+            args.insert(
+                "agents".to_string(),
+                Value::Array(
+                    self.receiver_thread_ids
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        let arguments = (!args.is_empty()).then_some(Value::Object(args));
+
+        let result = if self.agents_states.is_empty() {
+            None
+        } else {
+            let mut ordered_ids: Vec<&String> = self
+                .receiver_thread_ids
+                .iter()
+                .filter(|id| self.agents_states.contains_key(*id))
+                .collect();
+            for id in self.agents_states.keys() {
+                if !ordered_ids.contains(&id) {
+                    ordered_ids.push(id);
+                }
+            }
+            let has_messages = ordered_ids.iter().any(|id| {
+                self.agents_states
+                    .get(*id)
+                    .and_then(|s| s.message.as_deref())
+                    .is_some_and(|m| !m.trim().is_empty())
+            });
+            if has_messages {
+                let multiple = ordered_ids.len() > 1;
+                let sections: Vec<String> = ordered_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, id)| {
+                        let agent = self.agents_states.get(*id)?;
+                        let body = agent
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or(agent.status.as_str());
+                        if multiple {
+                            Some(format!(
+                                "### Agent {} ({})\n{}",
+                                idx + 1,
+                                agent.status,
+                                body
+                            ))
+                        } else if agent.status == "completed" {
+                            Some(body.to_string())
+                        } else {
+                            Some(format!("[{}] {}", agent.status, body))
+                        }
+                    })
+                    .collect();
+                Some(ToolResult::markdown(sections.join("\n\n")))
+            } else {
+                let mut summary = serde_json::Map::new();
+                for id in ordered_ids {
+                    if let Some(agent) = self.agents_states.get(id) {
+                        summary.insert((*id).clone(), Value::String(agent.status.clone()));
+                    }
+                }
+                Some(ToolResult::json(Value::Object(summary)))
+            }
+        };
+
+        NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::ToolUse {
+                tool_name: tool_name.clone(),
+                action_type: Box::new(ActionType::Tool {
+                    tool_name,
+                    arguments,
+                    result,
+                }),
+                status: self.status.clone(),
+            },
+            content: self.tool.clone(),
+            metadata: None,
+        }
+    }
+}
+
 struct LogState {
+    root_thread_id: Option<String>,
+    subagent_threads: HashSet<String>,
+    unflushed_output: Vec<String>,
     assistant: Option<StreamingText>,
     thinking: Option<StreamingText>,
     app_assistant: HashMap<String, StreamingText>,
@@ -236,6 +384,7 @@ struct LogState {
     commands: HashMap<String, CommandState>,
     mcp_tools: HashMap<String, McpToolState>,
     web_searches: HashMap<String, WebSearchState>,
+    collab_tools: HashMap<String, CollabToolState>,
     file_changes: HashMap<String, HashMap<String, FileChangeEntryState>>,
     pending_approvals: HashMap<String, PendingApprovalState>,
     finished_tools: HashMap<String, usize>,
@@ -255,7 +404,7 @@ enum UpdateMode {
 
 impl LogState {
     /// Grow a known command's output, remembering that its entry is stale.
-    fn apply_output_delta(&mut self, delta: OutputDelta, unflushed: &mut Vec<String>) {
+    fn apply_output_delta(&mut self, delta: OutputDelta) {
         let Some(command_state) = self.commands.get_mut(&delta.command_id) else {
             return;
         };
@@ -266,13 +415,16 @@ impl LogState {
             ExecOutputStream::Stdout => command_state.stdout.push_str(&delta.text),
             ExecOutputStream::Stderr => command_state.stderr.push_str(&delta.text),
         }
-        if !unflushed.contains(&delta.command_id) {
-            unflushed.push(delta.command_id);
+        if !self.unflushed_output.contains(&delta.command_id) {
+            self.unflushed_output.push(delta.command_id);
         }
     }
 
     fn new() -> Self {
         Self {
+            root_thread_id: None,
+            subagent_threads: HashSet::new(),
+            unflushed_output: Vec::new(),
             assistant: None,
             thinking: None,
             app_assistant: HashMap::new(),
@@ -280,10 +432,40 @@ impl LogState {
             commands: HashMap::new(),
             mcp_tools: HashMap::new(),
             web_searches: HashMap::new(),
+            collab_tools: HashMap::new(),
             file_changes: HashMap::new(),
             pending_approvals: HashMap::new(),
             finished_tools: HashMap::new(),
         }
+    }
+
+    /// Returns true when `thread_id` belongs to the primary session thread, or
+    /// adopts it when no primary thread has been seen yet and `thread_id` is
+    /// not a known sub-agent thread.
+    fn observe_thread_id(&mut self, thread_id: &str) -> bool {
+        if thread_id.is_empty() {
+            return true;
+        }
+        if self.subagent_threads.contains(thread_id) {
+            return false;
+        }
+        match self.root_thread_id.as_deref() {
+            Some(root) => root == thread_id,
+            None => {
+                self.root_thread_id = Some(thread_id.to_string());
+                true
+            }
+        }
+    }
+
+    /// True if a tool call already owns a visible entry (for example because it
+    /// requested explicit user approval) and therefore must receive lifecycle
+    /// updates even when executed by a child sub-agent thread.
+    fn has_tracked_tool(&self, item_id: &str) -> bool {
+        self.pending_approvals.contains_key(item_id)
+            || self.commands.contains_key(item_id)
+            || self.mcp_tools.contains_key(item_id)
+            || self.file_changes.contains_key(item_id)
     }
 
     fn tool_entry_index(
@@ -297,6 +479,7 @@ impl LogState {
             .map(|tool| tool.entry_index)
             .or_else(|| self.mcp_tools.get(call_id).map(|tool| tool.entry_index))
             .or_else(|| self.web_searches.get(call_id).map(|tool| tool.entry_index))
+            .or_else(|| self.collab_tools.get(call_id).map(|tool| tool.entry_index))
             .or_else(|| self.finished_tools.get(call_id).copied());
         if let Some(entry_index) = active_entry_index {
             return (entry_index, false);
@@ -416,486 +599,506 @@ impl LogState {
     }
 }
 
-/// Synchronously replay persisted log entries into normalized `LogEntry::JsonPatch` entries.
-/// Used for history replay after server restart (no live MsgStore / tokio runtime needed).
+struct CodexNormalizer {
+    state: LogState,
+    entry_index: EntryIndexProvider,
+}
+
+impl Normalizer for CodexNormalizer {
+    fn process(&mut self, entry: &log_types::LogEntry) -> Vec<Emit> {
+        process_entry(entry, &mut self.state, &self.entry_index)
+    }
+
+    fn flush(&mut self) -> Vec<Emit> {
+        flush_command_output(&mut self.state)
+    }
+}
+
+/// Reconstruct persisted logs without requiring a runtime or message store.
 pub fn replay_log_entries(
     entries: &[log_types::LogEntry],
     _worktree_path: &Path,
 ) -> Vec<log_types::LogEntry> {
-    let entry_index = EntryIndexProvider::new();
-    let mut state = LogState::new();
-    let mut result = log_types::ReplayLog::new();
-    let mut unflushed_output: Vec<String> = Vec::new();
+    normalization::replay(
+        CodexNormalizer {
+            state: LogState::new(),
+            entry_index: EntryIndexProvider::new(),
+        },
+        entries,
+    )
+}
 
-    for entry in entries {
-        let method = match entry {
-            log_types::LogEntry::Stdout(line) => line_method(line),
-            _ => None,
-        };
-        if let (log_types::LogEntry::Stdout(line), Some(method)) = (entry, method.as_deref())
-            && let Some(delta) = parse_output_delta(method, line)
-        {
-            state.apply_output_delta(delta, &mut unflushed_output);
-            continue;
+pub fn normalize_logs(msg_store: Arc<MsgStore>, _worktree_path: &Path) {
+    let normalizer = CodexNormalizer {
+        state: LogState::new(),
+        entry_index: EntryIndexProvider::start_from_history(&msg_store.history()),
+    };
+    drop(normalization::live(normalizer, msg_store));
+}
+
+fn process_entry(
+    entry: &log_types::LogEntry,
+    state: &mut LogState,
+    entry_index: &EntryIndexProvider,
+) -> Vec<Emit> {
+    let mut result = Vec::new();
+    let method = match entry {
+        log_types::LogEntry::Stdout(line) => line_method(line),
+        _ => None,
+    };
+    if let (log_types::LogEntry::Stdout(line), Some(method)) = (entry, method.as_deref())
+        && let Some(delta) = parse_output_delta(method, line)
+    {
+        state.apply_output_delta(delta);
+        return result;
+    }
+    result.extend(flush_command_output(state));
+
+    let line = match entry {
+        log_types::LogEntry::Stdout(s) => s.as_str(),
+        log_types::LogEntry::UserPrompt(prompt) => {
+            let idx = entry_index.next();
+            let normalized = NormalizedEntry {
+                timestamp: None,
+                entry_type: NormalizedEntryType::UserMessage,
+                content: prompt.clone(),
+                metadata: None,
+            };
+            let patch = ConversationPatch::add_normalized_entry(idx, normalized);
+            result.push(Emit::Patch(patch));
+            return result;
         }
-        flush_command_output(&mut unflushed_output, &state, &mut result);
+        log_types::LogEntry::Finished => {
+            return result;
+        }
+        _ => return result,
+    };
 
-        let line = match entry {
-            log_types::LogEntry::Stdout(s) => s.as_str(),
-            log_types::LogEntry::UserPrompt(prompt) => {
-                let idx = entry_index.next();
-                let normalized = NormalizedEntry {
-                    timestamp: None,
-                    entry_type: NormalizedEntryType::UserMessage,
-                    content: prompt.clone(),
-                    metadata: None,
-                };
-                let patch = ConversationPatch::add_normalized_entry(idx, normalized);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                continue;
-            }
-            log_types::LogEntry::Finished => {
-                result.push(log_types::LogEntry::Finished);
-                break;
-            }
-            _ => continue,
-        };
-
-        // Try parsing error, approval, jsonrpc response, server notification, and codex events
-        // in the same order as the async version. Errors, approvals and
-        // responses carry no `method`, so notification lines (nearly all of
-        // them) skip those attempts; a failed typed parse scans the whole line.
-        if method.is_none() {
-            if let Ok(error) = serde_json::from_str::<Error>(line) {
-                let idx = entry_index.next();
-                let patch =
-                    ConversationPatch::add_normalized_entry(idx, error.to_normalized_entry());
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                continue;
-            }
-
-            if let Ok(approval) = serde_json::from_str::<Approval>(line) {
-                for patch in approval_patches(approval, &mut state, &entry_index) {
-                    result.push(patch_log_entry(patch));
-                }
-                continue;
-            }
-
-            if serde_json::from_str::<JSONRPCResponse>(line).is_ok() {
-                // Model info is handled by the live normalizer; skip here for replay.
-                continue;
-            }
+    // Errors, approvals and responses carry no `method`. Notification lines
+    // skip those typed parses, which would each scan the entire line.
+    if method.is_none() {
+        if let Ok(error) = serde_json::from_str::<Error>(line) {
+            let idx = entry_index.next();
+            let patch = ConversationPatch::add_normalized_entry(idx, error.to_normalized_entry());
+            result.push(Emit::Patch(patch));
+            return result;
         }
 
-        if let Ok(server_notification) = serde_json::from_str::<ServerNotification>(line) {
-            for patch in
-                direct_server_notification_patches(server_notification, &mut state, &entry_index)
+        if let Ok(approval) = serde_json::from_str::<Approval>(line) {
+            for patch in approval_patches(approval, state, entry_index) {
+                result.push(Emit::Patch(patch));
+            }
+            return result;
+        }
+
+        if let Ok(response) = serde_json::from_str::<JSONRPCResponse>(line) {
+            if let Ok(response) =
+                serde_json::from_value::<CompatibleThreadResponse>(response.result)
             {
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
+                state.root_thread_id = Some(response.thread.id.clone());
+                result.push(Emit::SessionId(response.thread.id));
+                result.push(Emit::Patch(ConversationPatch::add_normalized_entry(
+                    entry_index.next(),
+                    model_entry(response.model, response.reasoning_effort),
+                )));
             }
-            continue;
+            return result;
+        }
+    }
+
+    if let Some(method) = method.as_deref() {
+        if method == "sessionConfigured" {
+            if let Ok(value) = serde_json::from_str::<Value>(line)
+                && let Some(id) = value.pointer("/params/sessionId").and_then(Value::as_str)
+                && state.observe_thread_id(id)
+            {
+                result.push(Emit::SessionId(id.to_string()));
+            }
+            return result;
         }
 
-        let notification: JSONRPCNotification = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-
-        if !notification.method.starts_with("codex/event") {
-            continue;
+        if !method.starts_with("codex/event") {
+            result.extend(app_server_notification_emits(
+                method,
+                line,
+                state,
+                entry_index,
+            ));
+            return result;
         }
+    }
 
-        let Some(params) = notification
-            .params
-            .and_then(|p| serde_json::from_value::<CodexNotificationParams>(p).ok())
-        else {
-            continue;
-        };
+    let notification: JSONRPCNotification = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => return result,
+    };
 
-        let event = params.msg;
-        let maybe_entry: Option<NormalizedEntry> = match event {
-            EventMsg::SessionConfigured(payload) => {
-                let content = format!("Run with {}", payload.model);
-                Some(NormalizedEntry {
-                    timestamp: None,
-                    entry_type: NormalizedEntryType::SystemMessage,
-                    content,
-                    metadata: None,
-                })
+    if !notification.method.starts_with("codex/event") {
+        return result;
+    }
+
+    let Some(params) = notification
+        .params
+        .and_then(|p| serde_json::from_value::<CodexNotificationParams>(p).ok())
+    else {
+        return result;
+    };
+
+    if let Some(conv_id) = params.conversation_id.as_deref()
+        && !state.observe_thread_id(conv_id)
+    {
+        return result;
+    }
+
+    let event = params.msg;
+    let maybe_entry: Option<NormalizedEntry> = match event {
+        EventMsg::SessionConfigured(payload) => {
+            let session_id = payload.session_id.to_string();
+            if !state.observe_thread_id(&session_id) {
+                return result;
             }
-            EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
-                state.thinking = None;
-                let (entry, is_new) = state.assistant_message_append(delta, &entry_index);
-                let idx = state.assistant_entry_index().unwrap_or(0);
-                let patch = if is_new {
-                    ConversationPatch::add_normalized_entry(idx, entry)
-                } else {
-                    ConversationPatch::replace(idx, entry)
-                };
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
+            result.push(Emit::SessionId(session_id));
+            Some(model_entry(
+                payload.model,
+                payload.reasoning_effort.map(|effort| effort.to_string()),
+            ))
+        }
+        EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
+            state.thinking = None;
+            let (entry, is_new) = state.assistant_message_append(delta, entry_index);
+            let idx = state.assistant_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::AgentReasoningDelta(AgentReasoningDeltaEvent { delta }) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking_append(delta, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::AgentMessage(AgentMessageEvent { message, .. }) => {
+            state.thinking = None;
+            let (entry, is_new) = state.assistant_message(message, entry_index);
+            let idx = state.assistant_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            state.assistant = None;
+            None
+        }
+        EventMsg::AgentReasoning(AgentReasoningEvent { text }) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking(text, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            state.thinking = None;
+            None
+        }
+        EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent { text }) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking(text, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            state.thinking = None;
+            None
+        }
+        EventMsg::AgentReasoningSectionBreak(_) => {
+            state.assistant = None;
+            state.thinking = None;
+            None
+        }
+        EventMsg::AgentMessageContentDelta(event) => {
+            state.thinking = None;
+            let (entry, is_new) = state.assistant_message_append(event.delta, entry_index);
+            let idx = state.assistant_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::ReasoningContentDelta(event) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking_append(event.delta, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::AgentReasoningRawContentDelta(AgentReasoningRawContentDeltaEvent { delta }) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking_append(delta, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::ReasoningRawContentDelta(event) => {
+            state.assistant = None;
+            let (entry, is_new) = state.thinking_append(event.delta, entry_index);
+            let idx = state.thinking_entry_index().unwrap_or(0);
+            let patch = streaming_entry_patch(entry, idx, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::ExecCommandBegin(ExecCommandBeginEvent {
+            call_id, command, ..
+        }) => {
+            state.assistant = None;
+            state.thinking = None;
+            let command_text = command.join(" ");
+            if command_text.is_empty() {
+                return result;
             }
-            EventMsg::AgentReasoningDelta(AgentReasoningDeltaEvent { delta }) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking_append(delta, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = if is_new {
-                    ConversationPatch::add_normalized_entry(idx, entry)
-                } else {
-                    ConversationPatch::replace(idx, entry)
-                };
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::AgentMessage(AgentMessageEvent { message, .. }) => {
-                state.thinking = None;
-                let (entry, is_new) = state.assistant_message(message, &entry_index);
-                let idx = state.assistant_entry_index().unwrap_or(0);
-                let patch = if is_new {
-                    ConversationPatch::add_normalized_entry(idx, entry)
-                } else {
-                    ConversationPatch::replace(idx, entry)
-                };
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                state.assistant = None;
-                None
-            }
-            EventMsg::AgentReasoning(AgentReasoningEvent { text }) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking(text, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = if is_new {
-                    ConversationPatch::add_normalized_entry(idx, entry)
-                } else {
-                    ConversationPatch::replace(idx, entry)
-                };
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                state.thinking = None;
-                None
-            }
-            EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent { text }) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking(text, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = if is_new {
-                    ConversationPatch::add_normalized_entry(idx, entry)
-                } else {
-                    ConversationPatch::replace(idx, entry)
-                };
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                state.thinking = None;
-                None
-            }
-            EventMsg::AgentReasoningSectionBreak(_) => {
-                state.assistant = None;
-                state.thinking = None;
-                None
-            }
-            EventMsg::AgentMessageContentDelta(event) => {
-                state.thinking = None;
-                let (entry, is_new) = state.assistant_message_append(event.delta, &entry_index);
-                let idx = state.assistant_entry_index().unwrap_or(0);
-                let patch = streaming_entry_patch(entry, idx, is_new);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::ReasoningContentDelta(event) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking_append(event.delta, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = streaming_entry_patch(entry, idx, is_new);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::AgentReasoningRawContentDelta(AgentReasoningRawContentDeltaEvent {
-                delta,
-            }) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking_append(delta, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = streaming_entry_patch(entry, idx, is_new);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::ReasoningRawContentDelta(event) => {
-                state.assistant = None;
-                let (entry, is_new) = state.thinking_append(event.delta, &entry_index);
-                let idx = state.thinking_entry_index().unwrap_or(0);
-                let patch = streaming_entry_patch(entry, idx, is_new);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::ExecCommandBegin(ExecCommandBeginEvent {
-                call_id, command, ..
-            }) => {
-                state.assistant = None;
-                state.thinking = None;
-                let command_text = command.join(" ");
-                if command_text.is_empty() {
-                    continue;
-                }
-                let (command_entry_index, is_new) = state.tool_entry_index(&call_id, &entry_index);
-                state.commands.insert(
-                    call_id.clone(),
-                    CommandState {
-                        command: command_text,
-                        stdout: OutputTail::default(),
-                        stderr: OutputTail::default(),
-                        formatted_output: None,
-                        status: ToolStatus::Created,
-                        exit_code: None,
-                        entry_index: command_entry_index,
-                    },
-                );
-                let command_state = state.commands.get(&call_id).unwrap();
-                let patch = command_entry_patch(command_state, is_new);
-                let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                result.push(log_types::LogEntry::JsonPatch(json_value));
-                None
-            }
-            EventMsg::ExecCommandEnd(ExecCommandEndEvent {
-                call_id,
-                exit_code,
-                formatted_output,
-                ..
-            }) => {
-                if let Some(mut command_state) = state.commands.remove(&call_id) {
-                    command_state.formatted_output = Some(formatted_output);
-                    command_state.exit_code = Some(exit_code);
-                    command_state.status = if exit_code == 0 {
-                        ToolStatus::Success
-                    } else {
-                        ToolStatus::Failed
-                    };
-                    let patch = command_entry_patch(&command_state, false);
-                    state
-                        .finished_tools
-                        .insert(call_id, command_state.entry_index);
-                    let json_value =
-                        serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-                    result.push(log_types::LogEntry::JsonPatch(json_value));
-                    None
-                } else {
-                    None
-                }
-            }
-            EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
-                call_id, changes, ..
-            })
-            | EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent { call_id, changes }) => {
-                state.assistant = None;
-                state.thinking = None;
-                for patch in file_change_patches(
-                    call_id,
-                    app_file_updates_from_core(changes),
-                    ToolStatus::Created,
-                    false,
-                    &mut state,
-                    &entry_index,
-                ) {
-                    result.push(patch_log_entry(patch));
-                }
-                None
-            }
-            EventMsg::PatchApplyEnd(PatchApplyEndEvent {
-                call_id,
-                changes,
-                status,
-                ..
-            }) => {
-                for patch in file_change_patches(
-                    call_id,
-                    app_file_updates_from_core(changes),
-                    core_patch_status_to_tool_status(status),
-                    true,
-                    &mut state,
-                    &entry_index,
-                ) {
-                    result.push(patch_log_entry(patch));
-                }
-                None
-            }
-            EventMsg::BackgroundEvent(BackgroundEventEvent { message }) => Some(NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::SystemMessage,
-                content: format!("Background event: {message}"),
-                metadata: None,
-            }),
-            EventMsg::StreamError(StreamErrorEvent { message, .. }) => Some(NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::ErrorMessage {
-                    error_type: NormalizedEntryError::Other,
+            let (command_entry_index, is_new) = state.tool_entry_index(&call_id, entry_index);
+            state.commands.insert(
+                call_id.clone(),
+                CommandState {
+                    command: command_text,
+                    stdout: OutputTail::default(),
+                    stderr: OutputTail::default(),
+                    formatted_output: None,
+                    status: ToolStatus::Created,
+                    exit_code: None,
+                    entry_index: command_entry_index,
                 },
-                content: format!("Stream error: {message}"),
-                metadata: None,
-            }),
-            EventMsg::McpToolCallBegin(McpToolCallBeginEvent {
-                call_id,
-                invocation,
-                ..
-            }) => {
-                state.assistant = None;
-                state.thinking = None;
-                let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, &entry_index);
-                state.mcp_tools.insert(
-                    call_id.clone(),
-                    McpToolState {
-                        invocation,
-                        result: None,
-                        status: ToolStatus::Created,
-                        entry_index: tool_entry_index,
-                    },
-                );
-                let tool_state = state.mcp_tools.get(&call_id).unwrap();
-                let patch = streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
-                );
-                result.push(patch_log_entry(patch));
+            );
+            let command_state = state.commands.get(&call_id).unwrap();
+            let patch = command_entry_patch(command_state, is_new);
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::ExecCommandOutputDelta(event) => {
+            state.apply_output_delta(event.into());
+            None
+        }
+        EventMsg::ExecCommandEnd(ExecCommandEndEvent {
+            call_id,
+            exit_code,
+            formatted_output,
+            ..
+        }) => {
+            if let Some(mut command_state) = state.commands.remove(&call_id) {
+                command_state.formatted_output = Some(formatted_output);
+                command_state.exit_code = Some(exit_code);
+                command_state.status = if exit_code == 0 {
+                    ToolStatus::Success
+                } else {
+                    ToolStatus::Failed
+                };
+                let patch = command_entry_patch(&command_state, false);
+                state
+                    .finished_tools
+                    .insert(call_id, command_state.entry_index);
+                result.push(Emit::Patch(patch));
+                None
+            } else {
                 None
             }
-            EventMsg::McpToolCallEnd(McpToolCallEndEvent {
+        }
+        EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
+            call_id, changes, ..
+        })
+        | EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent { call_id, changes }) => {
+            state.assistant = None;
+            state.thinking = None;
+            for patch in file_change_patches(
                 call_id,
-                result: mcp_result,
-                ..
-            }) => {
-                if let Some(mut mcp_tool_state) = state.mcp_tools.remove(&call_id) {
-                    match mcp_result {
-                        Ok(value) => {
-                            mcp_tool_state.status = if value.is_error.unwrap_or(false) {
-                                ToolStatus::Failed
-                            } else {
-                                ToolStatus::Success
-                            };
-                            let all_text = value.content.iter().all(|block| {
-                                block.get("type").and_then(|t| t.as_str()) == Some("text")
-                            });
-                            if all_text {
-                                mcp_tool_state.result = Some(ToolResult {
-                                    result_type: ToolResultValueType::Markdown,
-                                    value: serde_json::Value::String(
-                                        value
-                                            .content
-                                            .iter()
-                                            .filter_map(|block| {
-                                                block
-                                                    .get("text")
-                                                    .and_then(|t| t.as_str())
-                                                    .map(String::from)
-                                            })
-                                            .collect::<Vec<String>>()
-                                            .join("\n"),
-                                    ),
-                                });
-                            } else {
-                                mcp_tool_state.result = Some(ToolResult {
-                                    result_type: ToolResultValueType::Json,
-                                    value: value
-                                        .structured_content
-                                        .unwrap_or(serde_json::Value::Array(value.content)),
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            mcp_tool_state.status = ToolStatus::Failed;
+                app_file_updates_from_core(changes),
+                ToolStatus::Created,
+                false,
+                state,
+                entry_index,
+            ) {
+                result.push(Emit::Patch(patch));
+            }
+            None
+        }
+        EventMsg::PatchApplyEnd(PatchApplyEndEvent {
+            call_id,
+            changes,
+            status,
+            ..
+        }) => {
+            for patch in file_change_patches(
+                call_id,
+                app_file_updates_from_core(changes),
+                core_patch_status_to_tool_status(status),
+                true,
+                state,
+                entry_index,
+            ) {
+                result.push(Emit::Patch(patch));
+            }
+            None
+        }
+        EventMsg::BackgroundEvent(BackgroundEventEvent { message }) => Some(NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::SystemMessage,
+            content: format!("Background event: {message}"),
+            metadata: None,
+        }),
+        EventMsg::StreamError(StreamErrorEvent { message, .. }) => Some(NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::ErrorMessage {
+                error_type: NormalizedEntryError::Other,
+            },
+            content: format!("Stream error: {message}"),
+            metadata: None,
+        }),
+        EventMsg::McpToolCallBegin(McpToolCallBeginEvent {
+            call_id,
+            invocation,
+            ..
+        }) => {
+            state.assistant = None;
+            state.thinking = None;
+            let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, entry_index);
+            state.mcp_tools.insert(
+                call_id.clone(),
+                McpToolState {
+                    invocation,
+                    result: None,
+                    status: ToolStatus::Created,
+                    entry_index: tool_entry_index,
+                },
+            );
+            let tool_state = state.mcp_tools.get(&call_id).unwrap();
+            let patch = streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            );
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::McpToolCallEnd(McpToolCallEndEvent {
+            call_id,
+            result: mcp_result,
+            ..
+        }) => {
+            if let Some(mut mcp_tool_state) = state.mcp_tools.remove(&call_id) {
+                match mcp_result {
+                    Ok(value) => {
+                        mcp_tool_state.status = if value.is_error.unwrap_or(false) {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Success
+                        };
+                        let all_text = value.content.iter().all(|block| {
+                            block.get("type").and_then(|t| t.as_str()) == Some("text")
+                        });
+                        if all_text {
                             mcp_tool_state.result = Some(ToolResult {
                                 result_type: ToolResultValueType::Markdown,
-                                value: serde_json::Value::String(err),
+                                value: serde_json::Value::String(
+                                    value
+                                        .content
+                                        .iter()
+                                        .filter_map(|block| {
+                                            block
+                                                .get("text")
+                                                .and_then(|t| t.as_str())
+                                                .map(String::from)
+                                        })
+                                        .collect::<Vec<String>>()
+                                        .join("\n"),
+                                ),
+                            });
+                        } else {
+                            mcp_tool_state.result = Some(ToolResult {
+                                result_type: ToolResultValueType::Json,
+                                value: value
+                                    .structured_content
+                                    .unwrap_or(serde_json::Value::Array(value.content)),
                             });
                         }
                     }
-                    let patch = ConversationPatch::replace(
-                        mcp_tool_state.entry_index,
-                        mcp_tool_state.to_normalized_entry(),
-                    );
-                    state
-                        .finished_tools
-                        .insert(call_id, mcp_tool_state.entry_index);
-                    result.push(patch_log_entry(patch));
-                    None
-                } else {
-                    None
+                    Err(err) => {
+                        mcp_tool_state.status = ToolStatus::Failed;
+                        mcp_tool_state.result = Some(ToolResult {
+                            result_type: ToolResultValueType::Markdown,
+                            value: serde_json::Value::String(err),
+                        });
+                    }
                 }
-            }
-            EventMsg::WebSearchBegin(WebSearchBeginEvent { call_id }) => {
-                state.assistant = None;
-                state.thinking = None;
-                let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, &entry_index);
-                state
-                    .web_searches
-                    .insert(call_id.clone(), WebSearchState::new(tool_entry_index));
-                let tool_state = state.web_searches.get(&call_id).unwrap();
-                let patch = streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
+                let patch = ConversationPatch::replace(
+                    mcp_tool_state.entry_index,
+                    mcp_tool_state.to_normalized_entry(),
                 );
-                result.push(patch_log_entry(patch));
+                state
+                    .finished_tools
+                    .insert(call_id, mcp_tool_state.entry_index);
+                result.push(Emit::Patch(patch));
+                None
+            } else {
                 None
             }
-            EventMsg::WebSearchEnd(WebSearchEndEvent { call_id, query, .. }) => {
-                state.assistant = None;
-                state.thinking = None;
-                if let Some(mut entry) = state.web_searches.remove(&call_id) {
-                    entry.status = ToolStatus::Success;
-                    entry.query = Some(query);
-                    let patch =
-                        ConversationPatch::replace(entry.entry_index, entry.to_normalized_entry());
-                    state.finished_tools.insert(call_id, entry.entry_index);
-                    result.push(patch_log_entry(patch));
-                    None
-                } else {
-                    None
-                }
-            }
-            EventMsg::Error(ErrorEvent { message, .. }) => Some(NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::ErrorMessage {
-                    error_type: NormalizedEntryError::Other,
-                },
-                content: message,
-                metadata: None,
-            }),
-            EventMsg::Warning(WarningEvent { message }) => Some(NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::ErrorMessage {
-                    error_type: NormalizedEntryError::Other,
-                },
-                content: message,
-                metadata: None,
-            }),
-            EventMsg::ContextCompacted(..) => Some(NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::SystemMessage,
-                content: "Context compacted".to_string(),
-                metadata: None,
-            }),
-            _ => None,
-        };
-
-        if let Some(normalized) = maybe_entry {
-            let idx = entry_index.next();
-            let patch = ConversationPatch::add_normalized_entry(idx, normalized);
-            let json_value = serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null);
-            result.push(log_types::LogEntry::JsonPatch(json_value));
         }
-    }
-    flush_command_output(&mut unflushed_output, &state, &mut result);
+        EventMsg::WebSearchBegin(WebSearchBeginEvent { call_id }) => {
+            state.assistant = None;
+            state.thinking = None;
+            let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, entry_index);
+            state
+                .web_searches
+                .insert(call_id.clone(), WebSearchState::new(tool_entry_index));
+            let tool_state = state.web_searches.get(&call_id).unwrap();
+            let patch = streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            );
+            result.push(Emit::Patch(patch));
+            None
+        }
+        EventMsg::WebSearchEnd(WebSearchEndEvent { call_id, query, .. }) => {
+            state.assistant = None;
+            state.thinking = None;
+            if let Some(mut entry) = state.web_searches.remove(&call_id) {
+                entry.status = ToolStatus::Success;
+                entry.query = Some(query);
+                let patch =
+                    ConversationPatch::replace(entry.entry_index, entry.to_normalized_entry());
+                state.finished_tools.insert(call_id, entry.entry_index);
+                result.push(Emit::Patch(patch));
+                None
+            } else {
+                None
+            }
+        }
+        EventMsg::Error(ErrorEvent { message, .. }) => Some(NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::ErrorMessage {
+                error_type: NormalizedEntryError::Other,
+            },
+            content: message,
+            metadata: None,
+        }),
+        EventMsg::Warning(WarningEvent { message }) => Some(NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::ErrorMessage {
+                error_type: NormalizedEntryError::Other,
+            },
+            content: message,
+            metadata: None,
+        }),
+        EventMsg::ContextCompacted(..) => Some(NormalizedEntry {
+            timestamp: None,
+            entry_type: NormalizedEntryType::SystemMessage,
+            content: "Context compacted".to_string(),
+            metadata: None,
+        }),
+        _ => None,
+    };
 
-    result.into_entries()
+    if let Some(normalized) = maybe_entry {
+        let idx = entry_index.next();
+        let patch = ConversationPatch::add_normalized_entry(idx, normalized);
+        result.push(Emit::Patch(patch));
+    }
+    result
 }
 
 /// One chunk of a running command's output, from either protocol.
@@ -903,6 +1106,16 @@ struct OutputDelta {
     command_id: String,
     stream: ExecOutputStream,
     text: String,
+}
+
+impl From<ExecCommandOutputDeltaEvent> for OutputDelta {
+    fn from(event: ExecCommandOutputDeltaEvent) -> Self {
+        Self {
+            command_id: event.call_id,
+            stream: event.stream,
+            text: String::from_utf8_lossy(&event.chunk).into_owned(),
+        }
+    }
 }
 
 /// The top-level `method` of a protocol line. Reading it skips the rest of
@@ -917,33 +1130,33 @@ fn line_method(line: &str) -> Option<String> {
 
 /// Recognize a command-output delta line, given its `method`.
 ///
-/// A replay treats these specially: a command can stream thousands of deltas,
-/// and building (and serializing) the whole command entry for each one is
-/// `O(n²)` in its output even though no one observes the intermediate states.
+/// Both drivers accumulate command deltas within a ready batch. Building and
+/// serializing the whole command entry for each delta would be quadratic in
+/// the amount of output before it reaches the retained-tail limit.
 fn parse_output_delta(method: &str, line: &str) -> Option<OutputDelta> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CommandOutputDeltaParams {
+        item_id: String,
+        delta: String,
+    }
+
     match method {
-        "item/commandExecution/outputDelta" => match serde_json::from_str(line).ok()? {
-            ServerNotification::CommandExecutionOutputDelta(notification) => Some(OutputDelta {
-                command_id: notification.item_id,
+        "item/commandExecution/outputDelta" => {
+            let envelope: NotificationEnvelope<CommandOutputDeltaParams> =
+                serde_json::from_str(line).ok()?;
+            Some(OutputDelta {
+                command_id: envelope.params.item_id,
                 stream: ExecOutputStream::Stdout,
-                text: notification.delta,
-            }),
-            _ => None,
-        },
+                text: envelope.params.delta,
+            })
+        }
         "codex/event/exec_command_output_delta" => {
             let notification: JSONRPCNotification = serde_json::from_str(line).ok()?;
             let params =
                 serde_json::from_value::<CodexNotificationParams>(notification.params?).ok()?;
             match params.msg {
-                EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
-                    call_id,
-                    stream,
-                    chunk,
-                }) => Some(OutputDelta {
-                    command_id: call_id,
-                    stream,
-                    text: String::from_utf8_lossy(&chunk).into_owned(),
-                }),
+                EventMsg::ExecCommandOutputDelta(event) => Some(event.into()),
                 _ => None,
             }
         }
@@ -951,460 +1164,18 @@ fn parse_output_delta(method: &str, line: &str) -> Option<OutputDelta> {
     }
 }
 
-/// Emit the entry of every command whose output grew since its last patch.
-fn flush_command_output(
-    unflushed: &mut Vec<String>,
-    state: &LogState,
-    result: &mut log_types::ReplayLog,
-) {
-    for command_id in unflushed.drain(..) {
-        if let Some(command_state) = state.commands.get(&command_id) {
-            result.push(patch_log_entry(command_entry_patch(command_state, false)));
-        }
-    }
-}
-
-pub fn normalize_logs(msg_store: Arc<MsgStore>, _worktree_path: &Path) {
-    let history = msg_store.history();
-    let entry_index = EntryIndexProvider::start_from_history(&history);
-    tokio::spawn(async move {
-        let mut state = LogState::new();
-        let mut stdout_lines = msg_store.history_plus_stream();
-
-        while let Some(entry) = stdout_lines.next().await {
-            let line = match &entry {
-                log_types::LogEntry::Stdout(s) => s.clone(),
-                log_types::LogEntry::UserPrompt(prompt) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::UserMessage,
-                            content: prompt.clone(),
-                            metadata: None,
-                        },
-                    );
-                    continue;
-                }
-                _ => continue,
-            };
-
-            if let Ok(error) = serde_json::from_str::<Error>(&line) {
-                push_normalized_entry(&msg_store, &entry_index, error.to_normalized_entry());
-                continue;
-            }
-
-            if let Ok(approval) = serde_json::from_str::<Approval>(&line) {
-                for patch in approval_patches(approval, &mut state, &entry_index) {
-                    msg_store.push_patch(patch);
-                }
-                continue;
-            }
-
-            if let Ok(response) = serde_json::from_str::<JSONRPCResponse>(&line) {
-                handle_jsonrpc_response(response, &msg_store, &entry_index);
-                continue;
-            }
-
-            if let Ok(server_notification) = serde_json::from_str::<ServerNotification>(&line) {
-                handle_server_notification(
-                    server_notification,
-                    &mut state,
-                    &msg_store,
-                    &entry_index,
-                );
-                continue;
-            } else if let Some(session_id) = line
-                .strip_prefix(r#"{"method":"sessionConfigured","params":{"sessionId":""#)
-                .and_then(|suffix| SESSION_ID.captures(suffix).and_then(|caps| caps.get(1)))
-            {
-                msg_store.push_session_id(session_id.as_str().to_string());
-                continue;
-            }
-
-            let notification: JSONRPCNotification = match serde_json::from_str(&line) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-
-            if !notification.method.starts_with("codex/event") {
-                continue;
-            }
-
-            let Some(params) = notification
-                .params
-                .and_then(|p| serde_json::from_value::<CodexNotificationParams>(p).ok())
-            else {
-                continue;
-            };
-
-            let event = params.msg;
-            match event {
-                EventMsg::SessionConfigured(payload) => {
-                    msg_store.push_session_id(payload.session_id.to_string());
-                    handle_model_params(
-                        payload.model,
-                        payload.reasoning_effort.map(|effort| effort.to_string()),
-                        &msg_store,
-                        &entry_index,
-                    );
-                }
-                EventMsg::AgentMessageDelta(AgentMessageDeltaEvent { delta }) => {
-                    state.thinking = None;
-                    let (entry, is_new) = state.assistant_message_append(delta, &entry_index);
-                    let idx = state.assistant_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::AgentReasoningDelta(AgentReasoningDeltaEvent { delta }) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking_append(delta, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::AgentMessage(AgentMessageEvent { message, .. }) => {
-                    state.thinking = None;
-                    let (entry, is_new) = state.assistant_message(message, &entry_index);
-                    let idx = state.assistant_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                    state.assistant = None;
-                }
-                EventMsg::AgentReasoning(AgentReasoningEvent { text }) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking(text, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                    state.thinking = None;
-                }
-                EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent { text }) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking(text, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                    state.thinking = None;
-                }
-                EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
-                    item_id: _,
-                    summary_index: _,
-                }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                }
-                EventMsg::AgentMessageContentDelta(event) => {
-                    state.thinking = None;
-                    let (entry, is_new) = state.assistant_message_append(event.delta, &entry_index);
-                    let idx = state.assistant_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::ReasoningContentDelta(event) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking_append(event.delta, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::AgentReasoningRawContentDelta(AgentReasoningRawContentDeltaEvent {
-                    delta,
-                }) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking_append(delta, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::ReasoningRawContentDelta(event) => {
-                    state.assistant = None;
-                    let (entry, is_new) = state.thinking_append(event.delta, &entry_index);
-                    let idx = state.thinking_entry_index().unwrap_or(0);
-                    push_streaming_entry(&msg_store, entry, idx, is_new);
-                }
-                EventMsg::ExecCommandBegin(ExecCommandBeginEvent {
-                    call_id, command, ..
-                }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                    let command_text = command.join(" ");
-                    if command_text.is_empty() {
-                        continue;
-                    }
-                    let (command_entry_index, is_new) =
-                        state.tool_entry_index(&call_id, &entry_index);
-                    state.commands.insert(
-                        call_id.clone(),
-                        CommandState {
-                            command: command_text,
-                            stdout: OutputTail::default(),
-                            stderr: OutputTail::default(),
-                            formatted_output: None,
-                            status: ToolStatus::Created,
-                            exit_code: None,
-                            entry_index: command_entry_index,
-                        },
-                    );
-                    let command_state = state.commands.get(&call_id).unwrap();
-                    push_command_entry(&msg_store, command_state, is_new);
-                }
-                EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
-                    call_id,
-                    stream,
-                    chunk,
-                }) => {
-                    if let Some(command_state) = state.commands.get_mut(&call_id) {
-                        let chunk = String::from_utf8_lossy(&chunk);
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        match stream {
-                            ExecOutputStream::Stdout => command_state.stdout.push_str(&chunk),
-                            ExecOutputStream::Stderr => command_state.stderr.push_str(&chunk),
-                        }
-                        push_command_entry(&msg_store, command_state, false);
-                    }
-                }
-                EventMsg::ExecCommandEnd(ExecCommandEndEvent {
-                    call_id,
-                    exit_code,
-                    formatted_output,
-                    ..
-                }) => {
-                    if let Some(mut command_state) = state.commands.remove(&call_id) {
-                        command_state.formatted_output = Some(formatted_output);
-                        command_state.exit_code = Some(exit_code);
-                        command_state.status = if exit_code == 0 {
-                            ToolStatus::Success
-                        } else {
-                            ToolStatus::Failed
-                        };
-                        push_command_entry(&msg_store, &command_state, false);
-                        state
-                            .finished_tools
-                            .insert(call_id, command_state.entry_index);
-                    }
-                }
-                EventMsg::PatchApplyBegin(PatchApplyBeginEvent {
-                    call_id, changes, ..
-                })
-                | EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent { call_id, changes }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                    for patch in file_change_patches(
-                        call_id,
-                        app_file_updates_from_core(changes),
-                        ToolStatus::Created,
-                        false,
-                        &mut state,
-                        &entry_index,
-                    ) {
-                        msg_store.push_patch(patch);
-                    }
-                }
-                EventMsg::PatchApplyEnd(PatchApplyEndEvent {
-                    call_id,
-                    changes,
-                    status,
-                    ..
-                }) => {
-                    for patch in file_change_patches(
-                        call_id,
-                        app_file_updates_from_core(changes),
-                        core_patch_status_to_tool_status(status),
-                        true,
-                        &mut state,
-                        &entry_index,
-                    ) {
-                        msg_store.push_patch(patch);
-                    }
-                }
-                EventMsg::BackgroundEvent(BackgroundEventEvent { message }) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::SystemMessage,
-                            content: format!("Background event: {message}"),
-                            metadata: None,
-                        },
-                    );
-                }
-                EventMsg::StreamError(StreamErrorEvent { message, .. }) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::ErrorMessage {
-                                error_type: NormalizedEntryError::Other,
-                            },
-                            content: format!("Stream error: {message}"),
-                            metadata: None,
-                        },
-                    );
-                }
-                EventMsg::McpToolCallBegin(McpToolCallBeginEvent {
-                    call_id,
-                    invocation,
-                    ..
-                }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                    let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, &entry_index);
-                    state.mcp_tools.insert(
-                        call_id.clone(),
-                        McpToolState {
-                            invocation,
-                            result: None,
-                            status: ToolStatus::Created,
-                            entry_index: tool_entry_index,
-                        },
-                    );
-                    let mcp_tool_state = state.mcp_tools.get(&call_id).unwrap();
-                    msg_store.push_patch(streaming_entry_patch(
-                        mcp_tool_state.to_normalized_entry(),
-                        mcp_tool_state.entry_index,
-                        is_new,
-                    ));
-                }
-                EventMsg::McpToolCallEnd(McpToolCallEndEvent {
-                    call_id, result, ..
-                }) => {
-                    if let Some(mut mcp_tool_state) = state.mcp_tools.remove(&call_id) {
-                        match result {
-                            Ok(value) => {
-                                mcp_tool_state.status = if value.is_error.unwrap_or(false) {
-                                    ToolStatus::Failed
-                                } else {
-                                    ToolStatus::Success
-                                };
-                                let all_text = value.content.iter().all(|block| {
-                                    block.get("type").and_then(|t| t.as_str()) == Some("text")
-                                });
-                                if all_text {
-                                    mcp_tool_state.result = Some(ToolResult {
-                                        result_type: ToolResultValueType::Markdown,
-                                        value: Value::String(
-                                            value
-                                                .content
-                                                .iter()
-                                                .filter_map(|block| {
-                                                    block
-                                                        .get("text")
-                                                        .and_then(|t| t.as_str())
-                                                        .map(String::from)
-                                                })
-                                                .collect::<Vec<String>>()
-                                                .join("\n"),
-                                        ),
-                                    });
-                                } else {
-                                    mcp_tool_state.result = Some(ToolResult {
-                                        result_type: ToolResultValueType::Json,
-                                        value: value
-                                            .structured_content
-                                            .unwrap_or(Value::Array(value.content)),
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                mcp_tool_state.status = ToolStatus::Failed;
-                                mcp_tool_state.result = Some(ToolResult {
-                                    result_type: ToolResultValueType::Markdown,
-                                    value: Value::String(err),
-                                });
-                            }
-                        };
-                        msg_store.push_patch(ConversationPatch::replace(
-                            mcp_tool_state.entry_index,
-                            mcp_tool_state.to_normalized_entry(),
-                        ));
-                        state
-                            .finished_tools
-                            .insert(call_id, mcp_tool_state.entry_index);
-                    }
-                }
-                EventMsg::WebSearchBegin(WebSearchBeginEvent { call_id }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                    let (tool_entry_index, is_new) = state.tool_entry_index(&call_id, &entry_index);
-                    state
-                        .web_searches
-                        .insert(call_id.clone(), WebSearchState::new(tool_entry_index));
-                    let web_search_state = state.web_searches.get(&call_id).unwrap();
-                    msg_store.push_patch(streaming_entry_patch(
-                        web_search_state.to_normalized_entry(),
-                        web_search_state.entry_index,
-                        is_new,
-                    ));
-                }
-                EventMsg::WebSearchEnd(WebSearchEndEvent { call_id, query, .. }) => {
-                    state.assistant = None;
-                    state.thinking = None;
-                    if let Some(mut entry) = state.web_searches.remove(&call_id) {
-                        entry.status = ToolStatus::Success;
-                        entry.query = Some(query);
-                        msg_store.push_patch(ConversationPatch::replace(
-                            entry.entry_index,
-                            entry.to_normalized_entry(),
-                        ));
-                        state.finished_tools.insert(call_id, entry.entry_index);
-                    }
-                }
-                EventMsg::Error(ErrorEvent { message, .. }) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::ErrorMessage {
-                                error_type: NormalizedEntryError::Other,
-                            },
-                            content: message,
-                            metadata: None,
-                        },
-                    );
-                }
-                EventMsg::Warning(WarningEvent { message }) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::ErrorMessage {
-                                error_type: NormalizedEntryError::Other,
-                            },
-                            content: message,
-                            metadata: None,
-                        },
-                    );
-                }
-                EventMsg::ContextCompacted(..) => {
-                    push_normalized_entry(
-                        &msg_store,
-                        &entry_index,
-                        NormalizedEntry {
-                            timestamp: None,
-                            entry_type: NormalizedEntryType::SystemMessage,
-                            content: "Context compacted".to_string(),
-                            metadata: None,
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-    });
-}
-
-fn push_normalized_entry(
-    msg_store: &Arc<MsgStore>,
-    entry_index: &EntryIndexProvider,
-    entry: NormalizedEntry,
-) {
-    let idx = entry_index.next();
-    let patch = ConversationPatch::add_normalized_entry(idx, entry);
-    msg_store.push_patch(patch);
-}
-
-fn patch_log_entry(patch: json_patch::Patch) -> log_types::LogEntry {
-    log_types::LogEntry::JsonPatch(serde_json::to_value(&patch).unwrap_or(serde_json::Value::Null))
+/// Emit the entry of every command whose output grew during the ready batch.
+fn flush_command_output(state: &mut LogState) -> Vec<Emit> {
+    state
+        .unflushed_output
+        .drain(..)
+        .filter_map(|command_id| {
+            state
+                .commands
+                .get(&command_id)
+                .map(|command| Emit::Patch(command_entry_patch(command, false)))
+        })
+        .collect()
 }
 
 fn streaming_entry_patch(
@@ -1448,17 +1219,6 @@ fn streaming_item_patch(
     streaming_entry_patch(entry, item.entry_index.unwrap_or(0), is_new)
 }
 
-/// Push a streaming text entry (assistant message or thinking) with proper add/replace handling.
-/// For streaming text, we need to use add for the first emission and replace for subsequent ones.
-fn push_streaming_entry(
-    msg_store: &Arc<MsgStore>,
-    entry: NormalizedEntry,
-    entry_idx: usize,
-    is_new: bool,
-) {
-    msg_store.push_patch(streaming_entry_patch(entry, entry_idx, is_new));
-}
-
 fn command_entry_patch(command_state: &CommandState, is_new: bool) -> json_patch::Patch {
     streaming_entry_patch(
         command_state.to_normalized_entry(),
@@ -1467,8 +1227,44 @@ fn command_entry_patch(command_state: &CommandState, is_new: bool) -> json_patch
     )
 }
 
-fn push_command_entry(msg_store: &Arc<MsgStore>, command_state: &CommandState, is_new: bool) {
-    msg_store.push_patch(command_entry_patch(command_state, is_new));
+#[derive(Debug, Deserialize)]
+struct NotificationEnvelope<P> {
+    params: P,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompatibleMcpToolCallResult {
+    #[serde(default)]
+    content: Vec<Value>,
+    #[serde(default)]
+    structured_content: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompatibleMcpToolCallError {
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompatibleFileUpdateChange {
+    path: String,
+    kind: CompatiblePatchChangeKind,
+    #[serde(default)]
+    diff: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum CompatiblePatchChangeKind {
+    Add,
+    Delete,
+    Update {
+        #[serde(default, alias = "movePath")]
+        move_path: Option<PathBuf>,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 fn app_mcp_tool_state(
@@ -1476,8 +1272,8 @@ fn app_mcp_tool_state(
     tool: String,
     arguments: Value,
     status: ToolStatus,
-    result: Option<Box<codex_app_server_protocol::McpToolCallResult>>,
-    error: Option<codex_app_server_protocol::McpToolCallError>,
+    result: Option<CompatibleMcpToolCallResult>,
+    error: Option<CompatibleMcpToolCallError>,
     entry_index: usize,
 ) -> McpToolState {
     let result = if let Some(error) = error {
@@ -1486,7 +1282,7 @@ fn app_mcp_tool_state(
             value: Value::String(error.message),
         })
     } else {
-        result.map(|result| app_mcp_result_to_tool_result(*result))
+        result.map(app_mcp_result_to_tool_result)
     };
 
     McpToolState {
@@ -1501,13 +1297,13 @@ fn app_mcp_tool_state(
     }
 }
 
-fn normalized_app_file_changes(update: &AppFileUpdateChange) -> Vec<NormalizedFileChange> {
+fn normalized_app_file_changes(update: &CompatibleFileUpdateChange) -> Vec<NormalizedFileChange> {
     match &update.kind {
-        AppPatchChangeKind::Add => vec![NormalizedFileChange::Write {
+        CompatiblePatchChangeKind::Add => vec![NormalizedFileChange::Write {
             content: update.diff.clone(),
         }],
-        AppPatchChangeKind::Delete => vec![NormalizedFileChange::Delete],
-        AppPatchChangeKind::Update { move_path } => {
+        CompatiblePatchChangeKind::Delete => vec![NormalizedFileChange::Delete],
+        CompatiblePatchChangeKind::Update { move_path } => {
             let mut changes = Vec::new();
             if !update.diff.trim().is_empty() {
                 changes.push(NormalizedFileChange::Edit {
@@ -1522,33 +1318,34 @@ fn normalized_app_file_changes(update: &AppFileUpdateChange) -> Vec<NormalizedFi
             }
             changes
         }
+        CompatiblePatchChangeKind::Unknown => Vec::new(),
     }
 }
 
 fn app_file_updates_from_core(
-    changes: HashMap<std::path::PathBuf, CoreFileChange>,
-) -> Vec<AppFileUpdateChange> {
+    changes: HashMap<PathBuf, CoreFileChange>,
+) -> Vec<CompatibleFileUpdateChange> {
     changes
         .into_iter()
         .map(|(path, change)| {
             let path = path.to_string_lossy().into_owned();
             match change {
-                CoreFileChange::Add { content } => AppFileUpdateChange {
+                CoreFileChange::Add { content } => CompatibleFileUpdateChange {
                     path,
-                    kind: AppPatchChangeKind::Add,
+                    kind: CompatiblePatchChangeKind::Add,
                     diff: content,
                 },
-                CoreFileChange::Delete { content } => AppFileUpdateChange {
+                CoreFileChange::Delete { content } => CompatibleFileUpdateChange {
                     path,
-                    kind: AppPatchChangeKind::Delete,
+                    kind: CompatiblePatchChangeKind::Delete,
                     diff: content,
                 },
                 CoreFileChange::Update {
                     unified_diff,
                     move_path,
-                } => AppFileUpdateChange {
+                } => CompatibleFileUpdateChange {
                     path,
-                    kind: AppPatchChangeKind::Update { move_path },
+                    kind: CompatiblePatchChangeKind::Update { move_path },
                     diff: unified_diff,
                 },
             }
@@ -1558,7 +1355,7 @@ fn app_file_updates_from_core(
 
 fn file_change_patches(
     item_id: String,
-    mut updates: Vec<AppFileUpdateChange>,
+    mut updates: Vec<CompatibleFileUpdateChange>,
     status: ToolStatus,
     completed: bool,
     state: &mut LogState,
@@ -1622,74 +1419,475 @@ fn file_change_patches(
     patches
 }
 
+/// Narrow, forward-compatible app-server notification normalizer.
+///
+/// Decoding the full `codex_app_server_protocol::ServerNotification` rejects
+/// entire notifications when a newer `codex app-server` adds an enum variant
+/// (e.g. `reasoningEffort: "persistent"`, `phase: "partial_answer"`,
+/// `codexErrorInfo: "rateLimitExceeded"`, new `CollabAgentTool` variants) or
+/// emits relative paths inside `commandActions`. Decoding only the fields Chro
+/// consumes per method preserves forward compatibility and filters child
+/// sub-agent threads out of the primary conversation transcript.
+fn app_server_notification_emits(
+    method: &str,
+    line: &str,
+    state: &mut LogState,
+    entry_index: &EntryIndexProvider,
+) -> Vec<Emit> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ThreadStartedParams {
+        thread: StartedThreadMetadata,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StartedThreadMetadata {
+        id: String,
+        #[serde(default)]
+        parent_thread_id: Option<String>,
+        #[serde(default)]
+        source: Option<Value>,
+    }
+
+    if method == "thread/started" {
+        let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<ThreadStartedParams>>(line)
+        else {
+            return Vec::new();
+        };
+        let thread = envelope.params.thread;
+        let is_subagent_source = thread
+            .source
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|source| source.contains_key("subAgent"));
+        let is_subagent = thread.parent_thread_id.is_some()
+            || is_subagent_source
+            || state.subagent_threads.contains(&thread.id)
+            || state
+                .root_thread_id
+                .as_deref()
+                .is_some_and(|root| root != thread.id);
+        return if is_subagent {
+            if state.root_thread_id.is_none()
+                && let Some(parent_id) = thread.parent_thread_id
+                && !state.subagent_threads.contains(&parent_id)
+            {
+                state.root_thread_id = Some(parent_id);
+            }
+            state.subagent_threads.insert(thread.id);
+            Vec::new()
+        } else {
+            state.root_thread_id = Some(thread.id.clone());
+            vec![Emit::SessionId(thread.id)]
+        };
+    }
+
+    direct_server_notification_patches(method, line, state, entry_index)
+        .into_iter()
+        .map(Emit::Patch)
+        .collect()
+}
+
+fn record_subagent_item_threads(item: &Value, state: &mut LogState) {
+    match item.get("type").and_then(Value::as_str) {
+        Some("collabAgentToolCall") => {
+            if let Some(ids) = item.get("receiverThreadIds").and_then(Value::as_array) {
+                for id in ids.iter().filter_map(Value::as_str) {
+                    if !id.is_empty() {
+                        state.subagent_threads.insert(id.to_string());
+                    }
+                }
+            }
+            if let Some(agents) = item.get("agentsStates").and_then(Value::as_object) {
+                for id in agents.keys() {
+                    if !id.is_empty() {
+                        state.subagent_threads.insert(id.clone());
+                    }
+                }
+            }
+        }
+        Some("subAgentActivity") => {
+            if let Some(id) = item.get("agentThreadId").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                state.subagent_threads.insert(id.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn direct_server_notification_patches(
-    notification: ServerNotification,
+    method: &str,
+    line: &str,
     state: &mut LogState,
     entry_index: &EntryIndexProvider,
 ) -> Vec<json_patch::Patch> {
-    match notification {
-        ServerNotification::AgentMessageDelta(notification) => {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TextDeltaParams {
+        #[serde(default)]
+        thread_id: String,
+        item_id: String,
+        delta: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ItemRefParams {
+        #[serde(default)]
+        thread_id: String,
+        item_id: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FileChangePatchUpdatedParams {
+        #[serde(default)]
+        thread_id: String,
+        item_id: String,
+        #[serde(default)]
+        changes: Vec<CompatibleFileUpdateChange>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ThreadItemParams {
+        #[serde(default)]
+        thread_id: String,
+        item: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ErrorNotificationParams {
+        #[serde(default)]
+        thread_id: String,
+        error: CompatibleErrorPayload,
+    }
+
+    #[derive(Deserialize)]
+    struct CompatibleErrorPayload {
+        message: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ThreadScopedParams {
+        #[serde(default)]
+        thread_id: String,
+    }
+
+    match method {
+        "item/agentMessage/delta" => {
+            let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<TextDeltaParams>>(line)
+            else {
+                return Vec::new();
+            };
+            if !state.observe_thread_id(&envelope.params.thread_id) {
+                return Vec::new();
+            }
             vec![streaming_item_patch(
                 &mut state.app_assistant,
-                notification.item_id,
-                notification.delta,
+                envelope.params.item_id,
+                envelope.params.delta,
                 StreamingTextKind::Assistant,
                 UpdateMode::Append,
                 entry_index,
             )]
         }
-        ServerNotification::ReasoningSummaryTextDelta(notification) => {
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<TextDeltaParams>>(line)
+            else {
+                return Vec::new();
+            };
+            if !state.observe_thread_id(&envelope.params.thread_id) {
+                return Vec::new();
+            }
             vec![streaming_item_patch(
                 &mut state.app_thinking,
-                notification.item_id,
-                notification.delta,
+                envelope.params.item_id,
+                envelope.params.delta,
                 StreamingTextKind::Thinking,
                 UpdateMode::Append,
                 entry_index,
             )]
         }
-        ServerNotification::ReasoningTextDelta(notification) => {
-            vec![streaming_item_patch(
-                &mut state.app_thinking,
-                notification.item_id,
-                notification.delta,
-                StreamingTextKind::Thinking,
-                UpdateMode::Append,
-                entry_index,
-            )]
-        }
-        ServerNotification::ReasoningSummaryPartAdded(notification) => {
-            state.app_thinking.remove(&notification.item_id);
+        "item/reasoning/summaryPartAdded" => {
+            let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<ItemRefParams>>(line)
+            else {
+                return Vec::new();
+            };
+            if state.observe_thread_id(&envelope.params.thread_id) {
+                state.app_thinking.remove(&envelope.params.item_id);
+            }
             Vec::new()
         }
-        ServerNotification::CommandExecutionOutputDelta(notification) => {
-            if let Some(command_state) = state.commands.get_mut(&notification.item_id) {
-                command_state.stdout.push_str(&notification.delta);
-                vec![command_entry_patch(command_state, false)]
+        "item/fileChange/patchUpdated" => {
+            let Ok(envelope) =
+                serde_json::from_str::<NotificationEnvelope<FileChangePatchUpdatedParams>>(line)
+            else {
+                return Vec::new();
+            };
+            let is_root = state.observe_thread_id(&envelope.params.thread_id);
+            if !is_root && !state.has_tracked_tool(&envelope.params.item_id) {
+                return Vec::new();
+            }
+            file_change_patches(
+                envelope.params.item_id,
+                envelope.params.changes,
+                ToolStatus::Created,
+                false,
+                state,
+                entry_index,
+            )
+        }
+        "item/started" => {
+            let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<ThreadItemParams>>(line)
+            else {
+                return Vec::new();
+            };
+            record_subagent_item_threads(&envelope.params.item, state);
+            let is_root = state.observe_thread_id(&envelope.params.thread_id);
+            item_lifecycle_patches(envelope.params.item, false, is_root, state, entry_index)
+        }
+        "item/completed" => {
+            let Ok(envelope) = serde_json::from_str::<NotificationEnvelope<ThreadItemParams>>(line)
+            else {
+                return Vec::new();
+            };
+            record_subagent_item_threads(&envelope.params.item, state);
+            let is_root = state.observe_thread_id(&envelope.params.thread_id);
+            item_lifecycle_patches(envelope.params.item, true, is_root, state, entry_index)
+        }
+        "error" => {
+            let Ok(envelope) =
+                serde_json::from_str::<NotificationEnvelope<ErrorNotificationParams>>(line)
+            else {
+                return Vec::new();
+            };
+            if !state.observe_thread_id(&envelope.params.thread_id) {
+                return Vec::new();
+            }
+            vec![ConversationPatch::add_normalized_entry(
+                entry_index.next(),
+                NormalizedEntry {
+                    timestamp: None,
+                    entry_type: NormalizedEntryType::ErrorMessage {
+                        error_type: NormalizedEntryError::Other,
+                    },
+                    content: format!("Error: {}", envelope.params.error.message),
+                    metadata: None,
+                },
+            )]
+        }
+        "thread/compacted" => {
+            let Ok(envelope) =
+                serde_json::from_str::<NotificationEnvelope<ThreadScopedParams>>(line)
+            else {
+                return Vec::new();
+            };
+            if !state.observe_thread_id(&envelope.params.thread_id) {
+                return Vec::new();
+            }
+            vec![ConversationPatch::add_normalized_entry(
+                entry_index.next(),
+                NormalizedEntry {
+                    timestamp: None,
+                    entry_type: NormalizedEntryType::SystemMessage,
+                    content: "Context compacted".to_string(),
+                    metadata: None,
+                },
+            )]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn item_lifecycle_patches(
+    item: Value,
+    completed: bool,
+    is_root: bool,
+    state: &mut LogState,
+    entry_index: &EntryIndexProvider,
+) -> Vec<json_patch::Patch> {
+    #[derive(Deserialize)]
+    struct AgentMessageItem {
+        id: String,
+        #[serde(default)]
+        text: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ReasoningItem {
+        id: String,
+        #[serde(default)]
+        summary: Vec<String>,
+        #[serde(default)]
+        content: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CommandExecutionItem {
+        id: String,
+        #[serde(default)]
+        command: String,
+        #[serde(default)]
+        aggregated_output: Option<String>,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        status: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct McpToolCallItem {
+        id: String,
+        server: String,
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        result: Option<CompatibleMcpToolCallResult>,
+        #[serde(default)]
+        error: Option<CompatibleMcpToolCallError>,
+    }
+
+    #[derive(Deserialize)]
+    struct WebSearchItem {
+        id: String,
+        #[serde(default)]
+        query: String,
+    }
+
+    #[derive(Deserialize)]
+    struct FileChangeItem {
+        id: String,
+        #[serde(default)]
+        changes: Vec<CompatibleFileUpdateChange>,
+        #[serde(default)]
+        status: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CollabAgentToolCallItem {
+        id: String,
+        tool: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        receiver_thread_ids: Vec<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        #[serde(default)]
+        agents_states: BTreeMap<String, CompatibleCollabAgentState>,
+    }
+
+    let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+
+    if !is_root {
+        let tracked = matches!(item_type, "commandExecution" | "mcpToolCall" | "fileChange")
+            && item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| state.has_tracked_tool(id));
+        if !tracked {
+            return Vec::new();
+        }
+    }
+
+    match (completed, item_type) {
+        (true, "agentMessage") => {
+            let Ok(msg) = serde_json::from_value::<AgentMessageItem>(item) else {
+                return Vec::new();
+            };
+            let patch = streaming_item_patch(
+                &mut state.app_assistant,
+                msg.id.clone(),
+                msg.text,
+                StreamingTextKind::Assistant,
+                UpdateMode::Set,
+                entry_index,
+            );
+            state.app_assistant.remove(&msg.id);
+            vec![patch]
+        }
+        (true, "reasoning") => {
+            let Ok(reasoning) = serde_json::from_value::<ReasoningItem>(item) else {
+                return Vec::new();
+            };
+            let text = if reasoning.summary.is_empty() {
+                reasoning.content.join("\n")
             } else {
+                reasoning.summary.join("\n")
+            };
+            if text.is_empty() {
                 Vec::new()
+            } else {
+                let patch = streaming_item_patch(
+                    &mut state.app_thinking,
+                    reasoning.id.clone(),
+                    text,
+                    StreamingTextKind::Thinking,
+                    UpdateMode::Set,
+                    entry_index,
+                );
+                state.app_thinking.remove(&reasoning.id);
+                vec![patch]
             }
         }
-        ServerNotification::FileChangePatchUpdated(notification) => file_change_patches(
-            notification.item_id,
-            notification.changes,
-            ToolStatus::Created,
-            false,
-            state,
-            entry_index,
-        ),
-        ServerNotification::ItemStarted(notification) => match notification.item {
-            AppThreadItem::CommandExecution { id, command, .. } => {
-                state.assistant = None;
-                state.thinking = None;
-                if command.is_empty() {
-                    Vec::new()
-                } else {
-                    let (command_entry_index, is_new) = state.tool_entry_index(&id, entry_index);
-                    state.commands.insert(
-                        id.clone(),
+        (false, "commandExecution") => {
+            let Ok(cmd) = serde_json::from_value::<CommandExecutionItem>(item) else {
+                return Vec::new();
+            };
+            state.assistant = None;
+            state.thinking = None;
+            if cmd.command.is_empty() {
+                Vec::new()
+            } else {
+                let (command_entry_index, is_new) = state.tool_entry_index(&cmd.id, entry_index);
+                state.commands.insert(
+                    cmd.id.clone(),
+                    CommandState {
+                        command: cmd.command,
+                        stdout: OutputTail::default(),
+                        stderr: OutputTail::default(),
+                        formatted_output: None,
+                        status: ToolStatus::Created,
+                        exit_code: None,
+                        entry_index: command_entry_index,
+                    },
+                );
+                vec![command_entry_patch(
+                    state.commands.get(&cmd.id).unwrap(),
+                    is_new,
+                )]
+            }
+        }
+        (true, "commandExecution") => {
+            let Ok(cmd) = serde_json::from_value::<CommandExecutionItem>(item) else {
+                return Vec::new();
+            };
+            let (mut command_state, is_new) = match state.commands.remove(&cmd.id) {
+                Some(command_state) => (command_state, false),
+                None => {
+                    let (command_entry_index, is_new) =
+                        state.tool_entry_index(&cmd.id, entry_index);
+                    (
                         CommandState {
-                            command,
+                            command: cmd.command,
                             stdout: OutputTail::default(),
                             stderr: OutputTail::default(),
                             formatted_output: None,
@@ -1697,226 +1895,183 @@ fn direct_server_notification_patches(
                             exit_code: None,
                             entry_index: command_entry_index,
                         },
-                    );
-                    vec![command_entry_patch(
-                        state.commands.get(&id).unwrap(),
                         is_new,
-                    )]
+                    )
                 }
-            }
-            AppThreadItem::McpToolCall {
-                id,
-                server,
-                tool,
-                arguments,
-                ..
-            } => {
-                state.assistant = None;
-                state.thinking = None;
-                let (tool_entry_index, is_new) = state.tool_entry_index(&id, entry_index);
-                let tool_state = app_mcp_tool_state(
-                    server,
-                    tool,
-                    arguments,
-                    ToolStatus::Created,
-                    None,
-                    None,
-                    tool_entry_index,
-                );
-                let patch = streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
-                );
-                state.mcp_tools.insert(id, tool_state);
-                vec![patch]
-            }
-            AppThreadItem::WebSearch { id, .. } => {
-                state.assistant = None;
-                state.thinking = None;
-                let (tool_entry_index, is_new) = state.tool_entry_index(&id, entry_index);
-                let tool_state = WebSearchState::new(tool_entry_index);
-                let patch = streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
-                );
-                state.web_searches.insert(id, tool_state);
-                vec![patch]
-            }
-            AppThreadItem::FileChange {
-                id,
-                changes,
-                status,
-            } => {
-                state.assistant = None;
-                state.thinking = None;
-                file_change_patches(
-                    id,
-                    changes,
-                    app_patch_status_to_tool_status(status),
-                    false,
-                    state,
-                    entry_index,
-                )
-            }
-            _ => Vec::new(),
-        },
-        ServerNotification::ItemCompleted(notification) => match notification.item {
-            AppThreadItem::AgentMessage { id, text, .. } => {
-                let patch = streaming_item_patch(
-                    &mut state.app_assistant,
-                    id.clone(),
-                    text,
-                    StreamingTextKind::Assistant,
-                    UpdateMode::Set,
-                    entry_index,
-                );
-                state.app_assistant.remove(&id);
-                vec![patch]
-            }
-            AppThreadItem::Reasoning {
-                id,
-                summary,
-                content,
-            } => {
-                let text = if summary.is_empty() {
-                    content.join("\n")
-                } else {
-                    summary.join("\n")
-                };
-                if text.is_empty() {
-                    Vec::new()
-                } else {
-                    let patch = streaming_item_patch(
-                        &mut state.app_thinking,
-                        id.clone(),
-                        text,
-                        StreamingTextKind::Thinking,
-                        UpdateMode::Set,
-                        entry_index,
-                    );
-                    state.app_thinking.remove(&id);
-                    vec![patch]
+            };
+            command_state.formatted_output = cmd.aggregated_output;
+            command_state.exit_code = cmd.exit_code;
+            command_state.status = app_command_status_to_tool_status(cmd.status.as_deref());
+            state
+                .finished_tools
+                .insert(cmd.id, command_state.entry_index);
+            vec![command_entry_patch(&command_state, is_new)]
+        }
+        (false, "mcpToolCall") => {
+            let Ok(mcp) = serde_json::from_value::<McpToolCallItem>(item) else {
+                return Vec::new();
+            };
+            state.assistant = None;
+            state.thinking = None;
+            let (tool_entry_index, is_new) = state.tool_entry_index(&mcp.id, entry_index);
+            let tool_state = app_mcp_tool_state(
+                mcp.server,
+                mcp.tool,
+                mcp.arguments,
+                ToolStatus::Created,
+                None,
+                None,
+                tool_entry_index,
+            );
+            let patch = streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            );
+            state.mcp_tools.insert(mcp.id, tool_state);
+            vec![patch]
+        }
+        (true, "mcpToolCall") => {
+            let Ok(mcp) = serde_json::from_value::<McpToolCallItem>(item) else {
+                return Vec::new();
+            };
+            let (tool_entry_index, is_new) = match state.mcp_tools.remove(&mcp.id) {
+                Some(tool_state) => (tool_state.entry_index, false),
+                None => state.tool_entry_index(&mcp.id, entry_index),
+            };
+            let tool_state = app_mcp_tool_state(
+                mcp.server,
+                mcp.tool,
+                mcp.arguments,
+                app_mcp_status_to_tool_status(mcp.status.as_deref()),
+                mcp.result,
+                mcp.error,
+                tool_entry_index,
+            );
+            state.finished_tools.insert(mcp.id, tool_state.entry_index);
+            vec![streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            )]
+        }
+        (false, "webSearch") => {
+            let Ok(web) = serde_json::from_value::<WebSearchItem>(item) else {
+                return Vec::new();
+            };
+            state.assistant = None;
+            state.thinking = None;
+            let (tool_entry_index, is_new) = state.tool_entry_index(&web.id, entry_index);
+            let tool_state = WebSearchState::new(tool_entry_index);
+            let patch = streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            );
+            state.web_searches.insert(web.id, tool_state);
+            vec![patch]
+        }
+        (true, "webSearch") => {
+            let Ok(web) = serde_json::from_value::<WebSearchItem>(item) else {
+                return Vec::new();
+            };
+            let (mut tool_state, is_new) = match state.web_searches.remove(&web.id) {
+                Some(tool_state) => (tool_state, false),
+                None => {
+                    let (tool_entry_index, is_new) = state.tool_entry_index(&web.id, entry_index);
+                    (WebSearchState::new(tool_entry_index), is_new)
                 }
-            }
-            AppThreadItem::CommandExecution {
-                id,
-                command,
-                aggregated_output,
-                exit_code,
-                status,
-                ..
-            } => {
-                let (mut command_state, is_new) = match state.commands.remove(&id) {
-                    Some(command_state) => (command_state, false),
-                    None => {
-                        let (command_entry_index, is_new) =
-                            state.tool_entry_index(&id, entry_index);
-                        (
-                            CommandState {
-                                command,
-                                stdout: OutputTail::default(),
-                                stderr: OutputTail::default(),
-                                formatted_output: None,
-                                status: ToolStatus::Created,
-                                exit_code: None,
-                                entry_index: command_entry_index,
-                            },
-                            is_new,
-                        )
-                    }
-                };
-                command_state.formatted_output = aggregated_output;
-                command_state.exit_code = exit_code;
-                command_state.status = app_command_status_to_tool_status(status);
-                state.finished_tools.insert(id, command_state.entry_index);
-                vec![command_entry_patch(&command_state, is_new)]
-            }
-            AppThreadItem::McpToolCall {
-                id,
-                server,
-                tool,
-                arguments,
-                status,
-                result,
-                error,
-                ..
-            } => {
-                let (tool_entry_index, is_new) = match state.mcp_tools.remove(&id) {
-                    Some(tool_state) => (tool_state.entry_index, false),
-                    None => state.tool_entry_index(&id, entry_index),
-                };
-                let tool_state = app_mcp_tool_state(
-                    server,
-                    tool,
-                    arguments,
-                    app_mcp_status_to_tool_status(status),
-                    result,
-                    error,
-                    tool_entry_index,
-                );
-                state.finished_tools.insert(id, tool_state.entry_index);
-                vec![streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
-                )]
-            }
-            AppThreadItem::WebSearch { id, query, .. } => {
-                let (mut tool_state, is_new) = match state.web_searches.remove(&id) {
-                    Some(tool_state) => (tool_state, false),
-                    None => {
-                        let (tool_entry_index, is_new) = state.tool_entry_index(&id, entry_index);
-                        (WebSearchState::new(tool_entry_index), is_new)
-                    }
-                };
-                tool_state.status = ToolStatus::Success;
-                tool_state.query = Some(query);
-                state.finished_tools.insert(id, tool_state.entry_index);
-                vec![streaming_entry_patch(
-                    tool_state.to_normalized_entry(),
-                    tool_state.entry_index,
-                    is_new,
-                )]
-            }
-            AppThreadItem::FileChange {
-                id,
-                changes,
-                status,
-            } => file_change_patches(
-                id,
-                changes,
-                app_patch_status_to_tool_status(status),
+            };
+            tool_state.status = ToolStatus::Success;
+            tool_state.query = Some(web.query);
+            state.finished_tools.insert(web.id, tool_state.entry_index);
+            vec![streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            )]
+        }
+        (false, "fileChange") => {
+            let Ok(fc) = serde_json::from_value::<FileChangeItem>(item) else {
+                return Vec::new();
+            };
+            state.assistant = None;
+            state.thinking = None;
+            file_change_patches(
+                fc.id,
+                fc.changes,
+                app_patch_status_to_tool_status(fc.status.as_deref()),
+                false,
+                state,
+                entry_index,
+            )
+        }
+        (true, "fileChange") => {
+            let Ok(fc) = serde_json::from_value::<FileChangeItem>(item) else {
+                return Vec::new();
+            };
+            file_change_patches(
+                fc.id,
+                fc.changes,
+                app_patch_status_to_tool_status(fc.status.as_deref()),
                 true,
                 state,
                 entry_index,
-            ),
-            AppThreadItem::ContextCompaction { .. } => {
-                vec![ConversationPatch::add_normalized_entry(
-                    entry_index.next(),
-                    NormalizedEntry {
-                        timestamp: None,
-                        entry_type: NormalizedEntryType::SystemMessage,
-                        content: "Context compacted".to_string(),
-                        metadata: None,
-                    },
-                )]
-            }
-            _ => Vec::new(),
-        },
-        ServerNotification::Error(notification) => vec![ConversationPatch::add_normalized_entry(
-            entry_index.next(),
-            NormalizedEntry {
-                timestamp: None,
-                entry_type: NormalizedEntryType::ErrorMessage {
-                    error_type: NormalizedEntryError::Other,
-                },
-                content: format!("Error: {}", notification.error.message),
-                metadata: None,
-            },
-        )],
-        ServerNotification::ContextCompacted(..) => vec![ConversationPatch::add_normalized_entry(
+            )
+        }
+        (false, "collabAgentToolCall") => {
+            let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item) else {
+                return Vec::new();
+            };
+            state.assistant = None;
+            state.thinking = None;
+            let (tool_entry_index, is_new) = state.tool_entry_index(&collab.id, entry_index);
+            let tool_state = CollabToolState {
+                tool: collab.tool,
+                prompt: collab.prompt,
+                model: collab.model,
+                reasoning_effort: collab.reasoning_effort,
+                receiver_thread_ids: collab.receiver_thread_ids,
+                agents_states: collab.agents_states,
+                status: app_collab_status_to_tool_status(collab.status.as_deref()),
+                entry_index: tool_entry_index,
+            };
+            let patch = streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            );
+            state.collab_tools.insert(collab.id, tool_state);
+            vec![patch]
+        }
+        (true, "collabAgentToolCall") => {
+            let Ok(collab) = serde_json::from_value::<CollabAgentToolCallItem>(item) else {
+                return Vec::new();
+            };
+            let (tool_entry_index, is_new) = match state.collab_tools.remove(&collab.id) {
+                Some(existing) => (existing.entry_index, false),
+                None => state.tool_entry_index(&collab.id, entry_index),
+            };
+            let tool_state = CollabToolState {
+                tool: collab.tool,
+                prompt: collab.prompt,
+                model: collab.model,
+                reasoning_effort: collab.reasoning_effort,
+                receiver_thread_ids: collab.receiver_thread_ids,
+                agents_states: collab.agents_states,
+                status: app_collab_status_to_tool_status(collab.status.as_deref()),
+                entry_index: tool_entry_index,
+            };
+            state
+                .finished_tools
+                .insert(collab.id, tool_state.entry_index);
+            vec![streaming_entry_patch(
+                tool_state.to_normalized_entry(),
+                tool_state.entry_index,
+                is_new,
+            )]
+        }
+        (true, "contextCompaction") => vec![ConversationPatch::add_normalized_entry(
             entry_index.next(),
             NormalizedEntry {
                 timestamp: None,
@@ -1929,59 +2084,37 @@ fn direct_server_notification_patches(
     }
 }
 
-fn handle_jsonrpc_response(
-    response: JSONRPCResponse,
-    msg_store: &Arc<MsgStore>,
-    entry_index: &EntryIndexProvider,
-) {
-    if let Ok(response) = serde_json::from_value::<CompatibleThreadResponse>(response.result) {
-        msg_store.push_session_id(response.thread.id);
-        handle_model_params(
-            response.model,
-            response.reasoning_effort,
-            msg_store,
-            entry_index,
-        );
-    }
-}
-
-fn handle_server_notification(
-    notification: ServerNotification,
-    state: &mut LogState,
-    msg_store: &Arc<MsgStore>,
-    entry_index: &EntryIndexProvider,
-) {
-    if let ServerNotification::ThreadStarted(notification) = &notification {
-        msg_store.push_session_id(notification.thread.id.clone());
-    }
-    for patch in direct_server_notification_patches(notification, state, entry_index) {
-        msg_store.push_patch(patch);
-    }
-}
-
-fn app_command_status_to_tool_status(status: AppCommandExecutionStatus) -> ToolStatus {
+fn app_command_status_to_tool_status(status: Option<&str>) -> ToolStatus {
     match status {
-        AppCommandExecutionStatus::InProgress => ToolStatus::Created,
-        AppCommandExecutionStatus::Completed => ToolStatus::Success,
-        AppCommandExecutionStatus::Failed => ToolStatus::Failed,
-        AppCommandExecutionStatus::Declined => ToolStatus::Denied { reason: None },
+        Some("inProgress") | None => ToolStatus::Created,
+        Some("completed") => ToolStatus::Success,
+        Some("declined") => ToolStatus::Denied { reason: None },
+        Some(_) => ToolStatus::Failed,
     }
 }
 
-fn app_mcp_status_to_tool_status(status: AppMcpToolCallStatus) -> ToolStatus {
+fn app_mcp_status_to_tool_status(status: Option<&str>) -> ToolStatus {
     match status {
-        AppMcpToolCallStatus::InProgress => ToolStatus::Created,
-        AppMcpToolCallStatus::Completed => ToolStatus::Success,
-        AppMcpToolCallStatus::Failed => ToolStatus::Failed,
+        Some("inProgress") | None => ToolStatus::Created,
+        Some("completed") => ToolStatus::Success,
+        Some(_) => ToolStatus::Failed,
     }
 }
 
-fn app_patch_status_to_tool_status(status: AppPatchApplyStatus) -> ToolStatus {
+fn app_patch_status_to_tool_status(status: Option<&str>) -> ToolStatus {
     match status {
-        AppPatchApplyStatus::InProgress => ToolStatus::Created,
-        AppPatchApplyStatus::Completed => ToolStatus::Success,
-        AppPatchApplyStatus::Failed => ToolStatus::Failed,
-        AppPatchApplyStatus::Declined => ToolStatus::Denied { reason: None },
+        Some("inProgress") | None => ToolStatus::Created,
+        Some("completed") => ToolStatus::Success,
+        Some("declined") => ToolStatus::Denied { reason: None },
+        Some(_) => ToolStatus::Failed,
+    }
+}
+
+fn app_collab_status_to_tool_status(status: Option<&str>) -> ToolStatus {
+    match status {
+        Some("inProgress") | None => ToolStatus::Created,
+        Some("completed") => ToolStatus::Success,
+        Some(_) => ToolStatus::Failed,
     }
 }
 
@@ -1993,9 +2126,7 @@ fn core_patch_status_to_tool_status(status: CorePatchApplyStatus) -> ToolStatus 
     }
 }
 
-fn app_mcp_result_to_tool_result(
-    result: codex_app_server_protocol::McpToolCallResult,
-) -> ToolResult {
+fn app_mcp_result_to_tool_result(result: CompatibleMcpToolCallResult) -> ToolResult {
     let all_text = result
         .content
         .iter()
@@ -2024,28 +2155,18 @@ fn app_mcp_result_to_tool_result(
     }
 }
 
-fn handle_model_params(
-    model: String,
-    reasoning_effort: Option<String>,
-    msg_store: &Arc<MsgStore>,
-    entry_index: &EntryIndexProvider,
-) {
+fn model_entry(model: String, reasoning_effort: Option<String>) -> NormalizedEntry {
     let content = if let Some(effort) = reasoning_effort {
         format!("Run with {model} reasoning effort: {effort}")
     } else {
         format!("Run with {model}")
     };
-
-    push_normalized_entry(
-        msg_store,
-        entry_index,
-        NormalizedEntry {
-            timestamp: None,
-            entry_type: NormalizedEntryType::SystemMessage,
-            content,
-            metadata: None,
-        },
-    );
+    NormalizedEntry {
+        timestamp: None,
+        entry_type: NormalizedEntryType::SystemMessage,
+        content,
+        metadata: None,
+    }
 }
 
 fn build_command_output(stdout: Option<&str>, stderr: Option<&str>) -> Option<String> {
@@ -2068,13 +2189,6 @@ fn build_command_output(stdout: Option<&str>, stderr: Option<&str>) -> Option<St
     } else {
         Some(sections.join("\n\n"))
     }
-}
-
-lazy_static! {
-    static ref SESSION_ID: Regex = Regex::new(
-        r#"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"#
-    )
-    .expect("valid regex");
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -2287,6 +2401,74 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn live_and_replay_flush_command_bursts_before_finished() {
+        use log_types::LogEntry;
+        let mut entries = vec![
+            LogEntry::UserPrompt("run tests".into()),
+            LogEntry::Stdout(r#"{"id":1,"result":{"thread":{"id":"thread"},"model":"gpt-test","reasoningEffort":"ultra"}}"#.into()),
+            LogEntry::Stdout(r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd","command":"cargo test","cwd":"/tmp","processId":null,"status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"thread","turnId":"turn"}}"#.into()),
+        ];
+        entries.extend((0..300).map(|_| LogEntry::Stdout(
+            r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"turn","itemId":"cmd","delta":"output\n"}}"#.into(),
+        )));
+        entries.push(LogEntry::Finished);
+        entries.push(LogEntry::Stdout(
+            Error::launch_error("must not render".into()).raw(),
+        ));
+        let replay =
+            crate::normalization::tests::assert_live_replay(&entries, || CodexNormalizer {
+                state: LogState::new(),
+                entry_index: EntryIndexProvider::new(),
+            })
+            .await;
+        let conversation = conversation(&replay);
+        assert_eq!(conversation.len(), 3);
+        let output = conversation[2]
+            .pointer("/content/type/action_type/result/output")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert_eq!(output.matches("output").count(), 300);
+        assert!(matches!(replay.last(), Some(LogEntry::Finished)));
+    }
+
+    #[tokio::test]
+    async fn partial_command_output_is_published_without_a_later_protocol_event() {
+        use futures::StreamExt;
+        use log_types::LogEntry;
+        let store = Arc::new(MsgStore::new());
+        let mut subscription = store.follow();
+        let handle = normalization::live(
+            CodexNormalizer {
+                state: LogState::new(),
+                entry_index: EntryIndexProvider::new(),
+            },
+            store.clone(),
+        );
+        store.push(LogEntry::Stdout(
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd","command":"cargo test","cwd":"/tmp","processId":null,"status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"thread","turnId":"turn"}}"#.into(),
+        ));
+        store.push(LogEntry::Stdout(
+            r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"turn","itemId":"cmd","delta":"partial output"}}"#.into(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let LogEntry::JsonPatch(patch) = subscription.next().await.unwrap()
+                    && patch
+                        .pointer("/0/value/content/type/action_type/result/output")
+                        .and_then(Value::as_str)
+                        .is_some_and(|output| output.contains("partial output"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("output was buffered while the agent was idle");
+        store.push(LogEntry::Finished);
+        handle.await.unwrap();
+    }
+
     fn replay_stdout(line: &str) -> Vec<log_types::LogEntry> {
         replay_log_entries(
             &[log_types::LogEntry::Stdout(line.to_string())],
@@ -2329,6 +2511,41 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn live_and_replay_keep_the_same_thread_response_metadata() {
+        let entries = vec![log_types::LogEntry::Stdout(
+            r#"{"id":1,"result":{"thread":{"id":"thread-1"},"model":"gpt-test","reasoningEffort":"ultra"}}"#.to_string(),
+        )];
+        let store = Arc::new(MsgStore::new());
+        for entry in &entries {
+            store.push(entry.clone());
+        }
+        normalize_logs(store.clone(), Path::new("."));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !patch_values(&store.history()).is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live normalizer did not emit thread metadata");
+        let live = store.history();
+        let replay = replay_log_entries(&entries, Path::new("."));
+        assert_eq!(conversation(&live), conversation(&replay));
+        let session_ids = |entries: &[log_types::LogEntry]| {
+            entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    log_types::LogEntry::SessionId(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(session_ids(&live), session_ids(&replay));
+    }
+
     #[test]
     fn codex_reasoning_text_delta_replays_as_thinking_entry() {
         let entries = replay_stdout(
@@ -2360,6 +2577,30 @@ mod tests {
         assert_eq!(
             patch.pointer("/0/value/content/content"),
             Some(&serde_json::Value::String("raw event".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_legacy_event_envelopes_keep_command_output() {
+        use log_types::LogEntry;
+        let entries = vec![
+            LogEntry::Stdout(r#"{"method":"codex/event","params":{"msg":{"type":"exec_command_begin","call_id":"call","turn_id":"turn","command":["cargo","test"],"cwd":"/tmp","parsed_cmd":[]}}}"#.into()),
+            LogEntry::Stdout(r#"{"method":"codex/event","params":{"msg":{"type":"exec_command_output_delta","call_id":"call","stream":"stdout","chunk":"b3V0cHV0"}}}"#.into()),
+            LogEntry::Finished,
+        ];
+        let replay =
+            crate::normalization::tests::assert_live_replay(&entries, || CodexNormalizer {
+                state: LogState::new(),
+                entry_index: EntryIndexProvider::new(),
+            })
+            .await;
+        let conversation = conversation(&replay);
+        assert_eq!(conversation.len(), 1);
+        assert_eq!(
+            conversation[0]
+                .pointer("/content/type/action_type/result/output")
+                .and_then(Value::as_str),
+            Some("stdout:\noutput"),
         );
     }
 
@@ -2650,12 +2891,9 @@ mod tests {
         );
         assert!(approval_patches(approved, &mut state, &entry_index).is_empty());
 
-        let notification: ServerNotification = serde_json::from_str(
-            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"cargo test","cwd":"/tmp","processId":null,"status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"thread","turnId":"turn"}}"#,
-        )
-        .expect("valid command notification");
+        let line = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"cargo test","cwd":"/tmp","processId":null,"status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"thread","turnId":"turn"}}"#;
         let command_patch =
-            direct_server_notification_patches(notification, &mut state, &entry_index);
+            direct_server_notification_patches("item/started", line, &mut state, &entry_index);
         let approval_value = serde_json::to_value(&approval_patch[0]).unwrap();
         let command_value = serde_json::to_value(&command_patch[0]).unwrap();
 
@@ -2765,5 +3003,210 @@ mod tests {
         let conversation = conversation(&entries);
 
         assert_eq!(conversation.len(), 1, "both start events share one entry");
+    }
+
+    #[test]
+    fn subagent_threads_do_not_leak_messages_or_commands_or_hijack_session_id() {
+        let log = vec![
+            log_types::LogEntry::Stdout(
+                r#"{"id":1,"result":{"thread":{"id":"root-thread"},"model":"gpt-6.3-astra","reasoningEffort":"persistent"}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/agentMessage/delta","params":{"threadId":"root-thread","turnId":"turn-1","itemId":"msg-root-1","delta":"2人の講評サブエージェントに確認させます。"}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-root-1","text":"2人の講評サブエージェントに確認させます。","phase":"commentary","memoryCitation":null}}}"#.to_string(),
+            ),
+            // Spawn sub-agent 1 and sub-agent 2 with Astra's `persistent` reasoning effort.
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/started","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn-1","tool":"spawnAgent","status":"inProgress","senderThreadId":"root-thread","receiverThreadIds":[],"prompt":"3フレームを講評して","model":"gpt-6.3-astra","reasoningEffort":"persistent","agentsStates":{}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"thread/started","params":{"thread":{"id":"sub-1","parentThreadId":"root-thread","reasoningEffort":"persistent","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"root-thread","depth":1}}}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn-1","tool":"spawnAgent","status":"completed","senderThreadId":"root-thread","receiverThreadIds":["sub-1"],"prompt":"3フレームを講評して","model":"gpt-6.3-astra","reasoningEffort":"persistent","agentsStates":{"sub-1":{"status":"running","message":null}}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/started","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn-2","tool":"spawnAgent","status":"inProgress","senderThreadId":"root-thread","receiverThreadIds":[],"prompt":"4フレームを講評して","model":"gpt-6.3-astra","reasoningEffort":"persistent","agentsStates":{}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"thread/started","params":{"thread":{"id":"sub-2","parentThreadId":"root-thread","reasoningEffort":"persistent","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"root-thread","depth":1}}}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"spawn-2","tool":"spawnAgent","status":"completed","senderThreadId":"root-thread","receiverThreadIds":["sub-2"],"prompt":"4フレームを講評して","model":"gpt-6.3-astra","reasoningEffort":"persistent","agentsStates":{"sub-2":{"status":"running","message":null}}}}}"#.to_string(),
+            ),
+            // Root waits on both sub-agents while they stream their own messages and commands.
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/started","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"wait-1","tool":"wait","status":"inProgress","senderThreadId":"root-thread","receiverThreadIds":["sub-1","sub-2"],"prompt":null,"model":null,"reasoningEffort":null,"agentsStates":{}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/agentMessage/delta","params":{"threadId":"sub-1","turnId":"sub-turn-1","itemId":"msg-sub-1","delta":"写実感は総合5.5"}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/started","params":{"threadId":"sub-2","turnId":"sub-turn-2","item":{"type":"commandExecution","id":"cmd-sub-2","command":"sips -Z 640 goal.png","status":"inProgress"}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/commandExecution/outputDelta","params":{"threadId":"sub-2","turnId":"sub-turn-2","itemId":"cmd-sub-2","delta":"resized\n"}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"sub-2","turnId":"sub-turn-2","item":{"type":"commandExecution","id":"cmd-sub-2","command":"sips -Z 640 goal.png","status":"completed","aggregatedOutput":"resized\n","exitCode":0}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/agentMessage/delta","params":{"threadId":"sub-2","turnId":"sub-turn-2","itemId":"msg-sub-2","delta":"目標の写実感を100とすると、現状は60"}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"sub-1","turnId":"sub-turn-1","item":{"type":"agentMessage","id":"msg-sub-1","text":"写実感は総合5.5"}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"sub-2","turnId":"sub-turn-2","item":{"type":"agentMessage","id":"msg-sub-2","text":"目標の写実感を100とすると、現状は60"}}}"#.to_string(),
+            ),
+            // Wait completes on root thread with both critiques, then root sends final answer.
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"collabAgentToolCall","id":"wait-1","tool":"wait","status":"completed","senderThreadId":"root-thread","receiverThreadIds":["sub-1","sub-2"],"prompt":null,"model":null,"reasoningEffort":null,"agentsStates":{"sub-1":{"status":"completed","message":"写実感は総合5.5"},"sub-2":{"status":"completed","message":"目標の写実感を100とすると、現状は60"}}}}}"#.to_string(),
+            ),
+            log_types::LogEntry::Stdout(
+                r#"{"method":"item/completed","params":{"threadId":"root-thread","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-root-2","text":"講評を反映してMP4を完成させました。","phase":"final_answer"}}}"#.to_string(),
+            ),
+        ];
+
+        let entries = replay_log_entries(&log, Path::new("."));
+        let session_ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                log_types::LogEntry::SessionId(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            session_ids,
+            vec!["root-thread"],
+            "sub-agent thread/started must never overwrite the session id"
+        );
+
+        let conversation = conversation(&entries);
+        // 0: system model entry, 1: root commentary, 2: spawn-1, 3: spawn-2, 4: wait-1, 5: root final answer
+        assert_eq!(conversation.len(), 6);
+        assert_eq!(
+            conversation[1]
+                .pointer("/content/content")
+                .and_then(Value::as_str),
+            Some("2人の講評サブエージェントに確認させます。")
+        );
+        assert_eq!(
+            conversation[2]
+                .pointer("/content/type/action_type/description")
+                .and_then(Value::as_str),
+            Some("3フレームを講評して")
+        );
+        assert_eq!(
+            conversation[3]
+                .pointer("/content/type/action_type/description")
+                .and_then(Value::as_str),
+            Some("4フレームを講評して")
+        );
+        let wait_result = conversation[4]
+            .pointer("/content/type/action_type/result/value")
+            .and_then(Value::as_str)
+            .expect("wait tool call carries sub-agent results");
+        assert!(wait_result.contains("写実感は総合5.5"));
+        assert!(wait_result.contains("目標の写実感を100とすると、現状は60"));
+        assert_eq!(
+            conversation[5]
+                .pointer("/content/content")
+                .and_then(Value::as_str),
+            Some("講評を反映してMP4を完成させました。")
+        );
+    }
+
+    #[test]
+    fn approved_subagent_command_transitions_out_of_pending_approval() {
+        let approval = Approval::approval_requested(
+            "sub-cmd-1".to_string(),
+            "codex.exec_command".to_string(),
+            "approval-1".to_string(),
+            "2026-12-13T00:00:00Z".to_string(),
+            "2026-12-13T00:10:00Z".to_string(),
+        )
+        .raw();
+        let approved = Approval::approval_response(
+            "sub-cmd-1".to_string(),
+            "codex.exec_command".to_string(),
+            ApprovalStatus::Approved,
+        )
+        .raw();
+
+        let entries = replay_log_entries(
+            &[
+                log_types::LogEntry::Stdout(
+                    r#"{"id":1,"result":{"thread":{"id":"root-thread"},"model":"gpt-6.3-astra"}}"#
+                        .to_string(),
+                ),
+                log_types::LogEntry::Stdout(approval),
+                log_types::LogEntry::Stdout(approved),
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"item/started","params":{"threadId":"sub-1","turnId":"sub-turn","item":{"type":"commandExecution","id":"sub-cmd-1","command":"rm /tmp/review.png","status":"inProgress"}}}"#.to_string(),
+                ),
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"item/completed","params":{"threadId":"sub-1","turnId":"sub-turn","item":{"type":"commandExecution","id":"sub-cmd-1","command":"rm /tmp/review.png","status":"completed","aggregatedOutput":"","exitCode":0}}}"#.to_string(),
+                ),
+            ],
+            Path::new("."),
+        );
+        let conversation = conversation(&entries);
+        assert_eq!(conversation.len(), 2);
+        assert_eq!(
+            conversation[1]
+                .pointer("/content/type/status/status")
+                .and_then(Value::as_str),
+            Some("success")
+        );
+    }
+
+    #[test]
+    fn newer_protocol_variants_do_not_drop_messages_commands_or_errors() {
+        let entries = replay_log_entries(
+            &[
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","id":"msg-1","text":"partial progress","phase":"partial_answer","moderation":null,"delivery":null,"questions":null}}}"#.to_string(),
+                ),
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"commandExecution","id":"cmd-rel","command":"cat world.rs","cwd":"experiments/dusk","processId":null,"source":"agent","status":"completed","commandActions":[{"type":"read","command":"cat world.rs","name":"world.rs","path":"world.rs"}],"aggregatedOutput":"fn main() {}\n","exitCode":0,"durationMs":4}}}"#.to_string(),
+                ),
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"collabAgentToolCall","id":"collab-1","tool":"sendMessage","status":"interrupted","senderThreadId":"thread","receiverThreadIds":["sub-1"],"prompt":"check frame","model":"gpt-6.3-astra","reasoningEffort":"persistent","agentsStates":{}}}}"#.to_string(),
+                ),
+                log_types::LogEntry::Stdout(
+                    r#"{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":false,"error":{"message":"rate limited","codexErrorInfo":"rateLimitExceeded","additionalDetails":null,"misalignment":null}}}"#.to_string(),
+                ),
+            ],
+            Path::new("."),
+        );
+        let conversation = conversation(&entries);
+        assert_eq!(conversation.len(), 4);
+        assert_eq!(
+            conversation[0]
+                .pointer("/content/content")
+                .and_then(Value::as_str),
+            Some("partial progress")
+        );
+        assert_eq!(
+            conversation[1]
+                .pointer("/content/type/status/status")
+                .and_then(Value::as_str),
+            Some("success")
+        );
+        assert_eq!(
+            conversation[2]
+                .pointer("/content/type/status/status")
+                .and_then(Value::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            conversation[3]
+                .pointer("/content/content")
+                .and_then(Value::as_str),
+            Some("Error: rate limited")
+        );
     }
 }

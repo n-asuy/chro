@@ -3,6 +3,7 @@
 //! Records backend-visible RPC activity and accepts renderer event batches.
 //! Both paths write only to the local [`analytics::dev`] sink.
 
+use server_contract::IngestRequest;
 use std::time::Instant;
 
 use analytics::dev::{self, DevEvent, Source};
@@ -14,8 +15,8 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+
+use serde_json::json;
 
 use crate::{perf, AppState};
 
@@ -25,25 +26,6 @@ const MAX_EVENTS_PER_REQUEST: usize = 1_000;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new().route(INGEST_ROUTE, post(ingest))
-}
-
-#[derive(Debug, Deserialize)]
-struct IngestRequest {
-    session: String,
-    events: Vec<IncomingEvent>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IncomingEvent {
-    event: String,
-    #[serde(default)]
-    ts: Option<String>,
-    #[serde(default = "empty_object")]
-    props: Value,
-}
-
-fn empty_object() -> Value {
-    json!({})
 }
 
 async fn ingest(Json(payload): Json<IngestRequest>) -> StatusCode {
@@ -105,6 +87,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use server_contract::IncomingEvent;
 
     #[test]
     fn incoming_events_default_to_empty_properties() {

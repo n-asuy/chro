@@ -1,7 +1,5 @@
-//! How a conversation is laid out: user turns, the steps timelines inside
-//! them, and how each tool call reads (SwiftUI app:
-//! ChroDomain/ConversationLayout.swift, ToolRow.swift, StructuredValue.swift,
-//! QuestionFlow.swift `QuestionTranscript`; desktop: conversation-view.tsx).
+//! How a conversation is laid out: user turns, the steps timelines inside them,
+//! and how each tool call reads (desktop: conversation-view.tsx).
 use crate::services::conversation::{question, Entry, EntryKind, McpPrompt, Question, ToolUse};
 use chrono::{DateTime, Utc};
 use log_types::{ActionType, CommandExitStatus, FileChange, TodoItem, ToolStatus};

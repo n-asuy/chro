@@ -9,7 +9,7 @@ use backend_protocol::{
 };
 use chrono::{DateTime, Utc};
 
-use crate::user_content::parse_context_from_content;
+use domain_rules::prompt_markup::parse_context_from_content;
 
 /// One request and everything after it, as the conversation groups entries.
 #[derive(Clone, Debug, PartialEq, Eq)]

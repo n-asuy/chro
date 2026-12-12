@@ -13,7 +13,6 @@ paths = (
     'session/approvals.rs',
     'conversation/approvals.rs',
     'browser/mod.rs',
-    'browser/protocol.rs',
     'composer/mod.rs',
     'composer/support.rs',
     'confirmation/mod.rs',
@@ -54,7 +53,9 @@ paths = (
     'session/mod.rs',
     'session/interactions.rs',
     'session/queue.rs',
-    'session/state.rs',
+    'session/store.rs',
+    'session/ui.rs',
+    'session/task_lists.rs',
     'session/task_rows.rs',
     'settings/domain_state.rs',
     'settings/mod.rs',
@@ -67,9 +68,7 @@ sources = [(shell / path).read_text() for path in paths]
 allowed = {
     catalog[key]: count
     for key, count in (
-        ("deleteButton", 1),
-        # CDP Home is a protocol token; flag suffixes and Edit are tool tokens.
-        ("homeTitle", 1),
+        # Flag suffixes and Edit are tool tokens.
         ("developerFlagsOn", 3),
         ("developerFlagsOff", 3),
         ("queueEditLabel", 2),

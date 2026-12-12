@@ -1,21 +1,27 @@
 //! The [`DeviceLink`] of a running server, on the pairing and encryption
 //! library.
 //!
-//! The host key and the device registry live in one directory per server
-//! (next to its database), so a second server on another database pairs its
-//! own phones with its own key. Every registry access goes through one lock,
-//! as the library requires. The calls may read and fsync files, so the
-//! listener and the routes make them off the async workers.
+//! The device registry lives in one directory per server (next to its
+//! database), and the host key is kept for that directory, so a second
+//! server on another database pairs its own phones with its own key. On
+//! macOS the host's private key is kept in the OS keychain ([`KeyStore`]);
+//! elsewhere in a file readable by this user only. The key is made with the
+//! first pairing offer, so a server that never pairs holds none. The
+//! registry lives in memory behind one
+//! read-write lock: checking a connection's standing takes the read side and
+//! touches no file, while changes take the write side and are written through
+//! to disk, so the listener and the routes make those off the async workers.
 
 use std::{
-    path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use local_runtime::credentials::{CredentialIdentity, CredentialStore};
 use mobile_link::{
     accept_auth, answer_hello, Context, Credential, Device, Error as LibraryError, Framer, HostKey,
-    Kind, Offers, Registry,
+    Kind, Offers, Registry, Scope,
 };
 use uuid::Uuid;
 
@@ -27,8 +33,11 @@ use super::{
     listener::CLOSE_INVALID,
 };
 
-/// The host's X25519 key pair.
+/// The host's X25519 key pair, where no keychain keeps it (and where it
+/// was kept before the keychain did).
 pub(crate) const HOST_KEY_FILE: &str = "e2ee-keypair.json";
+/// The keychain service of host keys; the account names the directory.
+const KEYCHAIN_SERVICE: &str = "chro-mobile-host-key";
 /// Paired devices and unscanned offers.
 pub(crate) const REGISTRY_FILE: &str = "devices.json";
 
@@ -56,25 +65,151 @@ fn credential(grant: &DeviceGrant) -> Credential {
     Credential::for_token(&grant.device_id.to_string(), grant.revision, &grant.token)
 }
 
+/// Where the host's private key is kept.
+#[derive(Clone)]
+pub(crate) enum KeyStore {
+    /// The OS keychain. A key file left from before is moved into it and
+    /// then removed. Production uses it on macOS only.
+    #[cfg_attr(all(not(target_os = "macos"), not(test)), allow(dead_code))]
+    Keychain(Arc<dyn CredentialStore>),
+    /// [`HOST_KEY_FILE`] beside the registry, readable by this user only.
+    /// Production uses it where there is no keychain to trust with it.
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
+    File,
+}
+
+impl KeyStore {
+    /// The keychain on macOS, the key file elsewhere.
+    pub(crate) fn platform() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Keychain(Arc::new(local_runtime::credentials::KeychainCredentials))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::File
+        }
+    }
+
+    /// The key kept for `dir`, or none before the first offer. A key that
+    /// exists but cannot be read is an error, never replaced: a new key would
+    /// unpair every phone.
+    fn load(&self, dir: &Path) -> Result<Option<HostKey>, LinkError> {
+        let file = dir.join(HOST_KEY_FILE);
+        let from_file = || {
+            HostKey::load_if_present(&file)
+                .map_err(|err| LinkError(format!("host key {}: {err}", file.display())))
+        };
+        let Self::Keychain(store) = self else {
+            return from_file();
+        };
+        let identity = keychain_identity(dir)?;
+        let kept = match store.load(&identity) {
+            Ok(secret) => Some(HostKey::import_secret(&secret).map_err(|err| {
+                LinkError(format!("the host key in the keychain is unreadable: {err}"))
+            })?),
+            Err(err) if is_absent(&err) => None,
+            Err(err) => {
+                return Err(LinkError(format!(
+                    "could not read the host key from the keychain: {err:#}"
+                )))
+            }
+        };
+        let remove_file = || {
+            std::fs::remove_file(&file)
+                .map_err(|err| LinkError(format!("could not remove {}: {err}", file.display())))
+        };
+        match (kept, from_file()?) {
+            (kept, None) => Ok(kept),
+            (None, Some(key)) => {
+                store
+                    .save(&identity, &key.export_secret())
+                    .map_err(|err| keychain_error("move the host key into", err))?;
+                let moved = store
+                    .load(&identity)
+                    .ok()
+                    .and_then(|secret| HostKey::import_secret(&secret).ok());
+                if moved.map(|moved| moved.public_key()) != Some(key.public_key()) {
+                    return Err(LinkError(
+                        "the keychain did not keep the host key; the key file stays".into(),
+                    ));
+                }
+                remove_file()?;
+                Ok(Some(key))
+            }
+            (Some(kept), Some(key)) if kept.public_key() == key.public_key() => {
+                remove_file()?;
+                Ok(Some(kept))
+            }
+            (Some(_), Some(_)) => Err(LinkError(format!(
+                "the host key in the keychain differs from {}; remove one to choose",
+                file.display()
+            ))),
+        }
+    }
+
+    /// Make and keep the key of `dir`.
+    fn create(&self, dir: &Path) -> Result<HostKey, LinkError> {
+        let key = HostKey::generate();
+        match self {
+            Self::File => {
+                let file = dir.join(HOST_KEY_FILE);
+                key.persist(&file)
+                    .map_err(|err| LinkError(format!("host key {}: {err}", file.display())))?;
+            }
+            Self::Keychain(store) => store
+                .save(&keychain_identity(dir)?, &key.export_secret())
+                .map_err(|err| keychain_error("save the host key in", err))?,
+        }
+        Ok(key)
+    }
+}
+
+/// The keychain item of the host key for `dir`: scoped to this build and
+/// profile like the app's other secrets, its account the directory's path
+/// digest, so each database keeps its own key.
+fn keychain_identity(dir: &Path) -> Result<CredentialIdentity, LinkError> {
+    use sha2::{Digest, Sha256};
+    let absolute = std::path::absolute(dir)
+        .map_err(|err| LinkError(format!("pairing directory {}: {err}", dir.display())))?;
+    let account = format!(
+        "{:x}",
+        Sha256::digest(absolute.as_os_str().as_encoded_bytes())
+    );
+    CredentialIdentity::current(KEYCHAIN_SERVICE, account)
+        .map_err(|err| LinkError(format!("keychain item of the host key: {err:#}")))
+}
+
+/// The keychain has no item, as opposed to an item it could not read.
+fn is_absent(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<keyring::Error>(),
+        Some(keyring::Error::NoEntry)
+    )
+}
+
+fn keychain_error(action: &str, err: anyhow::Error) -> LinkError {
+    LinkError(format!("could not {action} the keychain: {err:#}"))
+}
+
 struct Store {
     registry: Registry,
     offers: Offers,
+    /// None until the first offer makes it.
+    host: Option<HostKey>,
 }
 
 #[derive(Clone)]
 pub(crate) struct DiskLink {
-    host: HostKey,
-    store: Arc<Mutex<Store>>,
+    dir: PathBuf,
+    keys: KeyStore,
+    store: Arc<RwLock<Store>>,
 }
 
 impl DiskLink {
-    /// Load the host key and registry in `dir`, creating the key on first
-    /// use. A key that exists but cannot be read is an error, never replaced:
-    /// a new key would unpair every phone.
-    pub(crate) fn open(dir: &Path) -> Result<Self, LinkError> {
-        let key_path = dir.join(HOST_KEY_FILE);
-        let host = HostKey::load_or_generate(&key_path)
-            .map_err(|err| LinkError(format!("host key {}: {err}", key_path.display())))?;
+    /// Load the registry in `dir` and the host key kept for it, if any.
+    pub(crate) fn open(dir: &Path, keys: KeyStore) -> Result<Self, LinkError> {
+        let host = keys.load(dir)?;
         let registry_path = dir.join(REGISTRY_FILE);
         let registry = Registry::open(&registry_path).map_err(|err| {
             LinkError(format!(
@@ -83,26 +218,36 @@ impl DiskLink {
             ))
         })?;
         Ok(Self {
-            host,
-            store: Arc::new(Mutex::new(Store {
+            dir: dir.to_owned(),
+            keys,
+            store: Arc::new(RwLock::new(Store {
                 registry,
                 offers: Offers::default(),
+                host,
             })),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn public_key(&self) -> [u8; 32] {
-        self.host.public_key()
+        self.read()
+            .host
+            .as_ref()
+            .expect("an offer made the host key")
+            .public_key()
     }
 
-    fn store(&self) -> MutexGuard<'_, Store> {
-        lock(&self.store)
+    fn read(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Store> {
+        write(&self.store)
     }
 }
 
-fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
-    store.lock().unwrap_or_else(PoisonError::into_inner)
+fn write(store: &RwLock<Store>) -> RwLockWriteGuard<'_, Store> {
+    store.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The wire code and message of a refused ticket exchange.
@@ -153,14 +298,14 @@ fn registry_error(err: LibraryError) -> LinkError {
 impl DeviceLink for DiskLink {
     fn responder(&self) -> Box<dyn Responder> {
         Box::new(Handshake {
-            host: self.host.clone(),
+            host: self.read().host.clone(),
             store: Arc::clone(&self.store),
             framer: None,
         })
     }
 
     fn standing(&self, grant: &DeviceGrant) -> Standing {
-        match self.store().registry.check(&credential(grant), now_ms()) {
+        match self.read().registry.check(&credential(grant), now_ms()) {
             Ok(()) => Standing::Active,
             Err(LibraryError::Protocol(_)) => Standing::Revoked,
             Err(err) => {
@@ -173,7 +318,7 @@ impl DeviceLink for DiskLink {
 
     fn exchange_ticket(&self, grant: &DeviceGrant, new_token: &str) -> Result<Uuid, TicketError> {
         let device_id = self
-            .store()
+            .write()
             .registry
             .exchange_ticket(&credential(grant), new_token, now_ms())
             .map_err(ticket_error)?;
@@ -183,15 +328,29 @@ impl DeviceLink for DiskLink {
         })
     }
 
-    fn issue_offer(&self, endpoint: &str, rotate: bool) -> Result<IssuedOffer, LinkError> {
-        let mut store = self.store();
-        let Store { registry, offers } = &mut *store;
+    fn issue_offer(
+        &self,
+        endpoint: &str,
+        scopes: &[Scope],
+        rotate: bool,
+    ) -> Result<IssuedOffer, LinkError> {
+        let mut store = self.write();
+        let Store {
+            registry,
+            offers,
+            host,
+        } = &mut *store;
+        let host = match host {
+            Some(host) => host,
+            None => host.insert(self.keys.create(&self.dir)?),
+        };
         let issued = offers
             .issue(
                 registry,
-                &self.host,
+                host,
                 endpoint,
                 &offer_device_name(),
+                scopes,
                 now_ms(),
                 rotate,
             )
@@ -205,7 +364,7 @@ impl DeviceLink for DiskLink {
 
     fn devices(&self) -> Result<Vec<PairedDevice>, LinkError> {
         Ok(self
-            .store()
+            .read()
             .registry
             .devices()
             .iter()
@@ -214,7 +373,7 @@ impl DeviceLink for DiskLink {
     }
 
     fn revoke(&self, device_id: Uuid) -> Result<bool, LinkError> {
-        self.store()
+        self.write()
             .registry
             .revoke(&device_id.to_string())
             .map_err(registry_error)
@@ -238,19 +397,23 @@ fn paired_device(row: &Device) -> Option<PairedDevice> {
         paired_at: row.paired_at,
         last_seen_at: Some(last_seen_at),
         last_source: row.last_source.as_deref().and_then(SourceClass::parse),
+        scopes: row.scopes(),
     })
 }
 
 struct Handshake {
-    host: HostKey,
-    store: Arc<Mutex<Store>>,
+    /// None before the first offer: nobody can be paired yet.
+    host: Option<HostKey>,
+    store: Arc<RwLock<Store>>,
     framer: Option<Framer>,
 }
 
 impl Responder for Handshake {
     fn hello(&mut self, hello: &str) -> Result<String, Rejection> {
-        let (ready, framer) = answer_hello(&self.host, &Context::direct(), hello)
-            .map_err(|_| Rejection::new(CLOSE_INVALID, "Invalid handshake message"))?;
+        let invalid = || Rejection::new(CLOSE_INVALID, "Invalid handshake message");
+        let host = self.host.as_ref().ok_or_else(invalid)?;
+        let (ready, framer) =
+            answer_hello(host, &Context::direct(), hello).map_err(|_| invalid())?;
         self.framer = Some(framer);
         Ok(ready)
     }
@@ -263,7 +426,7 @@ impl Responder for Handshake {
         let Some(mut framer) = self.framer else {
             return Err(Rejection::new(CLOSE_INVALID, "Invalid handshake message"));
         };
-        let mut store = lock(&self.store);
+        let mut store = write(&self.store);
         let accepted =
             accept_auth(&mut framer, frame, now_ms(), &mut store.registry).map_err(|refusal| {
                 let close = refusal.error.close();
@@ -280,11 +443,13 @@ impl Responder for Handshake {
         {
             tracing::warn!(device = %credential.device_id, error = %err, "could not record where a phone connected from");
         }
-        let is_ticket = store
+        let row = store
             .registry
             .devices()
             .iter()
-            .any(|row| row.id == credential.device_id && row.is_ticket());
+            .find(|row| row.id == credential.device_id);
+        let is_ticket = row.is_some_and(Device::is_ticket);
+        let scopes = row.map(Device::scopes).unwrap_or_default();
         drop(store);
         let device_id = Uuid::parse_str(&credential.device_id)
             .map_err(|_| Rejection::new(CLOSE_INVALID, "Device registry unavailable"))?;
@@ -295,6 +460,7 @@ impl Responder for Handshake {
                 token: accepted.device_token,
                 revision: credential.revision,
                 is_ticket,
+                scopes,
             },
             sealed_reply: accepted.sealed_reply,
         })

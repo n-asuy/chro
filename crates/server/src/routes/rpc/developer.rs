@@ -6,9 +6,12 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use local_runtime::ArchivedWorktreeReport;
-use runtime::{Runtime, RuntimeError};
-use serde::{Deserialize, Serialize};
+pub(crate) use server_contract::{
+    ArchivedWorktreesEnvelope, UpdateArchivedWorktreeLimitRequest, UpdateMergeAutoArchiveRequest,
+};
+
+use local_runtime::RuntimeError;
+
 use server_contract::{
     CleanupWorktreesRequest, CleanupWorktreesResponse, WorktreeActivity, WorktreeEntryInfo,
     WorktreeInfoResponse, WorktreeSizesResponse,
@@ -36,39 +39,21 @@ pub(super) fn router() -> Router<AppState> {
         )
 }
 
-#[derive(Debug, Serialize)]
-struct ArchivedWorktreesEnvelope {
-    /// GB (1024³ bytes); `0` keeps every archived worktree.
-    limit_gb: u32,
-    /// Archive a session, and remove its worktree, as soon as it merges.
-    auto_archive_after_merge: bool,
-    /// The latest pass; `None` until the first one finishes after startup.
-    report: Option<ArchivedWorktreeReport>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateArchivedWorktreeLimitRequest {
-    limit_gb: u32,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateMergeAutoArchiveRequest {
-    enabled: bool,
-}
-
-async fn archived_worktrees_envelope(state: &AppState) -> ArchivedWorktreesEnvelope {
+async fn archived_worktrees_envelope(
+    state: &AppState,
+) -> Result<ArchivedWorktreesEnvelope, ApiError> {
     let config = state.runtime().current_config().await;
-    ArchivedWorktreesEnvelope {
+    Ok(ArchivedWorktreesEnvelope {
         limit_gb: config.archived_worktree_limit_gb,
         auto_archive_after_merge: config.auto_archive_after_merge,
-        report: state.runtime().archived_worktree_limit().report().await,
-    }
+        report: super::wire::response(state.runtime().archived_worktree_limit().report().await)?,
+    })
 }
 
 async fn get_archived_worktrees(
     State(state): State<AppState>,
 ) -> Result<Json<ArchivedWorktreesEnvelope>, ApiError> {
-    Ok(Json(archived_worktrees_envelope(&state).await))
+    Ok(Json(archived_worktrees_envelope(&state).await?))
 }
 
 /// Store the limit and run a pass against it now, so lowering it takes
@@ -83,7 +68,7 @@ async fn update_archived_worktree_limit(
         .update_config(|config| config.archived_worktree_limit_gb = payload.limit_gb)
         .await?;
     state.runtime().archived_worktree_limit().wake();
-    Ok(Json(archived_worktrees_envelope(&state).await))
+    Ok(Json(archived_worktrees_envelope(&state).await?))
 }
 
 /// Turn the archive after a merge on or off. It applies to merges from now
@@ -96,7 +81,7 @@ async fn update_merge_auto_archive(
         .runtime()
         .update_config(|config| config.auto_archive_after_merge = payload.enabled)
         .await?;
-    Ok(Json(archived_worktrees_envelope(&state).await))
+    Ok(Json(archived_worktrees_envelope(&state).await?))
 }
 
 /// List worktree directories without computing their on-disk sizes.
@@ -197,7 +182,10 @@ pub(crate) async fn remove_worktrees(
     state: &AppState,
     paths_to_delete: Vec<PathBuf>,
 ) -> Result<CleanupWorktreesResponse, ApiError> {
-    let base_dir_normalized = normalize_path(state.runtime().worktree().base_dir());
+    let base = state.runtime().worktree().base_dir().to_path_buf();
+    let base_dir_normalized = spawn_blocking(move || normalize_path(&base))
+        .await
+        .map_err(|err| RuntimeError::Other(anyhow::anyhow!("path worker failed: {err}")))?;
     let owners = fetch_worktree_owners(state.pool()).await?;
 
     let mut deleted_count = 0usize;
@@ -205,10 +193,24 @@ pub(crate) async fn remove_worktrees(
     let mut freed_bytes = 0u64;
 
     for path in paths_to_delete {
-        if !is_within_base_dir(&base_dir_normalized, &path) {
+        let normalized_path = spawn_blocking({
+            let path = path.clone();
+            move || normalize_path(&path)
+        })
+        .await
+        .map_err(|err| RuntimeError::Other(anyhow::anyhow!("path worker failed: {err}")))?;
+        if normalized_path == base_dir_normalized
+            || !normalized_path.starts_with(&base_dir_normalized)
+        {
             tracing::warn!(path = %path.display(), "Skipping worktree cleanup outside base dir");
             continue;
         }
+
+        // The profile-local registry is the authority. Unknown directories
+        // may belong to another server; active owners are never bulk targets.
+        let Some(owner) = owners.get(&normalized_path).filter(|owner| !owner.active) else {
+            continue;
+        };
 
         let size = spawn_blocking({
             let path = path.clone();
@@ -217,12 +219,11 @@ pub(crate) async fn remove_worktrees(
         .await
         .unwrap_or(0);
 
-        let normalized_path = normalize_path(&path);
-        let repo_path = owners.get(&normalized_path).map(|owner| &owner.repo_path);
+        let repo_path = &owner.repo_path;
         let cleanup_result = state
             .runtime()
             .worktree()
-            .cleanup_worktree(&path, repo_path.map(|repo| repo.as_path()))
+            .cleanup_worktree(&path, Some(repo_path))
             .await;
 
         if cleanup_result.is_ok() {
@@ -307,22 +308,24 @@ async fn fetch_worktree_owners(
 ) -> Result<HashMap<PathBuf, WorktreeOwner>, ApiError> {
     let rows = sqlx::query_as::<_, (String, String, String, String)>(
         r#"
-        SELECT tr.container_ref AS worktree_path, pr.git_repo_path, pr.name, t.status
-        FROM task_runs tr
-        JOIN task_records t ON tr.task_id = t.id
-        JOIN project_records pr ON t.project_id = pr.id
-        WHERE tr.container_ref IS NOT NULL
-        UNION ALL
-        SELECT t.worktree_path AS worktree_path, pr.git_repo_path, pr.name, t.status
-        FROM task_records t
-        JOIN project_records pr ON t.project_id = pr.id
-        WHERE t.worktree_path IS NOT NULL
+        SELECT w.path, w.git_repo_path, pr.name,
+               CASE WHEN EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id = t.id AND r.status IN ('pending', 'running'))
+                    OR w.state IN ('creating', 'deleting') THEN 'running' ELSE COALESCE(t.status, 'completed') END
+        FROM worktrees w
+        JOIN worktree_sessions u ON u.worktree_id = w.id
+        JOIN task_records t ON t.id = u.task_id
+        JOIN project_records pr ON pr.git_repo_path = w.git_repo_path
+        WHERE w.state != 'deleted' AND w.path IS NOT NULL
         "#,
     )
     .fetch_all(pool)
     .await?;
 
-    Ok(collect_worktree_owners(rows))
+    spawn_blocking(move || collect_worktree_owners(rows))
+        .await
+        .map_err(|err| {
+            RuntimeError::Other(anyhow::anyhow!("owner path worker failed: {err}")).into()
+        })
 }
 
 /// Fold the owner rows into one entry per directory.
@@ -375,10 +378,6 @@ fn describe_worktree(
 
 fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn is_within_base_dir(base_dir: &Path, candidate: &Path) -> bool {
-    normalize_path(candidate).starts_with(base_dir)
 }
 
 #[cfg(test)]
@@ -452,6 +451,84 @@ mod tests {
 mod archived_worktree_tests {
     use super::*;
     use crate::test_support;
+
+    #[tokio::test]
+    async fn cleanup_refuses_unknown_and_active_worktrees() {
+        let app = test_support::app().await;
+        let project = app.project("protected").await;
+        let task = app.task(&project, "active").await;
+        for known in [false, true] {
+            let path = app
+                .state
+                .runtime()
+                .worktree()
+                .base_dir()
+                .join("ch")
+                .join(format!("protected-{}-{known}", task.id));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("private.txt"), "only copy").unwrap();
+            if known {
+                db::models::TaskRecord::update_worktree_state(
+                    app.pool(),
+                    task.id,
+                    Some(path.to_string_lossy().into_owned()),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            let Json(result) = cleanup_worktrees(
+                State(app.state.clone()),
+                Json(CleanupWorktreesRequest {
+                    paths: Some(vec![path.to_string_lossy().into_owned()]),
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(result.deleted_paths.is_empty());
+            assert!(path.join("private.txt").exists());
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_cleanup_keeps_active_clean_checkouts_and_unknown_directories() {
+        let app = test_support::app().await;
+        let project = app.project("bulk").await;
+        let task = app.task(&project, "active").await;
+        let manager = app.state.runtime().worktree();
+        let active = manager
+            .ensure_worktree(
+                &project.git_repo_path,
+                worktree::EnsureOptions::new(format!("ch/bulk-{}", task.id))
+                    .with_owner(task.id)
+                    .create_branch(),
+            )
+            .await
+            .unwrap()
+            .path;
+        let unknown = manager
+            .base_dir()
+            .join("ch")
+            .join(format!("unknown-{}", task.id));
+        std::fs::create_dir_all(&unknown).unwrap();
+        std::fs::write(unknown.join("private.txt"), "only copy").unwrap();
+        let Json(result) = cleanup_worktrees(
+            State(app.state.clone()),
+            Json(CleanupWorktreesRequest { paths: None }),
+        )
+        .await
+        .unwrap();
+        assert!(result.deleted_paths.is_empty());
+        assert!(active.join(".git").exists());
+        assert!(unknown.join("private.txt").exists());
+        test_support::git(
+            std::path::Path::new(&project.git_repo_path),
+            &["worktree", "remove", active.to_str().unwrap()],
+        );
+        std::fs::remove_dir_all(&unknown).unwrap();
+    }
 
     #[tokio::test]
     async fn the_archived_worktree_limit_defaults_to_100_gb_and_can_be_changed() {

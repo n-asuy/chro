@@ -10,8 +10,10 @@ use axum::{
 };
 use chro_image::{ImageError, ImageService};
 use db::models::asset_image::AssetImage;
-use runtime::Runtime;
-use serde::{Deserialize, Serialize};
+pub(crate) use server_contract::{
+    ImageEnvelope, ImageListResponse, ImageMetadataResponse, ImageResponse, MetadataQuery,
+};
+
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -29,63 +31,17 @@ pub(super) fn router() -> Router<AppState> {
         .route("/images/:id", delete(delete_image))
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ImageEnvelope {
-    pub(crate) image: ImageResponse,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ImageListResponse {
-    pub(crate) images: Vec<ImageResponse>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub(crate) struct ImageResponse {
-    pub(crate) id: Uuid,
-    pub(crate) file_path: String,
-    pub(crate) original_name: String,
-    pub(crate) mime_type: Option<String>,
-    pub(crate) size_bytes: i32,
-    pub(crate) hash: String,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl ImageResponse {
-    pub(crate) fn from_asset(image: AssetImage, service: &ImageService) -> Self {
-        Self {
-            id: image.id,
-            file_path: service.markdown_path(&image),
-            original_name: image.original_name,
-            mime_type: image.mime_type,
-            size_bytes: image.size_bytes,
-            hash: image.hash,
-            created_at: image.created_at,
-            updated_at: image.updated_at,
-        }
+pub(crate) fn from_asset(image: AssetImage, service: &ImageService) -> ImageResponse {
+    ImageResponse {
+        id: image.id,
+        file_path: service.markdown_path(&image),
+        original_name: image.original_name,
+        mime_type: image.mime_type,
+        size_bytes: image.size_bytes,
+        hash: image.hash,
+        created_at: image.created_at,
+        updated_at: image.updated_at,
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct MetadataQuery {
-    path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ImageMetadataResponse {
-    exists: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    proxy_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size_bytes: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<String>,
 }
 
 async fn get_image_metadata(
@@ -203,7 +159,7 @@ pub(crate) async fn process_image_upload(
             }
             None => image_service.store_image(data.as_ref(), &filename).await?,
         };
-        return Ok(ImageResponse::from_asset(stored, image_service));
+        return Ok(from_asset(stored, image_service));
     }
 
     Err(ApiError::BadRequest(

@@ -10,10 +10,15 @@ use super::model::{outcome_unknown, Observed};
 use super::Client;
 use crate::api::ApiError;
 use crate::store::Defaults;
-use mobile_link::client::{HttpMethod, RawRequest};
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
-use server_contract::BaseCodingAgent;
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use server_contract::{
+    BaseCodingAgent, LanguagePreference, SaveMcpConfigRequest, UpdateEditorConfigRequest,
+    UpdateExecutorProfileRequest, UpdateMergeSettingsRequest, UpdatePreferencesRequest,
+    UpdateQuestionToolRequest,
+};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -135,8 +140,9 @@ pub mod editor_choices {
 }
 
 /// The settings each phone keeps for itself, in its UserDefaults under the
-/// SwiftUI app's keys. Numbers and switches are written as strings, which
-/// UserDefaults reads back as numbers and booleans.
+/// keys the app's earlier releases wrote, so an update keeps them. Numbers and
+/// switches are written as strings, which UserDefaults reads back as numbers
+/// and booleans.
 #[derive(Clone)]
 pub struct DeviceSettings {
     defaults: Arc<dyn Defaults>,
@@ -234,6 +240,13 @@ impl Language {
 
     pub fn from_id(id: &str) -> Option<Self> {
         [Self::En, Self::Ja].into_iter().find(|l| l.id() == id)
+    }
+
+    fn wire(self) -> LanguagePreference {
+        match self {
+            Self::En => LanguagePreference::En,
+            Self::Ja => LanguagePreference::Ja,
+        }
     }
 }
 
@@ -535,13 +548,10 @@ impl SettingsService {
         self.client.json(request).await
     }
 
-    fn put(path: &[&str], body: Value) -> RawRequest {
-        RawRequest::new(HttpMethod::Put, RawRequest::path(path)).body(body)
-    }
-
     pub async fn preferences(&self) -> Result<SharedPreferences, ApiError> {
-        let wire: server_contract::PreferencesEnvelope =
-            self.get(RawRequest::get("/rpc/preferences")).await?;
+        let wire: server_contract::PreferencesEnvelope = self
+            .get(RawRequest::route(&routes::PREFERENCES, &[]))
+            .await?;
         Ok(shared(wire.preferences))
     }
 
@@ -549,41 +559,54 @@ impl SettingsService {
         &self,
         next: SharedPreferences,
     ) -> Result<SharedPreferences, ApiError> {
-        let body = json!({"language": next.language.id(), "show_hidden_entries": next.show_hidden_entries});
-        let wire: server_contract::PreferencesEnvelope =
-            self.get(Self::put(&["rpc", "preferences"], body)).await?;
+        let body = UpdatePreferencesRequest {
+            language: next.language.wire(),
+            show_hidden_entries: Some(next.show_hidden_entries),
+        };
+        let wire: server_contract::PreferencesEnvelope = self
+            .get(RawRequest::route(&routes::PREFERENCES_UPDATE, &[]).body(&body))
+            .await?;
         Ok(shared(wire.preferences))
     }
 
     pub async fn merge_template(&self) -> Result<String, ApiError> {
-        let wire: server_contract::MergeSettingsEnvelope =
-            self.get(RawRequest::get("/rpc/preferences/merge")).await?;
+        let wire: server_contract::MergeSettingsEnvelope = self
+            .get(RawRequest::route(&routes::PREFERENCES_MERGE, &[]))
+            .await?;
         Ok(wire.merge_commit_template)
     }
 
     /// `None` restores the default; returns the effective template.
     pub async fn save_merge_template(&self, stored: Option<String>) -> Result<String, ApiError> {
         let wire: server_contract::MergeSettingsEnvelope = self
-            .get(Self::put(
-                &["rpc", "preferences", "merge"],
-                json!({"merge_commit_template": stored}),
-            ))
+            .get(
+                RawRequest::route(&routes::PREFERENCES_MERGE_UPDATE, &[]).body(
+                    &UpdateMergeSettingsRequest {
+                        merge_commit_template: stored,
+                    },
+                ),
+            )
             .await?;
         Ok(wire.merge_commit_template)
     }
 
     pub async fn editor_line_height(&self) -> Result<f64, ApiError> {
-        let wire: server_contract::EditorConfigEnvelope =
-            self.get(RawRequest::get("/rpc/preferences/editor")).await?;
+        let wire: server_contract::EditorConfigEnvelope = self
+            .get(RawRequest::route(&routes::PREFERENCES_EDITOR, &[]))
+            .await?;
         Ok(round_line_height(wire.editor.line_height))
     }
 
     pub async fn save_editor_line_height(&self, value: f64) -> Result<f64, ApiError> {
         let wire: server_contract::EditorConfigEnvelope = self
-            .get(Self::put(
-                &["rpc", "preferences", "editor"],
-                json!({"line_height": value}),
-            ))
+            .get(
+                RawRequest::route(&routes::PREFERENCES_EDITOR_UPDATE, &[]).body(
+                    &UpdateEditorConfigRequest {
+                        line_height: Some(value as f32),
+                        ..Default::default()
+                    },
+                ),
+            )
             .await?;
         Ok(round_line_height(wire.editor.line_height))
     }
@@ -591,7 +614,7 @@ impl SettingsService {
     /// `None` is the default accent.
     pub async fn accent(&self) -> Result<Option<String>, ApiError> {
         let wire: AppearanceWire = self
-            .get(RawRequest::get("/rpc/preferences/appearance"))
+            .get(RawRequest::route(&routes::PREFERENCES_APPEARANCE, &[]))
             .await?;
         Ok(wire.appearance.accent)
     }
@@ -599,10 +622,10 @@ impl SettingsService {
     /// `None` sends `accent: null`, which restores the default accent.
     pub async fn save_accent(&self, hex: Option<String>) -> Result<Option<String>, ApiError> {
         let wire: AppearanceWire = self
-            .get(Self::put(
-                &["rpc", "preferences", "appearance"],
-                json!({"accent": hex}),
-            ))
+            .get(
+                RawRequest::route(&routes::PREFERENCES_APPEARANCE_UPDATE, &[])
+                    .body(&AccentUpdate { accent: hex }),
+            )
             .await?;
         Ok(wire.appearance.accent)
     }
@@ -610,7 +633,7 @@ impl SettingsService {
     /// The session list's `workspace-layout:nest-delegations:v1`; off unless the desktop stored it.
     pub async fn nest_delegations(&self) -> Result<bool, ApiError> {
         let wire: server_contract::UiStateEnvelope =
-            self.get(RawRequest::get("/rpc/ui-state")).await?;
+            self.get(RawRequest::route(&routes::UI_STATE, &[])).await?;
         Ok(wire
             .ui_state
             .get(NEST_DELEGATIONS_KEY)
@@ -620,10 +643,12 @@ impl SettingsService {
 
     pub async fn set_nest_delegations(&self, on: bool) -> Result<(), ApiError> {
         let _: Value = self
-            .get(Self::put(
-                &["rpc", "ui-state"],
-                json!({ NEST_DELEGATIONS_KEY: on }),
-            ))
+            .get(
+                RawRequest::route(&routes::UI_STATE_UPDATE, &[]).body(&Map::from_iter([(
+                    NEST_DELEGATIONS_KEY.to_owned(),
+                    Value::Bool(on),
+                )])),
+            )
             .await?;
         Ok(())
     }
@@ -638,7 +663,9 @@ impl SettingsService {
         struct Envelope {
             profile: Profile,
         }
-        let wire: Envelope = self.get(RawRequest::get("/rpc/executor/profile")).await?;
+        let wire: Envelope = self
+            .get(RawRequest::route(&routes::EXECUTOR_PROFILE, &[]))
+            .await?;
         wire.profile
             .executor
             .replace('-', "_")
@@ -654,10 +681,14 @@ impl SettingsService {
 
     pub async fn set_default_agent(&self, agent: BaseCodingAgent) -> Result<(), ApiError> {
         let _: Value = self
-            .get(Self::put(
-                &["rpc", "executor", "profile"],
-                json!({"executor": agent.to_string()}),
-            ))
+            .get(
+                RawRequest::route(&routes::EXECUTOR_PROFILE_UPDATE, &[]).body(
+                    &UpdateExecutorProfileRequest {
+                        executor: Some(agent),
+                        ..Default::default()
+                    },
+                ),
+            )
             .await?;
         Ok(())
     }
@@ -666,7 +697,7 @@ impl SettingsService {
     pub async fn question_tool(&self) -> Result<Option<QuestionToolSettings>, ApiError> {
         let response = self
             .client
-            .send(RawRequest::get("/rpc/executor/question-tool"))
+            .send(RawRequest::route(&routes::EXECUTOR_QUESTION_TOOL, &[]))
             .await;
         let response = match response {
             Err(error) if error.code.as_str() == "forbidden" => return Ok(None),
@@ -688,10 +719,14 @@ impl SettingsService {
     ) -> Result<QuestionToolSettings, QuestionToolFailure> {
         let response = self
             .client
-            .send(Self::put(
-                &["rpc", "executor", "question-tool"],
-                json!({"executor": agent.to_string(), "enabled": on}),
-            ))
+            .send(
+                RawRequest::route(&routes::EXECUTOR_QUESTION_TOOL_UPDATE, &[]).body(
+                    &UpdateQuestionToolRequest {
+                        executor: agent,
+                        enabled: on,
+                    },
+                ),
+            )
             .await
             .map_err(QuestionToolFailure::Call)?;
         if let mobile_link::client::RawResponse::Json { status, body } = &response {
@@ -710,7 +745,7 @@ impl SettingsService {
 
     pub async fn mcp_config(&self, agent: BaseCodingAgent) -> Result<McpConfigFile, ApiError> {
         let wire: server_contract::McpConfigResponse = self
-            .get(RawRequest::get("/rpc/mcp-config").query("executor", agent.to_string()))
+            .get(RawRequest::route(&routes::MCP_CONFIG, &[]).query("executor", agent.to_string()))
             .await?;
         Ok(McpConfigFile {
             config_path: wire.config_path,
@@ -727,9 +762,12 @@ impl SettingsService {
         servers: Value,
         agent: BaseCodingAgent,
     ) -> Result<McpConfigFile, ApiError> {
-        let request = RawRequest::new(HttpMethod::Put, "/rpc/mcp-config")
+        let request = RawRequest::route(&routes::MCP_CONFIG_UPDATE, &[])
             .query("executor", agent.to_string())
-            .body(json!({"servers": servers, "executor": agent.to_string()}));
+            .body(&SaveMcpConfigRequest {
+                servers,
+                executor: Some(agent),
+            });
         let wire: server_contract::McpConfigSaveResponse = self.get(request).await?;
         Ok(McpConfigFile {
             config_path: wire.config_path,
@@ -742,7 +780,10 @@ impl SettingsService {
 
     pub async fn mcp_status(&self, agent: BaseCodingAgent) -> Result<McpStatus, ApiError> {
         let wire: server_contract::McpStatusResult = self
-            .get(RawRequest::get("/rpc/executor/mcp-status").query("executor", agent.to_string()))
+            .get(
+                RawRequest::route(&routes::EXECUTOR_MCP_STATUS, &[])
+                    .query("executor", agent.to_string()),
+            )
             .await?;
         Ok(McpStatus {
             ok: wire.ok,
@@ -754,6 +795,13 @@ impl SettingsService {
 
 /// The session list's nesting key in the shared UI state.
 pub const NEST_DELEGATIONS_KEY: &str = "workspace-layout:nest-delegations:v1";
+
+/// The appearance update the phone sends: only the accent, `null` restoring
+/// the default. The desktop reads it beside the contract's `theme`.
+#[derive(Serialize)]
+struct AccentUpdate {
+    accent: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct AppearanceWire {
@@ -1476,6 +1524,7 @@ mod tests {
     use super::*;
     use crate::store::MemoryDefaults;
     use mobile_link::client::testing::{default_answer, ok, Answer, FakeDesk, Received};
+    use serde_json::json;
     use std::sync::Mutex;
 
     async fn client(desk: &FakeDesk) -> Client {
@@ -1718,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn device_settings_read_the_swiftui_apps_values() {
+    fn device_settings_read_earlier_releases_values() {
         let defaults = Arc::new(MemoryDefaults::default());
         let device = DeviceSettings::new(defaults.clone());
         assert_eq!(device.theme(), ThemeChoice::System);

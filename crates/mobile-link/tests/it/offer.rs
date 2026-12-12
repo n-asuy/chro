@@ -57,6 +57,7 @@ fn decodes_what_the_desktop_issues() {
             &host,
             "ws://10.0.0.2:7000",
             "Phone",
+            &Scope::ALL,
             1,
             false,
         )

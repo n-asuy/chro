@@ -7,16 +7,20 @@ use super::composer::{
 };
 use super::projects::ProjectsService;
 use super::ui_state::{SessionSortMode, UiStateService};
-use super::{decode_json, Client};
+use super::{decode_json, stream_frame, Client};
 use crate::api::{ApiCode, ApiError};
+use backend_protocol::{PatchDocument, StreamFrame};
 use chrono::{DateTime, Utc};
 use futures::future::Either;
-use mobile_link::client::{HttpMethod, LinkError, RawRequest, StreamEvent};
+use mobile_link::client::{LinkError, RawRequest, StreamEvent};
+use mobile_link::routes;
+use serde::de::IntoDeserializer;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use server_contract::operator::api::NewSession;
 use server_contract::operator::routes::{SESSION, SESSION_CREATE};
 use server_contract::operator::ErrorCode;
+use server_contract::{ForkRequest, ForkWorkspace, TaskStatus, UpdateTaskStatusRequest};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -244,150 +248,26 @@ pub struct SessionsSnapshot {
     pub received: bool,
 }
 
-/// RFC 6902 `add`, `replace` and `remove` over objects and arrays, with RFC
-/// 6901 pointers. A `replace` of a missing object member sets it (every stream
-/// opens with `replace /<collection>` on an empty document).
-mod patch {
-    use serde_json::Value;
-
-    pub fn pointer(path: &str) -> Option<Vec<String>> {
-        if path.is_empty() {
-            return Some(Vec::new());
+/// The task ids under `/tasks/<id>` a patch's operations touch; None when one
+/// touches anything else (the whole collection, say). Operations on the counts
+/// touch no task.
+fn touched_task_ids(patch: &Value) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    for operation in patch.as_array()? {
+        let path = operation["path"].as_str()?;
+        if path == "/counts" || path.starts_with("/counts/") {
+            continue;
         }
-        let rest = path.strip_prefix('/')?;
-        Some(
-            rest.split('/')
-                .map(|t| t.replace("~1", "/").replace("~0", "~"))
-                .collect(),
-        )
+        let id = path.strip_prefix("/tasks/")?.split('/').next()?;
+        ids.push(id.replace("~1", "/").replace("~0", "~"));
     }
-
-    pub fn apply(document: &mut Value, operations: &[Value]) -> Result<(), String> {
-        for operation in operations {
-            let op = operation["op"].as_str().ok_or("patch op")?;
-            let tokens =
-                pointer(operation["path"].as_str().ok_or("patch path")?).ok_or("patch pointer")?;
-            let value = operation.get("value").cloned();
-            match op {
-                "add" | "replace" => {
-                    let value = value.ok_or("patch value")?;
-                    set(document, &tokens, value, op == "add")?;
-                }
-                "remove" => remove(document, &tokens)?,
-                other => return Err(format!("unsupported patch op {other}")),
-            }
-        }
-        Ok(())
-    }
-
-    fn parent<'a>(document: &'a mut Value, tokens: &[String]) -> Result<&'a mut Value, String> {
-        let mut node = document;
-        for token in tokens {
-            node = match node {
-                Value::Object(object) => object.get_mut(token).ok_or("missing member")?,
-                Value::Array(items) => {
-                    let index: usize = token.parse().map_err(|_| "array index")?;
-                    items.get_mut(index).ok_or("array index")?
-                }
-                _ => return Err("not a container".into()),
-            };
-        }
-        Ok(node)
-    }
-
-    fn set(
-        document: &mut Value,
-        tokens: &[String],
-        value: Value,
-        insert: bool,
-    ) -> Result<(), String> {
-        let Some((last, rest)) = tokens.split_last() else {
-            *document = value;
-            return Ok(());
-        };
-        match parent(document, rest)? {
-            Value::Object(object) => {
-                object.insert(last.clone(), value);
-            }
-            Value::Array(items) => {
-                if last == "-" {
-                    items.push(value);
-                } else {
-                    let index: usize = last.parse().map_err(|_| "array index")?;
-                    if insert && index <= items.len() {
-                        items.insert(index, value);
-                    } else if index < items.len() {
-                        items[index] = value;
-                    } else {
-                        return Err("array index".into());
-                    }
-                }
-            }
-            _ => return Err("not a container".into()),
-        }
-        Ok(())
-    }
-
-    fn remove(document: &mut Value, tokens: &[String]) -> Result<(), String> {
-        let (last, rest) = tokens.split_last().ok_or("remove root")?;
-        match parent(document, rest)? {
-            Value::Object(object) => {
-                object.remove(last);
-            }
-            Value::Array(items) => {
-                let index: usize = last.parse().map_err(|_| "array index")?;
-                if index < items.len() {
-                    items.remove(index);
-                }
-            }
-            _ => return Err("not a container".into()),
-        }
-        Ok(())
-    }
-
-    /// A `remove` of an object member the document does not have (the
-    /// windowed stream removes sessions this phone may never have held).
-    pub fn removes_absent_member(operation: &Value, document: &Value) -> bool {
-        if operation["op"] != "remove" {
-            return false;
-        }
-        let Some(tokens) = operation["path"].as_str().and_then(pointer) else {
-            return false;
-        };
-        let Some((last, rest)) = tokens.split_last() else {
-            return false;
-        };
-        let mut node = document;
-        for token in rest {
-            match node.get(token) {
-                Some(child) => node = child,
-                None => return true,
-            }
-        }
-        node.as_object()
-            .is_some_and(|parent| !parent.contains_key(last))
-    }
-
-    /// The task ids under `/tasks/<id>` the operations touch; None when one
-    /// replaces the whole collection. Operations on the counts touch no task.
-    pub fn touched_task_ids(operations: &[Value]) -> Option<Vec<String>> {
-        let mut ids = Vec::new();
-        for operation in operations {
-            let tokens = operation["path"].as_str().and_then(pointer)?;
-            match tokens.first().map(String::as_str) {
-                Some("counts") => continue,
-                Some("tasks") if tokens.len() >= 2 => ids.push(tokens[1].clone()),
-                _ => return None,
-            }
-        }
-        Some(ids)
-    }
+    Some(ids)
 }
 
 /// The list's document and the state of its subscription.
 struct Feed {
     /// `{"tasks": {id: task}}`, plus `"counts"` on the windowed stream.
-    document: Value,
+    document: PatchDocument,
     rows: HashMap<String, TaskRow>,
     ready: bool,
     windowed: bool,
@@ -405,7 +285,9 @@ struct Feed {
 impl Default for Feed {
     fn default() -> Self {
         Self {
-            document: json!({}),
+            // The collection the snapshot's `replace /tasks` and any row
+            // applied ahead of it land in.
+            document: PatchDocument::with_root(json!({"tasks": {}})),
             rows: HashMap::new(),
             ready: false,
             windowed: false,
@@ -466,10 +348,10 @@ pub enum ContinuationCheckout {
 }
 
 impl ContinuationCheckout {
-    fn raw(self) -> &'static str {
+    fn workspace(self) -> ForkWorkspace {
         match self {
-            Self::SameCheckout => "same",
-            Self::NewWorktree => "new_worktree",
+            Self::SameCheckout => ForkWorkspace::Same,
+            Self::NewWorktree => ForkWorkspace::NewWorktree,
         }
     }
 }
@@ -507,10 +389,10 @@ pub enum ExecutionLocation {
 }
 
 impl ExecutionLocation {
-    pub fn raw(self) -> &'static str {
+    pub fn wire(self) -> server_contract::ExecutionLocation {
         match self {
-            Self::Computer => "computer",
-            Self::Cloud => "cloud",
+            Self::Computer => server_contract::ExecutionLocation::Computer,
+            Self::Cloud => server_contract::ExecutionLocation::Cloud,
         }
     }
 }
@@ -539,11 +421,8 @@ pub fn is_outcome_unknown(error: &ApiError) -> bool {
     }
 }
 
-/// The host serves the session list window (crates/server `SESSION_LIST_CAPABILITY`).
-pub const SESSION_LIST_CAPABILITY: &str = "sessions.list-window.v1";
 pub const WINDOWED_STREAM: &str = "/streams/session-list";
 pub const ALL_TASKS_STREAM: &str = "/streams/tasks";
-pub const SESSION_LIST_PATH: &str = "/rpc/session-list";
 /// Delay before subscribing again when the desktop ended the stream.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
 /// How long a call waits for the first list snapshot of a connection.
@@ -649,7 +528,7 @@ impl SessionsService {
     }
 
     async fn page(&self, query: &[(&str, String)]) -> Result<SessionPage, ApiError> {
-        let mut request = RawRequest::get(SESSION_LIST_PATH);
+        let mut request = RawRequest::route(&routes::SESSION_LIST, &[]);
         for (key, value) in query {
             request = request.query(*key, value.clone());
         }
@@ -814,10 +693,9 @@ impl SessionsService {
     /// `cancelled`. A run that is already gone (404) counts as stopped.
     pub async fn archive(&self, session_id: &str, stopping_run: bool) -> Result<(), ApiError> {
         if stopping_run {
-            let path = RawRequest::path(&["rpc", "tasks", session_id, "cancel"]);
             let response = self
                 .client
-                .send(RawRequest::new(HttpMethod::Post, path))
+                .send(RawRequest::route(&routes::TASK_CANCEL, &[session_id]))
                 .await?;
             if response.status() != 404 {
                 decode_json::<Value>(response)?;
@@ -831,11 +709,12 @@ impl SessionsService {
     }
 
     async fn set_status(&self, id: &str, status: &str) -> Result<(), ApiError> {
-        let path = RawRequest::path(&["rpc", "tasks", id, "status"]);
-        let body: Value = self
-            .client
-            .json(RawRequest::new(HttpMethod::Patch, path).body(json!({"status": status})))
-            .await?;
+        let status = TaskStatus::deserialize(status.into_deserializer()).map_err(
+            |e: serde::de::value::Error| ApiError::new(ErrorCode::InvalidRequest, e.to_string()),
+        )?;
+        let request = RawRequest::route(&routes::TASK_STATUS, &[id])
+            .body(&UpdateTaskStatusRequest { status });
+        let body: Value = self.client.json(request).await?;
         if let Some(task) = body.get("task") {
             self.detached().apply_task(task);
         }
@@ -843,16 +722,16 @@ impl SessionsService {
     }
 
     pub async fn delete_plan(&self, session_id: &str) -> Result<SessionDeletePlan, ApiError> {
-        let path = RawRequest::path(&["rpc", "tasks", session_id, "delete-plan"]);
-        self.client.json(RawRequest::get(path)).await
+        self.client
+            .json(RawRequest::route(&routes::TASK_DELETE_PLAN, &[session_id]))
+            .await
     }
 
     /// Deletes the conversation, its logs and the worktrees only it uses; the branch stays.
     pub async fn delete(&self, session_id: &str) -> Result<(), ApiError> {
-        let path = RawRequest::path(&["rpc", "tasks", session_id]);
         let _: Value = self
             .client
-            .json(RawRequest::new(HttpMethod::Delete, path))
+            .json(RawRequest::route(&routes::TASK_DELETE, &[session_id]))
             .await?;
         Ok(())
     }
@@ -942,15 +821,12 @@ impl SessionsService {
         now: DateTime<Utc>,
     ) -> Result<SessionSummary, ApiError> {
         let failed = || ApiError::new(ErrorCode::Internal, "Could not continue in a new session");
-        let body = if is_scratch {
-            json!({})
-        } else {
-            json!({"workspace": checkout.raw()})
+        let body = ForkRequest {
+            workspace: (!is_scratch).then(|| checkout.workspace()),
         };
-        let path = RawRequest::path(&["rpc", "tasks", session_id, "fork"]);
         let forked: Value = self
             .client
-            .json(RawRequest::new(HttpMethod::Post, path).body(body))
+            .json(RawRequest::route(&routes::TASK_FORK, &[session_id]).body(&body))
             .await
             .map_err(|_| failed())?;
         let task = forked.get("task").ok_or_else(failed)?;
@@ -984,7 +860,7 @@ impl Detached {
                 }
                 Err(_) => continue,
             };
-            let windowed = capabilities.contains(SESSION_LIST_CAPABILITY);
+            let windowed = capabilities.contains(mobile_link::wire::SESSION_LIST_CAPABILITY);
             self.feed.lock().unwrap().windowed = windowed;
             // The window follows the shared sort and pins: read them before asking for it.
             if windowed && !self.ui.snapshot().loaded {
@@ -1025,12 +901,8 @@ impl Detached {
                         tokio::spawn(async move { shared.refresh_shared().await });
                     }
                     Some(Ok(StreamEvent::Message(message))) => {
-                        if let Some(operations) = message
-                            .get("payload")
-                            .and_then(Value::as_array)
-                            .filter(|_| message["type"] == "json_patch")
-                        {
-                            self.apply_patch(operations);
+                        if let StreamFrame::JsonPatch(patch) = stream_frame(message) {
+                            self.apply_frame(&patch);
                         }
                     }
                     Some(Err(
@@ -1142,7 +1014,7 @@ impl Detached {
         if unknown.is_empty() {
             return;
         }
-        let request = RawRequest::get(SESSION_LIST_PATH)
+        let request = RawRequest::route(&routes::SESSION_LIST, &[])
             .query("ids", unknown.join(","))
             .query("limit", "200");
         if let Ok(page) = self.client.json::<SessionPage>(request).await {
@@ -1152,24 +1024,21 @@ impl Detached {
         }
     }
 
-    fn apply_patch(&self, operations: &[Value]) {
+    /// Applies one `json_patch` payload of the list with the desktop's reducer
+    /// (an operation that cannot land, such as a `remove` of a session this
+    /// phone never held, is dropped on its own) and reads the rows it touched.
+    fn apply_frame(&self, patch: &Value) {
         {
-            let mut feed = self.feed.lock().unwrap();
-            let mut document = feed.document.clone();
-            let applicable: Vec<Value> = operations
-                .iter()
-                .filter(|op| !patch::removes_absent_member(op, &document))
-                .cloned()
-                .collect();
-            if let Err(error) = patch::apply(&mut document, &applicable) {
+            let mut guard = self.feed.lock().unwrap();
+            let feed = &mut *guard;
+            if let Err(error) = feed.document.apply(patch) {
                 tracing::error!(%error, "session list patch not applied");
                 return;
             }
-            let Some(tasks) = document.get("tasks").and_then(Value::as_object) else {
-                feed.document = document;
+            let Some(tasks) = feed.document.root().get("tasks").and_then(Value::as_object) else {
                 return;
             };
-            match patch::touched_task_ids(&applicable) {
+            match touched_task_ids(patch) {
                 Some(ids) => {
                     for id in ids {
                         match tasks.get(&id).and_then(TaskRow::decode) {
@@ -1186,7 +1055,6 @@ impl Detached {
                 }
             }
             feed.ready = true;
-            feed.document = document;
         }
         self.publish();
     }
@@ -1206,13 +1074,7 @@ impl Detached {
         } else {
             json!({"op": "add", "path": path, "value": value})
         };
-        // A row ahead of the first snapshot has no collection to go into yet.
-        let mut feed = self.feed.lock().unwrap();
-        if feed.document.get("tasks").is_none() {
-            feed.document["tasks"] = json!({});
-        }
-        drop(feed);
-        self.apply_patch(&[operation]);
+        self.apply_frame(&json!([operation]));
     }
 
     fn publish(&self) {
@@ -1225,7 +1087,7 @@ impl Detached {
                 .map(|r| r.summary(&feed.profile_agent))
                 .collect();
             sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-            let counts = counts_in(&feed.document).unwrap_or_else(|| {
+            let counts = counts_in(feed.document.root()).unwrap_or_else(|| {
                 let mut counts: HashMap<String, SessionCounts> = HashMap::new();
                 for row in feed.rows.values() {
                     let entry = counts.entry(row.project_id.clone()).or_default();
@@ -1270,12 +1132,12 @@ fn counts_in(document: &Value) -> Option<HashMap<String, SessionCounts>> {
 mod tests {
     use super::*;
     use crate::services::composer::Effort;
+    use crate::services::ui_state::keys;
     use crate::services::ui_state::tests::{client, reply, router};
-    use crate::services::ui_state::{keys, UI_STATE_PATH};
     use mobile_link::client::testing::{
         default_answer, ok, streaming, subscription_id, FakeDesk, Push, Received,
     };
-    use mobile_link::client::{API_GENERATION, MESSAGE_PARTS_CAPABILITY};
+    use mobile_link::wire::{API_GENERATION, MESSAGE_PARTS_CAPABILITY, SESSION_LIST_CAPABILITY};
 
     fn task(id: &str, project: &str, title: &str, updated: &str) -> Value {
         json!({
@@ -1319,10 +1181,10 @@ mod tests {
                 &r.id,
                 json!({"capabilities": [MESSAGE_PARTS_CAPABILITY, SESSION_LIST_CAPABILITY], "apiGeneration": API_GENERATION}),
             )],
-            (_, Some(("GET", UI_STATE_PATH))) => {
+            (_, Some(("GET", "/rpc/ui-state"))) => {
                 reply(r, 200, json!({"ui_state": ui_state.lock().unwrap().clone()}))
             }
-            (_, Some(("PUT", UI_STATE_PATH))) => {
+            (_, Some(("PUT", "/rpc/ui-state"))) => {
                 let mut state = ui_state.lock().unwrap();
                 for (key, value) in r.params["body"].as_object().unwrap() {
                     state[key] = value.clone();
@@ -1331,7 +1193,7 @@ mod tests {
             }
             (_, Some(("GET", "/rpc/projects"))) => reply(r, 200, json!({"projects": []})),
             (_, Some(("GET", "/rpc/executor/profile"))) => reply(r, 200, json!({"profile": {"executor": "CODEX"}})),
-            (_, Some(("GET", SESSION_LIST_PATH))) => {
+            (_, Some(("GET", "/rpc/session-list"))) => {
                 let query = &r.params["query"];
                 if query["ids"].is_string() {
                     reply(r, 200, json!({"sessions": [task("pinned", "p1", "Pinned elsewhere", "2026-11-01T00:00:00Z")], "total": 1}))
@@ -1477,6 +1339,40 @@ mod tests {
         sessions.client.link().stop();
     }
 
+    /// The desktop drops a list operation it cannot apply and applies the rest
+    /// of the frame, so one stale update never freezes the list.
+    #[tokio::test(start_paused = true)]
+    async fn an_unapplicable_list_operation_does_not_hold_back_the_rest_of_its_frame() {
+        let desk = FakeDesk::new();
+        desk.answer(default_answer);
+        let (_, sessions) = services(client(&desk).await);
+        sessions.start();
+        eventually("subscribed", || !desk.received("subscribe").is_empty()).await;
+        let subscribe = desk.received("subscribe")[0].clone();
+        push_patch(
+            &desk,
+            &subscribe,
+            json!([{"op": "replace", "path": "/tasks", "value": {
+                "s1": task("s1", "p1", "Checkout flow", "2026-12-03T00:00:00Z"),
+            }}]),
+        );
+        eventually("snapshot", || sessions.snapshot().received).await;
+        push_patch(
+            &desk,
+            &subscribe,
+            json!([
+                {"op": "replace", "path": "/tasks/gone/title", "value": "Renamed"},
+                {"op": "add", "path": "/tasks/s2", "value": task("s2", "p1", "Payments", "2026-12-04T00:00:00Z")},
+            ]),
+        );
+        eventually("the new session", || {
+            sessions.snapshot().sessions.len() == 2
+        })
+        .await;
+        assert_eq!(sessions.snapshot().sessions[0].id, "s2");
+        sessions.client.link().stop();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn archiving_stops_the_run_and_a_missing_run_counts_as_stopped() {
         let desk = FakeDesk::new();
@@ -1531,7 +1427,7 @@ mod tests {
         });
         let (_, sessions) = services(client(&desk).await);
         let mut runtime = RuntimeChoice::new(AgentKind::claude_code());
-        runtime.model = Some("Opus 5.5".into());
+        runtime.model = Some("Opus".into());
         runtime.effort = Some(Effort::High);
         let started = sessions
             .start_session(NewSessionRequest {
@@ -1577,7 +1473,7 @@ mod tests {
         assert_eq!(message["selected_skill_ids"], json!(["sk-1"]));
         assert_eq!(
             message["context_refs"],
-            json!([{"kind": "file", "path": "src/a.rs", "mode": "link"}])
+            json!([{"kind": "file", "task_id": null, "target_task_id": null, "session_id": null, "target_session_id": null, "path": "src/a.rs", "branch": null, "mode": "link", "label": null, "metadata": null}])
         );
         let error = sessions
             .start_session(NewSessionRequest {
@@ -1610,7 +1506,7 @@ mod tests {
                     reply(r, 409, json!({"message": "running"}))
                 }
             }
-            Some(("PUT", UI_STATE_PATH)) => {
+            Some(("PUT", "/rpc/ui-state")) => {
                 reply(r, 200, json!({"ui_state": r.params["body"].clone()}))
             }
             _ => default_answer(r),
@@ -1633,35 +1529,22 @@ mod tests {
     }
 
     #[test]
-    fn patches_set_missing_members_and_name_what_they_touch() {
-        let mut document = json!({});
-        patch::apply(
-            &mut document,
-            &[json!({"op": "replace", "path": "/tasks", "value": {"a/b": 1}})],
-        )
-        .unwrap();
-        patch::apply(
-            &mut document,
-            &[json!({"op": "add", "path": "/tasks/c", "value": 2})],
-        )
-        .unwrap();
-        assert_eq!(document, json!({"tasks": {"a/b": 1, "c": 2}}));
-        assert!(patch::removes_absent_member(
-            &json!({"op": "remove", "path": "/tasks/x"}),
-            &document
-        ));
-        assert!(!patch::removes_absent_member(
-            &json!({"op": "remove", "path": "/tasks/a~1b"}),
-            &document
-        ));
+    fn a_patch_names_the_tasks_it_touches() {
         assert_eq!(
-            patch::touched_task_ids(&[
-                json!({"path": "/tasks/a~1b/title"}),
-                json!({"path": "/counts/p"})
-            ]),
+            touched_task_ids(&json!([
+                {"op": "replace", "path": "/tasks/a~1b/title", "value": "t"},
+                {"op": "replace", "path": "/counts/p", "value": {"live": 1, "archived": 0}}
+            ])),
             Some(vec!["a/b".to_owned()])
         );
-        assert_eq!(patch::touched_task_ids(&[json!({"path": "/tasks"})]), None);
+        assert_eq!(
+            touched_task_ids(&json!([{"op": "replace", "path": "/tasks", "value": {}}])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_window_asks_for_pins_and_held_sessions() {
         let mut window = SessionListWindow::default();
         window.extend("p", window.next_page("p"));
         window.hold("h1");

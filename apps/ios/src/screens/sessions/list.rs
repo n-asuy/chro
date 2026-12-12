@@ -1,6 +1,5 @@
-//! The left panel as the app's root screen: the list tools, New chat, and
-//! the Pinned / Projects / Chats sections (SwiftUI app:
-//! Sessions/SessionListScreen.swift and SessionRowView.swift).
+//! The left panel as the app's root screen: the list tools, New chat, and the
+//! Pinned / Projects / Chats sections.
 use super::layout::{preview, relative_time, ProjectGroup, SessionListRow};
 use super::palette::SearchPalette;
 use super::sheets::{ArchiveSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu, SortSheet};

@@ -1,5 +1,5 @@
-//! The phone's `UserDefaults` and Keychain, with the SwiftUI app's keys,
-//! service and item attributes.
+//! The phone's `UserDefaults` and Keychain, with the keys, service and item
+//! attributes the app's earlier releases wrote, so an update keeps them.
 use super::{CredentialError, Defaults, TokenStore};
 use core_foundation::base::{CFType, CFTypeRef, OSStatus, TCFType};
 use core_foundation::boolean::CFBoolean;

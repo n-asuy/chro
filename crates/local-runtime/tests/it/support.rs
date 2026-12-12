@@ -1,5 +1,5 @@
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, RuntimeOptions};
+use local_runtime::RuntimeOptions;
 use std::{ffi::OsString, path::Path};
 
 static ENVIRONMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -39,7 +39,6 @@ pub fn configure(temp: &tempfile::TempDir) {
 }
 pub async fn bootstrap_runtime(temp: &tempfile::TempDir) -> LocalRuntime {
     LocalRuntime::bootstrap(RuntimeOptions {
-        user_id: "test-user".into(),
         db_path: Some(temp.path().join("test.db")),
     })
     .await

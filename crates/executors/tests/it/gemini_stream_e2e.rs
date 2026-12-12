@@ -7,7 +7,9 @@
 //! events render into the expected conversation entries.
 
 #[cfg(unix)]
-use executors::{ExecutionEnv, Gemini, RepoContext, StandardCodingAgentExecutor};
+use executors::{
+    ExecutionEnv, Gemini, RepoContext, RunOutcome, StandardCodingAgentExecutor, TurnReport,
+};
 #[cfg(unix)]
 use log_types::{
     ActionType, LogEntry, NormalizedEntryType, ToolStatus, extract_normalized_entry_from_patch,
@@ -58,6 +60,10 @@ async fn prompt_travels_over_stdin_and_transcript_normalizes() {
         .await
         .expect("fake gemini never exited");
     let _ = spawned.child.terminate().await;
+    let TurnReport::Protocol(outcome) = spawned.report else {
+        panic!("gemini reports its turn's outcome from its result event");
+    };
+    assert_eq!(outcome.await, Ok(RunOutcome::Succeeded));
 
     let argv = std::fs::read_to_string(&argv_file).expect("fake recorded argv");
     let argv: Vec<&str> = argv.lines().collect();

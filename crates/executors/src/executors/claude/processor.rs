@@ -89,7 +89,7 @@ impl ClaudeLogProcessor {
     ) {
         let current_dir_clone = current_dir.to_owned();
         tokio::spawn(async move {
-            let mut stream = msg_store.history_plus_stream();
+            let mut stream = msg_store.follow();
             let mut buffer = String::new();
             let worktree_path = current_dir_clone.to_string_lossy().to_string();
             let mut session_id_extracted = false;
@@ -616,7 +616,7 @@ impl ClaudeLogProcessor {
             },
             ActionType::PlanPresentation { plan } => plan.clone(),
             ActionType::TodoManagement { .. } => "TODO list updated".to_string(),
-            ActionType::Other { description: _ } => match tool_data {
+            ActionType::Other { description: _ } | ActionType::Unknown => match tool_data {
                 ClaudeToolData::LS { path } => {
                     let relative_path = make_path_relative(path, worktree_path);
                     if relative_path.is_empty() {
@@ -1233,7 +1233,9 @@ fn format_model_display_name(model_id: &str) -> String {
 }
 
 fn extract_version_from_model_id(model_id: &str) -> Option<String> {
-    let cleaned = model_id
+    let base = model_id.split(['[', ':']).next().unwrap_or(model_id);
+    let base = base.rsplit('/').next().unwrap_or(base);
+    let cleaned = base
         .replace("claude-", "")
         .replace("-opus", " ")
         .replace("-sonnet", " ")
@@ -1244,7 +1246,11 @@ fn extract_version_from_model_id(model_id: &str) -> Option<String> {
         .replace("haiku-", " ")
         .replace("fable-", " ");
 
-    let parts: Vec<&str> = cleaned.split_whitespace().next()?.split('-').collect();
+    let parts: Vec<&str> = cleaned
+        .split_whitespace()
+        .next()?
+        .split(['-', '.'])
+        .collect();
 
     for (i, part) in parts.iter().enumerate() {
         if let Ok(major) = part.parse::<u32>() {
@@ -2141,6 +2147,11 @@ mod tests {
         assert_eq!(format_model_display_name("claude-sonnet-5"), "Sonnet 5");
         assert_eq!(format_model_display_name("claude-sonnet-5-5"), "Sonnet 5.5");
         assert_eq!(format_model_display_name("claude-haiku-5-5"), "Haiku 5.5");
+        assert_eq!(format_model_display_name("claude-opus-5-5[1m]"), "Opus 5.5");
+        assert_eq!(
+            format_model_display_name("anthropic/claude-opus-5.5:batch"),
+            "Opus 5.5"
+        );
         assert_eq!(
             format_model_display_name("claude-haiku-5-5-20261101"),
             "Haiku 5.5"

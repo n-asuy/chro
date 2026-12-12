@@ -1,7 +1,6 @@
-//! The dock's Files panel (SwiftUI app: Files/FilesPanel.swift;
-//! file-tree-panel.tsx, file-tree.tsx). A session with a worktree shows that
-//! worktree read-only, as Changed or All files; otherwise the project's main
-//! checkout with New file and New folder.
+//! The dock's Files panel (file-tree-panel.tsx, file-tree.tsx). A session with
+//! a worktree shows that worktree read-only, as Changed or All files; otherwise
+//! the project's main checkout with New file and New folder.
 mod menu;
 mod search;
 
@@ -667,7 +666,7 @@ impl Render for FilesPanel {
     }
 }
 
-/// The delete confirmation (the desktop's dialog; SwiftUI's confirmation dialog).
+/// The delete confirmation (the desktop's dialog).
 struct DeleteConfirmation {
     panels: Rc<Panels>,
     context: DockContext,

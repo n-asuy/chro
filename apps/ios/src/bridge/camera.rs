@@ -1,5 +1,4 @@
-//! The back camera reading QR codes (the SwiftUI app's QRScannerView.swift
-//! and `CameraPermission`).
+//! The back camera reading QR codes.
 //!
 //! # API
 //!

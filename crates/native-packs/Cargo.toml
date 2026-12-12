@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+fs2.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,10 +22,6 @@ minisign-verify = "=0.2.5"
 core-foundation = "0.10"
 security-framework = "=3.7.0"
 security-framework-sys = "2.17"
-
-[target.'cfg(windows)'.dependencies]
-# The Authenticode check runs PowerShell; no other platform starts a child.
-process = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

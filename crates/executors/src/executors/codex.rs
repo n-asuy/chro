@@ -3,6 +3,7 @@
 //! This module provides the integration with OpenAI's Codex CLI agent through
 //! the `codex app-server` JSON-RPC interface.
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod client;
 pub mod jsonrpc;
 pub mod mcp_approval;
@@ -26,25 +27,23 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum_macros::AsRefStr;
-use tokio::process::Command;
 use ts_rs::TS;
 
 use self::{
     client::{AppServerClient, LogWriter, ThreadForkRequest, ThreadStartRequest},
-    jsonrpc::ExitSignalSender,
     normalize_logs::normalize_logs,
 };
 use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder, CommandParts, apply_overrides},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
-        AppendPrompt, AvailabilityInfo, CancellationToken, ExecutorError, ExecutorExitResult,
-        SpawnedChild, StandardCodingAgentExecutor,
+        AppendPrompt, AvailabilityInfo, CancellationToken, ExecutorError, OutcomeSender,
+        RunOutcome, SpawnedChild, StandardCodingAgentExecutor, TurnReport,
     },
     session_title,
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
     stdout_dup::create_stdout_pipe_writer,
 };
 
@@ -53,36 +52,33 @@ use crate::{
 /// Resolved from the Codex CLI manifest (`CODEX_HOME` env var, otherwise
 /// `~/.codex`). Returns `None` when the user has no home directory.
 pub fn codex_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::CODEX)
+    crate::BaseCodingAgent::Codex.spec().config_home()
 }
 
 /// Query without starting a thread or sending a prompt. The process is killed
 /// on timeout/cancellation and never leaves a helper server behind.
 pub async fn list_model_pages() -> Result<Vec<Value>, ExecutorError> {
-    let invocation = CommandBuilder::for_manifest(&cli_manifest::CODEX)
-        .extend_params(["app-server"])
-        .build_initial()?
-        .into_resolved()
-        .await?;
-    let mut child = process::tokio_command(invocation.program)
-        .args(invocation.args)
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut child = spawn_agent(
+        CommandBuilder::for_manifest(&cli_manifest::CODEX)
+            .extend_params(["app-server"])
+            .build_initial()?,
+        None,
+        EnvPolicy::helper(),
+        StdioPlan::rpc_helper(),
+    )
+    .await?;
     let client = AppServerClient::new(
         LogWriter::new(tokio::io::sink()),
         None,
         false,
         CancellationToken::new(),
     );
-    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let (outcome, _) = OutcomeSender::channel();
     let peer = jsonrpc::JsonRpcPeer::spawn(
-        child.stdin.take().expect("piped stdin"),
-        child.stdout.take().expect("piped stdout"),
+        child.inner().stdin.take().expect("piped stdin"),
+        child.inner().stdout.take().expect("piped stdout"),
         client.clone(),
-        ExitSignalSender::new(tx),
+        outcome,
     );
     client.connect(peer);
     let result = async {
@@ -161,17 +157,7 @@ pub enum AskForApproval {
 /// (`model_reasoning_effort`) and Claude Code (`--effort`). Each model supports
 /// a subset: `ultra` is Codex-only, and the desktop picker only offers the
 /// levels a model advertises.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, TS, JsonSchema, AsRefStr)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-    Ultra,
-}
+pub use agent_identity::ReasoningEffort;
 
 /// Model reasoning summary style
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS, JsonSchema, AsRefStr)]
@@ -374,22 +360,13 @@ impl Codex {
         resume_session: Option<&str>,
     ) -> Result<SpawnedChild, ExecutorError> {
         let combined_prompt = self.append_prompt.combine_prompt(prompt);
-        let Invocation {
-            program: program_path,
-            args,
-        } = command_parts.into_resolved().await?;
-
-        let mut process = process::tokio_command(program_path);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args);
-        apply_environment(&mut process, env);
-
-        let mut child = process::group(&mut process).spawn()?;
+        let mut child = spawn_agent(
+            command_parts,
+            Some(current_dir),
+            codex_policy(EnvPolicy::session(env)),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         let child_stdout = child.inner().stdout.take().ok_or_else(|| {
             ExecutorError::Io(std::io::Error::other("Codex app server missing stdout"))
@@ -399,7 +376,7 @@ impl Codex {
         })?;
 
         let new_stdout = create_stdout_pipe_writer(&mut child)?;
-        let (exit_signal_tx, exit_signal_rx) = tokio::sync::oneshot::channel();
+        let (outcome, outcome_rx) = OutcomeSender::channel();
 
         let params = self.build_new_conversation_params(current_dir);
         let resume_session = resume_session.map(|s| s.to_string());
@@ -411,7 +388,6 @@ impl Codex {
         let cancel = CancellationToken::new();
         let cancel_for_client = cancel.clone();
         tokio::spawn(async move {
-            let exit_signal_tx = ExitSignalSender::new(exit_signal_tx);
             let log_writer = LogWriter::new(new_stdout);
             if let Err(err) = Self::launch_codex_app_server(
                 params,
@@ -420,7 +396,7 @@ impl Codex {
                 child_stdout,
                 child_stdin,
                 log_writer.clone(),
-                exit_signal_tx.clone(),
+                outcome.clone(),
                 approvals,
                 auto_approve,
                 cancel_for_client,
@@ -438,10 +414,6 @@ impl Codex {
                             .log_raw(&normalize_logs::Error::auth_required(message.clone()).raw())
                             .await
                             .ok();
-                        exit_signal_tx
-                            .send_exit_signal(ExecutorExitResult::Failure)
-                            .await;
-                        return;
                     }
                     _ => {
                         tracing::error!("Codex spawn error: {}", err);
@@ -451,15 +423,15 @@ impl Codex {
                             .ok();
                     }
                 }
-                exit_signal_tx
-                    .send_exit_signal(ExecutorExitResult::Failure)
-                    .await;
+                outcome.report(RunOutcome::Failed {
+                    reason: err.to_string(),
+                });
             }
         });
 
         Ok(SpawnedChild {
             child: child.into(),
-            exit_signal: Some(exit_signal_rx),
+            report: TurnReport::Protocol(outcome_rx),
             cancel: Some(cancel),
             stop_grace: None,
         })
@@ -473,14 +445,14 @@ impl Codex {
         child_stdout: tokio::process::ChildStdout,
         child_stdin: tokio::process::ChildStdin,
         log_writer: LogWriter,
-        exit_signal_tx: ExitSignalSender,
+        outcome: OutcomeSender,
         approvals: Option<Arc<dyn ExecutorApprovalService>>,
         auto_approve: bool,
         cancel: CancellationToken,
     ) -> Result<(), ExecutorError> {
         let client = AppServerClient::new(log_writer, approvals, auto_approve, cancel);
         let rpc_peer =
-            jsonrpc::JsonRpcPeer::spawn(child_stdin, child_stdout, client.clone(), exit_signal_tx);
+            jsonrpc::JsonRpcPeer::spawn(child_stdin, child_stdout, client.clone(), outcome);
         client.connect(rpc_peer);
         client.initialize().await?;
         let auth_status = client.get_auth_status().await?;
@@ -556,7 +528,7 @@ impl StandardCodingAgentExecutor for Codex {
     }
 
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        codex_home().map(|home| home.join("config.toml"))
+        crate::BaseCodingAgent::Codex.spec().mcp_config_path()
     }
 
     async fn generate_session_name(
@@ -564,18 +536,31 @@ impl StandardCodingAgentExecutor for Codex {
         request: &str,
         env: &ExecutionEnv,
     ) -> Result<Option<session_title::SessionName>, ExecutorError> {
-        let Invocation { program, args } = CommandBuilder::for_manifest(&cli_manifest::CODEX)
+        let command = CommandBuilder::for_manifest(&cli_manifest::CODEX)
             .extend_params(self.title_params())
-            .build_initial()?
-            .into_resolved()
-            .await?;
+            .build_initial()?;
+        session_title::generate(
+            command,
+            codex_policy(EnvPolicy::shared(&env.clone().with_profile(&self.cmd))),
+            request,
+        )
+        .await
+    }
 
-        let mut process = process::tokio_command(program);
-        // A directory that belongs to no project, so the call reads nothing
-        // of the workspace.
-        process.current_dir(std::env::temp_dir()).args(&args);
-        apply_environment(&mut process, &env.clone().with_profile(&self.cmd));
-        session_title::generate(process, request).await
+    async fn generate_commit_message(
+        &self,
+        request: &str,
+        env: &ExecutionEnv,
+    ) -> Result<Option<String>, ExecutorError> {
+        let command = CommandBuilder::for_manifest(&cli_manifest::CODEX)
+            .extend_params(self.title_params())
+            .build_initial()?;
+        crate::commit_message::generate(
+            command,
+            codex_policy(EnvPolicy::shared(&env.clone().with_profile(&self.cmd))),
+            request,
+        )
+        .await
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {
@@ -609,12 +594,12 @@ impl StandardCodingAgentExecutor for Codex {
 
 /// The environment every Codex process chro starts runs in: quiet output,
 /// then the run's own variables.
-fn apply_environment(process: &mut Command, env: &ExecutionEnv) {
-    process
-        .env("NODE_NO_WARNINGS", "1")
-        .env("NO_COLOR", "1")
-        .env("RUST_LOG", "error");
-    env.apply_to_command(process);
+fn codex_policy(policy: EnvPolicy) -> EnvPolicy {
+    policy.defaults(&[
+        ("NODE_NO_WARNINGS", "1"),
+        ("NO_COLOR", "1"),
+        ("RUST_LOG", "error"),
+    ])
 }
 
 #[cfg(test)]
@@ -646,6 +631,7 @@ mod tests {
             (ReasoningEffort::Xhigh, "xhigh"),
             (ReasoningEffort::Max, "max"),
             (ReasoningEffort::Ultra, "ultra"),
+            (ReasoningEffort::Persistent, "persistent"),
         ];
         for (effort, wire) in all {
             assert_eq!(effort.as_ref(), wire);

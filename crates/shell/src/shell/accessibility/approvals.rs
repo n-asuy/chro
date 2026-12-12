@@ -13,11 +13,11 @@ impl ChroShell {
     ) {
         use crate::accessibility::{LogicalRect, NodeState};
         use accesskit::{Action, Role};
-        for prompt in self.approvals_for_tab(tab_id) {
+        for prompt in self.approvals_for_tab(tab_id, cx) {
             let id = prompt.approval_id().to_owned();
             let key = format!("approval:{id}");
             let rect_for = |control: &str| {
-                self.session_state
+                self.session_ui
                     .approval_control_geometries
                     .get(control)
                     .map(|rect| {
@@ -31,7 +31,7 @@ impl ChroShell {
                     .unwrap_or(bounds)
             };
             let bounds = rect_for(&key);
-            let disabled = self.session_state.approval_submitting.contains(&id);
+            let disabled = self.session_ui.approval_submitting.contains(&id);
             let group = tree.add_container(
                 parent,
                 &key,
@@ -41,7 +41,7 @@ impl ChroShell {
             );
             match prompt {
                 ApprovalPrompt::Questions { questions, .. } => {
-                    let Some(flow) = self.session_state.approval_flows.get(&id) else {
+                    let Some(flow) = self.session_ui.approval_flows.get(&id) else {
                         continue;
                     };
                     let Some(question) = questions.get(flow.index) else {
@@ -61,7 +61,7 @@ impl ChroShell {
                     );
                     for (row, option) in question.options.iter().enumerate() {
                         let rect = self
-                            .session_state
+                            .session_ui
                             .approval_row_geometries
                             .get(&(id.to_owned(), flow.index, row))
                             .map(|rect| {
@@ -95,7 +95,7 @@ impl ChroShell {
                         );
                     }
                     let other = self
-                        .session_state
+                        .session_ui
                         .approval_other_inputs
                         .get(&id)
                         .map(|input| input.read(cx).content().to_owned())
@@ -110,19 +110,6 @@ impl ChroShell {
                         format!("{key}:other"),
                         disabled,
                     );
-                    if !question.multi_select && !answer.other.trim().is_empty() {
-                        tree.add_button(
-                            group,
-                            format!("{key}:other-submit"),
-                            self.text(T::QuestionFinish),
-                            rect_for(&format!("{key}:other-submit")),
-                            format!("{key}:other-submit"),
-                            NodeState {
-                                disabled,
-                                ..NodeState::default()
-                            },
-                        );
-                    }
                     if flow.index > 0 {
                         tree.add_button(
                             group,
@@ -136,36 +123,30 @@ impl ChroShell {
                             },
                         );
                     }
+                    if flow.index + 1 < questions.len() {
+                        tree.add_button(
+                            group,
+                            format!("{key}:forward"),
+                            self.question_action_label(flow.action(questions.len())),
+                            rect_for(&format!("{key}:forward")),
+                            format!("{key}:forward"),
+                            NodeState {
+                                disabled,
+                                ..NodeState::default()
+                            },
+                        );
+                    }
                     tree.add_button(
                         group,
-                        format!("{key}:skip"),
-                        self.locale().text(M::OnboardingSkip),
-                        rect_for(&format!("{key}:skip")),
-                        format!("{key}:skip"),
+                        format!("{key}:action"),
+                        self.question_action_label(flow.action(questions.len())),
+                        rect_for(&format!("{key}:action")),
+                        format!("{key}:action"),
                         NodeState {
                             disabled,
                             ..NodeState::default()
                         },
                     );
-                    if question.multi_select {
-                        tree.add_button(
-                            group,
-                            format!("{key}:continue"),
-                            if flow.index + 1 == questions.len() {
-                                self.text(T::QuestionFinish)
-                            } else {
-                                self.text(T::RecoveryContinue)
-                            },
-                            rect_for(&format!("{key}:continue")),
-                            format!("{key}:continue"),
-                            NodeState {
-                                disabled: disabled
-                                    || (answer.selected.is_empty()
-                                        && answer.other.trim().is_empty()),
-                                ..NodeState::default()
-                            },
-                        );
-                    }
                 }
                 ApprovalPrompt::Mcp { prompt, .. } => {
                     tree.add(
@@ -227,7 +208,7 @@ impl ChroShell {
             }
             let control = self.approval_focused_control(&id, window);
             let other_focused = self
-                .session_state
+                .session_ui
                 .approval_other_inputs
                 .get(&id)
                 .is_some_and(|input| input.read(cx).focus_handle().is_focused(window));
@@ -251,15 +232,15 @@ impl ChroShell {
         let Some((id, action)) = control.split_once(':') else {
             return false;
         };
-        let Some((_, prompt)) = self.approval_prompt_by_id(id) else {
+        let Some((_, prompt)) = self.approval_prompt_by_id(id, cx) else {
             return true;
         };
-        if self.session_state.approval_submitting.contains(id) {
+        if self.session_ui.approval_submitting.contains(id) {
             return true;
         }
         if event.action == accesskit::Action::Focus {
             if action == "other" {
-                if let Some(input) = self.session_state.approval_other_inputs.get(id) {
+                if let Some(input) = self.session_ui.approval_other_inputs.get(id) {
                     input.read(cx).focus_handle().focus(window, cx);
                 }
             } else {
@@ -271,7 +252,7 @@ impl ChroShell {
         if action == "other" && event.action == accesskit::Action::SetValue {
             if let Some(value) = event.value.as_ref() {
                 self.set_question_approval_other(id, value.clone(), cx);
-                if let Some(input) = self.session_state.approval_other_inputs.get(id) {
+                if let Some(input) = self.session_ui.approval_other_inputs.get(id) {
                     input.update(cx, |input, cx| input.set_content(value.clone(), cx));
                 }
             }
@@ -282,9 +263,7 @@ impl ChroShell {
         }
         match action {
             "back" => self.back_question_approval(id, cx),
-            "skip" => self.skip_question_approval(id, cx),
-            "continue" => self.continue_question_approval(id, cx),
-            "other-submit" => self.submit_question_other(id, cx),
+            "forward" | "action" => self.run_question_action(id, cx),
             "allow" => self.decide_guarded_approval(id, true, cx),
             "deny" => self.decide_guarded_approval(id, false, cx),
             _ => {
@@ -294,7 +273,7 @@ impl ChroShell {
                 match (prompt, row) {
                     (ApprovalPrompt::Questions { questions, .. }, Some(row)) => {
                         if let Some(option) = self
-                            .session_state
+                            .session_ui
                             .approval_flows
                             .get(id)
                             .and_then(|flow| questions.get(flow.index))

@@ -1,5 +1,10 @@
 name: iOS Check
 
+# The phone app (apps/ios, package `ios`) on macOS: its tests against the
+# platform's own frameworks, then the device build packaged and checked as
+# testflight.sh packages it. The device Clippy of the iOS-only bridges runs in
+# check.yml on every change.
+#
 # Tags are left out: path filters do not apply to them, and the commit a release
 # tag points at was already checked on its branch.
 on:
@@ -8,17 +13,14 @@ on:
       - main
     paths:
       - "apps/ios/**"
-      - "crates/mobile-link/**"
-      - "crates/server/**"
-      - "crates/server-contract/**"
+      # Crates the app links, and the test that reads the titling call's icons.
+      - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      # build.rs records the desktop release; the app embeds the changelog.
       - "apps/desktop/Cargo.toml"
       - "scripts/release-metadata.json"
       - "CHANGELOG.md"
-      # Bundled into the app by project.yml.
-      - "crates/server/src/routes/rpc/preview_link_bridge.js"
-      - "crates/server/src/routes/rpc/preview_annotation_overlay.js"
       - ".github/workflows/ios-check.yml"
       - ".github/actions/setup-ios-toolchain/**"
   workflow_dispatch:
@@ -30,6 +32,12 @@ concurrency:
   group: ios-check-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  VORPAL_SSH_PRIVATE_KEY: ${{ secrets.VORPAL_SSH_PRIVATE_KEY }}
+  # The app's MinimumOSVersion (apps/ios/bundle/Info.plist).
+  IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+
 jobs:
   # Needs Xcode. With a self-hosted Linux runner configured, this check runs in
   # the public repository, where hosted macOS runners are free.
@@ -37,67 +45,46 @@ jobs:
     if: ${{ !vars.SELF_HOSTED_RUNNER }}
     runs-on: macos-26
     timeout-minutes: 120
-    env:
-      # A simulator the runner image ships with the pinned Xcode's runtime.
-      DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5
-    defaults:
-      run:
-        working-directory: apps/ios
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Validate the shared release version
         run: |
-          version="$(plutil -extract version raw -o - ../../scripts/release-metadata.json)"
-          desktop_version="$(sed -n 's/^version = "\([^" ]*\)"/\1/p' ../desktop/Cargo.toml | head -1)"
+          version="$(plutil -extract version raw -o - scripts/release-metadata.json)"
+          desktop_version="$(sed -n 's/^version = "\([^" ]*\)"/\1/p' apps/desktop/Cargo.toml | head -1)"
           test -n "$version"
           test "$version" = "$desktop_version"
 
       - name: Setup iOS toolchain
         uses: ./.github/actions/setup-ios-toolchain
 
-      - name: Test the release check of archives
-        run: scripts/verify-archive.test.sh
-
-      - name: Test ChroKit
-        run: swift test --package-path ChroKit
-
-      - name: Generate the project
-        run: xcodegen generate
-
-      - name: Build for the simulator
-        run: |
-          xcodebuild build-for-testing -quiet \
-            -project ChroMobile.xcodeproj -scheme ChroMobile -configuration Debug \
-            -destination "$DESTINATION" -derivedDataPath build/dd
-
-      - name: Run the fixture UI tests
-        run: |
-          xcodebuild test-without-building \
-            -project ChroMobile.xcodeproj -scheme ChroMobile -configuration Debug \
-            -destination "$DESTINATION" -derivedDataPath build/dd \
-            -parallel-testing-enabled NO -resultBundlePath build/ui-tests.xcresult
-
-      # LiveDesktopUITests drives a real desktop and skips itself without one. A live
-      # test that ran here means its guard broke; no live tests means it was renamed.
-      - name: Verify the live suite skipped
-        run: |
-          xcrun xcresulttool get test-results tests --path build/ui-tests.xcresult > build/ui-tests.json
-          jq -r '
-            [.. | objects | select(.nodeType? == "Test Suite" and .name == "LiveDesktopUITests")
-              | .. | objects | select(.nodeType? == "Test Case")] as $live
-            | [$live[] | select(.result != "Skipped") | .name] as $ran
-            | if ($live | length) == 0 then "LiveDesktopUITests is not in the results\n" | halt_error(1)
-              elif ($ran | length) > 0 then "Live tests ran: \($ran | join(", "))\n" | halt_error(1)
-              else "\($live | length) live tests skipped" end
-          ' build/ui-tests.json
-
-      - name: Upload the test results
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          name: ios-ui-tests
-          path: apps/ios/build/ui-tests.xcresult
-          if-no-files-found: ignore
-          retention-days: 7
+          targets: aarch64-apple-ios
+
+      - name: Configure framework repository key
+        if: env.VORPAL_SSH_PRIVATE_KEY != ''
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ env.VORPAL_SSH_PRIVATE_KEY }}
+
+      - name: Use public HTTPS without a framework key
+        if: env.VORPAL_SSH_PRIVATE_KEY == ''
+        run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the app
+        run: cargo test --locked -p ios --all-targets
+
+      - name: Build for devices
+        run: |
+          cargo build --locked -p ios --bin chro-ios --target aarch64-apple-ios --profile preview \
+            --message-format=json-render-diagnostics > build-messages.json
+          executable="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "chro-ios") | .executable // empty' build-messages.json | tail -1)"
+          test -x "$executable"
+          echo "EXECUTABLE=$executable" >> "$GITHUB_ENV"
+
+      - name: Package and check the app as TestFlight receives it
+        run: apps/ios/scripts/bundle-app.sh --device --build-number "${{ github.run_number }}" "$EXECUTABLE" "$RUNNER_TEMP/Chro.app"

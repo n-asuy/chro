@@ -137,13 +137,10 @@ fn backend_tick(tick: u64) -> BackendState {
     BackendState::Failed(format!("test revision {tick}"))
 }
 
-fn save_operation(project_id: ProjectId, relative_path: &str) -> WorkspaceFileOperation {
-    WorkspaceFileOperation::SaveFile {
-        workspace_root: None,
-        scope: WorkspaceScope::Project(project_id),
+fn file_write_operation(project_id: ProjectId, relative_path: &str) -> WorkspaceFileOperation {
+    WorkspaceFileOperation::CreateFile {
+        project_id,
         relative_path: relative_path.into(),
         content: "edited".into(),
-        revision: 2,
-        expected_revision: None,
     }
 }

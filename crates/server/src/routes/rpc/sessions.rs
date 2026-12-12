@@ -2,30 +2,26 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    routing::{get, patch, post},
+    routing::get,
     Json, Router,
 };
 use chrono::{DateTime, Utc};
 use db::{
-    models::{AgentProfile, ProjectRecord, TaskRecord, TaskRun, TaskSession},
+    models::{ProjectRecord, TaskRecord},
     types::RunStatus,
 };
-use runtime::canonicalize_path;
-use serde::{Deserialize, Serialize};
+use local_runtime::canonicalize_path;
+pub(crate) use server_contract::{
+    SessionSummaryEntry, SessionsResponse, TasksResponse, WorkspaceSessionsQuery,
+};
+
 use sqlx::{Pool, Row, Sqlite};
 use uuid::Uuid;
 
 use crate::{identifiers::resolve_project_id, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/task-sessions", post(create_executor_session))
-        .route(
-            "/task-sessions/:id/external",
-            patch(update_session_external_id),
-        )
-        .route("/projects/:project_id/sessions", get(list_project_sessions))
+    Router::new().route("/projects/:project_id/sessions", get(list_project_sessions))
 }
 
 /// Router for workspace-scoped session queries (mounted separately).
@@ -35,79 +31,12 @@ pub(super) fn sessions_by_workspace_router() -> Router<AppState> {
         .route("/tasks", get(list_tasks_by_workspace))
 }
 
-#[derive(Debug, Serialize)]
-struct SessionEnvelope {
-    session: ExecutorSessionRecord,
-}
-
-#[derive(Debug, Serialize)]
-struct SessionsResponse {
-    sessions: Vec<SessionSummaryEntry>,
-}
-
-#[derive(Debug, Serialize)]
-struct TasksResponse {
-    tasks: Vec<TaskRecord>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateSessionRequest {
-    task_attempt_id: Uuid,
-    execution_process_id: Uuid,
-    prompt: Option<String>,
-}
-
-async fn create_executor_session(
-    State(state): State<AppState>,
-    Json(payload): Json<CreateSessionRequest>,
-) -> Result<Json<SessionEnvelope>, ApiError> {
-    let run = TaskRun::get(state.pool(), payload.task_attempt_id).await?;
-    let agent_id = AgentProfile::ensure_default_desktop_profile(state.pool()).await?;
-    let mut session = TaskSession::new(run.task_id, agent_id, payload.prompt.clone());
-    session.task_run_id = Some(payload.execution_process_id);
-
-    session.insert(state.pool()).await?;
-
-    Ok(Json(SessionEnvelope {
-        session: ExecutorSessionRecord::from_session(
-            &session,
-            payload.task_attempt_id,
-            payload.execution_process_id,
-        ),
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateExternalSessionRequest {
-    session_id: String,
-}
-
-async fn update_session_external_id(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    Json(payload): Json<UpdateExternalSessionRequest>,
-) -> Result<StatusCode, ApiError> {
-    sqlx::query("UPDATE task_sessions SET external_session_id = ?, updated_at = ? WHERE id = ?")
-        .bind(payload.session_id)
-        .bind(Utc::now())
-        .bind(id)
-        .execute(state.pool())
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceSessionsQuery {
-    workspace_path: Option<String>,
-    project_id: Option<Uuid>,
-}
-
 async fn list_sessions_by_workspace(
     State(state): State<AppState>,
     Query(query): Query<WorkspaceSessionsQuery>,
 ) -> Result<Json<SessionsResponse>, ApiError> {
     let project_id = if let Some(id) = query.project_id {
-        Some(id)
+        Some(id.into_uuid())
     } else if let Some(path) = &query.workspace_path {
         let normalized = canonicalize_path(path)
             .await
@@ -132,7 +61,7 @@ async fn list_tasks_by_workspace(
     Query(query): Query<WorkspaceSessionsQuery>,
 ) -> Result<Json<TasksResponse>, ApiError> {
     let project_id = if let Some(id) = query.project_id {
-        Some(id)
+        Some(id.into_uuid())
     } else if let Some(path) = &query.workspace_path {
         let normalized = canonicalize_path(path)
             .await
@@ -149,7 +78,9 @@ async fn list_tasks_by_workspace(
     };
 
     let tasks = TaskRecord::list_by_project(state.pool(), project_id).await?;
-    Ok(Json(TasksResponse { tasks }))
+    Ok(Json(TasksResponse {
+        tasks: super::wire::response(tasks)?,
+    }))
 }
 
 async fn list_project_sessions(
@@ -159,49 +90,6 @@ async fn list_project_sessions(
     let project_id = resolve_project_id(state.pool(), &identifier).await?;
     let sessions = fetch_project_sessions(state.pool(), project_id).await?;
     Ok(Json(SessionsResponse { sessions }))
-}
-
-#[derive(Debug, Serialize)]
-struct ExecutorSessionRecord {
-    id: Uuid,
-    task_attempt_id: Uuid,
-    execution_process_id: Uuid,
-    session_id: Option<String>,
-    prompt: Option<String>,
-    summary: Option<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-}
-
-impl ExecutorSessionRecord {
-    fn from_session(session: &TaskSession, attempt_id: Uuid, execution_process_id: Uuid) -> Self {
-        Self {
-            id: session.id,
-            task_attempt_id: attempt_id,
-            execution_process_id,
-            session_id: session.external_session_id.clone(),
-            prompt: session.prompt.clone(),
-            summary: session.summary.clone(),
-            created_at: session.created_at,
-            updated_at: session.updated_at,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct SessionSummaryEntry {
-    executor_session_id: Uuid,
-    session_id: Option<String>,
-    prompt: Option<String>,
-    summary: Option<String>,
-    task_id: Uuid,
-    task_title: String,
-    task_attempt_id: Uuid,
-    execution_process_id: Uuid,
-    status: RunStatus,
-    exit_code: Option<i32>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
 }
 
 async fn fetch_project_sessions(
@@ -242,15 +130,15 @@ async fn fetch_project_sessions(
         let updated_at: DateTime<Utc> = row.get("session_updated_at");
 
         sessions.push(SessionSummaryEntry {
-            executor_session_id: session_id,
+            executor_session_id: session_id.into(),
             session_id: row.get("external_session_id"),
             prompt: row.get("prompt"),
             summary: row.get("summary"),
-            task_id,
+            task_id: task_id.into(),
             task_title: row.get("task_title"),
-            task_attempt_id: run_id,
-            execution_process_id: run_id,
-            status,
+            task_attempt_id: run_id.into(),
+            execution_process_id: run_id.into(),
+            status: super::wire::response(status)?,
             exit_code,
             created_at,
             updated_at,

@@ -19,7 +19,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use ts_rs::TS;
 
 use super::pi_home;
-use crate::{cli_manifest, command::CommandBuilder, executors::ExecutorError, spawn::Invocation};
+use crate::{
+    cli_manifest,
+    command::CommandBuilder,
+    env::EnvPolicy,
+    executors::ExecutorError,
+    spawn::{StdioPlan, spawn_agent},
+};
 
 /// One selectable pi model. `value` is pi's `provider/id` form (accepted
 /// verbatim by `pi --model`); `label` is the human-facing name.
@@ -148,24 +154,21 @@ async fn query_pi() -> Result<(Vec<PiModelOption>, Option<String>), ExecutorErro
     let command_parts = CommandBuilder::for_manifest(&cli_manifest::PI)
         .extend_params(["--mode", "rpc"])
         .build_initial()?;
-    let Invocation { program, args } = command_parts.into_resolved().await?;
-
-    let mut child = process::tokio_command(&program)
-        .args(&args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .env("NODE_NO_WARNINGS", "1")
-        .env("NO_COLOR", "1")
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(ExecutorError::Io)?;
+    let mut child = spawn_agent(
+        command_parts,
+        None,
+        EnvPolicy::helper().defaults(&[("NODE_NO_WARNINGS", "1"), ("NO_COLOR", "1")]),
+        StdioPlan::rpc_helper(),
+    )
+    .await?;
 
     let mut stdin = child
+        .inner()
         .stdin
         .take()
         .ok_or_else(|| ExecutorError::Io(std::io::Error::other("pi helper missing stdin")))?;
     let stdout = child
+        .inner()
         .stdout
         .take()
         .ok_or_else(|| ExecutorError::Io(std::io::Error::other("pi helper missing stdout")))?;

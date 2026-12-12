@@ -7,6 +7,7 @@
 //! the CLI has no fork primitive, so follow-ups always continue the original
 //! session and the agent does not advertise `SessionFork`.
 
+use crate::agent_spec::AgentExecutionExt;
 pub mod normalize_logs;
 pub mod protocol;
 
@@ -27,16 +28,17 @@ use crate::{
     approvals::ExecutorApprovalService,
     cli_manifest,
     command::{CmdOverrides, CommandBuildError, CommandBuilder},
-    env::ExecutionEnv,
+    env::{EnvPolicy, ExecutionEnv},
     executors::{
         AppendPrompt, AvailabilityInfo, ExecutorError, SpawnedChild, StandardCodingAgentExecutor,
+        TurnReport, report_from_stdout,
     },
-    spawn::Invocation,
+    spawn::{StdioPlan, spawn_agent},
 };
 
 /// Returns the Gemini CLI config directory (`~/.gemini`).
 pub fn gemini_home() -> Option<PathBuf> {
-    cli_manifest::resolve_home(&cli_manifest::GEMINI)
+    crate::BaseCodingAgent::Gemini.spec().config_home()
 }
 
 /// Environment variables the CLI accepts an API key from; either one counts as
@@ -110,36 +112,14 @@ impl Gemini {
             Some(args) => builder.build_follow_up(args)?,
             None => builder.build_initial()?,
         };
-        let Invocation {
-            program: program_path,
-            args,
-        } = command_parts.into_resolved().await?;
-
         let prompt = self.append_prompt.combine_prompt(prompt);
-
-        tracing::info!(
-            program = %program_path.display(),
-            args = ?args,
-            current_dir = %current_dir.display(),
-            is_follow_up = follow_up_args.is_some(),
-            "[Gemini::spawn_internal] spawning headless gemini --prompt"
-        );
-
-        let mut process = process::tokio_command(&program_path);
-        process
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .current_dir(current_dir)
-            .args(&args);
-        // Applied before profile variables so an explicit user override wins.
-        for (key, value) in headless_harness_env() {
-            process.env(key, value);
-        }
-        env.apply_to_command(&mut process);
-
-        let mut child = process::group(&mut process).spawn()?;
+        let mut child = spawn_agent(
+            command_parts,
+            Some(current_dir),
+            EnvPolicy::session(env).defaults(headless_harness_env()),
+            StdioPlan::piped(),
+        )
+        .await?;
 
         // Feed the prompt over stdin, then close it so the CLI sees EOF and
         // begins its turn (see the Claude executor for the rationale).
@@ -154,9 +134,15 @@ impl Gemini {
             drop(child_stdin);
         });
 
+        let report = TurnReport::Protocol(report_from_stdout(
+            &mut child,
+            "gemini",
+            protocol::turn_outcome,
+        )?);
+
         Ok(SpawnedChild {
             child: child.into(),
-            exit_signal: None,
+            report,
             cancel: None,
             stop_grace: None,
         })
@@ -213,7 +199,7 @@ impl StandardCodingAgentExecutor for Gemini {
 
     /// MCP servers live under `mcpServers` in the CLI's user settings file.
     fn default_mcp_config_path(&self) -> Option<PathBuf> {
-        gemini_home().map(|home| home.join("settings.json"))
+        crate::BaseCodingAgent::Gemini.spec().mcp_config_path()
     }
 
     async fn get_availability_info(&self) -> AvailabilityInfo {

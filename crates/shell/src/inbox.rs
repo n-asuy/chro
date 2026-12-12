@@ -1,33 +1,37 @@
 //! Session attention state and stable paging shared by inbox and edge cards.
 use crate::session_read_state::{self, TaskStatusMarker};
+use crate::session_run_state::{SessionActivity, SessionOutcome};
 use backend_protocol::{Task, TaskId, TaskStatus};
 use std::collections::{HashMap, HashSet};
 
 pub use crate::session_card::SessionCardStatus as SessionState;
 
-pub fn card_state(task: &Task) -> SessionState {
-    if task.awaiting_input {
-        SessionState::Waiting
-    } else if task.active_session_id.is_some() {
-        SessionState::Running
-    } else if task.status == TaskStatus::Failed {
-        SessionState::Failed
-    } else {
-        SessionState::Completed
+/// A session card's status: a stopping session still runs.
+pub fn card_state(activity: SessionActivity) -> SessionState {
+    match activity {
+        SessionActivity::NeedsInput => SessionState::Waiting,
+        SessionActivity::Running | SessionActivity::Stopping => SessionState::Running,
+        SessionActivity::Idle(SessionOutcome::Failed) => SessionState::Failed,
+        SessionActivity::Idle(_) => SessionState::Completed,
     }
 }
 
 /// `None` means the session asks for nothing: idle, read or archived. A
 /// `quiet` session (an automation run not delivered to the inbox) reads as
 /// read, but a question it is blocked on still needs the user.
-pub fn session_state(task: &Task, viewed: Option<&str>, quiet: bool) -> Option<SessionState> {
+pub fn session_state(
+    task: &Task,
+    activity: SessionActivity,
+    viewed: Option<&str>,
+    quiet: bool,
+) -> Option<SessionState> {
     if task.status == TaskStatus::Cancelled || task.archived_at.is_some() {
         return None;
     }
-    if task.awaiting_input || task.active_session_id.is_some() {
-        return Some(card_state(task));
+    if activity.is_busy() {
+        return Some(card_state(activity));
     }
-    match session_read_state::marker(task, viewed, quiet) {
+    match session_read_state::marker(task, activity, viewed, quiet) {
         TaskStatusMarker::CompletedUnread => Some(SessionState::Completed),
         TaskStatusMarker::FailedUnread => Some(SessionState::Failed),
         _ => None,
@@ -249,6 +253,7 @@ pub fn key_action(key: &str, modified: bool, composing: bool, at: KeyContext) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_run_state::task_activity;
     fn id(n: u128) -> TaskId {
         TaskId::from_uuid(uuid::Uuid::from_u128(n))
     }
@@ -471,30 +476,38 @@ mod tests {
             "awaiting_input":false,"created_at":"2026-11-17T09:00:00Z","updated_at":"2026-11-17T10:00:00Z","sort_order":0
         })).unwrap();
         assert_eq!(
-            session_state(&task, None, false),
+            session_state(&task, task_activity(&task), None, false),
             Some(SessionState::Completed)
         );
         assert_eq!(
-            session_state(&task, Some("2026-11-17T10:00:01Z"), false),
+            session_state(
+                &task,
+                task_activity(&task),
+                Some("2026-11-17T10:00:01Z"),
+                false
+            ),
             None
         );
         task.status = TaskStatus::Failed;
         assert_eq!(
-            session_state(&task, None, false),
+            session_state(&task, task_activity(&task), None, false),
             Some(SessionState::Failed)
         );
         task.active_session_id = Some(uuid::Uuid::from_u128(3));
         assert_eq!(
-            session_state(&task, None, false),
+            session_state(&task, task_activity(&task), None, false),
             Some(SessionState::Running)
         );
         task.awaiting_input = true;
         assert_eq!(
-            session_state(&task, None, false),
+            session_state(&task, task_activity(&task), None, false),
             Some(SessionState::Waiting)
         );
         task.status = TaskStatus::Cancelled;
-        assert_eq!(session_state(&task, None, false), None);
+        assert_eq!(
+            session_state(&task, task_activity(&task), None, false),
+            None
+        );
     }
     #[test]
     fn a_quiet_session_stays_out_unless_it_asks_or_runs() {
@@ -503,17 +516,17 @@ mod tests {
             "title":"Session","status":"completed","worktree_deleted":false,
             "awaiting_input":false,"created_at":"2026-11-17T09:00:00Z","updated_at":"2026-11-17T10:00:00Z","sort_order":0
         })).unwrap();
-        assert_eq!(session_state(&task, None, true), None);
+        assert_eq!(session_state(&task, task_activity(&task), None, true), None);
         task.status = TaskStatus::Failed;
-        assert_eq!(session_state(&task, None, true), None);
+        assert_eq!(session_state(&task, task_activity(&task), None, true), None);
         task.active_session_id = Some(uuid::Uuid::from_u128(3));
         assert_eq!(
-            session_state(&task, None, true),
+            session_state(&task, task_activity(&task), None, true),
             Some(SessionState::Running)
         );
         task.awaiting_input = true;
         assert_eq!(
-            session_state(&task, None, true),
+            session_state(&task, task_activity(&task), None, true),
             Some(SessionState::Waiting)
         );
     }

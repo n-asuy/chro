@@ -64,6 +64,10 @@ impl Aim {
             Some(row.into())
         }
     }
+    /// A row waits for the pointer to rest before it previews.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn rest(&mut self, now: u64) -> Option<String> {
         if now.saturating_sub(self.moved) >= 100 {
             self.pending.take()

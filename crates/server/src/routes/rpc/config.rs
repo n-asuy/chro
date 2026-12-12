@@ -1,6 +1,13 @@
 //! Preferences and executor configuration endpoints.
 
-use std::collections::{BTreeMap, BTreeSet};
+use server_contract::{
+    AppearanceConfigEnvelope, EditorConfigEnvelope, MergeSettingsEnvelope,
+    NotificationConfigEnvelope, PreferencesEnvelope, PreferencesPayload, UiStateEnvelope,
+    UiStateWriteRevision, UpdateAppearanceConfigRequest, UpdateEditorConfigRequest,
+    UpdateMergeSettingsRequest, UpdateNotificationConfigRequest, UpdatePreferencesRequest,
+};
+
+use server_contract::{PiCredentialMutationResult, PiProviderQuery, SetPiApiKeyRequest};
 
 use axum::{
     extract::{Query, State},
@@ -11,20 +18,22 @@ use axum::{
 };
 use config::{
     settings::{normalize_accent, normalize_merge_template, FONT_SIZES, LINE_HEIGHTS, TAB_SIZES},
-    AppTheme, AppearanceConfig, EditorConfig, LanguagePreference, NotificationConfig,
-    DEFAULT_MERGE_COMMIT_TEMPLATE,
+    AppTheme, AppearanceConfig, DEFAULT_MERGE_COMMIT_TEMPLATE,
 };
 use executors::{
     check_mcp_status, delete_pi_credential, get_install_status_all, list_antigravity_models,
     list_pi_credentials, list_pi_models, load_mcp_config, save_mcp_config, set_pi_api_key,
-    supports_question_tool, validate_launch_args, AntigravityModelOption, BaseCodingAgent,
-    ExecutorConfigs, ExecutorInstallStatusResult, ExecutorProfileId, LaunchArgsError,
-    LoadedMcpConfig, McpConfigPayload, McpStatusResult, PiCredentialInfo, PiModelOption,
-    ReasoningEffort, SavedMcpConfig,
+    supports_question_tool, validate_launch_args, AntigravityModelOption, ExecutorConfigs,
+    ExecutorInstallStatusResult, LaunchArgsError, LoadedMcpConfig, McpConfigPayload,
+    McpStatusResult, PiCredentialInfo, PiModelOption, SavedMcpConfig,
 };
-use runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use server_contract::{
+    AgentLaunchSettingsEnvelope, BaseCodingAgent, ExecutorProfileId, QuestionToolEnvelope,
+    ReasoningEffort, UpdateAgentLaunchSettingsRequest, UpdateQuestionToolRequest,
+};
+use server_contract::{UiStateReadQuery, UiStateWriteQuery};
 
 use crate::{mobile::mcp_redaction, operator::DeviceCaller, ApiError, AppState};
 
@@ -79,31 +88,13 @@ pub(super) fn router() -> Router<AppState> {
         )
 }
 
-#[derive(Debug, Serialize)]
-struct PreferencesEnvelope {
-    preferences: PreferencesPayload,
-}
-
-#[derive(Debug, Serialize)]
-struct PreferencesPayload {
-    language: LanguagePreference,
-    show_hidden_entries: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdatePreferencesRequest {
-    language: LanguagePreference,
-    #[serde(default)]
-    show_hidden_entries: Option<bool>,
-}
-
 async fn get_preferences(
     State(state): State<AppState>,
 ) -> Result<Json<PreferencesEnvelope>, ApiError> {
     let config = state.runtime().current_config().await;
     Ok(Json(PreferencesEnvelope {
         preferences: PreferencesPayload {
-            language: config.language,
+            language: super::wire::response(config.language)?,
             show_hidden_entries: config.show_hidden_entries,
         },
     }))
@@ -113,10 +104,11 @@ async fn update_preferences(
     State(state): State<AppState>,
     Json(payload): Json<UpdatePreferencesRequest>,
 ) -> Result<Json<PreferencesEnvelope>, ApiError> {
+    let language = super::wire::request(payload.language)?;
     let updated = state
         .runtime()
         .update_config(|config| {
-            config.language = payload.language;
+            config.language = language;
             if let Some(flag) = payload.show_hidden_entries {
                 config.show_hidden_entries = flag;
             }
@@ -124,35 +116,10 @@ async fn update_preferences(
         .await?;
     Ok(Json(PreferencesEnvelope {
         preferences: PreferencesPayload {
-            language: updated.language,
+            language: super::wire::response(updated.language)?,
             show_hidden_entries: updated.show_hidden_entries,
         },
     }))
-}
-
-#[derive(Debug, Serialize)]
-struct EditorConfigEnvelope {
-    editor: EditorConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateEditorConfigRequest {
-    #[serde(default)]
-    font_size: Option<u8>,
-    #[serde(default)]
-    font_family: Option<Option<String>>,
-    #[serde(default)]
-    line_height: Option<f32>,
-    #[serde(default)]
-    show_line_numbers: Option<bool>,
-    #[serde(default)]
-    line_wrapping: Option<bool>,
-    #[serde(default)]
-    tab_size: Option<u8>,
-    #[serde(default)]
-    indent_with_spaces: Option<bool>,
-    #[serde(default)]
-    vim_mode: Option<bool>,
 }
 
 async fn get_editor_config(
@@ -160,7 +127,7 @@ async fn get_editor_config(
 ) -> Result<Json<EditorConfigEnvelope>, ApiError> {
     let config = state.runtime().current_config().await;
     Ok(Json(EditorConfigEnvelope {
-        editor: config.editor,
+        editor: super::wire::response(config.editor)?,
     }))
 }
 
@@ -198,50 +165,40 @@ async fn update_editor_config(
         })
         .await?;
     Ok(Json(EditorConfigEnvelope {
-        editor: updated.editor,
+        editor: super::wire::response(updated.editor)?,
     }))
 }
 
-#[derive(Debug, Serialize)]
-struct AppearanceConfigEnvelope {
-    appearance: AppearanceConfig,
-}
-
-impl AppearanceConfigEnvelope {
-    fn of(mut appearance: AppearanceConfig) -> Self {
-        // The phone contract always includes this nullable key. Keep the
-        // shared-file representation unchanged until an explicit edit.
-        appearance
-            .retained
-            .entry("accent".to_string())
-            .or_insert(Value::Null);
-        Self { appearance }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateAppearanceConfigRequest {
-    #[serde(default)]
-    theme: Option<AppTheme>,
-    #[serde(default, deserialize_with = "double_option")]
-    accent: Option<Option<String>>,
+fn appearance_envelope(
+    mut appearance: AppearanceConfig,
+) -> Result<AppearanceConfigEnvelope, ApiError> {
+    // The phone contract always includes this nullable key. Keep the
+    // shared-file representation unchanged until an explicit edit.
+    appearance
+        .retained
+        .entry("accent".to_string())
+        .or_insert(Value::Null);
+    Ok(AppearanceConfigEnvelope {
+        appearance: super::wire::response(appearance)?,
+    })
 }
 
 async fn get_appearance_config(
     State(state): State<AppState>,
 ) -> Result<Json<AppearanceConfigEnvelope>, ApiError> {
     let config = state.runtime().current_config().await;
-    Ok(Json(AppearanceConfigEnvelope::of(config.appearance)))
+    Ok(Json(appearance_envelope(config.appearance)?))
 }
 
 async fn update_appearance_config(
     State(state): State<AppState>,
     Json(payload): Json<UpdateAppearanceConfigRequest>,
 ) -> Result<Json<AppearanceConfigEnvelope>, ApiError> {
+    let theme: Option<AppTheme> = super::wire::request(payload.theme)?;
     let updated = state
         .runtime()
         .update_config(|config| {
-            if let Some(v) = payload.theme {
+            if let Some(v) = theme {
                 config.appearance.theme = v;
             }
             if let Some(accent) = payload.accent {
@@ -253,22 +210,7 @@ async fn update_appearance_config(
             }
         })
         .await?;
-    Ok(Json(AppearanceConfigEnvelope::of(updated.appearance)))
-}
-
-#[derive(Debug, Serialize)]
-struct NotificationConfigEnvelope {
-    notifications: NotificationConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateNotificationConfigRequest {
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    on_task_complete: Option<bool>,
-    #[serde(default)]
-    on_input_needed: Option<bool>,
+    Ok(Json(appearance_envelope(updated.appearance)?))
 }
 
 async fn get_notification_config(
@@ -276,7 +218,7 @@ async fn get_notification_config(
 ) -> Result<Json<NotificationConfigEnvelope>, ApiError> {
     let config = state.runtime().current_config().await;
     Ok(Json(NotificationConfigEnvelope {
-        notifications: config.notifications,
+        notifications: super::wire::response(config.notifications)?,
     }))
 }
 
@@ -299,18 +241,8 @@ async fn update_notification_config(
         })
         .await?;
     Ok(Json(NotificationConfigEnvelope {
-        notifications: updated.notifications,
+        notifications: super::wire::response(updated.notifications)?,
     }))
-}
-
-#[derive(Debug, Serialize)]
-struct MergeSettingsEnvelope {
-    merge_commit_template: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateMergeSettingsRequest {
-    merge_commit_template: Option<String>,
 }
 
 async fn get_merge_settings(
@@ -440,60 +372,30 @@ async fn update_executor_profile(
     }))
 }
 
-/// Which agents may ask multiple-choice questions.
-#[derive(Debug, Serialize)]
-struct QuestionToolEnvelope {
-    /// Agents that have a question tool chro can turn off.
-    question_tool_agents: Vec<BaseCodingAgent>,
-    /// Agents whose question tool is off.
-    question_tool_disabled: BTreeSet<BaseCodingAgent>,
-}
-
-impl QuestionToolEnvelope {
-    fn of(config: config::Config) -> Self {
-        Self {
-            question_tool_agents: [
-                BaseCodingAgent::ClaudeCode,
-                BaseCodingAgent::Codex,
-                BaseCodingAgent::Pi,
-                BaseCodingAgent::Antigravity,
-                BaseCodingAgent::Hermes,
-            ]
+fn question_tool_envelope(config: &config::Config) -> QuestionToolEnvelope {
+    QuestionToolEnvelope {
+        question_tool_agents: BaseCodingAgent::ALL
             .into_iter()
             .filter(|agent| supports_question_tool(*agent))
+            .map(|agent| agent.to_string())
             .collect(),
-            question_tool_disabled: config.question_tool_disabled,
-        }
+        question_tool_disabled: config
+            .question_tool_disabled
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 
-#[derive(Debug, Serialize)]
-struct AgentLaunchSettingsEnvelope {
-    /// Extra launch arguments per agent.
-    launch_args: BTreeMap<BaseCodingAgent, String>,
-    #[serde(flatten)]
-    question_tool: QuestionToolEnvelope,
-}
-
-impl AgentLaunchSettingsEnvelope {
-    fn of(mut config: config::Config) -> Self {
-        Self {
-            launch_args: std::mem::take(&mut config.agent_launch_args),
-            question_tool: QuestionToolEnvelope::of(config),
-        }
+fn launch_settings_envelope(config: config::Config) -> AgentLaunchSettingsEnvelope {
+    AgentLaunchSettingsEnvelope {
+        question_tool: question_tool_envelope(&config),
+        launch_args: config
+            .agent_launch_args
+            .into_iter()
+            .map(|(agent, args)| (agent.to_string(), args))
+            .collect(),
     }
-}
-
-/// Change one agent's launch settings; absent fields stay as they are.
-#[derive(Debug, Deserialize)]
-struct UpdateAgentLaunchSettingsRequest {
-    executor: BaseCodingAgent,
-    /// Shell-style argument string; empty clears the agent's arguments.
-    #[serde(default)]
-    args: Option<String>,
-    /// Whether the agent may ask multiple-choice questions.
-    #[serde(default)]
-    question_tool: Option<bool>,
 }
 
 /// Why an update was refused. Rejections answer
@@ -504,8 +406,8 @@ enum LaunchSettingsError {
     Api(ApiError),
 }
 
-impl From<runtime::RuntimeError> for LaunchSettingsError {
-    fn from(err: runtime::RuntimeError) -> Self {
+impl From<local_runtime::RuntimeError> for LaunchSettingsError {
+    fn from(err: local_runtime::RuntimeError) -> Self {
         Self::Api(err.into())
     }
 }
@@ -540,7 +442,7 @@ impl IntoResponse for LaunchSettingsError {
 async fn get_agent_launch_settings(
     State(state): State<AppState>,
 ) -> Result<Json<AgentLaunchSettingsEnvelope>, ApiError> {
-    Ok(Json(AgentLaunchSettingsEnvelope::of(
+    Ok(Json(launch_settings_envelope(
         state.runtime().current_config().await,
     )))
 }
@@ -550,22 +452,14 @@ async fn update_agent_launch_settings(
     Json(payload): Json<UpdateAgentLaunchSettingsRequest>,
 ) -> Result<Json<AgentLaunchSettingsEnvelope>, LaunchSettingsError> {
     let updated = apply_launch_settings(&state, payload).await?;
-    Ok(Json(AgentLaunchSettingsEnvelope::of(updated)))
-}
-
-/// The question tool half of the launch settings, for callers that may not
-/// see or set launch arguments.
-#[derive(Debug, Deserialize)]
-struct UpdateQuestionToolRequest {
-    executor: BaseCodingAgent,
-    enabled: bool,
+    Ok(Json(launch_settings_envelope(updated)))
 }
 
 async fn get_question_tool(
     State(state): State<AppState>,
 ) -> Result<Json<QuestionToolEnvelope>, ApiError> {
-    Ok(Json(QuestionToolEnvelope::of(
-        state.runtime().current_config().await,
+    Ok(Json(question_tool_envelope(
+        &state.runtime().current_config().await,
     )))
 }
 
@@ -579,7 +473,7 @@ async fn update_question_tool(
         question_tool: Some(payload.enabled),
     };
     let updated = apply_launch_settings(&state, update).await?;
-    Ok(Json(QuestionToolEnvelope::of(updated)))
+    Ok(Json(question_tool_envelope(&updated)))
 }
 
 async fn apply_launch_settings(
@@ -768,19 +662,6 @@ async fn get_pi_credentials_handler() -> Json<Vec<PiCredentialInfo>> {
     Json(list_pi_credentials())
 }
 
-#[derive(Debug, Serialize)]
-struct PiCredentialMutationResult {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SetPiApiKeyRequest {
-    provider: String,
-    key: String,
-}
-
 /// Store an API key for a pi provider in `~/.pi/agent/auth.json`.
 async fn set_pi_api_key_handler(
     Json(payload): Json<SetPiApiKeyRequest>,
@@ -795,11 +676,6 @@ async fn set_pi_api_key_handler(
             message: Some(err.to_string()),
         }),
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct PiProviderQuery {
-    provider: String,
 }
 
 /// Remove a pi provider credential.
@@ -824,29 +700,46 @@ async fn get_install_status_handler() -> Json<ExecutorInstallStatusResult> {
 
 // -- UI State (replaces localStorage) --
 
-#[derive(Debug, Serialize)]
-struct UiStateEnvelope {
-    ui_state: serde_json::Map<String, Value>,
-    /// The config file holding UI state can serve several databases; this
-    /// names the one this server uses.
-    database: String,
+fn ui_state_revision(ui_state: &serde_json::Map<String, Value>) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(ui_state).expect("a JSON map serializes");
+    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-async fn get_ui_state(State(state): State<AppState>) -> Result<Json<UiStateEnvelope>, ApiError> {
-    let config = state.runtime().current_config().await;
+async fn get_ui_state(
+    State(state): State<AppState>,
+    Query(query): Query<UiStateReadQuery>,
+) -> Result<Response, ApiError> {
+    let known_revision = query.known_revision;
+    let current = state
+        .runtime()
+        .read_config(|config| {
+            let revision = ui_state_revision(&config.ui_state);
+            (known_revision.as_ref() != Some(&revision))
+                .then(|| (config.ui_state.clone(), revision))
+        })
+        .await;
+    let Some((ui_state, revision)) = current else {
+        return Ok(StatusCode::NOT_MODIFIED.into_response());
+    };
     Ok(Json(UiStateEnvelope {
-        ui_state: config.ui_state,
+        ui_state,
         database: state.runtime().db().database_id().await?,
-    }))
+        revision,
+    })
+    .into_response())
 }
 
 async fn update_ui_state(
     State(state): State<AppState>,
+    Query(query): Query<UiStateWriteQuery>,
     Json(payload): Json<serde_json::Map<String, Value>>,
-) -> Result<Json<UiStateEnvelope>, ApiError> {
+) -> Result<Response, ApiError> {
+    let mut previous_revision = String::new();
     let updated = state
         .runtime()
         .update_config(|config| {
+            previous_revision = ui_state_revision(&config.ui_state);
             for (key, value) in payload {
                 if value.is_null() {
                     config.ui_state.remove(&key);
@@ -856,10 +749,22 @@ async fn update_ui_state(
             }
         })
         .await?;
+    let database = state.runtime().db().database_id().await?;
+    let revision = ui_state_revision(&updated.ui_state);
+    if query.response.as_deref() == Some("revision") {
+        return Ok(Json(UiStateWriteRevision {
+            database,
+            previous_revision,
+            revision,
+        })
+        .into_response());
+    }
     Ok(Json(UiStateEnvelope {
         ui_state: updated.ui_state,
-        database: state.runtime().db().database_id().await?,
-    }))
+        database,
+        revision,
+    })
+    .into_response())
 }
 
 #[derive(Default, Deserialize)]
@@ -907,19 +812,100 @@ pub(crate) async fn served_catalogs(
 mod ui_state_tests {
     use super::*;
 
+    use axum::body::to_bytes;
+
+    async fn read(state: &AppState, known_revision: Option<&str>) -> (StatusCode, Value) {
+        let query = UiStateReadQuery {
+            known_revision: known_revision.map(str::to_string),
+        };
+        body(
+            get_ui_state(State(state.clone()), Query(query))
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn write(state: &AppState, key: &str, response: Option<&str>) -> (StatusCode, Value) {
+        let payload = [(key.to_string(), json!(1))].into_iter().collect();
+        let query = UiStateWriteQuery {
+            response: response.map(str::to_string),
+        };
+        body(
+            update_ui_state(State(state.clone()), Query(query), Json(payload))
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn body(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
     #[tokio::test]
     async fn names_the_database_the_same_on_every_read_and_write() {
         let app = crate::test_support::app().await;
-        let Json(read) = get_ui_state(State(app.state.clone())).await.unwrap();
-        let payload = [("chro.check".to_string(), json!(1))].into_iter().collect();
-        let Json(written) = update_ui_state(State(app.state.clone()), Json(payload))
-            .await
-            .unwrap();
-        assert!(!read.database.is_empty());
-        assert_eq!(written.database, read.database);
+        let (_, read) = read(&app.state, None).await;
+        let (_, written) = write(&app.state, "chro.check", None).await;
+        assert!(!read["database"].as_str().unwrap().is_empty());
+        assert_eq!(written["database"], read["database"]);
         assert_eq!(
-            read.database,
+            read["database"],
             app.state.runtime().db().database_id().await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_read_and_write_reports_the_revision_of_the_state_it_holds() {
+        let app = crate::test_support::app().await;
+        let (_, before) = read(&app.state, None).await;
+        let (_, written) = write(&app.state, "chro.check", None).await;
+        let (_, after) = read(&app.state, None).await;
+
+        assert!(before["revision"].as_str().unwrap().starts_with("sha256:"));
+        assert_ne!(written["revision"], before["revision"]);
+        assert_eq!(after["revision"], written["revision"]);
+        assert_eq!(after["ui_state"]["chro.check"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn a_read_that_knows_the_current_revision_is_not_modified_and_has_no_body() {
+        let app = crate::test_support::app().await;
+        let (_, current) = read(&app.state, None).await;
+        let revision = current["revision"].as_str().unwrap();
+
+        assert_eq!(
+            read(&app.state, Some(revision)).await,
+            (StatusCode::NOT_MODIFIED, Value::Null)
+        );
+        let (status, stale) = read(&app.state, Some("sha256:stale")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stale, current);
+    }
+
+    #[tokio::test]
+    async fn a_write_asking_for_the_revision_names_the_one_it_replaced_and_omits_the_state() {
+        let app = crate::test_support::app().await;
+        let (_, before) = read(&app.state, None).await;
+        let (status, written) = write(&app.state, "chro.check", Some("revision")).await;
+        let (_, after) = read(&app.state, None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            written,
+            json!({
+                "database": before["database"],
+                "previous_revision": before["revision"],
+                "revision": after["revision"],
+            })
         );
     }
 }
@@ -974,7 +960,7 @@ mod launch_settings_tests {
         assert_eq!(
             saved
                 .launch_args
-                .get(&BaseCodingAgent::ClaudeCode)
+                .get(&BaseCodingAgent::ClaudeCode.to_string())
                 .map(String::as_str),
             Some("--append-system-prompt \"Ask first.\"")
         );
@@ -985,7 +971,7 @@ mod launch_settings_tests {
             .expect("accepted");
         assert!(!cleared
             .launch_args
-            .contains_key(&BaseCodingAgent::ClaudeCode));
+            .contains_key(&BaseCodingAgent::ClaudeCode.to_string()));
     }
 
     #[tokio::test]
@@ -1010,7 +996,7 @@ mod launch_settings_tests {
             read(&app.state)
                 .await
                 .launch_args
-                .get(&BaseCodingAgent::Pi)
+                .get(&BaseCodingAgent::Pi.to_string())
                 .map(String::as_str),
             Some("--verbose-tools")
         );
@@ -1033,7 +1019,7 @@ mod launch_settings_tests {
         let initial = read(&app.state).await;
         assert_eq!(
             initial.question_tool.question_tool_agents,
-            vec![BaseCodingAgent::ClaudeCode]
+            vec![BaseCodingAgent::ClaudeCode.to_string()]
         );
         assert!(
             initial.question_tool.question_tool_disabled.is_empty(),
@@ -1046,7 +1032,7 @@ mod launch_settings_tests {
         assert!(off
             .question_tool
             .question_tool_disabled
-            .contains(&BaseCodingAgent::ClaudeCode));
+            .contains(&BaseCodingAgent::ClaudeCode.to_string()));
 
         let on = put(&app.state, BaseCodingAgent::ClaudeCode, None, Some(true))
             .await

@@ -14,6 +14,9 @@ actions!(
         TogglePaneMaximize,
         MinimizeWindow,
         ZoomWindow,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
     ]
 );
 
@@ -31,12 +34,15 @@ pub enum ViewAction {
     ToggleFullscreen,
     MinimizeWindow,
     ZoomWindow,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     SwitchToEdge,
 }
 
 impl ViewAction {
     /// (action, command line name, registered GPUI action name)
-    pub const ALL: [(Self, &'static str, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str, &'static str); 12] = [
         (
             Self::CloseTab,
             "close-tab",
@@ -73,6 +79,9 @@ impl ViewAction {
             "zoom-window",
             "chro_native_menu::ZoomWindow",
         ),
+        (Self::ZoomIn, "zoom-in", "chro_native_menu::ZoomIn"),
+        (Self::ZoomOut, "zoom-out", "chro_native_menu::ZoomOut"),
+        (Self::ResetZoom, "reset-zoom", "chro_native_menu::ResetZoom"),
         // Registered by the desktop app, which owns the edge window.
         (
             Self::SwitchToEdge,
@@ -109,7 +118,7 @@ mod tests {
 
     #[test]
     fn view_actions_name_the_actions_this_module_registers() {
-        let own: [(ViewAction, &dyn Action); 8] = [
+        let own: [(ViewAction, &dyn Action); 11] = [
             (ViewAction::CloseTab, &CloseActiveTab),
             (ViewAction::NextTab, &NextTab),
             (ViewAction::PreviousTab, &PreviousTab),
@@ -118,6 +127,9 @@ mod tests {
             (ViewAction::ToggleFullscreen, &ToggleFullscreen),
             (ViewAction::MinimizeWindow, &MinimizeWindow),
             (ViewAction::ZoomWindow, &ZoomWindow),
+            (ViewAction::ZoomIn, &ZoomIn),
+            (ViewAction::ZoomOut, &ZoomOut),
+            (ViewAction::ResetZoom, &ResetZoom),
         ];
         for (view, action) in own {
             assert_eq!(view.gpui_name(), action.name());
@@ -125,6 +137,12 @@ mod tests {
         for (action, name, _) in ViewAction::ALL {
             assert_eq!(ViewAction::from_name(name), Some(action));
         }
+        assert_eq!(ViewAction::from_name("zoom-in"), Some(ViewAction::ZoomIn));
+        assert_eq!(ViewAction::from_name("zoom-out"), Some(ViewAction::ZoomOut));
+        assert_eq!(
+            ViewAction::from_name("reset-zoom"),
+            Some(ViewAction::ResetZoom)
+        );
         assert_eq!(ViewAction::from_name("quit"), None);
     }
 }

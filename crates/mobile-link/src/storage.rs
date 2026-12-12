@@ -134,18 +134,25 @@ impl HostKey {
         b32(&k.public_key_b64)?;
         Ok(Self::from_secret(b32(&k.secret_key_b64)?))
     }
-    pub fn load_or_generate(p: impl AsRef<Path>) -> Result<Self> {
+    /// The secret as standard base64, for a store that keeps secrets as
+    /// text (the OS keychain).
+    pub fn export_secret(&self) -> String {
+        STANDARD.encode(self.secret)
+    }
+    pub fn import_secret(b64: &str) -> Result<Self> {
+        Ok(Self::from_secret(b32(b64)?))
+    }
+    /// The key persisted at `p`, or None when nothing is there. A path that
+    /// exists but holds no readable key (a broken file, a dangling symlink)
+    /// is an error, never an absent key: replacing it would unpair every phone.
+    pub fn load_if_present(p: impl AsRef<Path>) -> Result<Option<Self>> {
         let p = p.as_ref();
         match Self::load(p) {
-            Ok(k) => Ok(k),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Refuse dangling symlinks rather than replace an unreadable identity.
-                if fs::symlink_metadata(p).is_ok() {
-                    return Err(Error::Io(e));
-                }
-                let k = Self::generate();
-                k.persist(p)?;
-                Ok(k)
+            Ok(k) => Ok(Some(k)),
+            Err(Error::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(p).is_err() =>
+            {
+                Ok(None)
             }
             Err(e) => Err(e),
         }
@@ -177,6 +184,40 @@ pub struct Device {
     /// sources (for example `loopback`, `private`, `tailnet`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_source: Option<String>,
+    /// The scopes granted at pairing, by name. Absent on devices paired
+    /// before scopes existed, which keep every scope they had. Names this
+    /// version does not know are kept and grant nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<String>>,
+}
+
+/// What a paired device may do beyond reading and working in its sessions.
+/// Each is granted at pairing; the desktop refuses the endpoints that need
+/// one the device was not granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// Push a checkout's branch to its remote.
+    Push,
+    /// Merge a session's work into its target branch, or rebase it.
+    Integrate,
+    /// Answer an agent's approval request.
+    Approve,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 3] = [Scope::Push, Scope::Integrate, Scope::Approve];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Scope::Push => "git.push",
+            Scope::Integrate => "git.integrate",
+            Scope::Approve => "approvals.respond",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scope| scope.as_str() == name)
+    }
 }
 /// How long a used QR ticket lasts, from its first use: the window to
 /// exchange it for a device-chosen token, and the ticket's whole life. A
@@ -184,6 +225,18 @@ pub struct Device {
 /// connection standing; the phone pairs again with a new QR code.
 pub const TICKET_EXCHANGE_WINDOW_MS: u64 = 600_000;
 impl Device {
+    /// The scopes this device holds: every scope for a device paired before
+    /// scopes existed, else the known ones it was granted.
+    pub fn scopes(&self) -> Vec<Scope> {
+        match &self.scopes {
+            None => Scope::ALL.to_vec(),
+            Some(names) => Scope::ALL
+                .into_iter()
+                .filter(|scope| names.iter().any(|name| name == scope.as_str()))
+                .collect(),
+        }
+    }
+
     /// True while the device's token is still the QR ticket.
     pub fn is_ticket(&self) -> bool {
         self.ticket
@@ -215,6 +268,10 @@ impl Credential {
         }
     }
 }
+/// The paired devices. Read from disk once when opened; from then on the
+/// rows in memory are the registry and every change is written through to
+/// disk before it takes effect, so checking a credential reads no file.
+/// The process that opened it must be the file's only writer.
 pub struct Registry {
     path: PathBuf,
     rows: Vec<Device>,
@@ -251,20 +308,6 @@ impl Registry {
         }
         Ok(rows)
     }
-    fn refresh(&mut self) -> Result<()> {
-        self.rows = Self::parse(&read_private(&self.path)?)?;
-        Ok(())
-    }
-    fn refresh_for_write(&mut self) -> Result<()> {
-        match self.refresh() {
-            Err(Error::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound && self.rows.is_empty() =>
-            {
-                Ok(())
-            }
-            r => r,
-        }
-    }
     fn commit(&mut self, rows: Vec<Device>) -> Result<()> {
         write_private(&self.path, &rows)?;
         self.rows = rows;
@@ -274,7 +317,6 @@ impl Registry {
         &self.rows
     }
     pub fn authenticate(&mut self, t: &str, now: u64) -> Result<Credential> {
-        self.refresh_for_write()?;
         let h = hash(t);
         let mut rows = self.rows.clone();
         let r = rows
@@ -311,10 +353,10 @@ impl Registry {
         self.commit(rows)?;
         Ok(c)
     }
-    /// Reload from disk on every frame; missing, changed and unreadable rows
-    /// fail closed, as does a QR ticket past its exchange window.
-    pub fn check(&mut self, c: &Credential, now: u64) -> Result<()> {
-        self.refresh()?;
+    /// Whether `c` still holds: its row exists with the same credential
+    /// revision and token, and a QR ticket is within its exchange window.
+    /// Reads memory only, so it is cheap enough for every frame.
+    pub fn check(&self, c: &Credential, now: u64) -> Result<()> {
         if self.rows.iter().any(|r| {
             r.id == c.device_id
                 && r.credential_revision == c.revision
@@ -345,7 +387,6 @@ impl Registry {
         eq(c.token_hash.as_bytes(), hash(t).as_bytes())
     }
     pub fn revoke(&mut self, id: &str) -> Result<bool> {
-        self.refresh_for_write()?;
         let rows: Vec<_> = self.rows.iter().filter(|r| r.id != id).cloned().collect();
         let changed = rows.len() != self.rows.len();
         if changed {
@@ -426,12 +467,16 @@ pub struct Offers {
     current: Option<IssuedOffer>,
 }
 impl Offers {
+    /// Issue an offer whose device will hold `scopes`, reusing the current
+    /// unscanned one for the same endpoint, key and scopes unless `rotate`.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &mut self,
         r: &mut Registry,
         h: &HostKey,
         endpoint: &str,
         name: &str,
+        scopes: &[Scope],
         now: u64,
         rotate: bool,
     ) -> Result<IssuedOffer> {
@@ -439,15 +484,21 @@ impl Offers {
         if name.is_empty() {
             return Err(Error::Invalid("device name"));
         }
-        r.refresh_for_write()?;
+        let granted: Vec<String> = Scope::ALL
+            .into_iter()
+            .filter(|scope| scopes.contains(scope))
+            .map(|scope| scope.as_str().to_owned())
+            .collect();
         if !rotate {
             if let Some(o) = &self.current {
                 if o.expires_at.saturating_sub(now) > 60000
                     && o.offer.endpoint == endpoint
                     && o.offer.public_key_b64 == STANDARD.encode(h.public_key())
-                    && r.rows
-                        .iter()
-                        .any(|r| r.id == o.offer.paired_device_id && r.last_seen_at.is_none())
+                    && r.rows.iter().any(|r| {
+                        r.id == o.offer.paired_device_id
+                            && r.last_seen_at.is_none()
+                            && r.scopes.as_ref() == Some(&granted)
+                    })
                 {
                     return Ok(o.clone());
                 }
@@ -467,6 +518,7 @@ impl Offers {
             ticket_first_seen_at: None,
             exchange_token_hash: None,
             last_source: None,
+            scopes: Some(granted),
         };
         let offer = PairingOffer {
             v: 2,

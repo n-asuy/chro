@@ -7,7 +7,7 @@ use chro_image::ImageError;
 use executors::{ExecutorError, McpConfigError};
 use file_search_cache::FileSearchError;
 use filesystem::FilesystemError;
-use runtime::RuntimeError;
+use local_runtime::RuntimeError;
 use thiserror::Error;
 use tracing::error;
 
@@ -115,6 +115,10 @@ impl IntoResponse for ApiError {
                 ApprovalError::NotFound => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
                 ApprovalError::AlreadyCompleted => {
                     (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+                }
+                ApprovalError::Database(_) | ApprovalError::Malformed(_) => {
+                    error!(?err, "approval storage error");
+                    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
                 }
             },
             ApiError::Image(err) => match err {

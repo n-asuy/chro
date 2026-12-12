@@ -3,10 +3,14 @@
 //! reconnect schedule and the liveness watchdog. The connection loop keeps
 //! the link alive until `stop()` or a terminal state.
 use super::channel::{Channel, ChannelEnd, LinkLimits, StreamError};
-use super::error::{LinkError, RpcError};
+use super::error::LinkError;
 use super::socket::{close_code, Connector, Message, Socket, SocketClosed};
 use super::subscription::{EventQueue, Pushed, StreamEvent, Subscription};
-use super::wire::{RawRequest, RawResponse, SubscriptionResult};
+use super::wire::{malformed, RawRequest, RawResponse};
+use crate::wire::{
+    self, method, CapabilitiesParams, ErrorCode, SubscribeParams, SubscriptionEvent,
+    UnsubscribeParams,
+};
 use crate::{Context, Endpoint, Framer, HandshakeError, Initiator};
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -16,11 +20,6 @@ use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-
-/// Compatibility generation of the device API.
-pub const API_GENERATION: u64 = 1;
-/// The host sends a stream message too large for one reply as ordered parts.
-pub const MESSAGE_PARTS_CAPABILITY: &str = "stream.message-parts.v1";
 
 /// Where and to whom the link connects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,23 +337,26 @@ impl Link {
     ) -> Result<RawResponse, LinkError> {
         let (channel, remaining) = self.channel_within(timeout).await?;
         let reply = channel
-            .call("request", &request.params(None), remaining)
+            .call(
+                method::REQUEST,
+                &params_value(&request.params(None)),
+                remaining,
+            )
             .await?;
         RawResponse::from_reply(reply)
     }
 
-    /// Uploads an image as `POST path` with one multipart part named `image`;
-    /// the bytes travel in binary frames, at most 20 MiB.
+    /// Uploads an image to an upload route with one multipart part named
+    /// `image`; the bytes travel in binary frames, at most 20 MiB.
     pub async fn upload(
         &self,
-        path: &str,
+        request: &RawRequest,
         file_name: &str,
         content_type: &str,
         data: &[u8],
         timeout: Option<Duration>,
     ) -> Result<RawResponse, LinkError> {
-        let params = RawRequest::new(super::wire::HttpMethod::Post, path)
-            .params(Some((file_name, content_type)));
+        let params = request.params(Some((file_name, content_type)));
         let (channel, remaining) = self.channel_within(timeout).await?;
         let reply = channel.upload(&params, data, remaining).await?;
         RawResponse::from_reply(reply)
@@ -574,10 +576,16 @@ impl Inner {
     /// `runtime.clientCapabilities.update`; calls and subscriptions wait until
     /// it succeeds, since the connection is published only then.
     async fn negotiate(&self, channel: &Channel) -> Negotiation {
-        let params = json!({"clientCapabilities": [MESSAGE_PARTS_CAPABILITY], "apiGeneration": API_GENERATION});
+        let params = params_value(&CapabilitiesParams {
+            client_capabilities: wire::CLIENT_CAPABILITIES
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+            api_generation: wire::API_GENERATION,
+        });
         match channel
             .request(
-                "runtime.clientCapabilities.update",
+                method::CAPABILITIES_UPDATE,
                 &params,
                 self.timing.capabilities_timeout,
             )
@@ -594,7 +602,7 @@ impl Inner {
                     })
                     .unwrap_or_default(),
             ),
-            Err(LinkError::Rpc(error)) if error.code == RpcError::INCOMPATIBLE_API => {
+            Err(LinkError::Rpc(error)) if error.is(ErrorCode::IncompatibleApi) => {
                 Negotiation::Incompatible
             }
             Err(_) => Negotiation::Failed,
@@ -703,7 +711,7 @@ async fn handshake(
 async fn probe(channel: &Channel, timeout: Duration) -> bool {
     matches!(
         channel
-            .request("status.get", &json!({"probe": true}), timeout)
+            .request(method::STATUS, &json!({"probe": true}), timeout)
             .await,
         Ok(_) | Err(LinkError::Rpc(_))
     )
@@ -789,8 +797,14 @@ async fn subscribe_once(
     queue: &EventQueue,
     stream_message_bytes: usize,
 ) -> Pass {
-    let request = json!({"stream": stream, "params": params()});
-    let mut responses = match channel.open_stream("subscribe", &request) {
+    let request = SubscribeParams {
+        stream: stream.to_owned(),
+        params: match params() {
+            Value::Object(params) => params,
+            _ => Default::default(),
+        },
+    };
+    let mut responses = match channel.open_stream(method::SUBSCRIBE, &params_value(&request)) {
         Ok(responses) => responses,
         Err(_) => return Pass::Reconnect,
     };
@@ -836,15 +850,15 @@ async fn subscribe_once(
                 return Pass::Done;
             }
         };
-        let parsed = match SubscriptionResult::parse(result) {
+        let parsed = match SubscriptionEvent::parse(result) {
             Ok(parsed) => parsed,
             Err(error) => {
-                queue.finish(Some(error));
+                queue.finish(Some(malformed(error)));
                 return Pass::Done;
             }
         };
         if abandoned {
-            if let SubscriptionResult::Ready { subscription_id } = parsed {
+            if let SubscriptionEvent::Ready { subscription_id } = parsed {
                 release(channel, &subscription_id);
             }
             return Pass::Done;
@@ -852,14 +866,14 @@ async fn subscribe_once(
         let wrong_id =
             |id: &str| LinkError::MalformedResponse(format!("message for subscription {id}"));
         let event = match parsed {
-            SubscriptionResult::Ready {
+            SubscriptionEvent::Ready {
                 subscription_id: id,
             } => {
                 subscription_id = Some(id);
                 assembling = None;
                 StreamEvent::Started
             }
-            SubscriptionResult::Message {
+            SubscriptionEvent::Message {
                 subscription_id: id,
                 data,
             } => {
@@ -869,7 +883,7 @@ async fn subscribe_once(
                 }
                 StreamEvent::Message(data)
             }
-            SubscriptionResult::Part {
+            SubscriptionEvent::Part {
                 subscription_id: id,
                 text,
                 last,
@@ -900,7 +914,7 @@ async fn subscribe_once(
                     }
                 }
             }
-            SubscriptionResult::End { error, .. } => {
+            SubscriptionEvent::End { error, .. } => {
                 if let Some(error) = &error {
                     tracing::warn!(stream, code = %error.code, message = %error.message, "subscription ended");
                 }
@@ -932,10 +946,17 @@ async fn subscribe_once(
 
 fn release(channel: &Channel, subscription_id: &str) {
     let channel = channel.clone();
-    let params = json!({"subscriptionId": subscription_id});
+    let params = params_value(&UnsubscribeParams {
+        subscription_id: subscription_id.to_owned(),
+    });
     tokio::spawn(async move {
         let _ = channel
-            .request("subscribe.unsubscribe", &params, Duration::from_secs(30))
+            .request(method::UNSUBSCRIBE, &params, Duration::from_secs(30))
             .await;
     });
+}
+
+/// Typed RPC params as the JSON value an envelope carries.
+fn params_value(params: &impl serde::Serialize) -> Value {
+    serde_json::to_value(params).expect("params always serialize")
 }

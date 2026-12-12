@@ -15,8 +15,8 @@ use std::{
 use approvals::ApprovalStatus;
 use async_trait::async_trait;
 use executors::{
-    Antigravity, ExecutionEnv, ExecutorExitResult, RepoContext, SpawnedChild,
-    StandardCodingAgentExecutor,
+    Antigravity, ExecutionEnv, RepoContext, RunOutcome, SpawnedChild, StandardCodingAgentExecutor,
+    TurnReport,
     approvals::{ExecutorApprovalError, ExecutorApprovalService, QuestionStatus},
 };
 use log_types::{LogEntry, NormalizedEntry, NormalizedEntryType};
@@ -176,12 +176,12 @@ fn drained(mut spawned: SpawnedChild) -> Running {
 }
 
 impl Running {
-    async fn wait_exit(&mut self, limit: Duration) -> ExecutorExitResult {
-        let signal = self.spawned.exit_signal.take().expect("exit signal");
+    async fn wait_exit(&mut self, limit: Duration) -> RunOutcome {
+        let signal = take_report(&mut self.spawned);
         tokio::time::timeout(limit, signal)
             .await
             .expect("exit signal never fired")
-            .expect("exit signal dropped")
+            .expect("the turn ended without an outcome")
     }
 
     /// Terminate the process as the container does after the exit signal,
@@ -197,7 +197,7 @@ impl Running {
 }
 
 /// Run to its end: the exit result and the run's output lines.
-async fn run(spawned: SpawnedChild) -> (ExecutorExitResult, Vec<String>) {
+async fn run(spawned: SpawnedChild) -> (RunOutcome, Vec<String>) {
     let mut running = drained(spawned);
     let exit = running.wait_exit(Duration::from_secs(10)).await;
     (exit, running.finish().await)
@@ -246,7 +246,7 @@ async fn a_turn_launches_the_acp_server_and_streams_the_reply() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     assert_eq!(fixture.read("args").unwrap().trim(), "acp");
     let (entries, session) = conversation(&lines);
     assert_eq!(session.as_deref(), Some("agy-sess"));
@@ -277,7 +277,7 @@ async fn a_chosen_model_is_set_on_the_session() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     let model = fixture.read("model").expect("set_model sent");
     assert!(
         model.contains(r#""modelId":"gemini-3.8-flash-low""#),
@@ -296,7 +296,7 @@ async fn a_model_the_account_lacks_fails_before_the_prompt() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Failure), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Failed { .. }), "{lines:#?}");
     assert!(fixture.read("prompted").is_none(), "no turn ran");
     let (entries, _) = conversation(&lines);
     let error = entries
@@ -324,7 +324,7 @@ async fn an_unattended_run_allows_a_command_with_the_requests_id() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     let answer = fixture.read("permission").expect("permission answered");
     assert!(answer.contains(r#""optionId":"allow""#), "{answer}");
     assert!(
@@ -372,7 +372,7 @@ async fn a_signed_out_cli_fails_as_setup_required() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Failure), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Failed { .. }), "{lines:#?}");
     let (entries, _) = conversation(&lines);
     assert!(
         entries.iter().any(|e| matches!(
@@ -400,7 +400,7 @@ async fn a_follow_up_resumes_the_conversation_it_names() {
         .await
         .expect("spawn");
     let (exit, lines) = run(spawned).await;
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     let resume = fixture.read("resume").expect("session/resume sent");
     assert!(resume.contains(r#""sessionId":"agy-sess""#), "{resume}");
 }
@@ -435,7 +435,7 @@ async fn stopping_cancels_the_turn_before_the_run_ends() {
         .cancel();
     assert!(matches!(
         running.wait_exit(Duration::from_secs(10)).await,
-        ExecutorExitResult::Success
+        RunOutcome::Cancelled
     ));
     assert!(
         fixture.read("cancelled").is_some(),
@@ -479,7 +479,7 @@ async fn a_real_agy_asks_for_a_command_answers_and_resumes() {
         approvals.asked.lock().unwrap(),
         replies(&entries)
     );
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     assert!(
         !approvals.asked.lock().unwrap().is_empty(),
         "the command went through chro's approval"
@@ -516,11 +516,19 @@ async fn a_real_agy_asks_for_a_command_answers_and_resumes() {
         "follow-up: exit={exit:?} session={resumed:?} replies={:?}",
         replies(&entries)
     );
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     assert_eq!(resumed.as_deref(), Some(session.as_str()));
     assert!(
         replies(&entries).iter().any(|r| r.contains("CHRO-OK")),
         "{entries:#?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The channel an ACP run reports its turn's outcome on.
+fn take_report(spawned: &mut SpawnedChild) -> executors::OutcomeReceiver {
+    match std::mem::replace(&mut spawned.report, TurnReport::ExitStatus) {
+        TurnReport::Protocol(receiver) => receiver,
+        TurnReport::ExitStatus => panic!("an ACP agent reports its outcome over the protocol"),
+    }
 }

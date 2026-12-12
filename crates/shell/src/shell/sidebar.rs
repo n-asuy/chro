@@ -405,7 +405,7 @@ pub(super) enum SidebarFollow {
 impl ChroShell {
     /// Allocation-light fingerprint of every input that can affect sidebar
     /// membership, ordering, grouping, or visible row content.
-    pub(super) fn sidebar_rows_fingerprint(&self) -> u64 {
+    pub(super) fn sidebar_rows_fingerprint(&self, cx: &App) -> u64 {
         let mut hasher = DefaultHasher::new();
         crate::session_grouping::read_group_mode(&self.draft_ui_state)
             .storage_value()
@@ -439,7 +439,7 @@ impl ChroShell {
                 == crate::session_grouping::SessionGroupMode::Environment
         {
             let mut environments = self
-                .session_environments()
+                .session_environments(cx)
                 .into_iter()
                 .map(|(task, label)| {
                     (
@@ -459,15 +459,18 @@ impl ChroShell {
 
         // The displayed list's generation stands for the feed and every
         // overlay on it, without hashing thousands of sessions per frame.
-        self.session_state
+        self.sessions
+            .read(cx)
             .display_tasks()
             .generation
             .hash(&mut hasher);
+        // Status bands, filters, order and nesting counts read activities.
+        self.sessions.read(cx).revision().hash(&mut hasher);
 
-        for project in &self.session_state.backend_projects {
+        for project in self.sessions.read(cx).backend_projects() {
             sidebar_project_fingerprint(project).hash(&mut hasher);
         }
-        for project in &self.session_state.open_project_tabs {
+        for project in &self.session_ui.open_project_tabs {
             project.id.hash(&mut hasher);
             project.slug.hash(&mut hasher);
             project.name.hash(&mut hasher);
@@ -489,7 +492,7 @@ impl ChroShell {
         .hash(&mut hasher);
         unordered_hash(self.collapsed_projects.iter().map(hash_value)).hash(&mut hasher);
         unordered_hash(self.unfolded_session_lists.iter().map(hash_value)).hash(&mut hasher);
-        self.session_state.active_task.hash(&mut hasher);
+        self.session_ui.active_task.hash(&mut hasher);
         unordered_hash(self.collapsed_session_groups.iter().map(hash_value)).hash(&mut hasher);
         unordered_hash(self.collapsed_delegations.iter().map(hash_value)).hash(&mut hasher);
         match &self.hydration {
@@ -505,10 +508,10 @@ impl ChroShell {
         hasher.finish()
     }
 
-    pub(super) fn sidebar_rows_cached(&self) -> Rc<Vec<SidebarRow>> {
-        let fingerprint = self.sidebar_rows_fingerprint();
+    pub(super) fn sidebar_rows_cached(&self, cx: &App) -> Rc<Vec<SidebarRow>> {
+        let fingerprint = self.sidebar_rows_fingerprint(cx);
         if self.sidebar_rows_fingerprint.get() != Some(fingerprint) {
-            let rows = self.sidebar_rows();
+            let rows = self.sidebar_rows(cx);
             *self.sidebar_row_ancestry.borrow_mut() =
                 Rc::new(row_group_ancestry(rows.iter().map(|row| match row {
                     SidebarRow::Section { section, .. } => RowGroupBoundary::Section(*section),
@@ -529,16 +532,19 @@ impl ChroShell {
     /// What the session list holds before it becomes rows: the sessions the
     /// customize menu's filters keep, pinned ones first, then the rest grouped
     /// as the menu says. The left panel and the edge list both read it.
-    pub(super) fn session_list(&self) -> SessionList {
+    pub(super) fn session_list(&self, cx: &App) -> SessionList {
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
-        let listed = self.sidebar_listed_tasks();
+        let listed = self.sidebar_listed_tasks(cx);
         let mut pinned_keys = listed
             .iter()
             .filter(|task| pins.contains_key(&task.id.to_string()))
-            .map(|task| crate::session_preferences::PinnedSessionKey {
-                id: task.id.to_string(),
-                needs_input: task.awaiting_input,
-                failed: matches!(task.status, TaskStatus::Failed),
+            .map(|task| {
+                let activity = self.session_activity(task, cx);
+                crate::session_preferences::PinnedSessionKey {
+                    id: task.id.to_string(),
+                    needs_input: activity.needs_input(),
+                    failed: activity == SessionActivity::Idle(SessionOutcome::Failed),
+                }
             })
             .collect::<Vec<_>>();
         crate::session_preferences::sort_pinned(&mut pinned_keys, &pins);
@@ -555,14 +561,15 @@ impl ChroShell {
             == crate::session_grouping::SessionGroupMode::Project
         {
             let scratch_ids = self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .filter(|project| project.is_general)
                 .map(|project| project.id)
                 .collect::<HashSet<_>>();
             SessionListBody::Projects {
-                projects: self.sidebar_project_groups(),
+                projects: self.sidebar_project_groups(cx),
                 chats: listed
                     .iter()
                     .filter(|task| {
@@ -573,7 +580,7 @@ impl ChroShell {
                     .collect(),
             }
         } else {
-            SessionListBody::Groups(self.sidebar_session_groups())
+            SessionListBody::Groups(self.sidebar_session_groups(cx))
         };
         SessionList { pinned, body }
     }
@@ -584,6 +591,7 @@ impl ChroShell {
         &self,
         tasks: &[backend_protocol::Task],
         pinned: bool,
+        cx: &App,
     ) -> Vec<SessionListRow> {
         // A tree sits with its newest member in a recency-sorted list, so one
         // whose delegated work is active does not sink. Name sorts, and the
@@ -599,6 +607,7 @@ impl ChroShell {
                 nest: crate::session_preferences::nest_delegations(&self.draft_ui_state),
                 collapsed: &self.collapsed_delegations,
                 rank,
+                activity: &|task| self.session_activity(task, cx),
             },
         )
     }
@@ -608,14 +617,17 @@ impl ChroShell {
     pub(super) fn session_list_preview(
         &self,
         rows: &[SessionListRow],
+        cx: &App,
     ) -> crate::session_rows::SessionRowsPreview {
-        crate::session_rows::preview_session_rows(rows, |task| {
-            self.session_state.active_task == Some(task.id)
-        })
+        crate::session_rows::preview_session_rows(
+            rows,
+            |task| self.session_ui.active_task == Some(task.id),
+            |task| self.session_activity(task, cx),
+        )
     }
 
-    fn sidebar_rows(&self) -> Vec<SidebarRow> {
-        let visible_tasks = self.sidebar_listed_tasks();
+    fn sidebar_rows(&self, cx: &App) -> Vec<SidebarRow> {
+        let visible_tasks = self.sidebar_listed_tasks(cx);
         if visible_tasks.is_empty() && !self.hydration.is_ready() {
             return vec![match self.hydration {
                 HydrationState::Degraded(_) => {
@@ -624,7 +636,7 @@ impl ChroShell {
                 _ => SidebarRow::Loading,
             }];
         }
-        let SessionList { pinned, body } = self.session_list();
+        let SessionList { pinned, body } = self.session_list(cx);
 
         let collapsed_sections =
             crate::session_preferences::collapsed_sections(&self.draft_ui_state);
@@ -633,8 +645,10 @@ impl ChroShell {
 
         // Counted over every session, archived and hidden ones included: a row
         // still waits on a delegated session the list does not show.
-        let running_delegations =
-            crate::session_relations::running_delegation_counts(&self.session_state.backend_tasks);
+        let running_delegations = crate::session_relations::running_delegation_counts(
+            self.sessions.read(cx).backend_tasks(),
+            |task| self.session_activity(task, cx),
+        );
         let summary_line = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
         let session_row = |row: SessionListRow, origin, pinned| SidebarRow::Session {
             running_delegations: running_delegations.get(&row.task.id).copied().unwrap_or(0),
@@ -653,11 +667,12 @@ impl ChroShell {
                 collapsed,
                 count: pinned.len(),
             });
-            let pinned_rows = self.session_list_rows(&pinned, true);
+            let pinned_rows = self.session_list_rows(&pinned, true, cx);
             for row in band_body(pinned_rows, collapsed) {
                 let origin = self
-                    .session_state
-                    .backend_projects
+                    .sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == row.task.project_id)
                     .map(|project| {
@@ -711,7 +726,7 @@ impl ChroShell {
                                 .get(&group.id)
                                 .is_some_and(|state| state.tree.shows_files)
                             {
-                                rows.extend(self.project_map_rows(group.id).into_iter().map(
+                                rows.extend(self.project_map_rows(group.id, cx).into_iter().map(
                                     |row| SidebarRow::DirectoryMap {
                                         project_id: group.id,
                                         row,
@@ -721,8 +736,9 @@ impl ChroShell {
                                 rows.push(SidebarRow::Empty(SidebarEmptyKey::Project(group.id)));
                             } else {
                                 rows.extend(self.foldable_session_rows(
-                                    self.session_list_rows(&group.tasks, false),
+                                    self.session_list_rows(&group.tasks, false, cx),
                                     SidebarFoldKey::Project(group.id),
+                                    cx,
                                 ));
                             }
                         }
@@ -747,8 +763,9 @@ impl ChroShell {
                     )));
                 } else {
                     rows.extend(self.foldable_session_rows(
-                        self.session_list_rows(&chat_tasks, false),
+                        self.session_list_rows(&chat_tasks, false, cx),
                         SidebarFoldKey::Chats,
+                        cx,
                     ));
                 }
                 rows.push(SidebarRow::SectionEnd(SidebarSection::Chats));
@@ -789,12 +806,15 @@ impl ChroShell {
                         });
                     }
                     if !collapsed {
-                        rows.extend(self.session_list_rows(&group.tasks, false).into_iter().map(
-                            |row| {
-                                let origin = Some(SidebarTaskOrigin::Project(row.task.project_id));
-                                session_row(row, origin, false)
-                            },
-                        ));
+                        rows.extend(
+                            self.session_list_rows(&group.tasks, false, cx)
+                                .into_iter()
+                                .map(|row| {
+                                    let origin =
+                                        Some(SidebarTaskOrigin::Project(row.task.project_id));
+                                    session_row(row, origin, false)
+                                }),
+                        );
                     }
                 }
                 rows.push(SidebarRow::SectionEnd(SidebarSection::Sessions));
@@ -810,8 +830,9 @@ impl ChroShell {
         &self,
         session_rows: Vec<SessionListRow>,
         key: SidebarFoldKey,
+        cx: &App,
     ) -> Vec<SidebarRow> {
-        let preview = self.session_list_preview(&session_rows);
+        let preview = self.session_list_preview(&session_rows, cx);
         let unfolded = self.unfolded_session_lists.contains(&key);
         let folded = preview.hidden_count > 0 && !unfolded;
         let shown = if folded {
@@ -820,8 +841,10 @@ impl ChroShell {
             session_rows
         };
         let summary_line = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
-        let running =
-            crate::session_relations::running_delegation_counts(&self.session_state.backend_tasks);
+        let running = crate::session_relations::running_delegation_counts(
+            self.sessions.read(cx).backend_tasks(),
+            |task| self.session_activity(task, cx),
+        );
         let mut rows = shown
             .into_iter()
             .map(|row| SidebarRow::Session {
@@ -906,17 +929,17 @@ impl ChroShell {
 
     /// Keeps focused and hovered references fresh as stream updates add
     /// delegations or references.
-    pub(super) fn sync_relation_refs(&self) {
+    pub(super) fn sync_relation_refs(&self, cx: &App) {
         let mut requested = self.relation_refs_requested.borrow_mut();
         for task_id in [
-            self.session_state.active_task,
+            self.session_ui.active_task,
             self.sidebar_relation_hovered_session,
             self.edge_hovered_task(),
         ]
         .into_iter()
         .flatten()
         {
-            let Some(task) = self.session_state.backend_task(task_id) else {
+            let Some(task) = self.sessions.read(cx).backend_task(task_id) else {
                 continue;
             };
             if relation_refs_due(&mut requested, task.id, task.updated_at) {
@@ -933,10 +956,19 @@ impl ChroShell {
 
     /// The session group the relation line joins: the hovered session's, or
     /// the focused session's while no hovered session has relations.
-    pub(super) fn shown_relation_group(&self, hovered: Option<TaskId>) -> HashSet<TaskId> {
+    pub(super) fn shown_relation_group(
+        &self,
+        hovered: Option<TaskId>,
+        cx: &App,
+    ) -> HashSet<TaskId> {
         let group = |task_id: Option<TaskId>| {
             task_id.and_then(|task_id| {
-                let refs = self.task_references.get(&task_id)?.current()?;
+                let refs = self
+                    .sessions
+                    .read(cx)
+                    .task_references()
+                    .get(&task_id)?
+                    .current()?;
                 Some(crate::session_relations::related_session_group(
                     task_id,
                     &refs.outgoing,
@@ -944,7 +976,7 @@ impl ChroShell {
                 ))
             })
         };
-        let focused = group(self.session_state.active_task).unwrap_or_default();
+        let focused = group(self.session_ui.active_task).unwrap_or_default();
         let hovered = group(hovered);
         crate::session_relations::shown_relation_group(hovered.as_ref(), &focused).clone()
     }
@@ -953,8 +985,9 @@ impl ChroShell {
     pub(super) fn sidebar_relation_connector(
         &self,
         rows: &[SidebarRow],
+        cx: &App,
     ) -> Vec<Option<ConnectorRow>> {
-        let related = self.shown_relation_group(self.sidebar_relation_hovered_session);
+        let related = self.shown_relation_group(self.sidebar_relation_hovered_session, cx);
         let branches = rows
             .iter()
             .map(|row| match row {
@@ -983,8 +1016,9 @@ impl ChroShell {
                 .active_project()
                 .and_then(|project| project.server_project_id),
         );
-        let session_index =
-            task.and_then(|task| sidebar_reveal_row(rows, &self.session_state.backend_tasks, task));
+        let session_index = task.and_then(|task| {
+            sidebar_reveal_row(rows, self.sessions.read(cx).backend_tasks(), task)
+        });
         let project_index = rows.iter().position(|row| matches!(row, SidebarRow::ProjectHeader { group, .. } if Some(group.id) == project));
         let laid_out = self.sidebar_list_state.viewport_bounds().size.height > Pixels::ZERO;
         if laid_out {
@@ -1061,7 +1095,7 @@ impl ChroShell {
     }
 
     pub(super) fn sync_sidebar_rows(&self, rows: &Rc<Vec<SidebarRow>>, cx: &mut Context<Self>) {
-        self.settle_sidebar_follow();
+        self.settle_sidebar_follow(cx);
         let scroll_top = self.sidebar_list_state.logical_scroll_top();
         let change = sidebar_changed_suffix(&self.sidebar_row_cache.borrow(), rows);
         let Some((old_range, inserted_count)) = change else {
@@ -1079,7 +1113,7 @@ impl ChroShell {
         let followed = self.sidebar_followed_task().filter(|&task| {
             sidebar_reveal_row(
                 &self.sidebar_row_cache.borrow(),
-                &self.session_state.backend_tasks,
+                self.sessions.read(cx).backend_tasks(),
                 task,
             )
             .is_some_and(|ix| sidebar_row_fully_visible(&self.sidebar_list_state, ix))
@@ -1100,7 +1134,7 @@ impl ChroShell {
             }
         }
         if let Some(task) = followed {
-            match sidebar_reveal_row(rows, &self.session_state.backend_tasks, task) {
+            match sidebar_reveal_row(rows, self.sessions.read(cx).backend_tasks(), task) {
                 Some(ix) if ix <= self.sidebar_list_state.logical_scroll_top().item_ix => {
                     self.sidebar_list_state.scroll_to_reveal_item(ix);
                 }
@@ -1118,7 +1152,7 @@ impl ChroShell {
 
     /// Finish a follow left waiting for layout: the rows laid out since then
     /// are the cached ones, now measured.
-    fn settle_sidebar_follow(&self) {
+    fn settle_sidebar_follow(&self, cx: &App) {
         if self.sidebar_follow.replace(SidebarFollow::Idle) != SidebarFollow::AwaitLayout
             || self.sidebar_list_state.viewport_bounds().size.height <= Pixels::ZERO
         {
@@ -1129,7 +1163,7 @@ impl ChroShell {
         };
         let ix = sidebar_reveal_row(
             &self.sidebar_row_cache.borrow(),
-            &self.session_state.backend_tasks,
+            self.sessions.read(cx).backend_tasks(),
             task,
         );
         if let Some(ix) = ix.filter(|&ix| !sidebar_row_fully_visible(&self.sidebar_list_state, ix))
@@ -1147,12 +1181,13 @@ impl ChroShell {
         }
     }
 
-    fn sidebar_origin_label(&self, origin: &SidebarTaskOrigin) -> Option<String> {
+    fn sidebar_origin_label(&self, origin: &SidebarTaskOrigin, cx: &App) -> Option<String> {
         match origin {
             SidebarTaskOrigin::Chats => Some(self.text(T::ChatsSection).to_string()),
             SidebarTaskOrigin::Project(project_id) => self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .find(|project| project.id == *project_id)
                 .map(|project| project.name.clone()),
@@ -1165,6 +1200,7 @@ impl ChroShell {
     fn sidebar_row_node(
         &self,
         row: &SidebarRow,
+        cx: &App,
     ) -> Option<(String, super::accessibility::painted::PaintedNode)> {
         use super::accessibility::painted::PaintedNode;
         use crate::accessibility::NodeState;
@@ -1213,7 +1249,7 @@ impl ChroShell {
                     format!("session.open:{}", task.id),
                 )
                 .state(NodeState {
-                    selected: self.session_state.active_task == Some(task.id),
+                    selected: self.session_ui.active_task == Some(task.id),
                     ..NodeState::default()
                 }),
             ),
@@ -1234,8 +1270,9 @@ impl ChroShell {
                 let mut label = label.clone();
                 if *focused {
                     if let Some(project) = self
-                        .session_state
-                        .backend_projects
+                        .sessions
+                        .read(cx)
+                        .backend_projects()
                         .iter()
                         .find(|project| project.id == *project_id)
                     {
@@ -1339,7 +1376,7 @@ impl ChroShell {
                 },
                 origin
                     .as_ref()
-                    .and_then(|origin| self.sidebar_origin_label(origin)),
+                    .and_then(|origin| self.sidebar_origin_label(origin, cx)),
                 index,
                 cx,
             ),
@@ -1367,7 +1404,7 @@ impl ChroShell {
             SidebarRow::Loading => sidebar_loading_row(),
             SidebarRow::SectionEnd(_) => div().flex_none().h(px(4.0)).into_any_element(),
         };
-        let element = match self.sidebar_row_node(row) {
+        let element = match self.sidebar_row_node(row, cx) {
             Some((key, node)) => self.accessible(key, node, element),
             None => element,
         };

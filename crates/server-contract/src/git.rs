@@ -80,35 +80,7 @@ pub struct ChangedFileNode {
     pub is_hydrated: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffChangeKind {
-    Added,
-    Deleted,
-    Modified,
-    Renamed,
-    Copied,
-    PermissionChange,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Diff {
-    pub change: DiffChangeKind,
-    pub old_path: Option<String>,
-    pub new_path: Option<String>,
-    pub old_content: Option<String>,
-    pub new_content: Option<String>,
-    pub content_omitted: bool,
-    pub additions: Option<usize>,
-    pub deletions: Option<usize>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_binary: bool,
-    /// Identity of the new side's bytes when they are not carried inline
-    /// (binary files): the blob id of a committed file, the size and
-    /// modification time of a working-tree file. Absent for text and deletions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_signature: Option<String>,
-}
+pub use log_types::{Diff, DiffChangeKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +146,16 @@ pub struct UnstageRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitRequest {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateCommitMessageRequest {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateCommitMessageResponse {
     pub message: String,
 }
 

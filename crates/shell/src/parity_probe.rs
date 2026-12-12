@@ -450,6 +450,24 @@ pub enum ParityInput {
     ImeCompose { text: String },
     /// Commit `text` in the focused input and end the composition.
     ImeCommit { text: String },
+    /// Scroll by `delta_y` px at window-relative logical px with `modifiers`
+    /// held (a positive delta moves the content down, as a wheel turned
+    /// toward the user does).
+    Scroll {
+        x: f32,
+        y: f32,
+        delta_y: f32,
+        #[serde(default)]
+        modifiers: Vec<InputModifier>,
+    },
+    /// A trackpad pinch centered at window-relative logical px; `delta` is
+    /// the change in magnification (0.1 for 10% larger).
+    Pinch { x: f32, y: f32, delta: f32 },
+    /// Draw the window into a PNG at the absolute `path`. The frame is
+    /// rendered from the window's own scene, so it needs no screen access
+    /// and works for a window behind others; native child surfaces (web
+    /// views) are not part of the scene and stay blank.
+    Capture { path: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -461,9 +479,8 @@ pub enum InputModifier {
     Alt,
 }
 
-/// The keystroke for a DOM key name held with `modifiers`, as this platform
-/// sends it; `None` for a key name this mapping does not know.
-pub(crate) fn keystroke(key: &str, modifiers: &[InputModifier]) -> Option<gpui::Keystroke> {
+/// `modifiers` as this platform holds them.
+pub(crate) fn held_modifiers(modifiers: &[InputModifier]) -> gpui::Modifiers {
     let mut held = gpui::Modifiers::default();
     for modifier in modifiers {
         match modifier {
@@ -473,6 +490,13 @@ pub(crate) fn keystroke(key: &str, modifiers: &[InputModifier]) -> Option<gpui::
             InputModifier::Alt => held.alt = true,
         }
     }
+    held
+}
+
+/// The keystroke for a DOM key name held with `modifiers`, as this platform
+/// sends it; `None` for a key name this mapping does not know.
+pub(crate) fn keystroke(key: &str, modifiers: &[InputModifier]) -> Option<gpui::Keystroke> {
+    let held = held_modifiers(modifiers);
     let named = match key {
         "Escape" => Some("escape"),
         "Enter" => Some("enter"),
@@ -643,6 +667,47 @@ mod tests {
         assert_eq!(
             number_repeats(["editor", "html", "editor", "editor"].map(String::from)),
             ["editor", "html", "editor#2", "editor#3"]
+        );
+    }
+
+    #[test]
+    fn gesture_and_capture_steps_read_the_harness_json() {
+        let read = |value| serde_json::from_value::<ParityInput>(value).unwrap();
+        assert_eq!(
+            read(serde_json::json!({
+                "action": "scroll", "x": 10.0, "y": 20.0, "delta_y": -40.0,
+                "modifiers": ["primary"],
+            })),
+            ParityInput::Scroll {
+                x: 10.0,
+                y: 20.0,
+                delta_y: -40.0,
+                modifiers: vec![InputModifier::Primary],
+            }
+        );
+        assert_eq!(
+            read(serde_json::json!({"action": "pinch", "x": 1.0, "y": 2.0, "delta": 0.5})),
+            ParityInput::Pinch {
+                x: 1.0,
+                y: 2.0,
+                delta: 0.5
+            }
+        );
+        assert_eq!(
+            read(serde_json::json!({"action": "capture", "path": "/tmp/frame.png"})),
+            ParityInput::Capture {
+                path: "/tmp/frame.png".into()
+            }
+        );
+        let held = held_modifiers(&[InputModifier::Primary, InputModifier::Shift]);
+        assert!(held.shift);
+        assert_eq!(
+            (held.platform, held.control),
+            if cfg!(target_os = "macos") {
+                (true, false)
+            } else {
+                (false, true)
+            }
         );
     }
 

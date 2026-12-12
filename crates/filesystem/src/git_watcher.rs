@@ -45,12 +45,12 @@ use notify::{
     Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
 };
 
-use crate::watcher::FilesystemWatcherError;
+use crate::watcher::{FilesystemWatcherError, Readiness, WatcherUnavailable};
 
 /// Window over which raw events are coalesced before broadcasting a batch.
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
@@ -120,9 +120,25 @@ pub struct GitStateSubscription {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub receiver: broadcast::Receiver<GitStateEventBatch>,
+    /// Readiness of the registered watcher; useful for injected event sources.
+    pub readiness: watch::Receiver<Readiness>,
 }
 
 impl GitStateSubscription {
+    /// Await registration and the initial snapshot before reading git state.
+    /// All later changes are queued, including changes during snapshot reads.
+    pub async fn ready(&mut self) -> Result<(), WatcherUnavailable> {
+        match self
+            .readiness
+            .wait_for(|state| *state != Readiness::Starting)
+            .await
+            .map(|state| *state)
+        {
+            Ok(Readiness::Live) => Ok(()),
+            _ => Err(WatcherUnavailable),
+        }
+    }
+
     /// The kinds in `batch` that are relevant to this subscription's worktree.
     ///
     /// A shared ref change is always reported as `RefsChanged`, and also as
@@ -260,6 +276,7 @@ pub fn resolve_git_dirs(worktree: &Path) -> Option<ResolvedGitDirs> {
 }
 
 struct WatcherEntry {
+    readiness: watch::Sender<Readiness>,
     sender: broadcast::Sender<GitStateEventBatch>,
     task: JoinHandle<()>,
     id: u64,
@@ -276,8 +293,7 @@ pub struct GitStateWatcherService {
 impl GitStateWatcherService {
     /// Subscribe to git state events for `worktree_path`. Worktrees sharing a
     /// common dir share one watcher. Returns `None` when the path is not a git
-    /// worktree. Watcher registration runs off-thread, so a brand-new
-    /// subscriber may miss events for a few hundred milliseconds during setup.
+    /// worktree. Await `ready()` before reading the initial git snapshot.
     pub fn subscribe(&self, worktree_path: &Path) -> Option<GitStateSubscription> {
         let dirs = resolve_git_dirs(worktree_path)?;
         let common_dir = dirs.common_dir.clone();
@@ -292,20 +308,31 @@ impl GitStateWatcherService {
             watchers.remove(&common_dir);
         }
 
-        let receiver = if let Some(entry) = watchers.get(&common_dir) {
-            entry.sender.subscribe()
+        let (receiver, readiness) = if let Some(entry) = watchers.get(&common_dir) {
+            (entry.sender.subscribe(), entry.readiness.subscribe())
         } else {
             let (sender, receiver) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-            let task = self.spawn_watcher(common_dir.clone(), id, sender.clone());
-            watchers.insert(common_dir, WatcherEntry { sender, task, id });
-            receiver
+            let (readiness, ready) = watch::channel(Readiness::Starting);
+            let task =
+                self.spawn_watcher(common_dir.clone(), id, sender.clone(), readiness.clone());
+            watchers.insert(
+                common_dir,
+                WatcherEntry {
+                    sender,
+                    task,
+                    id,
+                    readiness,
+                },
+            );
+            (receiver, ready)
         };
 
         Some(GitStateSubscription {
             git_dir: dirs.git_dir,
             common_dir: dirs.common_dir,
             receiver,
+            readiness,
         })
     }
 
@@ -321,6 +348,7 @@ impl GitStateWatcherService {
         common_dir: PathBuf,
         id: u64,
         sender: broadcast::Sender<GitStateEventBatch>,
+        readiness: watch::Sender<Readiness>,
     ) -> JoinHandle<()> {
         let this = self.clone();
 
@@ -342,17 +370,20 @@ impl GitStateWatcherService {
                         common_dir = %common_dir.display(),
                         "failed to build git state watcher: {err}"
                     );
+                    readiness.send_replace(Readiness::Failed);
                     this.remove_if_matching(&common_dir, id);
                     return;
                 }
                 Err(join_err) => {
                     tracing::error!("git state watcher build join error: {join_err}");
+                    readiness.send_replace(Readiness::Failed);
                     this.remove_if_matching(&common_dir, id);
                     return;
                 }
             };
             // Keep the watcher alive for as long as this task runs.
             let _watcher = watcher;
+            readiness.send_replace(Readiness::Live);
 
             let mut pending: HashSet<GitStateEvent> = HashSet::new();
             let mut flush = tokio::time::interval(DEBOUNCE_WINDOW);
@@ -405,6 +436,7 @@ impl GitStateWatcherService {
                 }
             }
 
+            readiness.send_replace(Readiness::Failed);
             this.remove_if_matching(&common_dir, id);
         })
     }
@@ -809,6 +841,7 @@ mod tests {
             git_dir: git_dir.to_path_buf(),
             common_dir: common_dir.to_path_buf(),
             receiver,
+            readiness: watch::channel(Readiness::Live).1,
         }
     }
 
@@ -971,8 +1004,15 @@ mod tests {
 
         let service = GitStateWatcherService::default();
         let mut subscription = service.subscribe(&repo).expect("repo should subscribe");
-        wait_for_watcher_count(&service, 1).await;
-        sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(5), subscription.ready())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut joined = service.subscribe(&repo).unwrap();
+        timeout(Duration::from_secs(1), joined.ready())
+            .await
+            .unwrap()
+            .unwrap();
 
         std::fs::write(repo.join("file.txt"), "two").unwrap();
         git(&repo, &["add", "."]);
@@ -992,7 +1032,7 @@ mod tests {
         let service = GitStateWatcherService::default();
         let mut subscription = service.subscribe(&repo).expect("repo should subscribe");
         wait_for_watcher_count(&service, 1).await;
-        sleep(Duration::from_millis(200)).await;
+        subscription.ready().await.unwrap();
 
         std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
         expect_kind(&mut subscription, GitStateEventKind::OperationChanged).await;
@@ -1008,7 +1048,7 @@ mod tests {
         let service = GitStateWatcherService::default();
         let mut subscription = service.subscribe(&repo).expect("repo should subscribe");
         wait_for_watcher_count(&service, 1).await;
-        sleep(Duration::from_millis(200)).await;
+        subscription.ready().await.unwrap();
 
         std::fs::write(repo.join(".git/index.lock"), "lock").unwrap();
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
@@ -1038,7 +1078,8 @@ mod tests {
         let mut main_sub = service.subscribe(&repo).expect("main should subscribe");
         let mut linked_sub = service.subscribe(&wt1).expect("linked should subscribe");
         wait_for_watcher_count(&service, 1).await;
-        sleep(Duration::from_millis(200)).await;
+        main_sub.ready().await.unwrap();
+        linked_sub.ready().await.unwrap();
 
         // A commit in the linked worktree moves its own branch: HEAD moved
         // there, while the main worktree only sees a ref change.

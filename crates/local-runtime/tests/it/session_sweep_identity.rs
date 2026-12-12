@@ -1,7 +1,7 @@
 //! Only the runtime that explicitly registered ownership may sweep its orphans.
 #![cfg(unix)]
 use local_runtime::LocalRuntime;
-use runtime::{Runtime, RuntimeOptions};
+use local_runtime::RuntimeOptions;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,7 +55,6 @@ fn alive(pid: i32) -> bool {
 }
 async fn runtime(temp: &tempfile::TempDir) -> LocalRuntime {
     LocalRuntime::bootstrap(RuntimeOptions {
-        user_id: "test-user".into(),
         db_path: Some(temp.path().join(format!("{}.db", Uuid::new_v4()))),
     })
     .await

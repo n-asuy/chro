@@ -271,7 +271,7 @@ pub fn apply_actions(cx: &mut gpui::App) -> bool {
             }
             TrayAction::FocusWindow(id) => {
                 if !crate::windowing::focus_window(&id, cx) {
-                    crate::windowing::unregister(&id);
+                    crate::windowing::unregister(&id, cx);
                     crate::windowing::refresh_native_tray();
                 }
             }

@@ -1,8 +1,8 @@
-//! The dock's Source Control panel (SwiftUI app: SourceControl/;
-//! source-control-panel.tsx, use-git-status.ts): toolbar, All changes /
-//! Uncommitted, branch → target, the change lists, and in a session's
-//! worktree the Rebase onto / Merge into buttons. Git failures surface as
-//! toasts; a status that cannot be read leaves the panel empty with "No branch".
+//! The dock's Source Control panel (source-control-panel.tsx,
+//! use-git-status.ts): toolbar, All changes / Uncommitted, branch → target, the
+//! change lists, and in a session's worktree the Rebase onto / Merge into
+//! buttons. Git failures surface as toasts; a status that cannot be read leaves
+//! the panel empty with "No branch".
 mod model;
 
 pub use model::{ChangeScope, SourceControlModel};
@@ -70,7 +70,6 @@ impl SourceControlPanel {
     fn message_input(
         &mut self,
         model: &Entity<SourceControlModel>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
         if let Some(input) = &self.message {
@@ -88,11 +87,12 @@ impl SourceControlPanel {
             typed.update(cx, |model, _| model.commit_message = text);
         })
         .detach();
-        // Focusing a still-default message refreshes its timestamp.
-        let focus = input.read(cx).focus_handle();
-        let (refreshed, field) = (model.clone(), input.clone());
-        cx.on_focus(&focus, window, move |_, _, cx| {
-            if let Some(text) = refreshed.update(cx, |model, _| model.refresh_default_message()) {
+        // The model's message is the truth the field follows: a landed
+        // commit empties it.
+        let field = input.clone();
+        cx.observe(model, move |_, model, cx| {
+            let text = model.read(cx).commit_message.clone();
+            if field.read(cx).content() != text {
                 field.update(cx, |field, cx| field.set_content(text, cx));
             }
         })
@@ -671,7 +671,7 @@ impl SourceControlPanel {
 }
 
 impl Render for SourceControlPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(model) = self.model.clone() else {
             return div().size_full();
         };
@@ -700,7 +700,7 @@ impl Render for SourceControlPanel {
         let toolbar = self.toolbar(&model, cx);
         let branch = self.branch_line(&model.read(cx).clone_view(), cx);
         let message = (scope == ChangeScope::Uncommitted).then(|| {
-            let input = self.message_input(&model, window, cx);
+            let input = self.message_input(&model, cx);
             div()
                 .px(px(14.))
                 .py(px(8.))
@@ -973,7 +973,7 @@ fn status_glyph(
     icon(name, 18., color)
 }
 
-/// A changed file's menu (the SwiftUI app's context menu).
+/// A changed file's menu.
 struct RowMenu {
     panel: gpui::WeakEntity<SourceControlPanel>,
     model: Entity<SourceControlModel>,

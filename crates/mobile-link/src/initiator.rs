@@ -1,8 +1,10 @@
-//! The phone's side of the E2EE v2 handshake as a pure state machine: the
-//! caller sends `hello()`, feeds the host's plaintext `e2ee_ready` to
-//! `receive_ready` and sends the sealed `e2ee_auth` it returns, then feeds the
-//! host's sealed answer to `receive_authenticated`, which yields the session's
-//! `Framer`. The QR's host key is the only trust anchor.
+//! The phone's side of the E2EE handshake as a pure state machine, in
+//! version 3: the caller sends `hello()`, feeds the host's plaintext
+//! `e2ee_ready` to `receive_ready` and sends the sealed `e2ee_auth` it
+//! returns, then feeds the host's sealed answer to `receive_authenticated`,
+//! which yields the session's `Framer`. The QR's host key is the only trust
+//! anchor; the session keys also depend on the host's key for this
+//! connection, so a host key that leaks later opens no recorded session.
 use crate::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -23,6 +25,9 @@ pub enum HandshakeError {
     #[error("invalid e2ee_authenticated: {0}")]
     InvalidAuthenticated(&'static str),
 }
+
+/// The handshake version the phone speaks.
+const VERSION: Version = Version::V3;
 
 pub struct Initiator {
     context: Context,
@@ -55,7 +60,8 @@ impl Initiator {
     /// `e2ee_hello` in the key order of the protocol.
     pub fn hello(&self) -> String {
         format!(
-            r#"{{"type":"e2ee_hello","v":2,"clientPublicKeyB64":{},"clientNonceB64":{},"capabilities":{{"framing":[2],"payloadKinds":["text","binary"]}},"context":{}}}"#,
+            r#"{{"type":"e2ee_hello","v":{},"clientPublicKeyB64":{},"clientNonceB64":{},"capabilities":{{"framing":[2],"payloadKinds":["text","binary"]}},"context":{}}}"#,
+            VERSION.number(),
             quote(&STANDARD.encode(self.client.public_key())),
             quote(&STANDARD.encode(self.client_nonce)),
             context_json(&self.context),
@@ -70,23 +76,11 @@ impl Initiator {
         if v["type"] == "e2ee_error" {
             return Err(HandshakeError::Rejected(error_code(&v)));
         }
-        exact(
-            &v,
-            &[
-                "type",
-                "v",
-                "desktopPublicKeyB64",
-                "clientNonceB64",
-                "desktopNonceB64",
-                "selection",
-                "context",
-            ],
-        )
-        .map_err(|_| InvalidReady("keys"))?;
+        exact(&v, &ready_keys(VERSION)).map_err(|_| InvalidReady("keys"))?;
         if v["type"] != "e2ee_ready" {
             return Err(InvalidReady("type"));
         }
-        version(&v).map_err(|_| InvalidReady("v"))?;
+        version_is(&v, VERSION).map_err(|_| InvalidReady("v"))?;
         capabilities(&v["selection"], true).map_err(|_| InvalidReady("selection"))?;
         let expected_context =
             serde_json::to_value(&self.context).map_err(|_| InvalidReady("context"))?;
@@ -99,6 +93,7 @@ impl Initiator {
                 .map_err(|_| InvalidReady(key))
         };
         let desktop_key = field("desktopPublicKeyB64")?;
+        let desktop_ephemeral = field("desktopEphemeralKeyB64")?;
         let echo = field("clientNonceB64")?;
         let desktop_nonce = field("desktopNonceB64")?;
         if !eq(&echo, &self.client_nonce) {
@@ -107,23 +102,36 @@ impl Initiator {
         if !eq(&desktop_key, &self.pinned_host_key) {
             return Err(HandshakeError::HostKeyMismatch);
         }
-        let shared = self
+        let static_shared = self
             .client
             .shared(desktop_key)
             .map_err(|_| InvalidReady("desktop key"))?;
+        let ephemeral_shared = self
+            .client
+            .shared(desktop_ephemeral)
+            .map_err(|_| InvalidReady("desktop ephemeral key"))?;
         let client_key = self.client.public_key();
         let tr = transcript(
+            VERSION,
             &self.context,
             &client_key,
             &self.client_nonce,
             &desktop_key,
+            Some(&desktop_ephemeral),
             &desktop_nonce,
         );
-        let keys = SessionKeys::derive(shared, &self.client_nonce, &desktop_nonce, &tr);
+        let keys = SessionKeys::derive(
+            VERSION,
+            &[static_shared, ephemeral_shared].concat(),
+            &self.client_nonce,
+            &desktop_nonce,
+            &tr,
+        );
         let hash = keys.transcript_hash;
         let mut framer = Framer::initiator(keys);
         let auth = format!(
-            r#"{{"type":"e2ee_auth","v":2,"transcriptHashB64":{},"deviceToken":{}}}"#,
+            r#"{{"type":"e2ee_auth","v":{},"transcriptHashB64":{},"deviceToken":{}}}"#,
+            VERSION.number(),
             quote(&STANDARD.encode(hash)),
             quote(&self.device_token),
         );
@@ -153,7 +161,7 @@ impl Initiator {
         }
         let bound = exact(&v, &["type", "v", "transcriptHashB64"]).is_ok()
             && v["type"] == "e2ee_authenticated"
-            && version(&v).is_ok()
+            && version_is(&v, VERSION).is_ok()
             && text_field(&v, "transcriptHashB64")
                 .and_then(b32)
                 .is_ok_and(|h| eq(&h, &hash));

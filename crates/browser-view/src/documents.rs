@@ -10,8 +10,6 @@
 #[cfg(feature = "native-surface")]
 mod embedded;
 
-use crate::NativeContentKind;
-
 /// Where a served document finds the viewer bundles, relative to the app
 /// origin.
 pub const SURFACE_ASSET_PREFIX: &str = "/surfaces/";
@@ -168,8 +166,19 @@ pub fn html_preview_script() -> String {
     )
 }
 
-pub fn media_navigation_url(kind: NativeContentKind, url: &str) -> String {
-    if matches!(kind, NativeContentKind::Pdf | NativeContentKind::Video) {
+/// A file shown by one of the media player documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Pdf,
+    Video,
+    Audio,
+}
+
+/// Where a workspace media file is navigated to before its player replaces
+/// the document. PDF and video load an empty shell on the file's origin; an
+/// audio file opens as itself.
+pub fn media_navigation_url(kind: MediaKind, url: &str) -> String {
+    if matches!(kind, MediaKind::Pdf | MediaKind::Video) {
         format!(
             "{url}{}editor_shell=true",
             if url.contains('?') { '&' } else { '?' }
@@ -209,27 +218,25 @@ canvas{{display:block;margin:16px auto;background:white;box-shadow:0 1px 5px #00
     )
 }
 
-pub fn media_html(assets: AssetSource, kind: NativeContentKind, url: &str) -> String {
-    if kind == NativeContentKind::Pdf {
-        return pdf_html(assets, url);
+/// The player document for a media file at `url`.
+pub fn media_html(assets: AssetSource, kind: MediaKind, url: &str) -> String {
+    match kind {
+        MediaKind::Pdf => pdf_html(assets, url),
+        MediaKind::Video => video_html(url),
+        MediaKind::Audio => audio_html(url),
     }
+}
+
+fn video_html(url: &str) -> String {
     use ui_core::i18n::TranslationKey as T;
     let locale = media_locale(url);
     let loading = locale.original_text(T::FileVideoLoading);
     let failure = serde_json::to_string(locale.original_text(T::FileVideoError))
         .expect("label is serializable");
     let url = html_attribute_escape(url);
-    let media = match kind {
-        NativeContentKind::Video => format!(
-            "<video id=\"media\" src=\"{url}\" controls playsinline preload=\"metadata\"></video>"
-        ),
-        NativeContentKind::Browser
-        | NativeContentKind::HtmlPreview
-        | NativeContentKind::Pdf
-        | NativeContentKind::Audio
-        | NativeContentKind::Editor
-        | NativeContentKind::Excalidraw => String::new(),
-    };
+    let media = format!(
+        "<video id=\"media\" src=\"{url}\" controls playsinline preload=\"metadata\"></video>"
+    );
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="dark light"><style>
 html,body{{margin:0;width:100%;height:100%;overflow:hidden;background:#121317;color:#9ca3af;font-family:-apple-system,sans-serif}}
@@ -251,13 +258,9 @@ media.addEventListener('error',function(){{media.style.display='none';status.hid
 /// Replaces the document a media file opened as with its player. The page stays
 /// on the file's origin, so the player's own requests, ranges included, carry
 /// the cookie the authorized navigation set.
-pub fn media_document_script(assets: AssetSource, kind: NativeContentKind, url: &str) -> String {
-    let page = match kind {
-        NativeContentKind::Audio => audio_html(url),
-        NativeContentKind::Pdf => pdf_html(assets, url),
-        _ => media_html(assets, kind, url),
-    };
-    let page = serde_json::to_string(&page).expect("a page is serializable");
+pub fn media_document_script(assets: AssetSource, kind: MediaKind, url: &str) -> String {
+    let page =
+        serde_json::to_string(&media_html(assets, kind, url)).expect("a page is serializable");
     format!(
         r#"if (window.top === window) {{
   const page = {page};
@@ -281,7 +284,7 @@ pub fn media_document_script(assets: AssetSource, kind: NativeContentKind, url: 
 
 /// A player for one audio file. Streams of unknown length report an infinite
 /// duration, which shows as no duration at all.
-pub fn audio_html(url: &str) -> String {
+fn audio_html(url: &str) -> String {
     let url = html_attribute_escape(url);
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="dark light"><style>
@@ -468,7 +471,7 @@ mod tests {
     fn media_document_escapes_urls_and_installs_transform_bridge() {
         let html = media_html(
             AssetSource::Inline,
-            NativeContentKind::Video,
+            MediaKind::Video,
             "http://x/a?b=1&c=2\"",
         );
         assert!(html.contains("b=1&amp;c=2&quot;"));
@@ -479,27 +482,19 @@ mod tests {
     #[test]
     #[cfg(feature = "native-surface")]
     fn media_opens_as_itself_and_becomes_its_player() {
-        let script = media_document_script(
-            AssetSource::Inline,
-            NativeContentKind::Audio,
-            "http://x/a.mp3",
-        );
+        let script = media_document_script(AssetSource::Inline, MediaKind::Audio, "http://x/a.mp3");
         assert!(script.starts_with("if (window.top === window)"));
         assert!(script.contains("DOMContentLoaded"));
-        let pdf = media_document_script(
-            AssetSource::Inline,
-            NativeContentKind::Pdf,
-            "http://x/a.pdf?_r=1",
-        );
+        let pdf = media_document_script(AssetSource::Inline, MediaKind::Pdf, "http://x/a.pdf?_r=1");
         assert!(pdf.contains("chro-media-config"));
         assert!(pdf.contains("chro-media-worker"));
         assert!(pdf.contains("chro:media-metadata"));
         assert_eq!(
-            media_navigation_url(NativeContentKind::Pdf, "http://x/a.pdf?_r=1"),
+            media_navigation_url(MediaKind::Pdf, "http://x/a.pdf?_r=1"),
             "http://x/a.pdf?_r=1&editor_shell=true"
         );
         assert_eq!(
-            media_navigation_url(NativeContentKind::Video, "http://x/a.mp4"),
+            media_navigation_url(MediaKind::Video, "http://x/a.mp4"),
             "http://x/a.mp4?editor_shell=true"
         );
         assert!(script.contains("<audio id=\\\"media\\\""));
@@ -676,7 +671,7 @@ mod served_tests {
     fn pdf_viewer_starts_the_served_worker() {
         let html = media_html(
             AssetSource::Served,
-            NativeContentKind::Pdf,
+            MediaKind::Pdf,
             "/rpc/projects/p/binary-file?relative_path=a.pdf&_locale=ja",
         );
         assert_no_inline_bundle(&html);
@@ -703,7 +698,7 @@ mod served_tests {
     fn media_players_need_no_bundle() {
         let video = media_html(
             AssetSource::Served,
-            NativeContentKind::Video,
+            MediaKind::Video,
             "/rpc/projects/p/binary-file?relative_path=a.mp4",
         );
         assert!(video.contains(
@@ -712,10 +707,30 @@ mod served_tests {
         assert!(!video.contains("/surfaces/"));
         let audio = media_document_script(
             AssetSource::Served,
-            NativeContentKind::Audio,
+            MediaKind::Audio,
             "/rpc/projects/p/binary-file?relative_path=a.mp3",
         );
         assert!(!audio.contains("/surfaces/"));
+    }
+
+    /// An external file is shown from an inline document and a workspace file
+    /// from a navigation to it; both must give the file its own player.
+    #[test]
+    fn media_plays_whichever_way_its_document_is_loaded() {
+        let url = "chro-file://localhost/?relative_path=%2Ftmp%2Fa";
+        let inline = media_html(AssetSource::Served, MediaKind::Audio, url);
+        assert!(inline.contains(r#"<audio id="media" src="chro-file://localhost/"#));
+        assert!(!inline.contains("<video"));
+        execute_script(&inline, "audio");
+        let video = media_html(AssetSource::Served, MediaKind::Video, url);
+        assert!(video.contains(r#"<video id="media" src="chro-file://localhost/"#));
+        for kind in [MediaKind::Pdf, MediaKind::Video, MediaKind::Audio] {
+            let page = serde_json::to_string(&media_html(AssetSource::Served, kind, url)).unwrap();
+            assert!(
+                media_document_script(AssetSource::Served, kind, url).contains(&page),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

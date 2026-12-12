@@ -53,8 +53,8 @@ pub struct BackendConfig {
     pub dev_events_dir: Option<PathBuf>,
     /// How long to wait for `/health` before declaring failure.
     pub health_deadline: Duration,
-    /// Production launches require an identity manifest matching the pinned
-    /// source revision, server version, contract fingerprint, and binary hash.
+    /// Production launches require the current wire revision and capabilities.
+    /// An adjacent package manifest, when supplied, also verifies the binary hash.
     pub identity_policy: IdentityPolicy,
 }
 
@@ -66,7 +66,7 @@ impl BackendConfig {
             config_path: None,
             dev_events_dir: None,
             health_deadline: Duration::from_secs(15),
-            identity_policy: IdentityPolicy::StrictBaseline,
+            identity_policy: IdentityPolicy::CompatibleContract,
         }
     }
 
@@ -143,7 +143,6 @@ async fn start_inner(
         tracing::info!(
             target: "backend",
             source_commit = server_contract::SOURCE_COMMIT,
-            server_version = server_contract::SERVER_VERSION,
             contract_revision = server_contract::CONTRACT_REV,
             "using backend compiled into the app"
         );
@@ -179,10 +178,10 @@ async fn start_inner(
             };
             let mut candidate = ServerProcess::launch(spec)?;
             progress(BackendStartupStage::Spawned);
-            let candidate_client = BackendClient::new(candidate.base_url());
+            let candidate_client = crate::native_client(candidate.base_url());
             // Built while the child boots, so the hardening check after
             // health costs one request rather than a new HTTP client.
-            let unauthenticated = BackendClient::without_auth(candidate.base_url());
+            let unauthenticated = crate::client::without_auth(candidate.base_url());
 
             match wait_until_healthy_or_exited(
                 &candidate_client,
@@ -201,7 +200,7 @@ async fn start_inner(
                         target: "backend",
                         attempt,
                         max_attempts = MAX_START_ATTEMPTS,
-                        base_url = %candidate_client.base_url(),
+                        base_url = %candidate_client.adapter().base_url(),
                         "backend exited during startup; retrying with a fresh port"
                     );
                     drop(candidate);
@@ -214,7 +213,7 @@ async fn start_inner(
                 Err(StartupWaitFailure::TimedOut) => {
                     anyhow::bail!(
                         "backend at {} not healthy after {:?}",
-                        candidate_client.base_url(),
+                        candidate_client.adapter().base_url(),
                         config.health_deadline
                     );
                 }
@@ -225,6 +224,18 @@ async fn start_inner(
         anyhow::bail!(
             "backend accepted an unauthenticated health request; rebuild the hardened sidecar"
         );
+    }
+    if config.identity_policy != IdentityPolicy::UnverifiedTestFixture {
+        let health = crate::native_client(process.base_url())
+            .health_contract()
+            .await?;
+        if !health.supports_current_contract() {
+            anyhow::bail!(
+                "backend does not support contract {} and capabilities {:?}",
+                server_contract::CONTRACT_REV,
+                server_contract::REQUIRED_CAPABILITIES
+            );
+        }
     }
     process.publish_discovery()?;
     handle.set_phase(BackendPhase::Ready {

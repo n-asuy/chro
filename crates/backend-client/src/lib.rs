@@ -1,9 +1,9 @@
 //! Bridge to the original backend server process.
 //!
-//! This crate owns everything about talking to the backend: resolving and
-//! spawning the server binary, waiting for it to become healthy, typed HTTP
-//! calls against its `/rpc/*` surface, and a thread-safe status handle the GUI
-//! and the local API can read. Headless by design (no UI framework).
+//! Native server supervision and HTTP/WebSocket transport adapters.
+//! Typed requests and feed protocols live in `backend-api`, shared with the
+//! desktop and browser shell. This crate constructs that same client with a
+//! Send-capable native HTTP adapter and owns the server status handle.
 //!
 //! Transport-independent models and reducers live in `backend-protocol`;
 //! their existing module paths and root exports remain available here.
@@ -26,18 +26,17 @@ pub mod repo_events;
 pub mod status;
 pub mod stream;
 pub mod transport;
-mod tree_events;
-mod workspace_events;
 pub use server_contract::{TreeEntryResponse, TreeResponse};
 pub mod supervisor;
+pub mod traffic;
 pub mod types;
 
-pub use app_events::{subscribe_app_events, AppEventStreamEvent};
+pub use app_events::AppEventStreamEvent;
 pub use client::{
-    scoped_asset_file_url, scoped_binary_file_url, scoped_editor_asset_file_url,
-    session_response_detail, workspace_asset_file_url, workspace_binary_file_url, BackendClient,
-    GitScope, PathProbeScope, RawHttpBody, RawHttpResponse, WorkspaceScope, GIT_OPERATION_TIMEOUT,
-    SIDECAR_READ_TIMEOUT,
+    native_client, native_client_with_bearer, scoped_asset_file_url, scoped_binary_file_url,
+    scoped_editor_asset_file_url, session_response_detail, workspace_asset_file_url,
+    workspace_binary_file_url, BackendClient, GitScope, PathProbeScope, RawHttpBody,
+    RawHttpResponse, WorkspaceScope, GIT_OPERATION_TIMEOUT, SIDECAR_READ_TIMEOUT,
 };
 pub use conversation_model::{
     display_entries_from_log_document, flatten_conversation_entries, group_conversation_entries,
@@ -53,52 +52,50 @@ pub use frame::StreamFrame;
 pub use identity::{
     IdentityPolicy, ServerIdentityManifest, VerifiedServerIdentity, SERVER_IDENTITY_ENV,
 };
-pub use nav::{build_nav, relative_time, NavProject, NavTask};
+pub use nav::relative_time;
 pub use process::{LaunchSpec, ServerProcess};
 pub use repo_events::{
-    is_remote_tracking_ref, ref_names_branch, repo_event_matches, subscribe_repo_events,
-    RepoEventFilter, RepoEventStreamEvent, WORKING_TREE_GIT_KINDS,
+    is_remote_tracking_ref, ref_names_branch, repo_event_matches, RepoEventFilter,
+    RepoEventStreamEvent, WORKING_TREE_GIT_KINDS,
 };
 pub use server_contract::{
-    AppTheme, AppearanceConfig, AppearanceConfigEnvelope, AppendLogsRequest, ApprovalActor,
-    ApprovalDetailResponse, ApprovalPendingInfo, ApprovalRecord, ApprovalRequest, ApprovalResponse,
-    ApprovalStatus, ApprovalStatusResponse, ApprovalsListResponse, BaseCodingAgent, BinaryBody,
-    BranchInfo, BranchListResponse, BranchStatusResponse, BrowserInboundFrame,
-    BrowserOutboundFrame, BrowserQuery, CbaseDataset, CbaseDefinition, CbaseDocument, CbaseFilter,
-    CbaseFilterCondition, CbasePersistResponse, CbaseProperty, CbasePropertyType,
+    AppTheme, AppearanceConfig, AppearanceConfigEnvelope, ApprovalActor, ApprovalDetailResponse,
+    ApprovalPendingInfo, ApprovalRecord, ApprovalRequest, ApprovalResponse, ApprovalStatus,
+    ApprovalStatusResponse, ApprovalsListResponse, BaseCodingAgent, BinaryBody, BranchInfo,
+    BranchListResponse, BranchStatusResponse, CbaseDataset, CbaseDefinition, CbaseDocument,
+    CbaseFilter, CbaseFilterCondition, CbasePersistResponse, CbaseProperty, CbasePropertyType,
     CbaseQueryRequest, CbaseRow, CbaseSort, CbaseTableView, CbaseTemplate, CbaseView,
     CbaseViewResult, ChangedFileNode, CleanupWorktreesRequest, CleanupWorktreesResponse, CliStatus,
     CliStatusResponse, CommitResponse, CopyEntryRequest, CreateApprovalRequest,
-    CreateDirectoryRequest, CreateMergeRequest, CreateTaskRunRequest, CurrentBranchResponse,
-    DecoratedTreeResponse, DecorationStatus, Diff, DiffChangeKind, DiffQuery, EditorConfig,
-    EditorConfigEnvelope, ExecutionEnvelope, ExecutorConfigs, ExecutorInstallInfo,
-    ExecutorInstallStatusResult, ExecutorProfileEnvelope, ExecutorProfileId, FileChangeStatus,
-    FilterOperator, FlagRegistryResponse, FlagView, ForkMode, ForkRequest, ForkResponse,
-    ForkWorkspace, GitDecorations, GitStateKind, GitStatus, GitStatusResponse, ImageListResponse,
-    LanguagePreference, LogEntry, McpConfigPayload, McpConfigResponse, McpConfigSaveResponse,
-    McpStatusResult, MediaEnvelope, MediaItem, MediaQuery, MergeEnvelope, MergeId,
+    CreateDirectoryRequest, CurrentBranchResponse, DecoratedTreeResponse, DecorationStatus, Diff,
+    DiffChangeKind, DiffQuery, EditorConfig, EditorConfigEnvelope, ExecutorConfigs,
+    ExecutorInstallInfo, ExecutorInstallStatusResult, ExecutorProfileEnvelope, ExecutorProfileId,
+    FileChangeStatus, FilterOperator, FlagRegistryResponse, FlagView, ForkMode, ForkRequest,
+    ForkResponse, ForkWorkspace, GitDecorations, GitStateKind, GitStatus, GitStatusResponse,
+    ImageListResponse, LanguagePreference, LogEntry, McpConfigPayload, McpConfigResponse,
+    McpConfigSaveResponse, McpStatusResult, MediaEnvelope, MediaItem, MediaQuery, MergeId,
     MergeListResponse, MergeSettingsEnvelope, MergeStatus, MergeTaskRunRequest,
-    MergeTaskRunResponse, MergeType, NotificationConfig, NotificationConfigEnvelope, PageState,
-    PathProbe, PathProbeBatchResponse, PathProbeRequest, PersistInput, PiCredentialInfo,
+    MergeTaskRunResponse, MergeType, NotificationConfig, NotificationConfigEnvelope, PathProbe,
+    PathProbeBatchResponse, PathProbeRequest, PersistInput, PiCredentialInfo,
     PiCredentialMutationResult, PiModelOption, PreferencesEnvelope, PreferencesPayload,
     QueueTaskMessageResponse, ReasoningEffort, RebaseTaskRunRequest, RebaseTaskRunResponse,
     RenameEntryRequest, ReorderEntry, ReorderTasksRequest, RepoEventFrame, RepoEventFrameType,
-    RepoEventPayload, SaveMcpConfigRequest, ScreencastMetadata, SendQueuedMessageNowResponse,
-    SessionQueueItem, SetPropertyRequest, SetPropertyResponse, SortDirection, SpeedMode,
-    StartExecutionProcessRequest, StartExecutionSessionRequest, StartExecutionSessionResponse,
-    TabInfo, TaskContextRef, TaskContextRefsEnvelope, TaskDiffResponse, TaskDraft,
-    TaskDraftEventValue, TaskDraftId, TaskExchangeTurn, TaskExchangeTurnsResponse, TaskMerge,
-    TaskRunAbsolutePathResponse, TaskRunBranchListResponse, TaskRunLogsResponse, TaskRunsResponse,
-    TaskSession, TaskTranscriptResponse, UiEventKind, UiEventPayload, UiEventRequest,
-    UpdateAppearanceConfigRequest, UpdateEditorConfigRequest, UpdateExecutorProfileRequest,
-    UpdateGitRequest, UpdateMergeSettingsRequest, UpdateNotificationConfigRequest,
-    UpdatePreferencesRequest, UpdateStatusRequest, WorkingDiffEntry, WorkingDiffResponse,
-    WorktreeActivity, WorktreeEntryInfo, WorktreeInfoResponse, WorktreeSizesResponse,
-    WriteBinaryFileMultipart, WriteBinaryFileResponse, WriteProjectFileRequest,
+    RepoEventPayload, SaveMcpConfigRequest, SendQueuedMessageNowResponse, SessionQueueItem,
+    SetPropertyRequest, SetPropertyResponse, SortDirection, SpeedMode,
+    StartExecutionSessionRequest, StartExecutionSessionResponse, TaskContextRef,
+    TaskContextRefsEnvelope, TaskDiffResponse, TaskDraft, TaskDraftEventValue, TaskDraftId,
+    TaskExchangeTurn, TaskExchangeTurnsResponse, TaskMerge, TaskRunAbsolutePathResponse,
+    TaskRunBranchListResponse, TaskRunsResponse, TaskSession, TaskTranscriptResponse, UiEventKind,
+    UiEventPayload, UiEventRequest, UpdateAppearanceConfigRequest, UpdateEditorConfigRequest,
+    UpdateExecutorProfileRequest, UpdateGitRequest, UpdateMergeSettingsRequest,
+    UpdateNotificationConfigRequest, UpdatePreferencesRequest, WorkingDiffEntry,
+    WorkingDiffResponse, WorktreeActivity, WorktreeEntryInfo, WorktreeInfoResponse,
+    WorktreeSizesResponse, WriteBinaryFileMultipart, WriteBinaryFileResponse,
+    WriteProjectFileRequest,
 };
 pub use server_contract::{ArchiveReason, SessionMergeState};
 pub use status::{BackendHandle, BackendPhase, BackendStatusSnapshot};
-pub use stream::{subscribe, StreamEvent};
+pub use stream::StreamEvent;
 pub use supervisor::{
     start, start_with_probe_observer, start_with_progress, BackendConfig, BackendStartupStage,
 };
@@ -112,8 +109,6 @@ pub use types::{
     TaskPendingQuestionResponse, TaskRunEnvelope, TaskRunTaskProjectResponse, TaskRunsEnvelope,
     TaskStatus,
 };
-mod browser_stream;
-pub use browser_stream::{subscribe_browser, BrowserStreamEvent, BrowserSubscription};
 
 pub use server_contract::{
     AddRemoteHost, AgentLaunchSettingsEnvelope, AgentSignInFlow, AgentSignInFlowResponse,

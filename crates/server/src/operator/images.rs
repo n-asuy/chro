@@ -2,7 +2,6 @@
 
 use axum::{extract::State, Json};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use runtime::Runtime;
 use server_contract::operator::api::{ImageUpload, ImageView, MAX_IMAGE_BYTES};
 use uuid::Uuid;
 

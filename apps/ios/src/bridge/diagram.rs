@@ -1,5 +1,4 @@
-//! Mermaid diagrams, drawn in an off-screen web page (ChroKit's
-//! ChroDiagrams: DiagramRenderer.swift and DiagramPage.swift).
+//! Mermaid diagrams, drawn in an off-screen web page.
 //!
 //! # API
 //!
@@ -451,13 +450,10 @@ mod uikit {
     const SCHEME: &str = "chro-diagram";
     const PAGE: &str = "chro-diagram://app/";
 
-    static PAGE_HTML: &[u8] =
-        include_bytes!("../../ChroKit/Sources/ChroDiagrams/Resources/diagram-page.html");
-    static PAGE_JS: &[u8] =
-        include_bytes!("../../ChroKit/Sources/ChroDiagrams/Resources/diagram-page.js");
-    static LIBRARY: &[u8] =
-        include_bytes!("../../ChroKit/Sources/ChroDiagrams/Resources/mermaid.min.js");
-    static FONT: &[u8] = include_bytes!("../../ChroMobile/Resources/Fonts/InterVariable.ttf");
+    static PAGE_HTML: &[u8] = include_bytes!("../../assets/diagram/diagram-page.html");
+    static PAGE_JS: &[u8] = include_bytes!("../../assets/diagram/diagram-page.js");
+    static LIBRARY: &[u8] = include_bytes!("../../assets/diagram/mermaid.min.js");
+    static FONT: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 
     /// The file behind an address of the page; nothing for any other address.
     fn file(url: &str) -> Option<WebResponse> {

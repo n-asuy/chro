@@ -6,10 +6,12 @@ use super::ui_state::{UiSnapshot, UiStateService};
 use super::Client;
 use crate::api::ApiError;
 use chrono::{DateTime, Utc};
-use mobile_link::client::{HttpMethod, RawRequest};
+use mobile_link::client::RawRequest;
+use mobile_link::routes;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use server_contract::operator::ErrorCode;
+use server_contract::{EnsureProjectRequest, SetProjectBadgeColorRequest};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -365,7 +367,10 @@ impl ProjectsService {
     }
 
     pub async fn reload(&self) -> Result<(), ApiError> {
-        let list: ProjectList = self.client.json(RawRequest::get("/rpc/projects")).await?;
+        let list: ProjectList = self
+            .client
+            .json(RawRequest::route(&routes::PROJECTS, &[]))
+            .await?;
         self.rows.send_replace(Arc::new(list.projects));
         Ok(())
     }
@@ -402,7 +407,7 @@ impl ProjectsService {
         }
         let envelope: ProjectEnvelope = self
             .client
-            .json(RawRequest::new(HttpMethod::Post, "/rpc/projects/general").body(json!({})))
+            .json(RawRequest::route(&routes::PROJECT_GENERAL, &[]))
             .await?;
         let row = envelope.row();
         let id = row.id.clone();
@@ -426,8 +431,10 @@ impl ProjectsService {
         let envelope: ProjectEnvelope = self
             .client
             .json(
-                RawRequest::new(HttpMethod::Post, "/rpc/projects/ensure")
-                    .body(json!({"git_repo_path": trimmed})),
+                RawRequest::route(&routes::PROJECT_ENSURE, &[]).body(&EnsureProjectRequest {
+                    name: None,
+                    git_repo_path: trimmed.to_owned(),
+                }),
             )
             .await?;
         let row = envelope.row();
@@ -504,17 +511,18 @@ impl ProjectsService {
         project_id: &str,
         color: Option<&str>,
     ) -> Result<(), ApiError> {
-        let path = RawRequest::path(&["rpc", "projects", project_id, "badge-color"]);
-        let envelope: ProjectEnvelope = self
-            .client
-            .json(RawRequest::new(HttpMethod::Post, path).body(json!({"badge_color": color})))
-            .await?;
+        let request = RawRequest::route(&routes::PROJECT_BADGE_COLOR, &[project_id]).body(
+            &SetProjectBadgeColorRequest {
+                badge_color: color.map(str::to_owned),
+            },
+        );
+        let envelope: ProjectEnvelope = self.client.json(request).await?;
         self.update_row(envelope.row());
         Ok(())
     }
 
     async fn directory(&self, path: Option<&str>) -> Result<DirectoryResponse, ApiError> {
-        let mut request = RawRequest::get("/rpc/filesystem/directory");
+        let mut request = RawRequest::route(&routes::DIRECTORY, &[]);
         if let Some(path) = path {
             request = request.query("path", path);
         }
@@ -544,7 +552,6 @@ impl ProjectsService {
 mod tests {
     use super::*;
     use crate::services::ui_state::tests::{client, reply, router};
-    use crate::services::ui_state::UI_STATE_PATH;
     use mobile_link::client::testing::{default_answer, FakeDesk};
     use std::sync::Mutex;
 
@@ -619,8 +626,8 @@ mod tests {
         })));
         let ui_state = state.clone();
         desk.answer(move |r| match router(r) {
-            Some(("GET", UI_STATE_PATH)) => reply(r, 200, json!({"ui_state": ui_state.lock().unwrap().clone()})),
-            Some(("PUT", UI_STATE_PATH)) => {
+            Some(("GET", "/rpc/ui-state")) => reply(r, 200, json!({"ui_state": ui_state.lock().unwrap().clone()})),
+            Some(("PUT", "/rpc/ui-state")) => {
                 let mut state = ui_state.lock().unwrap();
                 for (k, v) in r.params["body"].as_object().unwrap() {
                     state[k] = v.clone();

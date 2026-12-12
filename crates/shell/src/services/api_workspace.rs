@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use backend_protocol::{
     CbaseDocument, CbasePersistResponse, ExecutorProfileId, ProjectId, TaskId, WorkspaceScope,
@@ -15,12 +15,11 @@ use crate::search_suggestions::FolderSuggestions;
 use super::api_ui::resolve_write_flushes;
 use super::{
     CbaseInvalidation, CbasePersistLoadRequest, CbasePersistResult, CbasePropertyMutationRequest,
-    CbasePropertyMutationResult, CbaseQueryLoadRequest, CbaseQueryResult, CdpBrowserCommand,
-    CdpBrowserConnectionState, CdpBrowserFrame, CdpBrowserSpec, CdpBrowserStatus,
-    EditorLinkSearchRequest, EditorLinkSearchResult, FileDocumentRequest, FileSearchRequest,
-    FolderSuggestionRequest, OpenDocumentInvalidation, SharedApiState, WorkspaceFileOperation,
-    WorkspaceFileOperationProgress, WorkspaceFileOperationRequest, WorkspaceFileOperationResult,
-    WorkspaceTreeRequest,
+    CbasePropertyMutationResult, CbaseQueryLoadRequest, CbaseQueryResult, DocumentSession,
+    DocumentWriteResult, EditorLinkSearchRequest, EditorLinkSearchResult, FileDocumentRequest,
+    FileSearchRequest, FolderSuggestionRequest, OpenDocumentInvalidation, SharedApiState,
+    WorkspaceFileOperation, WorkspaceFileOperationProgress, WorkspaceFileOperationRequest,
+    WorkspaceFileOperationResult, WorkspaceTreeRequest,
 };
 
 impl SharedApiState {
@@ -35,7 +34,7 @@ impl SharedApiState {
                     .conversation
                     .task_runs
                     .values()
-                    .flat_map(|state| state.runs.iter())
+                    .flat_map(|state| state.runs().iter())
                     .find(|run| run.id == run_id)
                     .and_then(|run| inner.core.tasks.iter().find(|task| task.id == run.task_id))
                     .map(|task| task.project_id);
@@ -45,129 +44,6 @@ impl SharedApiState {
                 project
             }
         }
-    }
-
-    pub fn sync_cdp_browser_sessions(&self, desired: HashMap<Uuid, CdpBrowserSpec>) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.workspace.cdp_browser_desired == desired {
-            return;
-        }
-        inner
-            .workspace
-            .cdp_browser_statuses
-            .retain(|tab_id, _| desired.contains_key(tab_id));
-        inner
-            .workspace
-            .cdp_browser_frames
-            .retain(|tab_id, _| desired.contains_key(tab_id));
-        for (tab_id, spec) in &desired {
-            let needs_reset = inner
-                .workspace
-                .cdp_browser_desired
-                .get(tab_id)
-                .is_none_or(|previous| previous != spec);
-            if needs_reset {
-                inner
-                    .workspace
-                    .cdp_browser_statuses
-                    .insert(*tab_id, CdpBrowserStatus::new(spec));
-            }
-        }
-        inner.workspace.cdp_browser_desired = desired;
-        inner.workspace.cdp_browser_desired_changed = true;
-        self.bump_ui_revision(&mut inner);
-    }
-
-    pub fn request_cdp_browser_command(
-        &self,
-        tab_id: Uuid,
-        command: backend_protocol::BrowserInboundFrame,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        if !inner.workspace.cdp_browser_desired.contains_key(&tab_id) {
-            return;
-        }
-        inner
-            .workspace
-            .pending_cdp_browser_commands
-            .push(CdpBrowserCommand { tab_id, command });
-    }
-
-    pub fn take_cdp_browser_desired_change(&self) -> Option<HashMap<Uuid, CdpBrowserSpec>> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.workspace.cdp_browser_desired_changed.then(|| {
-            inner.workspace.cdp_browser_desired_changed = false;
-            inner.workspace.cdp_browser_desired.clone()
-        })
-    }
-
-    pub fn drain_cdp_browser_commands(&self) -> Vec<CdpBrowserCommand> {
-        std::mem::take(
-            &mut self
-                .inner
-                .lock()
-                .unwrap()
-                .workspace
-                .pending_cdp_browser_commands,
-        )
-    }
-
-    pub fn publish_cdp_browser_event(
-        &self,
-        tab_id: Uuid,
-        event: backend_protocol::BrowserStreamEvent,
-    ) {
-        let mut inner = self.inner.lock().unwrap();
-        if !inner.workspace.cdp_browser_desired.contains_key(&tab_id) {
-            return;
-        }
-        match event {
-            backend_protocol::BrowserStreamEvent::Connecting => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.state = CdpBrowserConnectionState::Connecting;
-                    status.error = None;
-                }
-            }
-            backend_protocol::BrowserStreamEvent::Connected { .. } => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.state = CdpBrowserConnectionState::Open;
-                    status.error = None;
-                }
-            }
-            backend_protocol::BrowserStreamEvent::Frame { data, metadata } => {
-                inner.workspace.cdp_browser_frames.insert(
-                    tab_id,
-                    CdpBrowserFrame {
-                        tab_id,
-                        data,
-                        metadata,
-                    },
-                );
-            }
-            backend_protocol::BrowserStreamEvent::State(page) => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.page = Some(page);
-                }
-            }
-            backend_protocol::BrowserStreamEvent::Tabs(tabs) => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.tabs = tabs;
-                }
-            }
-            backend_protocol::BrowserStreamEvent::Error(error) => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.state = CdpBrowserConnectionState::Error;
-                    status.error = Some(error);
-                }
-            }
-            backend_protocol::BrowserStreamEvent::Disconnected(error) => {
-                if let Some(status) = inner.workspace.cdp_browser_statuses.get_mut(&tab_id) {
-                    status.state = CdpBrowserConnectionState::Closed;
-                    status.error = Some(error);
-                }
-            }
-        }
-        self.bump_ui_revision(&mut inner);
     }
 
     /// Request the root listing or one directory page. Exact duplicates
@@ -733,6 +609,28 @@ impl SharedApiState {
         inner.workspace.open_document_subscriptions_changed = true;
     }
 
+    /// The scopes whose document changes the window follows.
+    #[cfg(test)]
+    pub(crate) fn open_document_subscriptions(&self) -> HashSet<WorkspaceScope> {
+        self.inner
+            .lock()
+            .unwrap()
+            .workspace
+            .open_document_subscriptions
+            .clone()
+    }
+
+    /// Whether the services hold `resource`'s text or are reading it.
+    #[cfg(test)]
+    pub(crate) fn holds_file_document(&self, resource: &FileResourceKey) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .workspace
+            .file_documents
+            .contains_key(resource)
+    }
+
     pub fn take_open_document_subscription_change(&self) -> Option<HashSet<WorkspaceScope>> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.workspace.open_document_subscriptions_changed {
@@ -966,6 +864,89 @@ impl SharedApiState {
         self.bump_ui_revision(&mut inner);
     }
 
+    /// Asks for `document`'s current text to be saved. Its writer, started by
+    /// the drivers, keeps writing until this revision and any asked for after
+    /// it are on disk, whether or not the window is still open.
+    pub fn save_document(&self, document: &DocumentSession) {
+        if !document.lock().request_save() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let workspace = &mut inner.workspace;
+        workspace
+            .unsettled_documents
+            .insert(document.resource().clone(), document.clone());
+        if !workspace
+            .pending_document_saves
+            .iter()
+            .any(|pending| pending.same(document))
+        {
+            workspace.pending_document_saves.push(document.clone());
+        }
+        drop(inner);
+        self.command_flush_notify.notify_one();
+    }
+
+    pub(super) fn drain_document_saves(&self) -> Vec<DocumentSession> {
+        std::mem::take(&mut self.inner.lock().unwrap().workspace.pending_document_saves)
+    }
+
+    /// A document's write landed or failed: tell the window, and settle the
+    /// flushes waiting for that document up to the revision written.
+    pub(super) fn publish_document_write(&self, write: DocumentWriteResult) {
+        let mut inner = self.inner.lock().unwrap();
+        for flush in &mut inner.ui.write_flushes {
+            let Some(&wanted) = flush.documents.get(&write.resource) else {
+                continue;
+            };
+            match &write.result {
+                Err(error) => {
+                    flush.documents.remove(&write.resource);
+                    flush.errors.push(error.clone());
+                }
+                Ok(_) if write.revision >= wanted => {
+                    flush.documents.remove(&write.resource);
+                }
+                Ok(_) => {}
+            }
+        }
+        resolve_write_flushes(&mut inner.ui.write_flushes);
+        inner.workspace.document_write_results.push(write);
+        self.bump_ui_revision(&mut inner);
+    }
+
+    /// A document's writer stopped: what was asked of it is on disk, or its
+    /// last write failed and was reported.
+    pub(super) fn document_writer_stopped(&self, document: &DocumentSession) {
+        let mut inner = self.inner.lock().unwrap();
+        let resource = document.resource();
+        for flush in &mut inner.ui.write_flushes {
+            flush.documents.remove(resource);
+        }
+        resolve_write_flushes(&mut inner.ui.write_flushes);
+        if inner
+            .workspace
+            .unsettled_documents
+            .get(resource)
+            .is_some_and(|unsettled| unsettled.same(document))
+        {
+            inner.workspace.unsettled_documents.remove(resource);
+        }
+    }
+
+    /// Forget a document no view shows any more: its cached text and any read
+    /// still on its way. The next view to show it reads it again.
+    pub fn release_file_document(&self, resource: &FileResourceKey) {
+        let mut inner = self.inner.lock().unwrap();
+        let workspace = &mut inner.workspace;
+        workspace.file_documents.remove(resource);
+        workspace.dirty_file_documents.remove(resource);
+        workspace.pending_file_document_loads.remove(resource);
+        if let Some(generation) = workspace.file_document_generations.get_mut(resource) {
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
     pub fn request_workspace_file_operation(&self, operation: WorkspaceFileOperation) -> Uuid {
         let id = Uuid::new_v4();
         let mut inner = self.inner.lock().unwrap();
@@ -1007,7 +988,11 @@ impl SharedApiState {
             .unsettled_workspace_file_operations
             .remove(&request.id);
         for flush in &mut inner.ui.write_flushes {
-            flush.awaiting.remove(&request.id);
+            if flush.awaiting.remove(&request.id) {
+                if let Err(error) = &result {
+                    flush.errors.push(error.clone());
+                }
+            }
         }
         resolve_write_flushes(&mut inner.ui.write_flushes);
         inner

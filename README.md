@@ -131,7 +131,7 @@ apps/
     packaging/ → Icons, entitlements, installer and updater public key
   api/       → Independent Cloudflare Worker (excluded from Cargo workspace)
   cli/       → npm distribution and operator command wrapper
-  ios/       → Native iOS client
+  ios/       → Rust + GPUI iPhone app (Cargo package: ios)
 crates/      → Shared Rust services, views, embedded server, CLI and parity harness
 ```
 
@@ -148,14 +148,18 @@ See [the desktop guide](apps/desktop/README.md) for startup and
 
 ```bash
 opdev ~/.claude/skills/macos-cross/build.sh build -p app --profile preview --locked
-opdev bash scripts/speech-cross-build.sh test --workspace --all-targets --locked
-opdev bash scripts/speech-cross-build.sh clippy --workspace --all-targets --locked -- -D warnings
+id=$(opdev ~/.claude/skills/macos-cross/build.sh start test --workspace --all-targets --locked)
+~/.claude/skills/macos-cross/build.sh wait "$id"
+id=$(opdev ~/.claude/skills/macos-cross/build.sh start clippy --workspace --all-targets --locked -- -D warnings)
+~/.claude/skills/macos-cross/build.sh wait "$id"
 ```
 
-Full workspace tests include the speech engine and require the CMake-enabled
-speech cross-build wrapper described in AGENTS.md. Commit before each build.
-The root workspace excludes `apps/api`; JavaScript tooling and iOS retain
-separate checks.
+The installed Spark driver includes CMake and libclang for the speech engine,
+so every crate uses the same driver. Commit before each build. Do not run Cargo
+on this Mac or override `--target-dir` or `-j`.
+The root workspace excludes `apps/api`; JavaScript tooling has separate checks.
+The iPhone app is a workspace member; its device build, simulator runner and
+TestFlight upload are described in [apps/ios/README.md](apps/ios/README.md).
 
 ## Safety & Privacy
 

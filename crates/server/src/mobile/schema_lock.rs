@@ -21,7 +21,7 @@
 //! After an intended change, rewrite the lock with
 //! `CHRO_UPDATE_SCHEMA_LOCK=1`. The rewrite adds new endpoints and keys. It
 //! refuses to drop a key or an endpoint, or to change a type, while
-//! `dispatch::API_GENERATION` is the one in the lock: either keep answering
+//! `mobile_link::wire::API_GENERATION` is the one in the lock: either keep answering
 //! what the lock holds, or raise the generation, which turns phones of the
 //! old one away with `incompatible_api` until they update.
 
@@ -36,17 +36,19 @@ use axum::{
     http::{header, Method, StatusCode},
 };
 use db::models::{TaskContextRef, TaskContextRefInput, TaskRun};
-use runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use mobile_link::wire::API_GENERATION;
+
 use super::{
     allowlist::ALLOWLIST,
-    dispatch::{device_router, API_GENERATION},
+    dispatch::{admit, device_router},
+    link::DeviceGrant,
 };
-use crate::{operator::DeviceAdmission, routes::stream_sources::StreamSource, test_support};
+use crate::{routes::stream_sources::StreamSource, test_support};
 
 const LOCK_FILE: &str = "src/mobile/testdata/rpc-schema-lock.json";
 const UPDATE_ENV: &str = "CHRO_UPDATE_SCHEMA_LOCK";
@@ -76,6 +78,7 @@ const LOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/tasks/:id/context-refs", ""),
     ("/rpc/tasks/:id/referenced-by", ""),
     ("/rpc/tasks/:id/runs", ""),
+    ("/rpc/tasks/:id/turns", "limit=2"),
     ("/rpc/tasks/:id/transcript", ""),
     ("/rpc/tasks/:id/images", ""),
     ("/rpc/tasks/:task_id/merges", ""),
@@ -124,6 +127,10 @@ const UNLOCKED_READS: &[(&str, &str)] = &[
     (
         "/rpc/executor/install-status",
         "depends on the host's installs",
+    ),
+    (
+        "/rpc/executor/models",
+        "depends on the host's cached agent catalogs",
     ),
     (
         "/rpc/executor/pi/models",
@@ -211,6 +218,18 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
     use Expect::*;
     let paths = || json!({"paths": ["a.txt"]});
     vec![
+        (
+            Method::POST,
+            "/rpc/projects/:project_id/git/commit-message",
+            Some(json!({})),
+            Missing,
+        ),
+        (
+            Method::POST,
+            "/rpc/task-runs/:id/git/commit-message",
+            Some(json!({})),
+            Missing,
+        ),
         (Method::POST, "/rpc/projects/general", None, Applied),
         (
             Method::POST,
@@ -636,9 +655,16 @@ async fn call(
         None => Body::empty(),
     };
     let mut request = request.body(body).unwrap();
-    request.extensions_mut().insert(DeviceAdmission {
-        device_id: Uuid::new_v4(),
-    });
+    admit(
+        &mut request,
+        &DeviceGrant {
+            device_id: Uuid::new_v4(),
+            token: String::new(),
+            revision: 1,
+            is_ticket: false,
+            scopes: mobile_link::Scope::ALL.to_vec(),
+        },
+    );
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -955,7 +981,7 @@ async fn listed_rpc_responses_keep_their_locked_shapes() {
         .update_config(|config| {
             config
                 .question_tool_disabled
-                .insert(executors::BaseCodingAgent::ClaudeCode);
+                .insert(server_contract::BaseCodingAgent::ClaudeCode);
         })
         .await
         .unwrap();
@@ -972,7 +998,7 @@ async fn listed_rpc_responses_keep_their_locked_shapes() {
     )
     .await
     .unwrap();
-    let automation = runtime::automations::AutomationService::new(app.state.runtime())
+    let automation = local_runtime::automations::AutomationService::new(app.state.runtime())
         .create(
             serde_json::from_value(json!({
                 "project_id": project.id,

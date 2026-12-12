@@ -35,33 +35,6 @@ pub struct TaskMerge {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MergeEnvelope {
-    pub merge: TaskMerge,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MergeListResponse {
     pub merges: Vec<TaskMerge>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CreateMergeRequest {
-    Direct {
-        task_id: TaskId,
-        target_branch: String,
-        merge_commit: String,
-    },
-    Pr {
-        task_id: TaskId,
-        target_branch: String,
-        pr_number: i64,
-        pr_url: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UpdateMergeStatusRequest {
-    pub status: MergeStatus,
-    pub merge_commit_sha: Option<String>,
 }

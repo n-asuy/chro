@@ -75,7 +75,7 @@ impl ChroShell {
             }
             state.clone()
         };
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let path = path.to_string();
         div()
             .id(SharedString::from(format!(
@@ -96,47 +96,52 @@ impl ChroShell {
                     .line_height(px(20.0))
                     .child(
                         list(state, move |index, _, cx| {
-                            shell.update(cx, |shell, cx| match &rows[index] {
-                                VisibleDiffRow::Gap { start, end } => {
-                                    let start = *start;
-                                    let path = path.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "diff-context-{}-{path}-{start}",
-                                            review_scope_key(scope)
-                                        )))
-                                        .h(px(20.0))
-                                        .w_full()
-                                        .px(px(12.0))
-                                        .bg(p::hover())
-                                        .text_color(p::blue())
-                                        .cursor_pointer()
-                                        .on_click(cx.surface_listener(
-                                            move |shell, event: &ClickEvent, _, cx| {
-                                                if event.standard_click() {
-                                                    shell.expanded_diff_context.insert((
-                                                        scope,
-                                                        path.clone(),
-                                                        start,
-                                                    ));
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .document_child(
-                                            shell
-                                                .text(T::DiffExpandContext)
-                                                .replace("{count}", &(end - start).to_string()),
-                                        )
-                                        .into_any_element()
-                                }
-                                VisibleDiffRow::Unified(line) => {
-                                    shell.diff_text_row(Some(line), None, &model, false)
-                                }
-                                VisibleDiffRow::Split(old, new) => {
-                                    shell.diff_text_row(old.as_ref(), new.as_ref(), &model, true)
-                                }
-                            })
+                            shell
+                                .update(cx, |shell, cx| match &rows[index] {
+                                    VisibleDiffRow::Gap { start, end } => {
+                                        let start = *start;
+                                        let path = path.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "diff-context-{}-{path}-{start}",
+                                                review_scope_key(scope)
+                                            )))
+                                            .h(px(20.0))
+                                            .w_full()
+                                            .px(px(12.0))
+                                            .bg(p::hover())
+                                            .text_color(p::blue())
+                                            .cursor_pointer()
+                                            .on_click(cx.surface_listener(
+                                                move |shell, event: &ClickEvent, _, cx| {
+                                                    if event.standard_click() {
+                                                        shell.expanded_diff_context.insert((
+                                                            scope,
+                                                            path.clone(),
+                                                            start,
+                                                        ));
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .document_child(
+                                                shell
+                                                    .text(T::DiffExpandContext)
+                                                    .replace("{count}", &(end - start).to_string()),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    VisibleDiffRow::Unified(line) => {
+                                        shell.diff_text_row(Some(line), None, &model, false)
+                                    }
+                                    VisibleDiffRow::Split(old, new) => shell.diff_text_row(
+                                        old.as_ref(),
+                                        new.as_ref(),
+                                        &model,
+                                        true,
+                                    ),
+                                })
+                                .unwrap_or_else(|_| div().into_any_element())
                         })
                         .size_full(),
                     ),

@@ -1,7 +1,10 @@
 //! The default agent, model and reasoning level new sessions start with.
 use super::*;
 use crate::runtime_options::{self, ModelOption};
-use crate::settings_view::SettingsMenu;
+use crate::settings_view::{
+    SettingsMenu, SETTINGS_CONTROL_HEIGHT, SETTINGS_CONTROL_TEXT_SIZE, SETTINGS_DESCRIPTION_SIZE,
+    SETTINGS_ROW_PADDING_X, SETTINGS_ROW_PADDING_Y,
+};
 use backend_protocol::ReasoningEffort;
 
 const CONTROL_PREFIX: &str = "settings.default.";
@@ -54,6 +57,7 @@ fn effort_wire(effort: &ReasoningEffort) -> &'static str {
         ReasoningEffort::Xhigh => "xhigh",
         ReasoningEffort::Max => "max",
         ReasoningEffort::Ultra => "ultra",
+        ReasoningEffort::Persistent => "persistent",
     }
 }
 
@@ -80,25 +84,17 @@ impl DefaultField {
 }
 
 impl ChroShell {
-    fn default_profile_editable(&self) -> bool {
-        self.global_executor_profile().is_some()
-            && !matches!(
-                self.executor_profile_update,
-                ExecutorProfileUpdateState::Saving
-            )
-    }
-
     pub(in crate::shell) fn select_default_profile(
         &mut self,
         choice: DefaultProfileChoice,
         cx: &mut Context<Self>,
     ) {
         self.settings_state.settings_menu_open = None;
-        if !self.default_profile_editable() {
+        if !self.agents.read(cx).default_profile_editable() {
             cx.notify();
             return;
         }
-        let Some(current) = self.global_executor_profile().cloned() else {
+        let Some(current) = self.agents.read(cx).global_executor_profile().cloned() else {
             return;
         };
         let request = match choice {
@@ -110,7 +106,7 @@ impl ChroShell {
             DefaultProfileChoice::Model(model) => Some(runtime_options::default_model_update(
                 &current,
                 model,
-                &self.runtime_models(),
+                &self.agents.read(cx).runtime_models(),
             )),
             DefaultProfileChoice::Reasoning(effort) if effort == current.reasoning_effort => None,
             DefaultProfileChoice::Reasoning(effort) => {
@@ -126,33 +122,10 @@ impl ChroShell {
         cx.notify();
     }
 
-    /// Agents the default can be set to: those the server can run, narrowed
-    /// to the installed ones (plus the current default) once the CLI scan has
-    /// reported.
-    fn default_agent_candidates(&self, current: BaseCodingAgent) -> Vec<BaseCodingAgent> {
-        let installed = self
-            .cli_status
-            .status()
-            .map(|status| {
-                status
-                    .agents
-                    .iter()
-                    .filter(|agent| agent.found)
-                    .filter_map(|agent| BaseCodingAgent::from_cli_name(&agent.name))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|found| !found.is_empty());
-        self.available_executors()
-            .into_iter()
-            .filter(|agent| {
-                *agent == current || installed.as_ref().is_none_or(|found| found.contains(agent))
-            })
-            .collect()
-    }
-
-    fn default_profile_fields(&self) -> Option<[DefaultField; 3]> {
-        let profile = self.global_executor_profile()?;
-        let models: Vec<ModelOption> = self
+    fn default_profile_fields(&self, cx: &App) -> Option<[DefaultField; 3]> {
+        let agents = self.agents.read(cx);
+        let profile = agents.global_executor_profile()?;
+        let models: Vec<ModelOption> = agents
             .runtime_models()
             .into_iter()
             .filter(|model| model.executor == profile.executor)
@@ -164,7 +137,7 @@ impl ChroShell {
             title: self.text(T::AgentsDefaultAgentLabel),
             control: "settings.default.agent-menu",
             value: self.executor_option_label(profile.executor).into(),
-            options: self
+            options: agents
                 .default_agent_candidates(profile.executor)
                 .into_iter()
                 .map(|agent| DefaultOption {
@@ -243,18 +216,18 @@ impl ChroShell {
     }
 
     pub(super) fn default_profile_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let editable = self.default_profile_editable();
+        let editable = self.agents.read(cx).default_profile_editable();
         let mut card = settings_card().flex().flex_col();
-        if let Some(fields) = self.default_profile_fields() {
+        if let Some(fields) = self.default_profile_fields(cx) {
             for (index, field) in fields.into_iter().enumerate() {
                 card = card.child(self.default_profile_row(field, index > 0, editable, cx));
             }
         } else {
             card = card.child(
                 div()
-                    .px(px(20.0))
-                    .py(px(16.0))
-                    .text_size(px(12.0))
+                    .px(px(SETTINGS_ROW_PADDING_X))
+                    .py(px(SETTINGS_ROW_PADDING_Y))
+                    .text_size(px(SETTINGS_DESCRIPTION_SIZE))
                     .text_color(p::muted())
                     .child(self.text(T::AgentsCliStatusLoading)),
             );
@@ -282,18 +255,18 @@ impl ChroShell {
             .focusable()
             .tab_stop(!disabled)
             .focus_visible(p::focus_ring_style)
-            .w(px(220.0))
-            .h(px(36.0))
+            .w(px(212.0))
+            .h(px(SETTINGS_CONTROL_HEIGHT))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .px(px(12.0))
-            .rounded(px(8.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
             .border_1()
             .border_color(p::card_border())
             .bg(p::canvas())
-            .text_size(px(13.0))
+            .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
             .when(disabled, |select| select.opacity(0.6))
             .when(!disabled, |select| {
                 select
@@ -312,8 +285,8 @@ impl ChroShell {
             .when(!disabled, |select| {
                 select.child(icon(
                     if open { "chevron-up" } else { "chevron-down" },
-                    14.0,
-                    p::text(),
+                    13.0,
+                    p::muted(),
                 ))
             });
         let options = field.options;
@@ -363,23 +336,23 @@ impl ChroShell {
             .into_any_element()
     }
 
-    /// Accessibility nodes for the default-profile card; returns the height
-    /// they took.
+    /// Accessibility nodes for the default-profile card, laid out from the
+    /// top of `area`; returns the height they took.
     pub(in crate::shell) fn append_default_profile_accessibility(
         &self,
         tree: &mut crate::accessibility::SnapshotBuilder,
         parent: accesskit::NodeId,
         key: &str,
-        x: f64,
-        y: f64,
-        width: f64,
+        area: crate::accessibility::LogicalRect,
+        cx: &App,
     ) -> f64 {
         use crate::accessibility::{LogicalRect, NodeState};
         use accesskit::{Action, Role};
-        let Some(fields) = self.default_profile_fields() else {
+        let LogicalRect { x, y, width, .. } = area;
+        let Some(fields) = self.default_profile_fields(cx) else {
             return 0.0;
         };
-        let editable = self.default_profile_editable();
+        let editable = self.agents.read(cx).default_profile_editable();
         let group = tree.add_container(
             parent,
             format!("{key}.agents.default"),
@@ -479,6 +452,7 @@ mod tests {
             DefaultProfileChoice::Reasoning(None),
             DefaultProfileChoice::Reasoning(Some(ReasoningEffort::Xhigh)),
             DefaultProfileChoice::Reasoning(Some(ReasoningEffort::Ultra)),
+            DefaultProfileChoice::Reasoning(Some(ReasoningEffort::Persistent)),
         ];
         for choice in choices {
             assert_eq!(
@@ -497,6 +471,7 @@ mod tests {
             ReasoningEffort::Xhigh,
             ReasoningEffort::Max,
             ReasoningEffort::Ultra,
+            ReasoningEffort::Persistent,
         ] {
             assert_eq!(
                 serde_json::to_value(&effort).unwrap(),

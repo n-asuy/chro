@@ -9,14 +9,11 @@ use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
@@ -26,15 +23,12 @@ pub mod native;
 const MANIFEST_LIMIT: usize = 1 << 20;
 const SIGNATURE_LIMIT: usize = 16 << 10;
 const CODE_LIMIT: u64 = 512 << 20;
-const MODEL_LIMIT: u64 = 16 << 30;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
-    Syntax,
     SpeechEngine,
-    SpeechModel,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,7 +150,7 @@ impl Config {
         ensure!(
             manifest.schema == 1
                 && manifest.abi == 1
-                && manifest.version == self.version
+                && safe_component(&manifest.version)
                 && manifest.target == self.target,
             "Pack manifest identity or ABI mismatch"
         );
@@ -184,17 +178,28 @@ impl Config {
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                 "Invalid pack digest"
             );
-            let limit = if artifact.kind == Kind::SpeechModel {
-                MODEL_LIMIT
-            } else {
-                CODE_LIMIT
-            };
             ensure!(
-                artifact.bytes > 0 && artifact.bytes <= limit,
+                artifact.bytes > 0 && artifact.bytes <= CODE_LIMIT,
                 "Invalid pack size"
             );
         }
         Ok(manifest)
+    }
+
+    fn artifact_directory(&self, manifest: &Manifest, entry: &Artifact) -> PathBuf {
+        self.directory
+            .join("engines")
+            .join(format!("abi-{}", manifest.abi))
+            .join(&entry.sha256)
+    }
+
+    // Acquisition and collection share a process-independent cache lock. A
+    // manifest reference is durable before any engine is installed or collected.
+    fn lock_cache(&self) -> Result<File> {
+        ensure_private_chain(&self.directory, &self.directory)?;
+        let file = open_lock(&self.directory.join("cache.lock"))?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(file)
     }
 
     fn root(&self) -> PathBuf {
@@ -226,17 +231,38 @@ impl Config {
             .iter()
             .find(|a| a.id == id && a.kind == kind)
             .context("Pack not in signed inventory")?;
-        let directory = self.root().join(&entry.sha256);
+        let directory = self.artifact_directory(manifest, entry);
         validate_private_chain(&self.directory, &directory)?;
-        let path = directory.join(&entry.file);
+        let lease = open_lock(&directory.join("lease"))?;
+        fs2::FileExt::lock_shared(&lease)?;
+        let path = directory.join("engine");
         let file = open_regular(&path)?;
         verify_file(&file, entry)?;
         Ok(VerifiedArtifact {
             file,
             path,
             entry: entry.clone(),
+            _lease: lease,
         })
     }
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Cache lock is not a regular file"
+    );
+    Ok(file)
 }
 
 fn safe_component(value: &str) -> bool {
@@ -248,21 +274,14 @@ fn safe_component(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
-/// Constructing a manager starts no background work. Per-artifact locks prevent
-/// duplicate in-process downloads without blocking a grammar behind a model.
+/// Constructing a manager starts no background work. Cache mutations are
+/// serialized across processes so collection cannot race engine acquisition.
 pub struct Manager {
     config: Config,
-    manifest: tokio::sync::Mutex<Option<Manifest>>,
-    requests: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
-
 impl Manager {
     pub fn new(config: Config) -> Self {
-        Self {
-            config,
-            manifest: tokio::sync::Mutex::new(None),
-            requests: tokio::sync::Mutex::new(HashMap::new()),
-        }
+        Self { config }
     }
 
     pub fn config(&self) -> &Config {
@@ -298,30 +317,87 @@ impl Manager {
         else {
             return false;
         };
-        let path = self.config.root().join(&entry.sha256).join(&entry.file);
+        let path = self
+            .config
+            .artifact_directory(&manifest, entry)
+            .join("engine");
         open_regular(&path)
             .and_then(|file| Ok(file.metadata()?.len()))
             .is_ok_and(|bytes| bytes == entry.bytes)
     }
 
-    /// Remove cached packs of other application versions; they can never be
-    /// admitted by this version. Entries are removed, links never followed.
-    pub fn prune_other_versions(&self) -> Result<()> {
-        let directory = &self.config.directory;
-        let entries = match std::fs::read_dir(directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            entries => entries?,
-        };
-        validate_directory(directory)?;
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_name() == self.config.version.as_str() {
+    /// Collect only engine digests no authenticated inventory references. Older
+    /// app inventories remain references until that app explicitly removes one.
+    pub fn prune_unreferenced(&self) -> Result<()> {
+        let _lock = self.config.lock_cache()?;
+        self.prune_unreferenced_locked()
+    }
+
+    /// Remove this app's inventory reference, preserving other app versions.
+    pub fn remove_reference(&self) -> Result<()> {
+        let _lock = self.config.lock_cache()?;
+        let root = self.config.root();
+        if std::fs::symlink_metadata(&root).is_ok() {
+            validate_private_chain(&self.config.directory, &root)?;
+        }
+        match std::fs::remove_dir_all(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+        self.prune_unreferenced_locked()
+    }
+
+    fn prune_unreferenced_locked(&self) -> Result<()> {
+        let mut referenced = HashSet::new();
+        for release in std::fs::read_dir(&self.config.directory)? {
+            let release = release?;
+            if release.file_name() == "engines" || !release.file_type()?.is_dir() {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
+            for target in std::fs::read_dir(release.path())? {
+                let target = target?;
+                if !target.file_type()?.is_dir() {
+                    continue;
+                }
+                let root = target.path();
+                if !root.join("manifest.json").exists() {
+                    continue;
+                }
+                validate_private_chain(&self.config.directory, &root)?;
+                let mut config = self.config.clone();
+                config.target = target.file_name().to_string_lossy().into_owned();
+                let bytes = read_bounded_file(&root.join("manifest.json"), MANIFEST_LIMIT)?;
+                let signature = read_bounded_file(&root.join("manifest.minisig"), SIGNATURE_LIMIT)?;
+                // Fail closed on an unreadable or invalid inventory. It may
+                // belong to a newer application this collector cannot parse.
+                let manifest = config.verify_manifest(&bytes, std::str::from_utf8(&signature)?)?;
+                for entry in &manifest.artifacts {
+                    referenced.insert(config.artifact_directory(&manifest, entry));
+                }
+            }
+        }
+        let engines = self.config.directory.join("engines");
+        if !engines.exists() {
+            return Ok(());
+        }
+        validate_private_chain(&self.config.directory, &engines)?;
+        for abi in std::fs::read_dir(&engines)? {
+            let abi = abi?;
+            if !abi.file_type()?.is_dir() {
+                continue;
+            }
+            validate_directory(&abi.path())?;
+            for digest in std::fs::read_dir(abi.path())? {
+                let digest = digest?;
+                if digest.file_type()?.is_dir() && !referenced.contains(&digest.path()) {
+                    validate_directory(&digest.path())?;
+                    let lease = open_lock(&digest.path().join("lease"))?;
+                    match fs2::FileExt::try_lock_exclusive(&lease) {
+                        Ok(()) => std::fs::remove_dir_all(digest.path())?,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
         }
         Ok(())
@@ -340,11 +416,8 @@ impl Manager {
         mut on_received: impl FnMut(u64),
     ) -> Result<VerifiedArtifact> {
         ensure!(safe_component(id), "Invalid requested pack identity");
-        let request = {
-            let mut requests = self.requests.lock().await;
-            Arc::clone(requests.entry(id.into()).or_default())
-        };
-        let _request = request.lock().await;
+        let config = self.config.clone();
+        let _cache_lock = tokio::task::spawn_blocking(move || config.lock_cache()).await??;
         let config = self.config.clone();
         let requested = id.to_owned();
         if let Ok(cached) = tokio::task::spawn_blocking(move || {
@@ -363,11 +436,9 @@ impl Manager {
             .read_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let manifest = {
-            let mut cached = self.manifest.lock().await;
-            if let Some(manifest) = cached.as_ref() {
-                manifest.clone()
-            } else {
+        let manifest = match self.config.cached_manifest() {
+            Ok(manifest) => manifest,
+            Err(_) => {
                 let name = self.config.manifest_name();
                 let bytes =
                     read_response(&client, self.config.base.join(&name)?, MANIFEST_LIMIT).await?;
@@ -384,7 +455,6 @@ impl Manager {
                 ensure_private_chain(&self.config.directory, &root)?;
                 atomic_write(&root, "manifest.json", &bytes)?;
                 atomic_write(&root, "manifest.minisig", &signature)?;
-                *cached = Some(manifest.clone());
                 manifest
             }
         };
@@ -394,7 +464,12 @@ impl Manager {
             .find(|a| a.id == id && a.kind == kind)
             .context("Pack not in signed inventory")?
             .clone();
-        let directory = self.config.root().join(&entry.sha256);
+        // A release may reference the very same ABI/digest as its predecessor.
+        if let Ok(cached) = self.config.cached_artifact(&manifest, id, kind) {
+            on_received(cached.metadata().bytes);
+            return Ok(cached);
+        }
+        let directory = self.config.artifact_directory(&manifest, &entry);
         ensure_private_chain(&self.config.directory, &directory)?;
         let pending = Pending::new(&directory)?;
         let mut writer = tokio::fs::File::from_std(
@@ -426,7 +501,7 @@ impl Manager {
         writer.flush().await?;
         writer.sync_all().await?;
         drop(writer);
-        pending.install(&directory.join(&entry.file))?;
+        pending.install(&directory.join("engine"))?;
         let config = self.config.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || config.cached_artifact(&manifest, &id, kind)).await?
@@ -439,6 +514,8 @@ pub struct VerifiedArtifact {
     file: File,
     path: PathBuf,
     entry: Artifact,
+    // A mapped library retains its artifact and therefore this cross-process lease.
+    _lease: File,
 }
 impl VerifiedArtifact {
     pub fn path(&self) -> &Path {

@@ -1,5 +1,4 @@
-//! The colours the conversation takes from Tailwind's light and dark pairs
-//! (SwiftUI app: Session/ConversationText.swift `Palette` extension).
+//! The colours the conversation takes from Tailwind's light and dark pairs.
 use crate::theme::{Appearance, Theme};
 use gpui::{rgb, App, Hsla};
 

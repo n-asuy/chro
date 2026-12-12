@@ -10,8 +10,8 @@ use super::support::{shell_quoted, write_script};
 use std::time::Duration;
 
 use executors::{
-    ExecutionEnv, ExecutorExitResult, Hermes, RepoContext, SpawnedChild,
-    StandardCodingAgentExecutor, env::SESSION_IDENTITY_ENV,
+    ExecutionEnv, Hermes, RepoContext, RunOutcome, SpawnedChild, StandardCodingAgentExecutor,
+    TurnReport, env::SESSION_IDENTITY_ENV,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -118,12 +118,12 @@ impl Drop for Fixture {
     }
 }
 
-async fn wait_exit(spawned: &mut SpawnedChild) -> ExecutorExitResult {
-    let signal = spawned.exit_signal.take().expect("exit signal");
+async fn wait_exit(spawned: &mut SpawnedChild) -> RunOutcome {
+    let signal = take_report(spawned);
     tokio::time::timeout(Duration::from_secs(10), signal)
         .await
         .expect("exit signal never fired")
-        .expect("exit signal dropped")
+        .expect("the turn ended without an outcome")
 }
 
 /// Terminate the process as the container does after the exit signal, then
@@ -167,7 +167,7 @@ async fn a_turn_opens_a_session_streams_the_reply_and_settles() {
 
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Success
+        RunOutcome::Succeeded
     ));
     let lines = finish(spawned).await;
     assert!(
@@ -227,7 +227,7 @@ async fn stopping_cancels_the_turn_in_hermes_before_the_run_ends() {
     spawned.cancel.as_ref().expect("cancel token").cancel();
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Success
+        RunOutcome::Cancelled
     ));
     assert!(
         fixture.read("cancelled").is_some(),
@@ -246,7 +246,7 @@ async fn an_unattended_run_allows_a_flagged_command_once() {
         .expect("spawn");
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Success
+        RunOutcome::Succeeded
     ));
     let answer = fixture.read("permission").expect("permission answered");
     assert!(answer.contains(r#""optionId":"allow_once""#), "{answer}");
@@ -267,7 +267,7 @@ async fn a_turn_that_ends_silently_fails_with_what_hermes_printed() {
         .expect("spawn");
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Failure
+        RunOutcome::Failed { .. }
     ));
     let lines = finish(spawned).await;
     let error = lines
@@ -297,7 +297,7 @@ async fn a_follow_up_resumes_the_session_it_names() {
         .expect("spawn");
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Success
+        RunOutcome::Succeeded
     ));
     let lines = finish(spawned).await;
     assert!(
@@ -330,7 +330,7 @@ async fn a_follow_up_that_ends_silently_fails_despite_the_replayed_history() {
         .expect("spawn");
     assert!(matches!(
         wait_exit(&mut spawned).await,
-        ExecutorExitResult::Failure
+        RunOutcome::Failed { .. }
     ));
     let lines = finish(spawned).await;
     assert!(
@@ -381,7 +381,7 @@ async fn a_real_hermes_answers_and_resumes_its_session() {
         )
         .await
         .expect("spawn");
-    let signal = first.exit_signal.take().unwrap();
+    let signal = take_report(&mut first);
     let exit = tokio::time::timeout(Duration::from_secs(240), signal)
         .await
         .unwrap()
@@ -389,7 +389,7 @@ async fn a_real_hermes_answers_and_resumes_its_session() {
     let lines = finish(first).await;
     let (replies, session) = assistant_replies(&lines);
     println!("first turn: exit={exit:?} session={session:?} replies={replies:?}");
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     assert!(replies.iter().any(|r| r.contains("chro-ok")), "{lines:#?}");
     let session = session.expect("session id");
 
@@ -397,7 +397,7 @@ async fn a_real_hermes_answers_and_resumes_its_session() {
         .spawn_follow_up(&dir, "Repeat the word you replied with last time in uppercase letters only. Do not use tools.", &session, None, &env)
         .await
         .expect("spawn follow-up");
-    let signal = second.exit_signal.take().unwrap();
+    let signal = take_report(&mut second);
     let exit = tokio::time::timeout(Duration::from_secs(240), signal)
         .await
         .unwrap()
@@ -405,7 +405,7 @@ async fn a_real_hermes_answers_and_resumes_its_session() {
     let lines = finish(second).await;
     let (replies, resumed) = assistant_replies(&lines);
     println!("follow-up: exit={exit:?} session={resumed:?} replies={replies:?}");
-    assert!(matches!(exit, ExecutorExitResult::Success), "{lines:#?}");
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
     assert_eq!(resumed.as_deref(), Some(session.as_str()));
     assert!(replies.iter().any(|r| r.contains("CHRO-OK")), "{lines:#?}");
     assert!(
@@ -413,4 +413,12 @@ async fn a_real_hermes_answers_and_resumes_its_session() {
         "the first turn's reply came back as this run's output: {lines:#?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The channel an ACP run reports its turn's outcome on.
+fn take_report(spawned: &mut SpawnedChild) -> executors::OutcomeReceiver {
+    match std::mem::replace(&mut spawned.report, TurnReport::ExitStatus) {
+        TurnReport::Protocol(receiver) => receiver,
+        TurnReport::ExitStatus => panic!("an ACP agent reports its outcome over the protocol"),
+    }
 }

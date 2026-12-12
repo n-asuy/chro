@@ -15,6 +15,10 @@ use crate::{LogEntry, escape_json_pointer_segment};
 /// Present in a document while a snapshot of it is still arriving.
 pub const SNAPSHOT_PENDING_PATH: &str = "/snapshot_pending";
 
+/// Where a windowed run stream says whether the task has runs older than the
+/// window its snapshot holds: `{"has_older": bool}`.
+pub const RUN_WINDOW_PATH: &str = "/run_window";
+
 /// The most serialized member bytes one snapshot part carries. Well under
 /// the 16 MiB a WebSocket client accepts per message by default.
 pub const SNAPSHOT_PART_BYTES: usize = 1 << 20;
@@ -79,6 +83,29 @@ pub fn collection_snapshot(
         .collect()
 }
 
+/// [`collection_snapshot`] that also sets `meta_path` to `meta` in its first
+/// part, so the value changes together with the collection it describes.
+pub fn collection_snapshot_with_meta(
+    collection: &str,
+    members: impl IntoIterator<Item = (String, Value)>,
+    part_bytes: usize,
+    meta_path: &str,
+    meta: Value,
+) -> Vec<LogEntry> {
+    let mut entries = collection_snapshot(collection, members, part_bytes);
+    if let Some(LogEntry::JsonPatch(Value::Array(operations))) = entries.first_mut() {
+        let meta = PatchOperation::Add(AddOperation {
+            path: meta_path.to_string(),
+            value: meta,
+        });
+        operations.insert(
+            1,
+            serde_json::to_value(meta).expect("a patch operation serializes"),
+        );
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +145,23 @@ mod tests {
         assert_eq!(patch_of(&entries[0]).as_array().unwrap().len(), 1);
         assert_eq!(patch_of(&entries[0])[0]["op"], "replace");
         assert_eq!(fold(&entries)["tasks"].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn meta_lands_with_the_first_part() {
+        let entries = collection_snapshot_with_meta(
+            "tasks",
+            members(100, 1_000),
+            10_000,
+            RUN_WINDOW_PATH,
+            json!({ "has_older": true }),
+        );
+        assert!(entries.len() > 1);
+        let mut document = json!({ "tasks": {} });
+        let patch: Patch = serde_json::from_value(patch_of(&entries[0]).clone()).unwrap();
+        json_patch::patch(&mut document, &patch).unwrap();
+        assert_eq!(document["run_window"], json!({ "has_older": true }));
+        assert_eq!(fold(&entries)["tasks"].as_object().unwrap().len(), 100);
     }
 
     #[test]

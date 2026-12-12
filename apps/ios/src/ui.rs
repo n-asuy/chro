@@ -1,5 +1,5 @@
-//! The design system's building blocks: glyphs, the mock's text styles, and
-//! the controls every screen shares (SwiftUI app: DesignSystem/).
+//! The design system's building blocks: glyphs, the mock's text styles, and the
+//! controls every screen shares.
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use gpui::{
     div, prelude::*, px, svg, AnyElement, App, AssetSource, ClickEvent, ElementId, Hsla,
@@ -471,5 +471,40 @@ mod tests {
         }
         assert!(Assets.load("lucide/not-a-glyph.svg").unwrap().is_none());
         assert_eq!(Assets.list("lucide/").unwrap().len(), LUCIDE.len());
+    }
+
+    /// The icons a session can carry are the titling call's list, each drawn
+    /// from its committed path in `scripts/assets/session-icons.json`.
+    #[test]
+    fn every_session_icon_the_titling_call_picks_is_drawn() {
+        use crate::screens::sessions::layout::SESSION_ICONS;
+        let source = include_str!("../../../crates/executors/src/session_title.rs");
+        let list = source
+            .split_once("pub const TASK_ICONS:")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("session_title.rs declares TASK_ICONS");
+        let titling: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        assert_eq!(titling, SESSION_ICONS);
+        let paths: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../scripts/assets/session-icons.json")).unwrap();
+        assert_eq!(
+            paths
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            SESSION_ICONS.into_iter().collect(),
+        );
+        for name in SESSION_ICONS {
+            let svg = Assets
+                .load(&format!("session-icon/{name}.svg"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} is embedded"));
+            let drawing = format!("<path d=\"{}\"", paths[name]);
+            assert!(
+                std::str::from_utf8(&svg).unwrap().contains(&drawing),
+                "{name} draws its committed path"
+            );
+        }
     }
 }

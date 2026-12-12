@@ -86,7 +86,7 @@ mod tests {
     use super::*;
     #[test]
     fn unknown_values_survive_and_pending_choices_win_stale_streams() {
-        let api = SharedApiState::default();
+        let (api, _feeds) = SharedApiState::new();
         let id = TaskId::from_uuid(Uuid::from_u128(1));
         let mut task: Task = serde_json::from_value(serde_json::json!({"id":id,"icon":"future-icon", "project_id":Uuid::nil(),"title":"Icons","status":"pending","worktree_deleted":false,"awaiting_input":false,"created_at":"2026-11-24T00:00:00Z","updated_at":"2026-11-24T00:00:00Z","sort_order":0})).unwrap();
         api.publish_tasks(vec![task.clone()]);

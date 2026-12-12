@@ -51,6 +51,12 @@ impl CommandParts {
     /// Resolve the binary via the layered discovery sequence and normalize the
     /// invocation for the host platform (see [`crate::spawn::prepare_invocation`]).
     pub async fn into_resolved(self) -> Result<Invocation, ExecutorError> {
+        let Invocation { program, args } = self.into_executable().await?;
+        prepare_invocation(program, args)
+    }
+
+    /// Resolve the executable before the shared spawn boundary normalizes it.
+    pub(crate) async fn into_executable(self) -> Result<Invocation, ExecutorError> {
         let CommandParts {
             program,
             args,
@@ -76,7 +82,10 @@ impl CommandParts {
                 }
             },
         };
-        prepare_invocation(executable, args)
+        Ok(Invocation {
+            program: executable,
+            args,
+        })
     }
 }
 
@@ -347,6 +356,7 @@ mod tests {
             command: "ghost-cli",
             env_override: Some("CHRO_TEST_GHOST_BIN_NEVER_SET"),
             home_env: None,
+            parent_home_env: None,
             default_home: None,
             candidates: &[crate::cli_manifest::Candidate::Absolute(
                 "/definitely/does/not/exist/ghost-cli",

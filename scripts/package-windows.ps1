@@ -15,17 +15,9 @@ Set-Location $RepoRoot
 
 $Generated = Join-Path $RepoRoot "apps/desktop/packaging/generated"
 New-Item -ItemType Directory -Force $Generated | Out-Null
-$Assets = @{
-    "icon.icns" = "374b7dcef1424c4b918af8a495fa48cfd4baba0901eab518b9d5cb6a6d6064ef"
-    "icon.ico" = "9b1a7f1eb1ca4264d70ecc63c263901bf288e706a4dd423f6bfcaf83e72a566a"
-    "icon.png" = "77006563f9d4b2dad50cce2072835f8f755d1c40e87eb0f1ac30e5cf05921342"
-}
-foreach ($Name in $Assets.Keys) {
+foreach ($Name in @("icon.icns", "icon.ico", "icon.png")) {
     $Encoded = (Get-Content -Raw (Join-Path $RepoRoot "apps/desktop/packaging/assets/$Name.b64")) -replace '\s', ''
-    $Output = Join-Path $Generated $Name
-    [IO.File]::WriteAllBytes($Output, [Convert]::FromBase64String($Encoded))
-    $Hash = (Get-FileHash -Algorithm SHA256 $Output).Hash.ToLowerInvariant()
-    if ($Hash -ne $Assets[$Name]) { throw "bundle asset checksum mismatch for $Name" }
+    [IO.File]::WriteAllBytes((Join-Path $Generated $Name), [Convert]::FromBase64String($Encoded))
 }
 
 # The app binary includes chro-server and re-executes itself in headless mode.

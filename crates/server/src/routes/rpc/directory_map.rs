@@ -14,7 +14,6 @@ use axum::{
     Json, Router,
 };
 use db::models::ProjectRecord;
-use runtime::Runtime;
 use server_contract::{TreeEntryResponse, TreeResponse};
 
 use crate::{ApiError, AppState};
@@ -34,7 +33,6 @@ async fn project_tree(
 ) -> Result<Json<TreeResponse>, ApiError> {
     let project = ProjectRecord::get_by_identifier(state.pool(), &project_id).await?;
     let repo_path = PathBuf::from(&project.git_repo_path);
-    state.runtime().ensure_search_cache_watch(&repo_path);
     let index = state.runtime().file_search_cache().index(&repo_path).await;
     let mut entries: Vec<TreeEntryResponse> = index
         .files()
@@ -62,7 +60,6 @@ async fn project_tree_events(
 ) -> Result<impl IntoResponse, ApiError> {
     let project = ProjectRecord::get_by_identifier(state.pool(), &project_id).await?;
     let repo_path = PathBuf::from(project.git_repo_path);
-    state.runtime().ensure_search_cache_watch(&repo_path);
     Ok(ws.on_upgrade(move |mut socket| async move {
         let cache = state.runtime().file_search_cache();
         let mut updates = cache.subscribe_updates();

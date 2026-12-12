@@ -1,4 +1,5 @@
 pub mod agent_profile;
+pub mod approval;
 pub mod asset_image;
 pub mod automation;
 pub mod cloud_turn;
@@ -14,6 +15,7 @@ pub mod task_session;
 pub mod task_template;
 
 pub use agent_profile::AgentProfile;
+pub use approval::{ApprovalResolution, ApprovalRow};
 pub use asset_image::{AssetImage, CreateAssetImage, TaskImageLink};
 pub use automation::{
     Automation, AutomationNotify, AutomationOutcome, AutomationRun, AutomationTrigger,
@@ -25,7 +27,7 @@ pub use session_list::{
 };
 pub use session_location::SessionLocation;
 pub use session_queue::SessionQueueItem;
-pub use task::{ArchivedWorktree, TaskRecord, TaskRun};
+pub use task::{ArchivedWorktree, RunPage, RunPageStart, TaskRecord, TaskRun};
 pub use task_context_ref::{
     is_broker_authored_kind, ForkAnchor, ForkMode, HandoffInfo, TaskContextRef, TaskContextRefInput,
 };

@@ -6,7 +6,7 @@ impl ChroShell {
     pub(super) fn build_approval_other_input(
         approval_id: String,
         placeholder: &'static str,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) -> Entity<PromptInput> {
         let input = PromptInput::build(cx, placeholder);
@@ -21,19 +21,21 @@ impl ChroShell {
                 if !crate::approval_ui::question_arrow_leaves_text(selection, len, delta) {
                     return false;
                 }
-                boundary_shell.update(cx, |shell, cx| {
-                    shell.move_from_approval_other(&boundary_id, delta, window, cx)
-                })
+                boundary_shell
+                    .update(cx, |shell, cx| {
+                        shell.move_from_approval_other(&boundary_id, delta, window, cx)
+                    })
+                    .unwrap_or(false)
             });
             input.set_on_change(move |value, _window, cx| {
                 let value = value.to_string();
-                change_shell.update(cx, |shell, cx| {
+                let _ = change_shell.update(cx, |shell, cx| {
                     shell.set_question_approval_other(&change_id, value, cx);
                 });
             });
             input.set_on_submit(move |value, _window, cx| {
                 let value = value.to_string();
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.set_question_approval_other(&submit_id, value, cx);
                     shell.submit_question_other(&submit_id, cx);
                 });
@@ -44,7 +46,7 @@ impl ChroShell {
 
     pub(super) fn build_title_edit_input(
         task_id: TaskId,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) -> Entity<PromptInput> {
         let input = PromptInput::build(cx, "Session title");
@@ -55,9 +57,9 @@ impl ChroShell {
             // The weight of the title it edits in place.
             input.set_font_weight(gpui::FontWeight::MEDIUM, cx);
             input.set_on_change(move |_value, _window, cx| {
-                change_shell.update(cx, |shell, cx| {
+                let _ = change_shell.update(cx, |shell, cx| {
                     if shell
-                        .session_state
+                        .session_ui
                         .title_save_errors
                         .remove(&task_id)
                         .is_some()
@@ -68,7 +70,7 @@ impl ChroShell {
             });
             input.set_on_submit(move |value, _window, cx| {
                 let value = value.to_string();
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.submit_title_edit(task_id, value, cx);
                 });
             });
@@ -77,17 +79,17 @@ impl ChroShell {
     }
 
     pub(super) fn ensure_title_edit_input(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
-        if self.session_state.title_edit_inputs.contains_key(&task_id) {
+        if self.session_ui.title_edit_inputs.contains_key(&task_id) {
             return;
         }
-        let input = Self::build_title_edit_input(task_id, cx.entity(), cx);
-        self.session_state.title_edit_inputs.insert(task_id, input);
+        let input = Self::build_title_edit_input(task_id, cx.weak_entity(), cx);
+        self.session_ui.title_edit_inputs.insert(task_id, input);
     }
 
     pub(super) fn build_conversation_find_input(
         tab_id: TabId,
         placeholder: &'static str,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         cx: &mut Context<Self>,
     ) -> Entity<PromptInput> {
         let input = PromptInput::build(cx, placeholder);
@@ -98,12 +100,12 @@ impl ChroShell {
             input.set_submit_on_plain_enter(true);
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_shell.update(cx, |shell, cx| {
+                let _ = change_shell.update(cx, |shell, cx| {
                     shell.set_conversation_find_query(tab_id, query, cx);
                 });
             });
             input.set_on_submit(move |_query, _window, cx| {
-                submit_shell.update(cx, |shell, cx| {
+                let _ = submit_shell.update(cx, |shell, cx| {
                     shell.step_conversation_find(tab_id, 1, cx);
                 });
             });
@@ -119,29 +121,10 @@ impl ChroShell {
         let input = Self::build_conversation_find_input(
             tab_id,
             self.text(T::ConversationFindPlaceholder),
-            cx.entity(),
+            cx.weak_entity(),
             cx,
         );
         self.conversation_views.insert_find_input(tab_id, input);
-    }
-
-    pub(super) fn task_for_ui(&self, task_id: TaskId) -> Option<backend_protocol::Task> {
-        let mut task = self
-            .session_state
-            .backend_task(task_id)
-            .cloned()
-            .or_else(|| self.session_state.promoted_tasks.get(&task_id).cloned())
-            .or_else(|| {
-                self.session_state
-                    .pending_task_rows
-                    .values()
-                    .find(|pending| pending.task.id == task_id)
-                    .map(|pending| pending.task.clone())
-            })?;
-        if let Some(title) = self.session_state.title_overrides.get(&task_id) {
-            task.title.clone_from(title);
-        }
-        Some(task)
     }
 
     /// Open a session referenced in a message the way the session list does.
@@ -157,26 +140,21 @@ impl ChroShell {
         }
         self.dismiss_sidebar_preview();
         let title = self
-            .task_for_ui(task_id)
+            .sessions
+            .read(cx)
+            .display_task(task_id)
             .map(|task| task.title)
             .unwrap_or_default();
         self.open_session(task_id, title, cx);
     }
 
-    pub(super) fn pending_task_route(&self, task_id: TaskId) -> Option<(TabId, bool)> {
-        pending_task_targets(
-            &self.session_state.backend_tasks,
-            &self.session_state.pending_task_rows,
-        )
-        .into_iter()
-        .find_map(|(tab_id, target_id)| {
-            if target_id != task_id {
-                return None;
-            }
-            let overlay = self.session_state.pending_task_rows.get(&tab_id)?;
-            let unresolved_temporary = overlay.started_without_task && target_id == overlay.task.id;
-            Some((tab_id, unresolved_temporary))
-        })
+    /// The tab whose sent prompt shows as the row `task_id`, and whether that
+    /// row is still provisional (no create result has named its task yet).
+    pub(super) fn pending_task_route(&self, task_id: TaskId, cx: &App) -> Option<(TabId, bool)> {
+        pending_overlays_in_send_order(&self.sessions.read(cx).local().pending_task_rows)
+            .into_iter()
+            .find(|(_, overlay)| overlay.row_id() == task_id)
+            .map(|(tab_id, overlay)| (tab_id, overlay.target.is_none()))
     }
 
     pub(super) fn begin_pending_task_overlay(
@@ -185,66 +163,59 @@ impl ChroShell {
         task_id: Option<TaskId>,
         project_id: Option<backend_protocol::ProjectId>,
         prompt: String,
+        cx: &mut Context<Self>,
     ) {
         let timestamp = self.utc_now();
         if let Some(task_id) = task_id {
-            let Some(mut task) = self.task_for_ui(task_id) else {
+            let Some(mut task) = self.sessions.read(cx).display_task(task_id) else {
                 return;
             };
-            task.active_session_id.get_or_insert(tab_id.as_uuid());
             task.updated_at = task.updated_at.max(timestamp);
-            self.session_state.pending_task_rows.insert(
-                tab_id,
-                PendingTaskOverlay {
-                    task,
-                    known_task_ids: HashSet::new(),
-                    started_without_task: false,
-                    submitted_at: timestamp,
-                    run_id: None,
-                },
-            );
+            self.write_local(cx, |local| {
+                local.pending_task_rows.insert(
+                    tab_id,
+                    PendingTaskOverlay {
+                        task,
+                        target: Some(task_id),
+                        submitted_at: timestamp,
+                    },
+                )
+            });
             return;
         }
         let Some(project_id) = project_id else {
             return;
         };
-        let known_task_ids = self
-            .session_state
-            .backend_tasks
-            .iter()
-            .filter(|task| task.project_id == project_id)
-            .map(|task| task.id)
-            .collect();
-        self.session_state.pending_task_rows.insert(
-            tab_id,
-            PendingTaskOverlay {
-                task: optimistic_new_task_row(
-                    tab_id,
-                    project_id,
-                    derive_pending_task_title(&prompt),
-                    timestamp,
-                ),
-                known_task_ids,
-                started_without_task: true,
-                submitted_at: timestamp,
-                run_id: None,
-            },
-        );
+        self.write_local(cx, |local| {
+            local.pending_task_rows.insert(
+                tab_id,
+                PendingTaskOverlay {
+                    task: optimistic_new_task_row(
+                        tab_id,
+                        project_id,
+                        derive_pending_task_title(&prompt),
+                        timestamp,
+                    ),
+                    target: None,
+                    submitted_at: timestamp,
+                },
+            )
+        });
     }
 
     /// Bring a session to the front and start editing its title. Bringing a
     /// tab forward hands the keyboard back once the layout settles, so the
     /// edit starts after that.
     pub(super) fn rename_session(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
-        let Some(task) = self.task_for_ui(task_id) else {
+        let Some(task) = self.sessions.read(cx).display_task(task_id) else {
             return;
         };
         self.open_session(task_id, task.title, cx);
-        let shell = cx.entity();
+        let shell = cx.weak_entity();
         let window_handle = self.window_handle;
         cx.defer(move |cx| {
             let _ = window_handle.update(cx, |_view, window, app| {
-                shell.update(app, |shell, cx| shell.begin_title_edit(task_id, window, cx));
+                let _ = shell.update(app, |shell, cx| shell.begin_title_edit(task_id, window, cx));
             });
         });
     }
@@ -255,15 +226,17 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session_state.title_saves.contains_key(&task_id) {
+        if self.session_ui.title_saves.contains_key(&task_id) {
             return;
         }
         self.ensure_title_edit_input(task_id, cx);
         let title = self
-            .task_for_ui(task_id)
+            .sessions
+            .read(cx)
+            .display_task(task_id)
             .map(|task| task.title.clone())
             .unwrap_or_default();
-        let Some(input) = self.session_state.title_edit_inputs.get(&task_id).cloned() else {
+        let Some(input) = self.session_ui.title_edit_inputs.get(&task_id).cloned() else {
             return;
         };
         input.update(cx, |input, cx| {
@@ -273,22 +246,22 @@ impl ChroShell {
         input.update(cx, |input, cx| input.select_all_content(cx));
         let focus = input.read(cx).focus_handle();
         let subscription = cx.on_focus_out(&focus, window, move |shell, _event, _window, cx| {
-            if shell.session_state.title_editing != Some(task_id)
-                || shell.session_state.title_saves.contains_key(&task_id)
+            if shell.session_ui.title_editing != Some(task_id)
+                || shell.session_ui.title_saves.contains_key(&task_id)
             {
                 return;
             }
-            let Some(input) = shell.session_state.title_edit_inputs.get(&task_id) else {
+            let Some(input) = shell.session_ui.title_edit_inputs.get(&task_id) else {
                 return;
             };
             let value = input.read(cx).content().to_string();
             shell.submit_title_edit(task_id, value, cx);
         });
-        self.session_state
+        self.session_ui
             .title_focus_out_subscriptions
             .insert(task_id, subscription);
-        self.session_state.title_editing = Some(task_id);
-        self.session_state.title_save_errors.remove(&task_id);
+        self.session_ui.title_editing = Some(task_id);
+        self.session_ui.title_save_errors.remove(&task_id);
         cx.notify();
     }
 
@@ -298,11 +271,11 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session_state.title_saves.contains_key(&task_id) {
+        if self.session_ui.title_saves.contains_key(&task_id) {
             return;
         }
-        self.session_state.title_editing = None;
-        self.session_state.title_save_errors.remove(&task_id);
+        self.session_ui.title_editing = None;
+        self.session_ui.title_save_errors.remove(&task_id);
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -313,30 +286,30 @@ impl ChroShell {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if self.session_state.title_saves.contains_key(&task_id) {
+        if self.session_ui.title_saves.contains_key(&task_id) {
             return;
         }
         let title = value.trim().to_string();
         let unchanged = self
-            .task_for_ui(task_id)
+            .sessions
+            .read(cx)
+            .display_task(task_id)
             .is_some_and(|task| task.title == title);
         if title.is_empty() || unchanged {
-            self.session_state.title_editing = None;
-            self.session_state.title_save_errors.remove(&task_id);
+            self.session_ui.title_editing = None;
+            self.session_ui.title_save_errors.remove(&task_id);
             cx.notify();
             return;
         }
-        self.session_state
-            .title_saves
-            .insert(task_id, title.clone());
-        self.session_state.title_save_errors.remove(&task_id);
+        self.session_ui.title_saves.insert(task_id, title.clone());
+        self.session_ui.title_save_errors.remove(&task_id);
         self.api.request_task_title_change(task_id, title);
         cx.notify();
     }
 
     pub(super) fn build_branch_search(
         tab_id: TabId,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         placeholder: &'static str,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
@@ -347,7 +320,7 @@ impl ChroShell {
             input.set_bare(true);
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_target.update(cx, |shell, cx| {
+                let _ = change_target.update(cx, |shell, cx| {
                     if let Some(state) = shell.execution_options.get_mut(&tab_id) {
                         state.branch_query = query;
                     }
@@ -361,7 +334,7 @@ impl ChroShell {
             });
             input.set_on_submit(move |query, window, cx| {
                 let query = query.to_string();
-                submit_target.update(cx, |shell, cx| {
+                let _ = submit_target.update(cx, |shell, cx| {
                     if let Some(state) = shell.execution_options.get_mut(&tab_id) {
                         state.branch_query = query;
                     }
@@ -380,7 +353,7 @@ impl ChroShell {
         }
         let input = Self::build_branch_search(
             tab_id,
-            cx.entity(),
+            cx.weak_entity(),
             self.text(T::BranchSelectorSearchPlaceholder),
             cx,
         );
@@ -389,7 +362,7 @@ impl ChroShell {
 
     pub(super) fn build_runtime_model_search(
         tab_id: TabId,
-        shell: Entity<Self>,
+        shell: WeakEntity<Self>,
         placeholder: &'static str,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
@@ -400,14 +373,14 @@ impl ChroShell {
             input.set_bare(true);
             input.set_on_change(move |query, _window, cx| {
                 let query = query.to_string();
-                change_target.update(cx, |shell, cx| {
+                let _ = change_target.update(cx, |shell, cx| {
                     shell.runtime_model_queries.insert(tab_id, query);
                     shell.highlight_first_runtime_menu_row(tab_id, cx);
                 });
             });
             input.set_on_submit(move |query, window, cx| {
                 let query = query.to_string();
-                submit_target.update(cx, |shell, cx| {
+                let _ = submit_target.update(cx, |shell, cx| {
                     shell.runtime_model_queries.insert(tab_id, query);
                     shell.activate_first_runtime_model(tab_id, window, cx);
                 });
@@ -426,7 +399,7 @@ impl ChroShell {
         }
         let input = Self::build_runtime_model_search(
             tab_id,
-            cx.entity(),
+            cx.weak_entity(),
             self.text(T::ModelSelectorSearchPlaceholder),
             cx,
         );
@@ -444,8 +417,13 @@ impl ChroShell {
         if self.composers.contains_key(&tab_id) {
             return;
         }
-        let composer =
-            Self::build_composer(tab_id, cx.entity(), self.host.clone(), self.locale(), cx);
+        let composer = Self::build_composer(
+            tab_id,
+            cx.weak_entity(),
+            self.host.clone(),
+            self.locale(),
+            cx,
+        );
         if self.drafts_hydrated {
             if let Some(draft) = self.stored_draft(tab_id) {
                 let text = draft.text_content();
@@ -508,20 +486,21 @@ impl ChroShell {
 
     pub(super) fn stored_draft(&self, tab_id: TabId) -> Option<StoredPromptDraft> {
         self.composer_drafts.get(&tab_id).cloned().or_else(|| {
-            self.draft_ui_state
-                .get(&storage_key(tab_id))
+            self.api
+                .ui_value(&storage_key(tab_id))
+                .as_ref()
                 .and_then(StoredPromptDraft::from_value)
         })
     }
 
-    pub(super) fn hydrate_composer_drafts(
-        &mut self,
-        ui_state: serde_json::Map<String, serde_json::Value>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Restores what the window keeps in the UI-state document the first
+    /// time the document arrives; the feed applies later changes to
+    /// `draft_ui_state` itself.
+    pub(super) fn hydrate_composer_drafts(&mut self, cx: &mut Context<Self>) {
         if self.drafts_hydrated {
             return;
         }
+        let ui_state = self.draft_ui_state.clone();
         if cfg!(debug_assertions) {
             self.settings_state.feature_flags_panel.dev_overrides =
                 crate::settings_policy::read_dev_flag_overrides(
@@ -531,14 +510,14 @@ impl ChroShell {
         let stored_open_projects = crate::open_projects::read(&ui_state);
         let merged_open_projects = crate::open_projects::hydrate(
             &stored_open_projects,
-            &self.session_state.open_project_tabs,
+            &self.session_ui.open_project_tabs,
         );
         let persist_merged_open_projects = merged_open_projects != stored_open_projects;
-        self.session_state.open_project_tabs = merged_open_projects;
+        self.session_ui.open_project_tabs = merged_open_projects;
         self.migrate_original_workspace_ui(&ui_state, &stored_open_projects, cx);
         self.open_in_app = crate::open_in::read(&ui_state, self.platform());
         self.source_control_tree_mode = source_control_tree_mode(&ui_state);
-        self.hydrate_file_tree_expansions(&ui_state);
+        self.hydrate_file_tree_expansions(&ui_state, cx);
         self.file_search_history = ui_state
             .get(crate::files_state::SEARCH_HISTORY_KEY)
             .and_then(|value| value.as_array())
@@ -551,10 +530,9 @@ impl ChroShell {
                     .collect()
             })
             .unwrap_or_default();
-        self.draft_ui_state = ui_state;
         self.hydrate_onboarding(cx);
         if persist_merged_open_projects {
-            let value = serde_json::to_value(&self.session_state.open_project_tabs)
+            let value = serde_json::to_value(&self.session_ui.open_project_tabs)
                 .expect("open project tabs are serializable");
             self.draft_ui_state
                 .insert(crate::open_projects::STORAGE_KEY.into(), value.clone());
@@ -584,7 +562,7 @@ impl ChroShell {
         }
 
         self.drafts_hydrated = true;
-        self.admit_session_projects();
+        self.admit_session_projects(cx);
         for (tab_id, content) in locally_changed {
             self.persist_composer_text(tab_id, &content);
         }
@@ -614,7 +592,7 @@ impl ChroShell {
             return;
         }
         let mut project_paths = std::collections::BTreeMap::new();
-        for project in &self.session_state.backend_projects {
+        for project in self.sessions.read(cx).backend_projects() {
             if !project.git_repo_path.trim().is_empty() {
                 project_paths.insert(project.id.to_string(), project.git_repo_path.clone());
             }
@@ -647,7 +625,7 @@ impl ChroShell {
         self.workspace.chrome = self.workspace_ui.chrome.clone();
         self.workspace_ui_writer
             .import_missing(self.workspace_ui.clone());
-        self.prune_closed_tab_state();
+        self.prune_closed_tab_state(cx);
         self.show_toast(
             format!(
                 "Imported {} workspace layout{} from the previous Chro installation",
@@ -811,7 +789,7 @@ impl ChroShell {
             return;
         }
 
-        let (project_id, workspace_path) = self.composer_project_context(tab_id);
+        let (project_id, workspace_path) = self.composer_project_context(tab_id, cx);
         let delay = if kind == ComposerSuggestionKind::Skill {
             120
         } else {
@@ -874,7 +852,7 @@ impl ChroShell {
                 replace_trigger: false,
             },
         );
-        let (project_id, workspace_path) = self.composer_project_context(tab_id);
+        let (project_id, workspace_path) = self.composer_project_context(tab_id, cx);
         self.api
             .request_composer_suggestions(ComposerSuggestionRequest {
                 tab_id: tab_id.as_uuid(),
@@ -894,13 +872,15 @@ impl ChroShell {
     pub(super) fn composer_project_context(
         &self,
         tab_id: TabId,
+        cx: &App,
     ) -> (Option<backend_protocol::ProjectId>, Option<String>) {
         let task_project_id = self.surface_tab(tab_id).and_then(|tab| match tab.kind {
             TabKind::Session {
                 task_id: Some(task_id),
                 ..
             } => self
-                .session_state
+                .sessions
+                .read(cx)
                 .backend_task(task_id)
                 .map(|task| task.project_id),
             _ => None,
@@ -912,8 +892,8 @@ impl ChroShell {
         resolve_composer_destination(
             task_project_id.or(card_project_id),
             self.execution_options.get(&tab_id),
-            self.active_project_destination(),
-            &self.session_state.backend_projects,
+            self.active_project_destination(cx),
+            self.sessions.read(cx).backend_projects(),
         )
     }
 
@@ -928,15 +908,16 @@ impl ChroShell {
         for tab_id in tabs {
             self.ensure_branch_search_input(tab_id, cx);
             self.ensure_runtime_model_search_input(tab_id, cx);
-            let (project_id, workspace_path) = self.composer_project_context(tab_id);
+            let (project_id, workspace_path) = self.composer_project_context(tab_id, cx);
             // `composer_project_context` always carries a path for skill/file
             // lookup. Execution options use it only as the fallback identity
             // before the backend project row has been ensured; otherwise the
             // route project id is the stable identity, as in the original hook.
             let project_path = project_id.is_none().then_some(workspace_path).flatten();
             let is_general = project_id.is_some_and(|project_id| {
-                self.session_state
-                    .backend_projects
+                self.sessions
+                    .read(cx)
+                    .backend_projects()
                     .iter()
                     .find(|project| project.id == project_id)
                     .is_some_and(|project| project.is_general)
@@ -1083,7 +1064,7 @@ impl ChroShell {
                     .execution_options
                     .get(&tab_id)
                     .and_then(|state| state.project_id);
-                self.filtered_project_choices(tab_id)
+                self.filtered_project_choices(tab_id, cx)
                     .iter()
                     .position(|project| Some(*project) == current)
                     .unwrap_or(0)
@@ -1099,8 +1080,10 @@ impl ChroShell {
                 if self.remote_hosts_enabled() {
                     self.reload_remote_hosts();
                 }
-                let current = self.cloud_submission_location(tab_id).unwrap_or_default();
-                self.new_session_location_options(tab_id)
+                let current = self
+                    .cloud_submission_location(tab_id, cx)
+                    .unwrap_or_default();
+                self.new_session_location_options(tab_id, cx)
                     .iter()
                     .position(|option| option.location == current)
                     .unwrap_or(0)
@@ -1112,7 +1095,7 @@ impl ChroShell {
             ExecutionMenuView::Mode => T::ExecutionEnvironmentSearch,
             ExecutionMenuView::Location => T::CloudWorkIn,
         });
-        let search = Self::build_branch_search(tab_id, cx.entity(), placeholder, cx);
+        let search = Self::build_branch_search(tab_id, cx.weak_entity(), placeholder, cx);
         self.branch_search_inputs.insert(tab_id, search);
         self.execution_menu = Some(ExecutionMenuState {
             tab_id,
@@ -1142,12 +1125,12 @@ impl ChroShell {
     }
 
     /// How many rows the open execution picker shows.
-    pub(super) fn execution_menu_item_count(&self, menu: ExecutionMenuState) -> usize {
+    pub(super) fn execution_menu_item_count(&self, menu: ExecutionMenuState, cx: &App) -> usize {
         match menu.view {
-            ExecutionMenuView::Project => self.filtered_project_choices(menu.tab_id).len(),
+            ExecutionMenuView::Project => self.filtered_project_choices(menu.tab_id, cx).len(),
             ExecutionMenuView::Branch => self.filtered_execution_branches(menu.tab_id).len(),
             ExecutionMenuView::Mode => self.filtered_execution_modes(menu.tab_id).len(),
-            ExecutionMenuView::Location => self.filtered_location_options(menu.tab_id).len(),
+            ExecutionMenuView::Location => self.filtered_location_options(menu.tab_id, cx).len(),
         }
     }
 
@@ -1161,7 +1144,7 @@ impl ChroShell {
         match menu.view {
             ExecutionMenuView::Project => {
                 if let Some(project) = self
-                    .filtered_project_choices(menu.tab_id)
+                    .filtered_project_choices(menu.tab_id, cx)
                     .get(menu.active_index)
                     .copied()
                 {
@@ -1184,7 +1167,7 @@ impl ChroShell {
     }
 
     /// The new-session tray this composer shows, if any.
-    pub(super) fn execution_tray(&self, tab_id: TabId) -> Option<ExecutionTrayKind> {
+    pub(super) fn execution_tray(&self, tab_id: TabId, cx: &App) -> Option<ExecutionTrayKind> {
         let state = self.execution_options.get(&tab_id)?;
         let project_id = state.project_id?;
         execution_tray_kind(ExecutionTrayInput {
@@ -1194,10 +1177,11 @@ impl ChroShell {
                     TabKind::Overview | TabKind::Session { task_id: None, .. }
                 )
             }),
-            pending: self.pending_optimistic_entry(tab_id, &[]).is_some(),
+            pending: self.pending_optimistic_entry(tab_id, &[], cx).is_some(),
             general: self
-                .session_state
-                .backend_projects
+                .sessions
+                .read(cx)
+                .backend_projects()
                 .iter()
                 .any(|project| project.id == project_id && project.is_general),
             repository: state.is_repository,
@@ -1209,6 +1193,7 @@ impl ChroShell {
     pub(super) fn filtered_project_choices(
         &self,
         tab_id: TabId,
+        cx: &App,
     ) -> Vec<backend_protocol::ProjectId> {
         let query = self
             .execution_options
@@ -1216,12 +1201,13 @@ impl ChroShell {
             .map(|state| state.branch_query.as_str())
             .unwrap_or_default();
         let general = self
-            .session_state
-            .backend_projects
+            .sessions
+            .read(cx)
+            .backend_projects()
             .iter()
             .find(|project| project.is_general)
             .map(|project| project.id);
-        crate::open_projects::choices(general, &self.session_state.open_project_tabs, query)
+        crate::open_projects::choices(general, &self.session_ui.open_project_tabs, query)
     }
 
     pub(super) fn filtered_execution_modes(&self, tab_id: TabId) -> Vec<(bool, &'static str)> {
@@ -1369,7 +1355,9 @@ mod rename_tests {
                     .collect::<Vec<_>>();
                 let ids = tasks.iter().map(|task| task.id).collect();
                 shell.api.publish_tasks(tasks.clone());
-                shell.session_state.set_backend_tasks(tasks);
+                shell
+                    .sessions
+                    .update(cx, |sessions, cx| sessions.list_tasks(tasks, cx));
                 cx.notify();
                 ids
             })
@@ -1414,9 +1402,9 @@ mod rename_tests {
     ) -> (Option<TaskId>, bool, String) {
         cx.update(|window, cx| {
             let shell = shell.read(cx);
-            let input = shell.session_state.title_edit_inputs.get(&task_id);
+            let input = shell.session_ui.title_edit_inputs.get(&task_id);
             (
-                shell.session_state.title_editing,
+                shell.session_ui.title_editing,
                 input.is_some_and(|input| input.read(cx).focus_handle().is_focused(window)),
                 input
                     .map(|input| input.read(cx).content().to_owned())
@@ -1464,10 +1452,11 @@ mod rename_tests {
 
         // The session list as the next snapshot brings it: only the live one.
         cx.update(|_, cx| {
-            shell.update(cx, |shell, _| {
+            shell.update(cx, |shell, cx| {
                 let only_live = shell
-                    .session_state
-                    .backend_tasks
+                    .sessions
+                    .read(cx)
+                    .backend_tasks()
                     .iter()
                     .filter(|task| task.id == live)
                     .cloned()
@@ -1669,7 +1658,7 @@ mod project_membership_tests {
         cx.update(|_, cx| {
             shell
                 .read(cx)
-                .sidebar_project_groups()
+                .sidebar_project_groups(cx)
                 .iter()
                 .any(|group| group.id == elsewhere().id)
         })

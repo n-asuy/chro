@@ -1,6 +1,7 @@
 //! Prompt dispatch, session queues, run logs, conversation history and previews.
 
 use super::*;
+use backend_protocol::{KeyedEvent, TaskSession};
 
 fn run_record(
     id: u128,
@@ -10,6 +11,7 @@ fn run_record(
 ) -> backend_protocol::Run {
     let timestamp = chrono::Utc.timestamp_opt(seconds, 0).unwrap();
     backend_protocol::Run {
+        stop_requested_at: None,
         id: RunId::from_uuid(Uuid::from_u128(id)),
         slug: None,
         task_id,
@@ -45,7 +47,7 @@ fn run_record(
 
 #[test]
 fn session_queue_lists_in_turn_order_and_withdrawals_are_one_shot() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(40));
     let item = |id: u128, seq: i64| backend_protocol::SessionQueueItem {
         id: Uuid::from_u128(id),
@@ -77,7 +79,7 @@ fn session_queue_lists_in_turn_order_and_withdrawals_are_one_shot() {
 
 #[test]
 fn queued_prompt_keeps_its_submit_time_destination() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let origin = Uuid::new_v4();
     let target = TaskId::from_uuid(Uuid::new_v4());
     let later_selection = TaskId::from_uuid(Uuid::new_v4());
@@ -169,7 +171,7 @@ fn prompt_message_request_keeps_structured_context_and_skills() {
 
 #[test]
 fn blank_session_prompt_keeps_its_project_destination() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let origin = Uuid::new_v4();
     let project_id = ProjectId::from_uuid(Uuid::new_v4());
     api.enqueue_prompt(QueuedPrompt {
@@ -212,13 +214,14 @@ fn blank_session_prompt_keeps_its_project_destination() {
 
 #[test]
 fn task_promotion_is_delivered_exactly_once() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     let project_id = ProjectId::from_uuid(Uuid::new_v4());
     let timestamp = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
     let promotion = TaskPromotion {
         origin_tab: Uuid::new_v4(),
         task: backend_protocol::Task {
+            title_pinned: false,
             id: task_id,
             slug: None,
             project_id,
@@ -250,16 +253,12 @@ fn task_promotion_is_delivered_exactly_once() {
     };
     api.publish_task_promotion(promotion.clone());
 
-    let first = api
-        .ui_feed_if_newer(0)
-        .expect("promotion increments revision");
+    let first = feeds.take().expect("promotion increments revision");
     assert_eq!(first.task_promotions, vec![promotion]);
-    assert!(api.ui_feed_if_newer(first.revision).is_none());
+    assert!(feeds.take().is_none());
 
     api.publish_backend(backend_tick(1));
-    let second = api
-        .ui_feed_if_newer(first.revision)
-        .expect("backend update increments revision");
+    let second = feeds.take().expect("backend update increments revision");
     assert!(second.task_promotions.is_empty());
 }
 
@@ -275,7 +274,7 @@ fn split_pane_conversations_are_coalesced_and_retained_by_task() {
         )
     }
 
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let first = TaskId::from_uuid(Uuid::new_v4());
     let second = TaskId::from_uuid(Uuid::new_v4());
     api.select_task(first);
@@ -301,9 +300,7 @@ fn split_pane_conversations_are_coalesced_and_retained_by_task() {
         second_entries.clone(),
     );
 
-    let feed = api
-        .ui_feed_if_newer(0)
-        .expect("conversation updates revise feed");
+    let feed = feeds.take().expect("conversation updates revise feed");
     assert_eq!(*feed.conversation_entries[&first], first_entries);
     assert_eq!(*feed.conversation_entries[&second], second_entries);
 
@@ -314,9 +311,7 @@ fn split_pane_conversations_are_coalesced_and_retained_by_task() {
         created_at,
         replacement.clone(),
     );
-    let delta = api
-        .ui_feed_if_newer(feed.revision)
-        .expect("one conversation changed");
+    let delta = feeds.take().expect("one conversation changed");
     assert_eq!(delta.conversation_entries.len(), 1);
     assert_eq!(*delta.conversation_entries[&first], replacement);
     assert!(!delta.conversation_entries.contains_key(&second));
@@ -324,17 +319,17 @@ fn split_pane_conversations_are_coalesced_and_retained_by_task() {
 
 #[test]
 fn task_reference_refreshes_coalesce_and_publish_loading_ready_states() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     api.request_task_references(task_id);
     api.request_task_references(task_id);
     assert_eq!(api.drain_task_reference_refreshes(), vec![task_id]);
     assert!(api.drain_task_reference_refreshes().is_empty());
 
-    let loading = api.ui_feed_if_newer(0).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
-        loading.task_references.get(&task_id),
-        Some(&TaskReferencesState::Loading(None))
+        loading.session.task_references.get(&task_id),
+        Some(&Some(TaskReferencesState::Loading(None)))
     );
     api.publish_task_references(
         task_id,
@@ -343,28 +338,30 @@ fn task_reference_refreshes_coalesce_and_publish_loading_ready_states() {
             incoming: Vec::new(),
         }),
     );
-    let ready = api.ui_feed_if_newer(loading.revision).unwrap();
+    let ready = feeds.take().unwrap();
     assert!(matches!(
-        ready.task_references.get(&task_id),
-        Some(TaskReferencesState::Ready(TaskReferenceLists { outgoing, incoming }))
+        ready.session.task_references.get(&task_id),
+        Some(Some(TaskReferencesState::Ready(TaskReferenceLists { outgoing, incoming })))
             if outgoing.is_empty() && incoming.is_empty()
     ));
 
     api.request_task_references(task_id);
-    let refreshing = api.ui_feed_if_newer(ready.revision).unwrap();
+    let refreshing = feeds.take().unwrap();
     assert!(matches!(
-        refreshing.task_references.get(&task_id),
-        Some(TaskReferencesState::Loading(Some(TaskReferenceLists {
+        refreshing.session.task_references.get(&task_id),
+        Some(Some(TaskReferencesState::Loading(Some(TaskReferenceLists {
             outgoing,
             incoming,
-        }))) if outgoing.is_empty() && incoming.is_empty()
+        })))) if outgoing.is_empty() && incoming.is_empty()
     ));
     api.publish_task_references_failed(task_id, "offline".into());
     assert!(matches!(
-        api.ui_feed_if_newer(refreshing.revision)
+        feeds.take()
             .unwrap()
+            .session
             .task_references
-            .get(&task_id),
+            .get(&task_id)
+            .and_then(Option::as_ref),
         Some(TaskReferencesState::Failed {
             last_good: Some(TaskReferenceLists { outgoing, incoming }),
             error,
@@ -374,7 +371,7 @@ fn task_reference_refreshes_coalesce_and_publish_loading_ready_states() {
 
 #[test]
 fn lossless_conversation_retains_every_run_and_flattens_in_server_time_order() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(10));
     let old_run = RunId::from_uuid(Uuid::from_u128(11));
     let new_run = RunId::from_uuid(Uuid::from_u128(12));
@@ -402,7 +399,7 @@ fn lossless_conversation_retains_every_run_and_flattens_in_server_time_order() {
         chrono::Utc.timestamp_opt(10, 0).unwrap(),
         row(old_run, "old"),
     );
-    let feed = api.ui_feed_if_newer(0).expect("run updates revise feed");
+    let feed = feeds.take().expect("run updates revise feed");
     let content = feed.conversation_entries[&task_id]
         .iter()
         .filter_map(backend_protocol::DisplayEntry::normalized)
@@ -416,9 +413,7 @@ fn lossless_conversation_retains_every_run_and_flattens_in_server_time_order() {
         chrono::Utc.timestamp_opt(20, 0).unwrap(),
         row(new_run, "newer patch"),
     );
-    let feed = api
-        .ui_feed_if_newer(feed.revision)
-        .expect("patch revises feed");
+    let feed = feeds.take().expect("patch revises feed");
     let content = feed.conversation_entries[&task_id]
         .iter()
         .filter_map(backend_protocol::DisplayEntry::normalized)
@@ -432,7 +427,7 @@ fn lossless_conversation_retains_every_run_and_flattens_in_server_time_order() {
 /// they were, not a fresh deep copy of the whole transcript.
 #[test]
 fn a_live_patch_shares_every_other_runs_entries_with_the_previous_feed() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(20));
     let earlier_run = RunId::from_uuid(Uuid::from_u128(21));
     let live_run = RunId::from_uuid(Uuid::from_u128(22));
@@ -457,7 +452,7 @@ fn a_live_patch_shares_every_other_runs_entries_with_the_previous_feed() {
         chrono::Utc.timestamp_opt(20, 0).unwrap(),
         row(live_run, "live 1"),
     );
-    let before = api.ui_feed_if_newer(0).expect("runs revise the feed");
+    let before = feeds.take().expect("runs revise the feed");
 
     api.publish_run_conversation(
         task_id,
@@ -465,9 +460,7 @@ fn a_live_patch_shares_every_other_runs_entries_with_the_previous_feed() {
         chrono::Utc.timestamp_opt(20, 0).unwrap(),
         row(live_run, "live 2"),
     );
-    let after = api
-        .ui_feed_if_newer(before.revision)
-        .expect("the live patch revises the feed");
+    let after = feeds.take().expect("the live patch revises the feed");
 
     let (earlier_before, earlier_after) = (
         &before.conversation_entries[&task_id][0],
@@ -482,7 +475,7 @@ fn a_live_patch_shares_every_other_runs_entries_with_the_previous_feed() {
 /// over a thousand runs must not have its list copied into each feed.
 #[test]
 fn unchanged_run_lists_are_shared_between_feeds() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(30));
     api.publish_task_runs(
         task_id,
@@ -497,20 +490,19 @@ fn unchanged_run_lists_are_shared_between_feeds() {
             })
             .collect(),
     );
-    let first = api.ui_feed_if_newer(0).expect("runs revise the feed");
+    let first = feeds.take().expect("runs revise the feed");
+    assert!(first.session.task_runs[&task_id].is_some());
     api.publish_conversation_stream(task_id, ConversationStreamState::Ready);
-    let second = api
-        .ui_feed_if_newer(first.revision)
-        .expect("an unrelated change revises the feed");
-    assert!(Arc::ptr_eq(
-        &first.task_runs[&task_id].runs,
-        &second.task_runs[&task_id].runs
-    ));
+    let second = feeds.take().expect("an unrelated change revises the feed");
+    assert!(
+        second.session.is_empty(),
+        "an unrelated change carries no session data"
+    );
 }
 
 #[test]
 fn empty_historic_replay_does_not_erase_live_entries() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(13));
     let run_id = RunId::from_uuid(Uuid::from_u128(14));
     let created_at = chrono::Utc.timestamp_opt(20, 0).unwrap();
@@ -528,7 +520,7 @@ fn empty_historic_replay_does_not_erase_live_entries() {
 
     api.publish_historic_run_conversation(task_id, run_id, created_at, Vec::new());
 
-    let feed = api.ui_feed_if_newer(0).expect("live entry remains visible");
+    let feed = feeds.take().expect("live entry remains visible");
     let content = feed.conversation_entries[&task_id]
         .iter()
         .filter_map(backend_protocol::DisplayEntry::normalized)
@@ -539,7 +531,7 @@ fn empty_historic_replay_does_not_erase_live_entries() {
 
 #[test]
 fn live_log_ownership_survives_terminal_db_state_and_is_run_scoped() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(20));
     let old_run = RunId::from_uuid(Uuid::from_u128(21));
     let new_run = RunId::from_uuid(Uuid::from_u128(22));
@@ -551,8 +543,11 @@ fn live_log_ownership_survives_terminal_db_state_and_is_run_scoped() {
         chrono::Utc.timestamp_opt(10, 0).unwrap(),
         Vec::new(),
     );
-    let live = api.ui_feed_if_newer(0).expect("live socket revises feed");
-    assert_eq!(live.streaming_run_ids.get(&task_id), Some(&old_run));
+    let live = feeds.take().expect("live socket revises feed");
+    assert_eq!(
+        live.session.streaming_run_ids.get(&task_id),
+        Some(&Some(old_run))
+    );
     assert!(live.conversation_entries[&task_id]
         .last()
         .is_some_and(backend_protocol::DisplayEntry::is_loading));
@@ -561,52 +556,74 @@ fn live_log_ownership_survives_terminal_db_state_and_is_run_scoped() {
     // not clear that ownership or the UI will desync again.
     api.publish_streaming_run(task_id, new_run);
     api.finish_streaming_run(task_id, old_run);
-    let replaced = api
-        .ui_feed_if_newer(live.revision)
-        .expect("new socket revises feed");
-    assert_eq!(replaced.streaming_run_ids.get(&task_id), Some(&new_run));
+    let replaced = feeds.take().expect("new socket revises feed");
+    assert_eq!(
+        replaced.session.streaming_run_ids.get(&task_id),
+        Some(&Some(new_run))
+    );
 
     api.finish_streaming_run(task_id, new_run);
-    let finished = api
-        .ui_feed_if_newer(replaced.revision)
-        .expect("owning socket finish revises feed");
-    assert!(!finished.streaming_run_ids.contains_key(&task_id));
+    let finished = feeds.take().expect("owning socket finish revises feed");
+    assert_eq!(
+        finished.session.streaming_run_ids.get(&task_id),
+        Some(&None)
+    );
 }
 
 #[test]
-fn run_log_disconnect_ends_the_follower_without_a_finished_event() {
-    block_on_services(async {
-        let api = SharedApiState::new();
-        let task_id = TaskId::from_uuid(Uuid::from_u128(23));
-        let run_id = RunId::from_uuid(Uuid::from_u128(24));
-        let (sender, receiver) = crate::services::rt::sync::mpsc::unbounded_channel();
-        api.publish_streaming_run(task_id, run_id);
-        sender
-            .send(StreamEvent::Disconnected("socket closed".into()))
-            .unwrap();
-
-        ::tokio::time::timeout(
-            Duration::from_secs(1),
-            session_driver::consume_run_log_stream(
-                receiver,
-                api.clone(),
-                task_id,
-                run_id,
-                chrono::Utc.timestamp_opt(10, 0).unwrap(),
+fn run_log_disconnect_keeps_the_run_follower_until_completion() {
+    use crate::services::rt::testing::TestRuntime;
+    let mut runtime = TestRuntime::new();
+    let (api, mut feeds) = SharedApiState::new();
+    let task_id = TaskId::from_uuid(Uuid::from_u128(23));
+    let run_id = RunId::from_uuid(Uuid::from_u128(24));
+    let (sender, receiver) = crate::services::rt::sync::mpsc::unbounded_channel();
+    api.publish_streaming_run(task_id, run_id);
+    let follower = rt::spawn(session_driver::consume_run_log_stream(
+        receiver,
+        api.clone(),
+        task_id,
+        run_id,
+        chrono::Utc.timestamp_opt(10, 0).unwrap(),
+    ));
+    sender
+        .send(StreamEvent::Disconnected("socket closed".into()))
+        .unwrap();
+    runtime.settle();
+    assert!(
+        !follower.is_finished(),
+        "transport reconnects under the same follower"
+    );
+    let disconnected = feeds.take().unwrap();
+    assert_eq!(
+        disconnected.session.streaming_run_ids.get(&task_id),
+        Some(&Some(run_id))
+    );
+    sender
+        .send(StreamEvent::Snapshot(
+            backend_protocol::PatchDocument::with_root(
+                serde_json::json!({"entries": [], "approvals": {}}),
             ),
-        )
-        .await
-        .expect("run-log consumer must stop while the sender remains open");
-
-        let feed = api
-            .ui_feed_if_newer(0)
-            .expect("disconnect revises the feed");
-        assert!(!feed.streaming_run_ids.contains_key(&task_id));
-        assert_eq!(
-            feed.conversation_streams.get(&task_id),
-            Some(&ConversationStreamState::Error("socket closed".into()))
-        );
-    });
+        ))
+        .unwrap();
+    runtime.advance(Duration::from_millis(120));
+    assert!(!follower.is_finished());
+    assert_eq!(
+        feeds.take().unwrap().conversation_streams[&task_id],
+        Some(ConversationStreamState::Ready)
+    );
+    sender.send(StreamEvent::Finished).unwrap();
+    runtime.settle();
+    assert!(follower.is_finished());
+    assert_eq!(
+        feeds
+            .take()
+            .unwrap()
+            .session
+            .streaming_run_ids
+            .get(&task_id),
+        Some(&None)
+    );
 }
 
 #[test]
@@ -618,7 +635,7 @@ fn live_run_documents_commit_at_presentation_cadence() {
         .expect("test runtime");
     ::tokio::task::LocalSet::new().block_on(&runtime, async {
         let _drivers = crate::services::rt::testing::install_tokio();
-        let api = SharedApiState::new();
+        let (api, mut feeds) = SharedApiState::new();
         let task_id = TaskId::from_uuid(Uuid::from_u128(25));
         let run_id = RunId::from_uuid(Uuid::from_u128(26));
         let document = |content: &str| {
@@ -659,8 +676,8 @@ fn live_run_documents_commit_at_presentation_cadence() {
         ::tokio::task::yield_now().await;
         ::tokio::time::advance(Duration::from_millis(40)).await;
         ::tokio::task::yield_now().await;
-        let early = api
-            .ui_feed_if_newer(0)
+        let early = feeds
+            .take()
             .expect("stream readiness revises the feed immediately");
         assert!(
             early
@@ -674,8 +691,8 @@ fn live_run_documents_commit_at_presentation_cadence() {
 
         ::tokio::time::advance(Duration::from_millis(140)).await;
         ::tokio::task::yield_now().await;
-        let committed = api
-            .ui_feed_if_newer(early.revision)
+        let committed = feeds
+            .take()
             .expect("the commit deadline publishes the latest document");
         let content = committed.conversation_entries[&task_id]
             .iter()
@@ -695,7 +712,7 @@ fn live_run_documents_commit_at_presentation_cadence() {
 
 #[test]
 fn historic_conversation_reservations_follow_cumulative_three_run_pages() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(99));
     api.select_task(task_id);
     api.publish_task_runs(
@@ -761,7 +778,7 @@ fn historic_conversation_reservations_follow_cumulative_three_run_pages() {
 
 #[test]
 fn preview_requests_coalesce_and_stale_responses_cannot_replace_newer_revisions() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     let old = TaskPreviewKey {
         task_id,
@@ -780,9 +797,13 @@ fn preview_requests_coalesce_and_stale_responses_cannot_replace_newer_revisions(
 
     api.request_task_preview(new.clone());
     assert_eq!(api.drain_task_previews(), vec![new.clone()]);
-    let loading = api.ui_feed_if_newer(0).expect("loading revises feed");
+    let loading = feeds.take().expect("loading revises feed");
     assert_eq!(
-        loading.task_previews.get(&task_id),
+        loading
+            .session
+            .task_previews
+            .get(&task_id)
+            .and_then(Option::as_ref),
         Some(&TaskPreview {
             updated_at: "new".into(),
             awaiting_input: true,
@@ -801,7 +822,7 @@ fn preview_requests_coalesce_and_stale_responses_cannot_replace_newer_revisions(
             pending_question: None,
         }),
     );
-    assert!(api.ui_feed_if_newer(loading.revision).is_none());
+    assert!(feeds.take().is_none());
 
     let exchange = TaskLastMessageResponse {
         user: Some("new user".into()),
@@ -813,11 +834,13 @@ fn preview_requests_coalesce_and_stale_responses_cannot_replace_newer_revisions(
         pending_question: Some("Which option?".into()),
     };
     api.publish_task_preview(new, Ok(content.clone()));
-    let ready = api
-        .ui_feed_if_newer(loading.revision)
-        .expect("current response revises feed");
+    let ready = feeds.take().expect("current response revises feed");
     assert_eq!(
-        ready.task_previews.get(&task_id),
+        ready
+            .session
+            .task_previews
+            .get(&task_id)
+            .and_then(Option::as_ref),
         Some(&TaskPreview {
             updated_at: "new".into(),
             awaiting_input: true,
@@ -861,57 +884,65 @@ fn pending_preview_extracts_first_nonempty_ask_user_question() {
 
 #[test]
 fn task_run_feed_distinguishes_loading_from_a_loaded_empty_snapshot() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     api.publish_task_runs_loading(task_id);
-    let loading = api.ui_feed_if_newer(0).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
-        loading.task_runs.get(&task_id),
+        loading
+            .session
+            .task_runs
+            .get(&task_id)
+            .and_then(Option::as_ref),
         Some(&TaskRunsState {
             loading: true,
-            runs: Arc::default(),
+            window: Default::default(),
         })
     );
 
     api.publish_task_runs(task_id, Vec::new());
-    let loaded = api.ui_feed_if_newer(loading.revision).unwrap();
+    let loaded = feeds.take().unwrap();
     assert_eq!(
-        loaded.task_runs.get(&task_id),
+        loaded
+            .session
+            .task_runs
+            .get(&task_id)
+            .and_then(Option::as_ref),
         Some(&TaskRunsState {
             loading: false,
-            runs: Arc::default(),
+            window: Default::default(),
         })
     );
 }
 
 #[test]
 fn conversation_stream_state_surfaces_loading_failure_and_recovery() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     api.select_task(task_id);
-    let loading = api.ui_feed_if_newer(0).unwrap();
+    let loading = feeds.take().unwrap();
     assert_eq!(
         loading.conversation_streams.get(&task_id),
-        Some(&ConversationStreamState::Loading)
+        Some(&Some(ConversationStreamState::Loading))
     );
 
     api.publish_conversation_stream(
         task_id,
         ConversationStreamState::Error("Stream connect timed out".into()),
     );
-    let failed = api.ui_feed_if_newer(loading.revision).unwrap();
+    let failed = feeds.take().unwrap();
     assert_eq!(
         failed.conversation_streams.get(&task_id),
-        Some(&ConversationStreamState::Error(
+        Some(&Some(ConversationStreamState::Error(
             "Stream connect timed out".into()
-        ))
+        )))
     );
 
     api.publish_conversation_stream(task_id, ConversationStreamState::Ready);
-    let recovered = api.ui_feed_if_newer(failed.revision).unwrap();
+    let recovered = feeds.take().unwrap();
     assert_eq!(
         recovered.conversation_streams.get(&task_id),
-        Some(&ConversationStreamState::Ready)
+        Some(&Some(ConversationStreamState::Ready))
     );
 }
 
@@ -920,7 +951,7 @@ fn create_window_cancel_is_lossless_on_both_sides_of_send_resolution() {
     let task_id = TaskId::from_uuid(Uuid::new_v4());
     let run_id = RunId::from_uuid(Uuid::new_v4());
 
-    let before = SharedApiState::new();
+    let (before, _before_feeds) = SharedApiState::new();
     let before_tab = Uuid::new_v4();
     before.request_prompt_cancel(PromptCancelRequest {
         origin_tab: before_tab,
@@ -929,7 +960,7 @@ fn create_window_cancel_is_lossless_on_both_sides_of_send_resolution() {
     });
     assert!(before.resolve_prompt_run(Some(before_tab), task_id, run_id));
 
-    let after = SharedApiState::new();
+    let (after, _after_feeds) = SharedApiState::new();
     let after_tab = Uuid::new_v4();
     assert!(!after.resolve_prompt_run(Some(after_tab), task_id, run_id));
     after.request_prompt_cancel(PromptCancelRequest {
@@ -992,7 +1023,7 @@ fn task_draft_stream_projection_filters_sorts_and_retains_last_good_data() {
         ["newer", "older"]
     );
 
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     api.publish_task_drafts(project_id, TaskDraftsState::Ready(drafts.clone()));
     api.publish_task_drafts(
         project_id,
@@ -1010,7 +1041,7 @@ fn task_draft_stream_projection_filters_sorts_and_retains_last_good_data() {
 
 #[test]
 fn a_session_queue_command_reaches_the_driver_and_its_result_the_shell() {
-    let api = SharedApiState::new();
+    let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::from_u128(71));
     let item_id = Uuid::from_u128(72);
     let command = SessionQueueCommand {
@@ -1031,7 +1062,7 @@ fn a_session_queue_command_reaches_the_driver_and_its_result_the_shell() {
         error: Some("the session's queue changed".into()),
     };
     api.publish_session_queue_result(result.clone());
-    let feed = api.ui_feed_if_newer(0).unwrap();
+    let feed = feeds.take().unwrap();
     assert_eq!(feed.session_queue_results, vec![result]);
 }
 
@@ -1066,7 +1097,7 @@ fn new_session_request_carries_the_first_prompt_and_context_atomically() {
 
 #[test]
 fn final_replay_is_reserved_even_before_a_terminal_database_patch() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let run_id = RunId::from_uuid(Uuid::nil());
     api.finish_conversation_history_run(run_id);
     assert!(api.reserve_final_history_replay(run_id));
@@ -1107,7 +1138,7 @@ fn clean_empty_history_is_authoritative_but_partial_disconnect_is_retryable() {
 
 #[test]
 fn ses_30_preview_refetch_keeps_previous_content() {
-    let api = SharedApiState::new();
+    let (api, _feeds) = SharedApiState::new();
     let mut key = TaskPreviewKey {
         task_id: TaskId(uuid::Uuid::from_u128(30)),
         updated_at: "one".into(),
@@ -1130,4 +1161,343 @@ fn ses_30_preview_refetch_keeps_previous_content() {
         TaskPreviewState::Ready(content)
     );
     assert_eq!(api.drain_task_previews().len(), 1);
+}
+
+#[test]
+fn a_session_the_window_stops_showing_is_released_and_its_conversation_forgotten() {
+    let (api, mut feeds) = SharedApiState::new();
+    let shown = TaskId::from_uuid(Uuid::from_u128(1));
+    let hidden = TaskId::from_uuid(Uuid::from_u128(2));
+    for task_id in [shown, hidden] {
+        api.select_task(task_id);
+        api.publish_conversation_stream(task_id, ConversationStreamState::Ready);
+        api.publish_task_runs(task_id, Vec::new());
+    }
+    api.sync_shown_tasks(HashSet::from([shown, hidden]));
+    assert!(api.drain_released_tasks().is_empty());
+
+    api.sync_shown_tasks(HashSet::from([shown]));
+    assert_eq!(api.drain_released_tasks(), [hidden]);
+    api.forget_task(hidden);
+    let feed = feeds.take().unwrap();
+    assert!(matches!(
+        feed.conversation_streams.get(&shown),
+        Some(Some(_))
+    ));
+    assert!(matches!(feed.session.task_runs.get(&shown), Some(Some(_))));
+    assert!(
+        matches!(feed.conversation_streams.get(&hidden), None | Some(None)),
+        "a forgotten session's stream is gone"
+    );
+    assert!(
+        matches!(feed.session.task_runs.get(&hidden), None | Some(None)),
+        "a forgotten session's runs are gone"
+    );
+    assert_eq!(feed.forgotten_tasks, [hidden]);
+    api.publish_conversation_stream(shown, ConversationStreamState::Loading);
+    assert!(feeds.take().unwrap().forgotten_tasks.is_empty());
+
+    // Showing it again follows and loads it afresh.
+    api.drain_open_tasks();
+    api.select_task(hidden);
+    assert_eq!(api.drain_open_tasks(), [hidden]);
+}
+
+#[test]
+fn a_session_the_services_opened_stays_until_the_window_has_shown_it() {
+    let (api, _feeds) = SharedApiState::new();
+    let started = TaskId::from_uuid(Uuid::from_u128(1));
+    api.select_task(started);
+    api.sync_shown_tasks(HashSet::new());
+    assert!(api.drain_released_tasks().is_empty());
+
+    api.sync_shown_tasks(HashSet::from([started]));
+    api.sync_shown_tasks(HashSet::new());
+    assert_eq!(api.drain_released_tasks(), [started]);
+}
+
+#[test]
+fn draft_feeds_follow_the_projects_the_window_reads_and_drop_the_rest() {
+    let (api, _feeds) = SharedApiState::new();
+    let active = ProjectId::from_uuid(Uuid::from_u128(1));
+    let other = ProjectId::from_uuid(Uuid::from_u128(2));
+    assert_eq!(api.take_task_draft_projects_change(), None);
+
+    api.sync_task_draft_projects(HashSet::from([active, other]));
+    api.publish_task_drafts(other, TaskDraftsState::Loading);
+    assert_eq!(
+        api.take_task_draft_projects_change(),
+        Some(HashSet::from([active, other]))
+    );
+    api.sync_task_draft_projects(HashSet::from([active, other]));
+    assert_eq!(api.take_task_draft_projects_change(), None, "unchanged");
+
+    api.sync_task_draft_projects(HashSet::from([active]));
+    assert_eq!(
+        api.take_task_draft_projects_change(),
+        Some(HashSet::from([active]))
+    );
+    assert_eq!(api.task_drafts_state(other), None);
+}
+
+fn run_row(id: u128, task_id: TaskId, seconds: i64) -> serde_json::Value {
+    serde_json::to_value(run_record(
+        id,
+        task_id,
+        backend_protocol::RunStatus::Completed,
+        seconds,
+    ))
+    .unwrap()
+}
+
+fn session_row(id: u128, task_id: TaskId, run: u128, seconds: i64) -> serde_json::Value {
+    let timestamp = chrono::Utc.timestamp_opt(seconds, 0).unwrap();
+    serde_json::to_value(TaskSession {
+        id: backend_protocol::ExecutorSessionId::from_uuid(Uuid::from_u128(id)),
+        task_id,
+        task_run_id: Some(RunId::from_uuid(Uuid::from_u128(run))),
+        agent_profile_id: backend_protocol::AgentProfileId::from_uuid(Uuid::nil()),
+        external_session_id: None,
+        prompt: Some(format!("prompt of run {run}")),
+        summary: None,
+        handoff_from_session_id: None,
+        worktree_commit: None,
+        state_snapshot: None,
+        created_at: timestamp,
+        updated_at: timestamp,
+    })
+    .unwrap()
+}
+
+fn run_ids(runs: &[backend_protocol::Run]) -> Vec<u128> {
+    runs.iter()
+        .map(|run| run.id.into_uuid().as_u128())
+        .collect()
+}
+
+/// A session with more runs than its stream's window: the window holds the
+/// newest, history paging reads the next page just older than it, and the
+/// replay continues into that page.
+#[test]
+fn history_paging_reads_turn_pages_past_the_run_window() {
+    let (api, _feeds) = SharedApiState::new();
+    let task_id = TaskId::from_uuid(Uuid::from_u128(77));
+    api.select_task(task_id);
+    api.publish_task_run_changes(
+        task_id,
+        vec![KeyedEvent::Snapshot {
+            rows: (101..=103)
+                .map(|id| run_row(id, task_id, id as i64))
+                .collect(),
+            meta: Some(serde_json::json!({"has_older": true})),
+        }],
+    );
+    let first = api.reserve_conversation_history(task_id);
+    assert_eq!(run_ids(&first), [103, 102, 101]);
+    assert!(
+        api.drain_turn_page_requests().is_empty(),
+        "the window covers the first page of history"
+    );
+    for run in &first {
+        api.finish_conversation_history_run(run.id);
+    }
+    assert_eq!(
+        api.conversation_history_progress(task_id),
+        (1, false),
+        "older runs past the window count as missing history"
+    );
+
+    api.request_conversation_history_limit(task_id, 6);
+    assert!(api.reserve_conversation_history(task_id).is_empty());
+    let floor = backend_protocol::TurnPageStart::Before(RunId::from_uuid(Uuid::from_u128(101)));
+    assert_eq!(api.drain_turn_page_requests(), [(task_id, floor)]);
+    assert!(api.drain_turn_page_requests().is_empty(), "asked once");
+    assert!(
+        api.conversation_history_progress(task_id).1,
+        "the page loads"
+    );
+
+    api.publish_turn_page(
+        task_id,
+        floor,
+        Ok(backend_protocol::TaskTurnsPage {
+            runs: (98..=100)
+                .map(|id| serde_json::from_value(run_row(id, task_id, id as i64)).unwrap())
+                .collect(),
+            sessions: Vec::new(),
+            has_older: false,
+        }),
+    );
+    let second = api.reserve_conversation_history(task_id);
+    assert_eq!(run_ids(&second), [100, 99, 98]);
+    let window = api.task_run_window(task_id);
+    assert!(!window.has_older());
+    assert_eq!(run_ids(window.rows()), [103, 102, 101, 100, 99, 98]);
+}
+
+/// The stream sends a change for every run of the session; the window keeps
+/// only those it reaches, and their prompts.
+#[test]
+fn changes_past_the_run_window_are_ignored() {
+    let (api, mut feeds) = SharedApiState::new();
+    let task_id = TaskId::from_uuid(Uuid::from_u128(78));
+    api.select_task(task_id);
+    api.publish_task_run_changes(
+        task_id,
+        vec![KeyedEvent::Snapshot {
+            rows: (101..=103)
+                .map(|id| run_row(id, task_id, id as i64))
+                .collect(),
+            meta: Some(serde_json::json!({"has_older": true})),
+        }],
+    );
+    api.publish_task_session_changes(
+        task_id,
+        vec![KeyedEvent::Snapshot {
+            rows: vec![session_row(1, task_id, 103, 103)],
+            meta: None,
+        }],
+    );
+    feeds.take().unwrap();
+    api.publish_task_run_changes(task_id, vec![KeyedEvent::Upsert(run_row(5, task_id, 5))]);
+    api.publish_task_session_changes(
+        task_id,
+        vec![KeyedEvent::Upsert(session_row(2, task_id, 5, 5))],
+    );
+    assert!(
+        feeds.take().is_none(),
+        "an old run's change revises nothing"
+    );
+
+    api.publish_task_run_changes(
+        task_id,
+        vec![KeyedEvent::Upsert(run_row(104, task_id, 104))],
+    );
+    api.publish_task_session_changes(
+        task_id,
+        vec![KeyedEvent::Upsert(session_row(3, task_id, 104, 104))],
+    );
+    let feed = feeds.take().unwrap();
+    assert_eq!(
+        run_ids(feed.session.task_runs[&task_id].as_ref().unwrap().runs()),
+        [104, 103, 102, 101]
+    );
+    assert_eq!(
+        api.task_session_run_ids(task_id),
+        [
+            RunId::from_uuid(Uuid::from_u128(103)),
+            RunId::from_uuid(Uuid::from_u128(104))
+        ]
+    );
+
+    api.publish_task_run_changes(
+        task_id,
+        vec![KeyedEvent::Remove(Uuid::from_u128(104).to_string())],
+    );
+    assert_eq!(
+        run_ids(api.task_run_window(task_id).rows()),
+        [103, 102, 101]
+    );
+}
+
+/// A fork whose anchor is older than the source's window reads the runs up
+/// to the anchor as a page held apart from the window.
+#[test]
+fn a_fork_anchor_past_the_window_is_read_through() {
+    let (api, _feeds) = SharedApiState::new();
+    let source = TaskId::from_uuid(Uuid::from_u128(79));
+    api.select_task(source);
+    api.publish_task_run_changes(
+        source,
+        vec![KeyedEvent::Snapshot {
+            rows: (101..=103)
+                .map(|id| run_row(id, source, id as i64))
+                .collect(),
+            meta: Some(serde_json::json!({"has_older": true})),
+        }],
+    );
+    let anchor = RunId::from_uuid(Uuid::from_u128(20));
+    api.request_fork_history(source, Some(anchor));
+    api.reserve_conversation_history(source);
+    let through = backend_protocol::TurnPageStart::Through(anchor);
+    assert!(api.drain_turn_page_requests().contains(&(source, through)));
+
+    api.publish_turn_page(
+        source,
+        through,
+        Ok(backend_protocol::TaskTurnsPage {
+            runs: (18..=20)
+                .map(|id| serde_json::from_value(run_row(id, source, id as i64)).unwrap())
+                .collect(),
+            sessions: Vec::new(),
+            has_older: true,
+        }),
+    );
+    let inherited = api.reserve_conversation_history(source);
+    assert!(run_ids(&inherited).contains(&20));
+    let window = api.task_run_window(source);
+    assert_eq!(
+        window.floor_id(),
+        Some(RunId::from_uuid(Uuid::from_u128(101))),
+        "the anchor's page stays apart from the window's range"
+    );
+}
+
+#[test]
+fn ending_the_task_run_feed_does_not_release_its_live_run_log() {
+    use super::scripted_transport::ScriptedTransport;
+    let mut runtime = rt::testing::TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    let runs = transport.accept();
+    let _sessions = transport.accept();
+    let _queue = transport.accept();
+    let logs = transport.accept();
+    let (api, mut feeds) = SharedApiState::new();
+    let task_id = TaskId::from_uuid(Uuid::from_u128(811));
+    let run_id = RunId::from_uuid(Uuid::from_u128(812));
+    let mut followers = std::collections::HashMap::new();
+    crate::services::conversation_driver::ensure_task_follower(
+        &mut followers,
+        task_id,
+        backend::Backend::new(transport),
+        api.clone(),
+    );
+    runtime.settle();
+    let run = run_record(812, task_id, backend_protocol::RunStatus::Running, 10);
+    runs.json(serde_json::json!({"JsonPatch":[{"op":"replace","path":"/task_runs","value":{run_id.to_string(): run}}]}));
+    runtime.settle();
+    assert_eq!(
+        feeds
+            .take()
+            .unwrap()
+            .session
+            .streaming_run_ids
+            .get(&task_id),
+        Some(&Some(run_id))
+    );
+    runs.close();
+    runtime.settle();
+    assert!(
+        !logs.is_closed(),
+        "the run follower outlives a task-feed connection"
+    );
+    assert!(
+        feeds
+            .take()
+            .is_none_or(|feed| !feed.session.streaming_run_ids.contains_key(&task_id)),
+        "the live run keeps its owner through the task feed's reconnect"
+    );
+    assert_eq!(
+        api.inner
+            .lock()
+            .unwrap()
+            .conversation
+            .streaming_run_ids
+            .get(&task_id),
+        Some(&run_id)
+    );
+    for follower in followers.into_values() {
+        follower.abort();
+    }
+    runtime.settle();
 }

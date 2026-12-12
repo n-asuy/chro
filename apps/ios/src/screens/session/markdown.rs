@@ -1,9 +1,8 @@
 //! Markdown an agent wrote, at the conversation's reading size: paragraphs,
 //! headings, lists, quotes, code blocks, tables, images, diagrams and rules
-//! (SwiftUI app: Session/ConversationText.swift `MarkdownView`; desktop:
-//! components/markdown.tsx). Paths in code spans and links open once the
-//! desktop confirms they exist; a reply's images and Mermaid blocks are drawn
-//! by the screen that hosts the text (`ReplyHost`).
+//! (desktop: components/markdown.tsx). Paths in code spans and links open once
+//! the desktop confirms they exist; a reply's images and Mermaid blocks are
+//! drawn by the screen that hosts the text (`ReplyHost`).
 use super::colors::{alpha, ConversationColors};
 use super::find::{self, FindHighlight};
 use crate::services::conversation::links::{

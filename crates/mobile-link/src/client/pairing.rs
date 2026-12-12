@@ -9,7 +9,7 @@
 //! gone) is retried with the same token: the desktop accepts a repeated
 //! proposal and refuses another one while it is pending.
 use super::*;
-use crate::{CodeSource, Offer};
+use crate::{wire, CodeSource, Offer};
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,6 @@ pub const PAIRING_WINDOW: Duration = Duration::from_secs(25);
 /// One `pairing.exchangeTicket` attempt; an unanswered one is sent again.
 pub const EXCHANGE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
 /// What a desktop advertises in `status.get` when it can exchange the QR ticket.
-pub const TICKET_EXCHANGE_CAPABILITY: &str = "pairing.ticket-exchange.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PairingFailure {
@@ -238,7 +237,7 @@ impl PairingCoordinator {
         let status = async {
             connect(ticket_link, progress).await?;
             ticket_link
-                .request("status.get", json!({}), None)
+                .request(wire::method::STATUS, json!({}), None)
                 .await
                 .map_err(failure)
         }
@@ -250,7 +249,7 @@ impl PairingCoordinator {
                 connect(proposal_link, progress).await?;
                 progress(PairingPhase::Authenticated);
                 let status = proposal_link
-                    .request("status.get", json!({}), None)
+                    .request(wire::method::STATUS, json!({}), None)
                     .await
                     .map_err(failure)?;
                 return Ok(machine_name(&status));
@@ -260,21 +259,24 @@ impl PairingCoordinator {
         // This product pairs only with desktops that exchange the ticket.
         let exchanges = status["capabilities"]
             .as_array()
-            .is_some_and(|caps| caps.iter().any(|c| c == TICKET_EXCHANGE_CAPABILITY));
+            .is_some_and(|caps| caps.iter().any(|c| c == wire::TICKET_EXCHANGE_CAPABILITY));
         if !exchanges {
             return Err(PairingFailure::IncompatibleApi);
         }
         loop {
             match ticket_link
                 .request(
-                    "pairing.exchangeTicket",
-                    json!({"deviceToken": proposal}),
+                    wire::method::EXCHANGE_TICKET,
+                    serde_json::to_value(wire::TicketParams {
+                        device_token: proposal.to_owned(),
+                    })
+                    .expect("params always serialize"),
                     Some(EXCHANGE_ATTEMPT_TIMEOUT),
                 )
                 .await
             {
                 Ok(_) => break,
-                Err(LinkError::Rpc(error)) if error.code == RpcError::UNAUTHORIZED => {
+                Err(LinkError::Rpc(error)) if error.is(wire::ErrorCode::Unauthorized) => {
                     return Err(PairingFailure::CodeRejected)
                 }
                 Err(LinkError::Rpc(error)) => {
@@ -310,7 +312,7 @@ fn machine_name(status: &Value) -> Option<String> {
 
 fn failure(error: LinkError) -> PairingFailure {
     match error {
-        LinkError::Rpc(e) if e.code == RpcError::UNAUTHORIZED => PairingFailure::CodeRejected,
+        LinkError::Rpc(e) if e.is(wire::ErrorCode::Unauthorized) => PairingFailure::CodeRejected,
         LinkError::AuthFailed => PairingFailure::CodeRejected,
         LinkError::IncompatibleApi => PairingFailure::IncompatibleApi,
         other => PairingFailure::Failed(other.to_string()),
@@ -415,7 +417,10 @@ mod tests {
         // The exchanged token opens the next connection; the ticket no longer does.
         let link = desk.link(&paired.token);
         link.start();
-        assert!(link.request("status.get", json!({}), None).await.is_ok());
+        assert!(link
+            .request(wire::method::STATUS, json!({}), None)
+            .await
+            .is_ok());
         link.stop();
     }
 

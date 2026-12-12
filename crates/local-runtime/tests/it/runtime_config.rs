@@ -4,7 +4,13 @@ async fn config_updates_persist_and_report_unwritable_destinations() {
     let _env = super::support::environment().await;
     let temp = tempfile::tempdir().unwrap();
     super::support::configure(&temp);
-    let runtime = super::support::bootstrap_runtime(&temp).await;
+    // Local storage is the only bootstrap input; agent and phone identities
+    // belong to their own authenticated boundaries.
+    let runtime = local_runtime::LocalRuntime::bootstrap(local_runtime::RuntimeOptions {
+        db_path: Some(temp.path().join("test.db")),
+    })
+    .await
+    .unwrap();
     let before = runtime.current_config().await;
     let updated = runtime
         .update_config(|config| config.show_hidden_entries = !before.show_hidden_entries)

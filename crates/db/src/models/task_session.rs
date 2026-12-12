@@ -133,13 +133,9 @@ impl TaskSession {
         Ok(run_id.flatten())
     }
 
-    /// Fetch a session by SQLite rowid.
-    pub async fn find_by_rowid(
-        pool: &Pool<Sqlite>,
-        rowid: i64,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Self>("SELECT * FROM task_sessions WHERE rowid = ?")
-            .bind(rowid)
+    pub async fn find_by_id(pool: &Pool<Sqlite>, id: Uuid) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as::<_, Self>("SELECT * FROM task_sessions WHERE id = ?")
+            .bind(id)
             .fetch_optional(pool)
             .await
     }
@@ -162,6 +158,27 @@ impl TaskSession {
         .bind(task_id)
         .fetch_all(pool)
         .await
+    }
+
+    /// The sessions of a task that ran these runs, ordered by created_at
+    /// ascending. A run page carries its prompts this way.
+    pub async fn list_by_run_ids(
+        pool: &Pool<Sqlite>,
+        task_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> Result<Vec<Self>, sqlx::Error> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query =
+            sqlx::QueryBuilder::<Sqlite>::new("SELECT * FROM task_sessions WHERE task_id = ");
+        query.push_bind(task_id).push(" AND task_run_id IN (");
+        let mut ids = query.separated(", ");
+        for run_id in run_ids {
+            ids.push_bind(*run_id);
+        }
+        query.push(") ORDER BY created_at ASC");
+        query.build_query_as::<Self>().fetch_all(pool).await
     }
 }
 

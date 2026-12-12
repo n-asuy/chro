@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use futures::channel::{mpsc, oneshot};
 use futures::future::{select, Either, LocalBoxFuture};
-use futures::StreamExt as _;
+use futures::{SinkExt as _, StreamExt as _};
 use ui_core::host::{
     FeedFrame, Handle, HostError, HostFuture, HostStream, Request, Response, Transport,
 };
@@ -105,7 +105,10 @@ fn ready_backend(backend: Option<Rc<HttpTransport>>) -> Result<Rc<HttpTransport>
 }
 
 /// A stream whose items arrive from the I/O thread.
-struct Relay(mpsc::UnboundedReceiver<Result<FeedFrame, HostError>>);
+struct Relay {
+    frames: mpsc::Receiver<Result<FeedFrame, HostError>>,
+    cancel: Option<oneshot::Sender<()>>,
+}
 
 impl Transport for ForegroundTransport {
     fn request(&self, request: Request) -> HostFuture<Response> {
@@ -157,19 +160,69 @@ impl Transport for ForegroundTransport {
 /// Pumps `frames` on the I/O thread into a channel the UI thread reads.
 /// The pump stops when either end goes away, which closes the socket.
 fn relay(mut frames: HostStream<FeedFrame>) -> Relay {
-    let (sender, receiver) = mpsc::unbounded();
+    let (mut sender, receiver) = mpsc::channel(4);
+    let (cancel, cancelled) = oneshot::channel();
     tokio::task::spawn_local(async move {
-        while let Some(frame) = frames.next().await {
-            if sender.unbounded_send(frame).is_err() {
-                break;
+        let pump = async move {
+            while let Some(frame) = frames.next().await {
+                if sender.send(frame).await.is_err() {
+                    break;
+                }
             }
-        }
+        };
+        let _ = select(Box::pin(pump), cancelled).await;
     });
-    Relay(receiver)
+    Relay {
+        frames: receiver,
+        cancel: Some(cancel),
+    }
 }
 
+impl futures::Stream for Relay {
+    type Item = Result<FeedFrame, HostError>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.frames).poll_next(cx)
+    }
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
 impl Relay {
     fn into_stream(self) -> HostStream<FeedFrame> {
-        Box::pin(self.0)
+        Box::pin(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn a_slow_consumer_bounds_the_frame_relay() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let read = Rc::new(Cell::new(0));
+                let count = read.clone();
+                let frames = futures::stream::iter(
+                    (0..100).map(|index| Ok(FeedFrame::Text(index.to_string()))),
+                )
+                .inspect(move |_| count.set(count.get() + 1));
+                let output = relay(Box::pin(frames));
+                tokio::task::yield_now().await;
+                assert!(
+                    read.get() <= 6,
+                    "queued frames must have a fixed memory bound"
+                );
+                drop(output);
+            })
+            .await;
     }
 }

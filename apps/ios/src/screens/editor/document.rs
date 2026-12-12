@@ -1,13 +1,13 @@
-//! One open text file (SwiftUI app: Editor/TextDocument.swift;
-//! use-text-file-document.ts): loads it, saves edits 2 s after the first
-//! unsaved edit, re-reads it when the checkout changes and merges into
-//! unsaved text, and keeps the change base the gutter and Changes compare
-//! with. The document and save rules are the desktop's (`editor_view`).
+//! One open text file (use-text-file-document.ts): loads it, saves edits 2 s
+//! after the first unsaved edit, re-reads it when the checkout changes and
+//! merges into unsaved text, and keeps the change base the gutter and Changes
+//! compare with. The document and save rules are the desktop's (`editor_view`).
 use crate::screens::dock::Panels;
 use crate::services::checkout::CheckoutScope;
-use crate::services::diff::{self, ChangeBase};
+use crate::services::diff;
 use crate::services::editor::TextFile;
 use crate::shell::{FileLocation, Toast, DEFAULT_DURATION};
+use domain_rules::line_diff::ChangeBase;
 use editor_view::{AutosaveCoordinator, ExternalChange, SaveRequest, TextBuffer, TextSelection};
 use gpui::{Context, Task};
 use std::collections::HashSet;
@@ -34,6 +34,8 @@ pub struct DocumentState {
     pub buffer: TextBuffer,
     /// The text as last read from disk.
     pub disk: Option<String>,
+    /// The revision of `disk` as the server named it; a save expects it.
+    disk_revision: Option<String>,
     /// The server sent a preview of a file over 2 MiB: shown read-only, never saved.
     pub truncated: bool,
     pub size: u64,
@@ -45,6 +47,7 @@ impl DocumentState {
         Self {
             buffer: TextBuffer::new(&file.content, file.revision.clone()),
             disk: Some(file.content.clone()),
+            disk_revision: file.revision.clone(),
             truncated: file.truncated,
             size: file.size,
             autosave: AutosaveCoordinator::default(),
@@ -98,14 +101,20 @@ impl DocumentState {
         self.autosave.save_now(&self.buffer)
     }
 
+    /// The revision a save must expect: the file as last read or written.
+    pub fn expected_revision(&self) -> Option<&str> {
+        self.disk_revision.as_deref()
+    }
+
     pub fn is_saving(&self) -> bool {
         self.autosave.in_flight().is_some()
     }
 
     /// Records a write's outcome (the new revision, or the error text).
     pub fn finish(&mut self, now_ms: u64, result: Result<Option<String>, String>) {
-        if let (Ok(_), Some(request)) = (&result, self.autosave.in_flight()) {
+        if let (Ok(revision), Some(request)) = (&result, self.autosave.in_flight()) {
             self.disk = Some(request.content.clone());
+            self.disk_revision = revision.clone();
         }
         self.autosave.finish(now_ms, result, &mut self.buffer);
     }
@@ -117,6 +126,7 @@ impl DocumentState {
             return None;
         }
         self.disk = Some(file.content.clone());
+        self.disk_revision = file.revision.clone();
         Some(
             self.buffer
                 .apply_external_change(&file.content, file.revision.clone()),
@@ -158,16 +168,23 @@ impl Document {
         document.start(cx);
         // Leaving the file writes a pending edit.
         cx.on_release(|this, cx| {
-            if let Some(request) = this.state.as_mut().and_then(DocumentState::save_now) {
-                let (editor, path, scope) = (
+            let Some(state) = this.state.as_mut() else {
+                return;
+            };
+            if let Some(request) = state.save_now() {
+                let (editor, path, scope, expected) = (
                     this.panels.editor.clone(),
                     this.location.path.clone(),
                     this.scope.clone(),
+                    state.expected_revision().map(str::to_owned),
                 );
                 if let Some(scope) = scope {
                     cx.background_executor()
                         .spawn(async move {
-                            editor.write(&path, &request.content, &scope).await.ok();
+                            editor
+                                .write(&path, &request.content, expected.as_deref(), &scope)
+                                .await
+                                .ok();
                         })
                         .detach();
                 }
@@ -242,7 +259,7 @@ impl Document {
                     CheckoutScope::Run(session) => panels.source_control.run_diff(session).await,
                     CheckoutScope::Project(_) => panels.source_control.changes(&scope, None).await,
                 };
-                let base = ChangeBase::resolve(&location.path, changes.as_deref().ok());
+                let base = diff::change_base(&location.path, changes.as_deref().ok());
                 let file = panels.editor.read(&location.path, &scope).await.ok();
                 let merged = this.update(cx, |this, cx| {
                     this.change_base = base;
@@ -341,8 +358,16 @@ impl Document {
             return Task::ready(());
         };
         let (panels, path) = (self.panels.clone(), self.location.path.clone());
+        let expected = self
+            .state
+            .as_ref()
+            .and_then(DocumentState::expected_revision)
+            .map(str::to_owned);
         cx.spawn(async move |this, cx| {
-            let written = panels.editor.write(&path, &request.content, &scope).await;
+            let written = panels
+                .editor
+                .write(&path, &request.content, expected.as_deref(), &scope)
+                .await;
             this.update(cx, |this, cx| {
                 let now = this.now_ms();
                 let result = written
@@ -435,6 +460,29 @@ mod tests {
         let mut clean = DocumentState::loaded(&file("x"));
         assert_eq!(clean.apply_disk(&file("y")), Some(ExternalChange::Replaced));
         assert_eq!(clean.text(), "y");
+    }
+
+    /// A save names the revision the text was based on, so the server
+    /// refuses it when another writer changed the file since.
+    #[test]
+    fn saves_expect_the_revision_last_read_or_written() {
+        let mut state = DocumentState::loaded(&file("a"));
+        assert_eq!(state.expected_revision(), Some("r1"));
+        state.edit(1..1, "b", 0);
+        let _ = state.due(2000).unwrap();
+        state.finish(2100, Err("conflict".into()));
+        assert_eq!(
+            state.expected_revision(),
+            Some("r1"),
+            "a refused write changes nothing"
+        );
+        let mut newer = file("a\nfrom disk");
+        newer.revision = Some("r3".into());
+        state.apply_disk(&newer);
+        assert_eq!(state.expected_revision(), Some("r3"));
+        assert!(state.save_now().is_some(), "the merged text is unsaved");
+        state.finish(2200, Ok(Some("r4".into())));
+        assert_eq!(state.expected_revision(), Some("r4"));
     }
 
     #[test]

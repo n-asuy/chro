@@ -3,35 +3,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use backend_client::{BackendConfig, BackendHandle, BackendPhase};
-use file_index::FileIndexer;
 use local_api::{ApiState, BackendResponse};
 
 use crate::host::clock::DesktopClock;
 use ::shell::metrics::LaunchMetrics;
 use ::shell::services::rt;
-use ::shell::services::SharedApiState;
 
-use super::operator_api::OperatorApi;
-/// Owns the background services so they outlive startup. Held by the shell.
-/// The field is not read: it exists for ownership (RAII). Dropping `indexer`
-/// would release the file watchers, so the shell keeps it alive for the
-/// process lifetime. Domain persistence is exclusively owned by the original
-/// backend sidecar and is never opened by the GPUI process.
-pub struct RuntimeServices {
-    pub indexer: FileIndexer,
-    /// The first window's bridge also serves the hook listener and the local
-    /// operator API, for the life of the process.
-    pub serves_host_api: bool,
-}
+use super::operator_api::{OperatorApi, OperatorWindows};
 
 /// Process-wide ownership and state bridge for the original sidecar runtime.
 ///
-/// Every GPUI window owns an independent [`SharedApiState`] because layout,
+/// Every GPUI window owns an independent `SharedApiState` because layout,
 /// selections, drafts, and mounted streams are window-local. The backend
-/// process, hook listener, and local operator API are process-global in the
-/// pinned desktop shell, however, so exactly one window may start them. Later
-/// windows subscribe to this broker and attach their own projections to the
-/// already-running backend URL.
+/// process is process-global, however, so the broker starts it once and
+/// every window subscribes to it and attaches its own projections to the
+/// running backend URL. Domain persistence and file watching are owned by
+/// the backend sidecar and never opened by the GPUI process.
 #[derive(Clone)]
 pub struct BackendBroker {
     inner: Arc<BackendBrokerInner>,
@@ -41,7 +28,6 @@ struct BackendBrokerInner {
     /// The process clock; every window's drivers measure time against it,
     /// so ticks agree across the services threads and the UI thread.
     clock: DesktopClock,
-    primary_claimed: AtomicBool,
     supervision_started: AtomicBool,
     restart_generation: AtomicU64,
     shutdown_requested: AtomicBool,
@@ -64,7 +50,6 @@ impl BackendBroker {
         Self {
             inner: Arc::new(BackendBrokerInner {
                 clock,
-                primary_claimed: AtomicBool::new(false),
                 supervision_started: AtomicBool::new(false),
                 restart_generation: AtomicU64::new(0),
                 shutdown_requested: AtomicBool::new(false),
@@ -103,17 +88,10 @@ impl BackendBroker {
             .expect("spawn backend supervision thread");
     }
 
-    fn claim_primary(&self) -> bool {
-        self.inner
-            .primary_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
     pub async fn shutdown(&self) {
         let mut stopped = self.inner.stopped.subscribe();
         self.inner.shutdown_requested.store(true, Ordering::Release);
-        if !self.inner.primary_claimed.load(Ordering::Acquire) {
+        if !self.inner.supervision_started.load(Ordering::Acquire) {
             return;
         }
         while !*stopped.borrow_and_update() {
@@ -158,59 +136,35 @@ impl BackendBroker {
     }
 }
 
-impl RuntimeServices {
-    /// Start a window's background services after it is visible: the
-    /// file-index watchers (already attached by the caller) and, for the
-    /// first window, the hook listener and local operator API over its
-    /// bridge, on their own thread. The window's shell runs its drivers.
-    pub fn spawn_after_window_visible(
-        metrics: LaunchMetrics,
-        indexer: FileIndexer,
-        api: SharedApiState,
-        broker: BackendBroker,
-    ) -> RuntimeServices {
-        broker.start_supervision(metrics.clone());
-        let primary = broker.claim_primary();
-        if primary {
-            std::thread::Builder::new()
-                .name("chro-services".into())
-                .spawn(move || {
-                    let runtime = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(runtime) => runtime,
-                        Err(err) => {
-                            tracing::error!(%err, "failed to build services runtime");
-                            return;
-                        }
-                    };
-                    let clock = broker.inner.clock.clone();
-                    tokio::task::LocalSet::new().block_on(&runtime, async move {
-                        let _drivers = install_driver_runtime(clock);
-                        super::hooks::spawn_hook_listener(api.clone());
-                        let local_api = ApiState::new(Arc::new(OperatorApi::new(api, broker)));
-                        tokio::spawn(async move {
-                            if let Err(err) =
-                                local_api::server::serve_in(local_api, settings::app_data_dir())
-                                    .await
-                            {
-                                tracing::warn!(target: "local-api", %err, "local api stopped");
-                            }
-                        });
-                        // The hook listener runs on this task set for the
-                        // life of the process.
-                        futures::future::pending::<()>().await;
-                    });
-                })
-                .expect("spawn services thread");
-        }
-        metrics.mark("services_started_ms");
-        RuntimeServices {
-            indexer,
-            serves_host_api: primary,
-        }
-    }
+/// Serves the process's local operator API on its own thread for the life
+/// of the process. Each request reaches a live workspace window through
+/// `windows`; no window is bound to the server.
+pub(crate) fn serve_operator_api(windows: OperatorWindows, broker: BackendBroker) {
+    std::thread::Builder::new()
+        .name("chro-services".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    tracing::error!(%err, "failed to build services runtime");
+                    return;
+                }
+            };
+            let clock = broker.inner.clock.clone();
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let _drivers = install_driver_runtime(clock);
+                let local_api = ApiState::new(Arc::new(OperatorApi::new(windows)));
+                if let Err(err) =
+                    local_api::server::serve_in(local_api, settings::app_data_dir()).await
+                {
+                    tracing::warn!(target: "local-api", %err, "local api stopped");
+                }
+            });
+        })
+        .expect("spawn services thread");
 }
 
 /// Runs driver tasks on the services thread's local task set.
@@ -380,11 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn backend_broker_has_one_process_owner_and_shared_restart_generation() {
+    fn backend_broker_clones_share_the_restart_generation() {
         let broker = BackendBroker::new(DesktopClock::new(std::time::Instant::now()));
         let peer = broker.clone();
-        assert!(broker.claim_primary());
-        assert!(!peer.claim_primary());
         assert_eq!(broker.restart_generation(), 0);
         peer.request_restart();
         assert_eq!(broker.restart_generation(), 1);

@@ -9,7 +9,7 @@ pub type OnLevels = Arc<dyn Fn(Vec<f32>) + Send + Sync>;
 mod platform {
     use super::*;
     use crate::audio_input::{first_channel, AudioInput};
-    use crate::level::LevelMeter;
+    use domain_rules::voice_level::LevelMeter;
     use std::{cell::RefCell, sync::Mutex};
 
     thread_local! {

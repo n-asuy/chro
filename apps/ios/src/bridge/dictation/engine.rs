@@ -1,6 +1,6 @@
-//! The recognizer with its audio input, as the dictation controller sees it
-//! (the SwiftUI app's `SpeechEngine`). `SystemSpeechEngine` is the phone's;
-//! tests and other platforms supply their own.
+//! The recognizer with its audio input, as the dictation controller sees it.
+//! `SystemSpeechEngine` is the phone's; tests and other platforms supply their
+//! own.
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::LocalBoxFuture;
 
@@ -71,7 +71,7 @@ pub enum SpeechEvent {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SpeechEnding {
     pub pieces: Vec<String>,
-    /// Whether the audio had speech in it at all (`SpeechMeter`).
+    /// Whether the audio had speech in it at all (`LevelMeter`).
     pub heard_speech: bool,
     /// Why recognition stopped early; the pieces read before it still count.
     pub error: Option<String>,

@@ -147,6 +147,33 @@ lossless_wire_enum!(TaskMessageMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HealthResponse {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+pub const REQUIRED_CAPABILITIES: &[&str] = &["revision-writes", "typed-rpc"];
+
+impl HealthResponse {
+    pub fn current() -> Self {
+        Self {
+            status: "ok".into(),
+            contract_revision: Some(crate::CONTRACT_REV.into()),
+            capabilities: REQUIRED_CAPABILITIES
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+        }
+    }
+
+    pub fn supports_current_contract(&self) -> bool {
+        self.status == "ok"
+            && self.contract_revision.as_deref() == Some(crate::CONTRACT_REV)
+            && REQUIRED_CAPABILITIES
+                .iter()
+                .all(|capability| self.capabilities.iter().any(|value| value == capability))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -194,9 +221,11 @@ pub struct Task {
     pub project_id: ProjectId,
     pub parent_task_id: Option<TaskId>,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub title_pinned: bool,
+    #[serde(default)]
     pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub archived_at: Option<DateTime<Utc>>,
     pub description: Option<String>,
     pub status: TaskStatus,
@@ -204,7 +233,7 @@ pub struct Task {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     /// Legacy directory address retained for records shared with older clients.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub home_dir: Option<String>,
     pub worktree_deleted: bool,
     pub active_session_id: Option<Uuid>,
@@ -220,15 +249,15 @@ pub struct Task {
     pub delegated_from_id: Option<TaskId>,
     /// Short status line the session's agent or a person set. `None` until
     /// someone sets it, and on servers that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub note: Option<String>,
     /// Where the session's latest merge stands. `None` without one, and on
     /// servers that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub merge_state: Option<SessionMergeState>,
     /// Why the session was archived; `None` while it is not archived, and on
     /// servers that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub archive_reason: Option<ArchiveReason>,
 }
 
@@ -288,7 +317,7 @@ impl CreateTaskRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SendTaskMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_location: Option<crate::ExecutionLocation>,
+    pub execution_location: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub mode: TaskMessageMode,
@@ -338,6 +367,8 @@ pub struct StartedExecution {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
+    #[serde(default)]
+    pub stop_requested_at: Option<DateTime<Utc>>,
     pub id: RunId,
     pub slug: Option<String>,
     pub task_id: TaskId,
@@ -382,6 +413,35 @@ pub struct TaskRunsEnvelope {
     pub runs: Vec<Run>,
 }
 
+/// How many runs a run-stream window opens with, and a turn page reads.
+pub const TURN_PAGE_SIZE: usize = 50;
+
+/// What a windowed run stream holds at [`crate::RUN_WINDOW_PATH`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunWindowMeta {
+    /// The task has runs older than the window.
+    pub has_older: bool,
+}
+
+/// Where a page of a task's turns begins, reading newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TurnPageStart {
+    Newest,
+    /// Just older than this run.
+    Before(RunId),
+    /// At this run.
+    Through(RunId),
+}
+
+/// One page of a task's turns: runs newest first, the sessions that
+/// prompted them, and whether older runs exist.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskTurnsPage {
+    pub runs: Vec<Run>,
+    pub sessions: Vec<crate::TaskSession>,
+    pub has_older: bool,
+}
+
 pub fn latest_run(runs: &[Run]) -> Option<&Run> {
     runs.iter().max_by_key(|run| run.created_at)
 }
@@ -416,7 +476,19 @@ mod tests {
         assert_eq!(task.forked_from_title.as_deref(), Some("source"));
         assert_eq!(task.delegated_from_id, None);
         let mut expected = fixture;
-        expected["delegated_from_id"] = serde_json::Value::Null;
+        // Current server records include these keys even when they are unset.
+        for key in [
+            "delegated_from_id",
+            "icon",
+            "archived_at",
+            "home_dir",
+            "note",
+            "merge_state",
+            "archive_reason",
+        ] {
+            expected[key] = serde_json::Value::Null;
+        }
+        expected["title_pinned"] = serde_json::Value::Bool(false);
         assert_eq!(serde_json::to_value(task).unwrap(), expected);
     }
 }

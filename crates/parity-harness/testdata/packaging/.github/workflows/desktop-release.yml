@@ -152,7 +152,7 @@ jobs:
           public_key="$RUNNER_TEMP/chro-updater.pub"
           printf '%s' "$MINISIGN_PRIVATE_KEY" > "$key"
           base64 -d -i packaging/updater-public-key.pub.b64 > "$public_key"
-          minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig"
+          bash scripts/sign-updater.sh "$manifest"
           rm -f "$key"
           minisign -Vm "$manifest" -x "$manifest.minisig" -p "$public_key"
           # Positive admission: the notarized, hardened app with library
@@ -247,7 +247,7 @@ jobs:
           notes="$(python3 scripts/release.py notes "$version")"
           printf '%s\n' "$notes" > dist/release-notes.md
           for package in dist/*.app.tar.gz dist/*-setup.exe; do
-            minisign -S -s "$key" -m "$package" -x "$package.minisig"
+            bash scripts/sign-updater.sh "$package"
             minisign -Vm "$package" -x "$package.minisig" -p "$public_key"
             signature="$(base64 -w0 < "$package.minisig")"
             filename="$(basename "$package")"
@@ -260,13 +260,13 @@ jobs:
             url="https://github.com/${CHRO_UPDATE_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${filename}"
             jq -n --arg version "$version" --arg notes "$notes" --arg url "$url" --arg signature "$signature" \
               '{version:$version,notes:$notes,url:$url,signature:$signature}' > "dist/latest-$target.json"
-            minisign -S -s "$key" -m "dist/latest-$target.json" -x "dist/latest-$target.json.minisig"
+            bash scripts/sign-updater.sh "dist/latest-$target.json"
             minisign -Vm "dist/latest-$target.json" -x "dist/latest-$target.json.minisig" -p "$public_key"
           done
 
           python3 scripts/release.py compatibility-feeds dist
           for os in darwin windows; do
-            minisign -S -s "$key" -m "dist/latest-$os.json" -x "dist/latest-$os.json.minisig"
+            bash scripts/sign-updater.sh "dist/latest-$os.json"
             minisign -Vm "dist/latest-$os.json" -x "dist/latest-$os.json.minisig" -p "$public_key"
           done
           # Installed apps fetch their engine from their own release tag.
@@ -347,12 +347,12 @@ jobs:
             else
               jq '.disabled = false | .allowDowngrade = true | .notes = ("Emergency rollback. " + (.notes // ""))' "$input" > "$output"
             fi
-            minisign -S -s "$key" -m "$output" -x "$output.minisig"
+            bash scripts/sign-updater.sh "$output"
             minisign -Vm "$output" -x "$output.minisig" -p "$public_key"
           done
           python3 scripts/release.py compatibility-feeds recovery
           for os in darwin windows; do
-            minisign -S -s "$key" -m "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig"
+            bash scripts/sign-updater.sh "recovery/latest-$os.json"
             minisign -Vm "recovery/latest-$os.json" -x "recovery/latest-$os.json.minisig" -p "$public_key"
           done
           gh release upload "$RECOVERY_RELEASE_TAG" --repo "$CHRO_UPDATE_REPOSITORY" recovery/* --clobber

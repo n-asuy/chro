@@ -531,16 +531,6 @@ enum WriterCommand {
     Close(u16, &'static str),
 }
 
-/// Read a device's standing from the registry, off the async workers.
-/// Fails closed.
-async fn standing_of(link: &Arc<dyn DeviceLink>, grant: &DeviceGrant) -> Standing {
-    let link = Arc::clone(link);
-    let grant = grant.clone();
-    tokio::task::spawn_blocking(move || link.standing(&grant))
-        .await
-        .unwrap_or(Standing::Revoked)
-}
-
 /// Serve an authenticated connection until it ends.
 async fn run(
     hub: Arc<MobileHub>,
@@ -632,7 +622,7 @@ async fn run(
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break false,
         };
 
-        if standing_of(&link, &grant).await == Standing::Revoked {
+        if link.standing(&grant) == Standing::Revoked {
             close(CLOSE_INVALID, "Unauthorized");
             break false;
         }
@@ -754,7 +744,7 @@ async fn write(
             queued = outbound.recv() => match queued {
                 Some(queued) => {
                     if standing_read_at.elapsed() >= writer.timing.standing_recheck {
-                        if standing_of(&writer.link, &writer.grant).await == Standing::Revoked {
+                        if writer.link.standing(&writer.grant) == Standing::Revoked {
                             writer.close(CLOSE_INVALID, "Unauthorized").await;
                             return writer.sink;
                         }

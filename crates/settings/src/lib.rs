@@ -1,14 +1,5 @@
-//! Application settings, project config, shell hooks, and agent-tool detection.
-//!
-//! Reproduces the settings crate of the reconstructed design: a minimal load
-//! path that never blocks the first window, plus cached tool/model detection
-//! that the chat provider registry consumes. Holds no UI framework types.
-//!
-//! The settings values, provider kinds and tool status types are portable.
-//! Everything that reads the filesystem or process environment (the profile
-//! directory, the settings file, legacy migration, shell hooks and tool
-//! detection) is compiled only with the default `native` feature; portable
-//! hosts inject preloaded settings and provider status instead.
+//! Application settings, profile paths and shell hooks.
+//! Native services are feature gated; portable hosts inject persisted settings.
 
 #[cfg(feature = "native")]
 mod legacy_data;
@@ -21,18 +12,17 @@ pub mod config;
 pub mod migrations;
 #[cfg(feature = "native")]
 pub mod shell_hooks;
-pub mod tool_status;
 
 pub use config::{ProjectConfig, ProjectConfigStatus};
 #[cfg(feature = "native")]
 pub use profile::{
-    app_data_dir, cloud_sessions_beta_enabled, isolated_app_data_dir, isolated_server_config_path,
-    migrate_legacy_server_data, remote_hosts_beta_enabled, server_database_path,
-    set_app_data_dir_override, settings_path,
+    agent_config_dir, app_data_dir, cloud_sessions_beta_enabled, debug_asset_dir,
+    isolated_app_data_dir, isolated_server_config_path, migrate_legacy_server_data,
+    remote_hosts_beta_enabled, runtime_file_candidates, server_data_dir, server_database_path,
+    set_app_data_dir_override, settings_path, ASSET_DIR_ENV,
 };
 #[cfg(feature = "native")]
 pub use shell_hooks::ShellHooks;
-pub use tool_status::{ProviderKind, ToolStatus, ToolStatusCache};
 
 use std::path::PathBuf;
 
@@ -43,13 +33,18 @@ pub const USER_DATA_DIR_ENV: &str = "CHRO_USER_DATA_DIR";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiSettings {
-    /// Provider used for new sessions when nothing else is specified.
-    pub default_provider: Option<ProviderKind>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Legacy provider preference. Preserve unknown names from older or newer
+    /// clients; current session defaults are owned by the server config.
+    pub default_provider: Option<String>,
     pub default_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellSettings {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     /// Capture the login shell environment for spawned terminals.
     pub capture_login_env: bool,
     /// Hard cap on the login-shell probe so it never blocks the UI forever.
@@ -59,6 +54,7 @@ pub struct ShellSettings {
 impl Default for ShellSettings {
     fn default() -> Self {
         Self {
+            extra: Default::default(),
             capture_login_env: true,
             capture_timeout_ms: 7000,
         }
@@ -67,26 +63,34 @@ impl Default for ShellSettings {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeybindingSettings {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     /// User keybinding overrides, keyed by action name.
     pub overrides: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectSettings {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     /// Recently opened project roots, most-recent first.
     pub recent: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppearanceSettings {
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub theme: ui_core::ThemeMode,
 }
 
-/// The whole settings document. `load_minimal` is the fast, first-window-safe
-/// path; tool detection is filled in afterward by `refresh_tool_status`.
+/// The whole settings document. `load_minimal` is the first-window-safe path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    /// Unrecognized top-level settings survive writes by older builds.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default = "current_settings_version")]
     pub version: u32,
     #[serde(default)]
@@ -107,8 +111,6 @@ pub struct AppSettings {
     /// Server-offered beta features the user has explicitly opted out of.
     #[serde(default)]
     pub disabled_beta_features: std::collections::BTreeSet<String>,
-    #[serde(default, skip_serializing)]
-    pub tools: ToolStatusCache,
     /// Set only when startup had to quarantine an unreadable settings file.
     /// It is carried into the first native window and never persisted.
     #[serde(skip)]
@@ -122,6 +124,7 @@ const fn current_settings_version() -> u32 {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            extra: Default::default(),
             version: migrations::CURRENT_VERSION,
             appearance: AppearanceSettings::default(),
             ai: AiSettings::default(),
@@ -130,15 +133,51 @@ impl Default for AppSettings {
             projects: ProjectSettings::default(),
             feature_flag_overrides: std::collections::BTreeMap::new(),
             disabled_beta_features: std::collections::BTreeSet::new(),
-            tools: ToolStatusCache::default(),
             recovery_notice: None,
         }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsWriteError {
+    #[error("settings version {0} is newer than this build; refusing to overwrite it")]
+    FutureVersion(u32),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl AppSettings {
+    /// The same write contract is used by native storage and portable shells.
+    pub fn encode_for_storage(&self) -> Result<Vec<u8>, SettingsWriteError> {
+        if self.version > migrations::CURRENT_VERSION {
+            return Err(SettingsWriteError::FutureVersion(self.version));
+        }
+        let mut stored = self.clone();
+        stored.version = migrations::CURRENT_VERSION;
+        Ok(serde_json::to_vec_pretty(&stored)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_encoder_preserves_unknown_settings_and_refuses_future_schemas() {
+        let settings = migrations::upgrade(
+            r#"{"version":1,"future":{"enabled":true},"appearance":{"future_nested":42}}"#,
+        )
+        .unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&settings.encode_for_storage().unwrap()).unwrap();
+        assert_eq!(stored["future"]["enabled"], true);
+        assert_eq!(stored["appearance"]["future_nested"], 42);
+        let future = migrations::upgrade(r#"{"version":99}"#).unwrap();
+        assert!(matches!(
+            future.encode_for_storage(),
+            Err(SettingsWriteError::FutureVersion(99))
+        ));
+    }
 
     #[test]
     fn missing_appearance_defaults_to_system() {
@@ -176,5 +215,25 @@ mod tests {
         assert!(decoded
             .disabled_beta_features
             .contains("session_references_popover"));
+    }
+}
+
+#[cfg(test)]
+mod legacy_provider_tests {
+    #[test]
+    fn legacy_and_future_provider_preferences_survive_storage() {
+        for name in [
+            "claude",
+            "open_code",
+            "antigravity",
+            "hermes",
+            "future-agent",
+        ] {
+            let source = serde_json::json!({"version": 1, "ai": {"default_provider": name}});
+            let settings = super::migrations::upgrade(&source.to_string()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_slice(&settings.encode_for_storage().unwrap()).unwrap();
+            assert_eq!(stored["ai"]["default_provider"], name);
+        }
     }
 }
