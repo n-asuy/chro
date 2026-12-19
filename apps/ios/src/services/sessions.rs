@@ -17,15 +17,34 @@ use mobile_link::routes;
 use serde::de::IntoDeserializer;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use server_contract::operator::api::NewSession;
-use server_contract::operator::routes::{SESSION, SESSION_CREATE};
+use server_contract::operator::api::{NewSession, UpdateSession};
+use server_contract::operator::routes::{SESSION, SESSION_CREATE, SESSION_UPDATE};
 use server_contract::operator::ErrorCode;
-use server_contract::{ForkRequest, ForkWorkspace, TaskStatus, UpdateTaskStatusRequest};
+use server_contract::{
+    ForkRequest, ForkWorkspace, SessionMergeState, TaskStatus, UpdateTaskStatusRequest,
+};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+
+/// Where a session's latest pull request or merge stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MergeState {
+    Open,
+    Merged,
+}
+
+impl MergeState {
+    fn from_wire(state: Option<SessionMergeState>) -> Option<Self> {
+        match state {
+            Some(SessionMergeState::Open) => Some(Self::Open),
+            Some(SessionMergeState::Merged) => Some(Self::Merged),
+            Some(SessionMergeState::Unknown) | None => None,
+        }
+    }
+}
 
 /// The facts of one session (a task row on the server) that the list, the
 /// palette and the project overview need.
@@ -48,11 +67,14 @@ pub struct SessionSummary {
     pub note: Option<String>,
     pub summary: Option<String>,
     pub agent: AgentKind,
+    /// The raw executor wire name of the latest run (`None` before any turn ran).
+    pub last_executor: Option<String>,
     pub model: Option<String>,
     pub branch: Option<String>,
     pub target_branch: Option<String>,
     /// A session icon name; None before one was chosen.
     pub icon: Option<String>,
+    pub merge_state: Option<MergeState>,
     pub created_at: DateTime<Utc>,
     /// Also the read watermark: advances when a run completes.
     pub updated_at: DateTime<Utc>,
@@ -114,6 +136,8 @@ struct TaskRow {
     note: Option<String>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    merge_state: Option<SessionMergeState>,
 }
 
 impl TaskRow {
@@ -144,10 +168,12 @@ impl TaskRow {
                 .clone()
                 .map(AgentKind)
                 .unwrap_or_else(|| default_agent.clone()),
+            last_executor: self.last_executor.clone(),
             model: None,
             branch: self.branch.clone(),
             target_branch: None,
             icon: self.icon.clone(),
+            merge_state: MergeState::from_wire(self.merge_state),
             created_at: self.created_at.unwrap_or(self.updated_at),
             updated_at: self.updated_at,
         }
@@ -704,6 +730,26 @@ impl SessionsService {
         self.set_status(session_id, ARCHIVED_STATUS).await
     }
 
+    /// Changes the session's icon on the host (`PATCH /v1/sessions/:id`).
+    pub async fn set_icon(&self, session_id: &str, icon: &str) -> Result<(), ApiError> {
+        let patch = UpdateSession {
+            icon: Some(icon.to_owned()),
+            ..Default::default()
+        };
+        let _ = self
+            .client
+            .route(&SESSION_UPDATE, &[session_id], &[], Some(&patch))
+            .await?;
+        self.snapshot.send_modify(|snap| {
+            let mut sessions = (*snap.sessions).clone();
+            if let Some(target) = sessions.iter_mut().find(|s| s.id == session_id) {
+                target.icon = (!icon.is_empty()).then(|| icon.to_owned());
+                snap.sessions = Arc::new(sessions);
+            }
+        });
+        Ok(())
+    }
+
     pub async fn restore(&self, session_id: &str, status: &str) -> Result<(), ApiError> {
         self.set_status(session_id, status).await
     }
@@ -801,10 +847,12 @@ impl SessionsService {
             note: None,
             summary: None,
             agent: request.runtime.agent.clone(),
+            last_executor: Some(request.runtime.agent.raw().to_owned()),
             model: request.runtime.model.clone(),
             branch: view.branch,
             target_branch: request.base_branch,
             icon: None,
+            merge_state: None,
             created_at: view.created_at,
             updated_at: view.updated_at,
         })

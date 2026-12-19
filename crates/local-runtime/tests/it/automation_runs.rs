@@ -26,6 +26,7 @@ async fn project(runtime: &LocalRuntime, dir: &std::path::Path) -> ProjectRecord
     ProjectRecord::ensure_with_name_hint(runtime.db().pool(), &dir.to_string_lossy(), None)
         .await
         .unwrap()
+        .project
 }
 
 /// An enabled daily automation whose occurrence was due `late` ago.

@@ -10,7 +10,8 @@
 //! | [`dictation`] | speech to text into a composer: start, finish, cancel, words so far, permissions |
 //! | [`notifications`] | local notifications: permission, post, remove, taps |
 //! | [`media`] | PDF pages (PDFKit), the system player (AVKit), a video's first frame |
-//! | [`native`] | how a UIKit view takes a place in a GPUI layout (used by `camera` and `web`) |
+//! | [`tab_bar`] | the system tab bar placed in a layout: items, badges, the tapped item |
+//! | [`native`] | how a UIKit view takes a place in a GPUI layout (used by `camera`, `web` and `tab_bar`) |
 //! | [`check`] | `-ChroBridgeCheck`: a sheet driving one bridge, for simulator checks |
 //!
 //! Every module compiles on macOS too, where the development window has no
@@ -20,8 +21,10 @@ pub mod camera;
 pub mod check;
 pub mod diagram;
 pub mod dictation;
+pub mod edit_menu;
 pub mod media;
 pub mod native;
 pub mod notifications;
 pub mod photos;
+pub mod tab_bar;
 pub mod web;

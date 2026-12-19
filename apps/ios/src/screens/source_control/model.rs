@@ -348,9 +348,7 @@ impl SourceControlModel {
             })
             .ok();
             if let Err(error) = result {
-                cx.update(|cx| {
-                    panels.toast(git_error_message(&error.message, GitVerb::Rebase), cx)
-                });
+                cx.update(|cx| panels.toast(git_error_message(&error, GitVerb::Rebase), cx));
             }
             reload(this, cx).await.ok();
         })
@@ -376,7 +374,7 @@ impl SourceControlModel {
             })
             .ok();
             if let Err(error) = result {
-                cx.update(|cx| panels.toast(git_error_message(&error.message, GitVerb::Merge), cx));
+                cx.update(|cx| panels.toast(git_error_message(&error, GitVerb::Merge), cx));
             }
             reload(this, cx).await.ok();
         })
@@ -499,7 +497,7 @@ async fn failed(
     verb: GitVerb,
     cx: &mut AsyncApp,
 ) {
-    let message = git_error_message(&error.message, verb);
+    let message = git_error_message(&error, verb);
     cx.update(|cx| panels.toast(message, cx));
     if is_outcome_unknown(&error) {
         reload(this, cx).await.ok();

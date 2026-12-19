@@ -1,7 +1,8 @@
 //! Launch arguments for simulator checks and screenshot comparison:
 //!
 //!     -ChroScreen host-list|host-menu|session   (open on that screen)
-//!     -ChroScreen list|palette|home|new-session-model|onboarding-agent|new-chat|workspace-picker
+//!     -ChroScreen list|inbox|automations|palette   (that root tab; `palette` is Search)
+//!     -ChroScreen home|new-session-model|onboarding-agent|new-chat|workspace-picker
 //!     -ChroFocus <session id>           (the session last opened from the list; the session `session` opens)
 //!     -ChroScreen settings|agent-status|feedback|release-notes
 //!                                       (that screen, once the active desktop connects)
@@ -35,7 +36,11 @@ pub enum Screen {
     HostMenu,
     /// The session list (the default once a desktop is connected).
     List,
-    /// The list with the search palette open.
+    /// The Inbox tab (the attention pager).
+    Inbox,
+    /// The Automations tab.
+    Automations,
+    /// The Search tab.
     Palette,
     /// The first open project's Home.
     Home,
@@ -106,6 +111,8 @@ impl LaunchOptions {
                         Some("host-list") => Some(Screen::HostList),
                         Some("host-menu") => Some(Screen::HostMenu),
                         Some("list") => Some(Screen::List),
+                        Some("inbox") => Some(Screen::Inbox),
+                        Some("automations") => Some(Screen::Automations),
                         Some("palette") => Some(Screen::Palette),
                         Some("home") => Some(Screen::Home),
                         Some("new-session-model") => Some(Screen::NewSessionModel),

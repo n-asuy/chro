@@ -486,6 +486,18 @@ fn session_requests_match_the_native_client() {
             "use_worktree": true,
             "target_branch": "main"
         }))));
+        same_wire!(|c| c.start_execution_session(&sample(json!({
+            "prompt": "p",
+            "workspace_path": "/tmp/w",
+            "resume_session_id": null,
+            "force_new_attempt": null,
+            "task_id": null,
+            "create_task_id": "00000000-0000-0000-0000-000000000042",
+            "executor_profile_id": null,
+            "image_ids": null,
+            "use_worktree": true,
+            "target_branch": "main"
+        }))));
         same_wire!(|c| c.send_task_message(task(), &message()));
         same_wire!(|c| c.task_last_message(task()));
         same_wire!(|c| c.task_exchange_turns(task()));

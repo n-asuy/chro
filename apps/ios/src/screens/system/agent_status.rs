@@ -245,6 +245,7 @@ impl AgentStatusSheet {
             true,
             glyph,
             vec![
+                crate::ui::glyphs::chro_symbol(15., p.fg).into_any_element(),
                 div().child("chro").into_any_element(),
                 external_link("chro-releases", RELEASES_URL, cx),
                 div().flex_1().into_any_element(),
@@ -282,7 +283,11 @@ impl AgentStatusSheet {
         } else {
             icon("circle-x", 17., p.t300)
         };
-        let mut title = vec![div().child(label).into_any_element()];
+        let mut title = Vec::new();
+        if let Some(kind) = agent_for_manifest_name(&agent.name) {
+            title.push(crate::ui::agent_logo::agent_logo(kind, 15., p.fg));
+        }
+        title.push(div().child(label).into_any_element());
         if let Some(kind) = agent_for_manifest_name(&agent.name) {
             title.push(external_link(
                 SharedString::from(format!("guide-{}", agent.name)),

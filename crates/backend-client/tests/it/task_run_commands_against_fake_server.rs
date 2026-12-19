@@ -180,6 +180,7 @@ async fn task_run_commands_preserve_every_original_route_and_payload() {
                     resume_session_id: None,
                     force_new_attempt: Some(true),
                     task_id: Some(task_id),
+                    create_task_id: None,
                     executor_profile_id: None,
                     image_ids: Some(vec![image_id]),
                     use_worktree: Some(true),

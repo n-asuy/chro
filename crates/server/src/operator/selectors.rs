@@ -112,16 +112,17 @@ pub(crate) async fn project(pool: &Pool<Sqlite>, raw: &str) -> Result<ProjectRec
 
 /// Like [`project`], but registers an unknown `path:` as a new project.
 pub(crate) async fn project_ensuring(
-    pool: &Pool<Sqlite>,
+    runtime: &local_runtime::LocalRuntime,
     raw: &str,
 ) -> Result<ProjectRecord, V1Error> {
+    let pool = runtime.db().pool();
     match parse(raw)? {
         Selector::Path(path) => {
             let canonical = canonical(path)?;
             if let Some(existing) = registered_at(pool, path, &canonical).await? {
                 return Ok(existing);
             }
-            Ok(ProjectRecord::ensure_with_name_hint(pool, &canonical, None).await?)
+            Ok(runtime.ensure_project(&canonical, None).await?)
         }
         _ => project(pool, raw).await,
     }
@@ -317,7 +318,8 @@ mod tests {
         let pool = db.pool();
         let project = ProjectRecord::ensure_with_name_hint(pool, "/tmp/sel-repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let mut ids = Vec::new();
         for slug in ["abc111", "abc222", "zzz999"] {
             let task = TaskRecord::new(project.id, slug, None);
@@ -353,7 +355,8 @@ mod tests {
         let pool = db.pool();
         let project = ProjectRecord::ensure_with_name_hint(pool, "/tmp/sel-repo2", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let parent = TaskRecord::new(project.id, "parent", None);
         parent.insert(pool).await.unwrap();
         let child = TaskRecord::new(project.id, "child", None);

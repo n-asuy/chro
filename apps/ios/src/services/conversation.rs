@@ -507,11 +507,13 @@ impl FeedState {
         let sessions = &self.sessions;
         self.live_run = wire::live_run(&self.runs, &self.logs, self.live_run.as_deref());
         let mut entries = Vec::new();
+        let mut loaded_runs = HashSet::new();
         // A finished run is shown with its history, prompt and all, once that is loaded.
         for run in shown
             .iter()
             .filter(|r| r.is_active() || self.logs.contains_key(&r.id))
         {
+            loaded_runs.insert(run.id.as_str());
             let prompt = sessions.iter().find(|s| {
                 s.run_id.as_deref() == Some(run.id.as_str())
                     && s.prompt.as_deref().is_some_and(|p| !p.is_empty())
@@ -523,6 +525,23 @@ impl FeedState {
                 self.live_run.as_deref() == Some(run.id.as_str()),
             ));
         }
+        let earlier_prompts: Vec<EarlierPrompt> = self
+            .runs
+            .iter()
+            .filter(|r| !loaded_runs.contains(r.id.as_str()) && !r.is_active())
+            .filter_map(|run| {
+                let prompt = sessions.iter().find_map(|s| {
+                    (s.run_id.as_deref() == Some(run.id.as_str()))
+                        .then_some(s.prompt.as_deref())
+                        .flatten()
+                        .filter(|p| !p.is_empty())
+                })?;
+                Some(EarlierPrompt {
+                    run_id: run.id.clone(),
+                    prompt: prompt.to_owned(),
+                })
+            })
+            .collect();
         self.history_settled = self.history_settled
             || self.runs_ready
                 && self.sessions_ready
@@ -540,6 +559,7 @@ impl FeedState {
             history: self.history(),
             has_earlier_history: self.window.has_older()
                 || self.runs.iter().any(|r| self.is_unloaded(r)),
+            earlier_prompts,
             pending_approval: selected
                 .and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id)),
             queue: wire::queue(&self.queue_document),
@@ -781,6 +801,31 @@ impl ConversationFeed {
         }
     }
 
+    /// Loads finished runs back through `target_run_id` so jumping to an older
+    /// prompt in the message navigator reveals that turn directly.
+    pub fn load_history_through(&self, target_run_id: &str) -> impl Future<Output = ()> + 'static {
+        let page = reveal_through(&self.shared, target_run_id);
+        let weak = Arc::downgrade(&self.shared);
+        let mut changes = self.receiver.clone();
+        async move {
+            if page.is_empty() {
+                return;
+            }
+            loop {
+                let pending = match weak.upgrade() {
+                    Some(shared) => {
+                        let state = shared.state.lock().unwrap();
+                        page.iter().any(|id| state.reading.contains_key(id))
+                    }
+                    None => false,
+                };
+                if !pending || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Reads the session's references again, as opening the Refs sheet does.
     pub fn reload_references(&self) {
         let task = self
@@ -991,6 +1036,41 @@ fn reveal_earlier(shared: &Arc<Shared>) -> Vec<String> {
     page
 }
 
+/// Widens the history window to include `target_run_id` and starts loading every
+/// unloaded finished run from `target_run_id` forward.
+fn reveal_through(shared: &Arc<Shared>, target_run_id: &str) -> Vec<String> {
+    let page = {
+        let mut state = shared.state.lock().unwrap();
+        let finished: Vec<Run> = state
+            .runs
+            .iter()
+            .filter(|r| !r.is_active())
+            .cloned()
+            .collect();
+        let Some(index) = finished.iter().position(|r| r.id == target_run_id) else {
+            return Vec::new();
+        };
+        state.history_limit = state.history_limit.max(finished.len() - index);
+        let page: Vec<String> = finished[index..]
+            .iter()
+            .filter(|r| state.is_unloaded(r) && !state.reading.contains_key(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        for id in &page {
+            state.reading.insert(id.clone(), Reading::Requested);
+            if let Some(task) = state.run_tasks.remove(id) {
+                task.abort();
+            }
+        }
+        page
+    };
+    if !page.is_empty() {
+        follow_runs(shared);
+        shared.publish();
+    }
+    page
+}
+
 /// Follows the logs of active runs and loads those of finished ones as they
 /// come to be shown, releases those of runs that are no longer shown (their
 /// logs too), and follows the selected run's branch and the session's facts.
@@ -1078,8 +1158,10 @@ fn follow_runs(shared: &Arc<Shared>) {
 }
 
 /// Streams a live run's log to its `finished` marker. A stream that ends
-/// without one is subscribed again while the run is active; a run that has
-/// ended meanwhile is left to be read as history.
+/// without one (or returns an empty replay while the run is still starting up
+/// before its executor process attaches a live log stream) is subscribed again
+/// while the run is active; a run that has ended meanwhile is left to be read
+/// as history.
 async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
     loop {
         let Some(mut subscription) = feed
@@ -1088,6 +1170,8 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
         else {
             return;
         };
+        let mut saw_patch = false;
+        let mut empty_active_replay = false;
         loop {
             let next = subscription.next().await;
             let Some(shared) = feed.upgrade() else {
@@ -1107,6 +1191,7 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
                         let mut state = shared.state.lock().unwrap();
                         match stream_frame(message) {
                             StreamFrame::JsonPatch(patch) => {
+                                saw_patch = true;
                                 state
                                     .logs
                                     .entry(run_id.to_owned())
@@ -1115,8 +1200,19 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
                                 false
                             }
                             StreamFrame::Finished => {
-                                state.logs.entry(run_id.to_owned()).or_default().finish();
-                                true
+                                let still_active =
+                                    state.runs.iter().any(|r| r.id == run_id && r.is_active());
+                                let has_entries = state
+                                    .logs
+                                    .get(run_id)
+                                    .is_some_and(|l| !l.entries.is_empty());
+                                if still_active && !saw_patch && !has_entries {
+                                    empty_active_replay = true;
+                                    false
+                                } else {
+                                    state.logs.entry(run_id.to_owned()).or_default().finish();
+                                    true
+                                }
                             }
                             StreamFrame::Error(error) => {
                                 tracing::error!(run_id, %error, "run log failed");
@@ -1129,6 +1225,9 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
                     if ended {
                         return;
                     }
+                    if empty_active_replay {
+                        break;
+                    }
                 }
                 Some(Err(error)) if gone(&error) => return,
                 None | Some(Err(_)) => break,
@@ -1136,13 +1235,27 @@ async fn follow_log(feed: &Weak<Shared>, run_id: &str) {
         }
         drop(subscription);
         let still_active = feed.upgrade().is_some_and(|shared| {
-            let state = shared.state.lock().unwrap();
-            state.runs.iter().any(|r| r.id == run_id && r.is_active())
+            let mut state = shared.state.lock().unwrap();
+            let active = state.runs.iter().any(|r| r.id == run_id && r.is_active());
+            if !active && empty_active_replay {
+                state.logs.entry(run_id.to_owned()).or_default().finish();
+            }
+            active
         });
         if !still_active {
+            if empty_active_replay {
+                if let Some(shared) = feed.upgrade() {
+                    shared.publish();
+                }
+            }
             return;
         }
-        tokio::time::sleep(RESUBSCRIBE_DELAY).await;
+        tokio::time::sleep(if empty_active_replay {
+            Duration::from_millis(300)
+        } else {
+            RESUBSCRIBE_DELAY
+        })
+        .await;
     }
 }
 

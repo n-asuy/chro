@@ -1,6 +1,7 @@
 //! The live workspace the left panel, the palette and Home read: sessions,
 //! projects and the shared list preferences, kept current from the services'
 //! watches, plus the left panel's own browsing state.
+use super::attention::{session_inbox_state, unread_count, InboxItem, InboxState};
 use super::layout::{
     related_sessions, LayoutInput, LeadingMarker, SessionListLayout, SessionListRow, StatusMarker,
     Subline,
@@ -16,10 +17,13 @@ use crate::services::projects::{ProjectRow, ProjectSummary, ProjectsService, Pro
 use crate::services::sessions::{SessionCounts, SessionSummary, SessionsService, SessionsSnapshot};
 use crate::services::settings::DeviceSettings;
 use crate::services::ui_state::{
-    SessionListPreferences, SessionListSection, SessionSortMode, UiSnapshot, UiStateService,
+    ChatOrder, PullRequestFilter, SessionGroupMode, SessionListPreferences, SessionListSection,
+    SessionSortMode, ShowOption, SidebarFilters, StatusFilter, UiSnapshot, UiStateService,
 };
 use crate::services::Client;
-use crate::shell::{Navigator, PanelRoute, Route, Shell, Toast, ToastAction, DEFAULT_DURATION};
+use crate::shell::{
+    Navigator, PanelRoute, Route, Shell, Tab, TabBadges, Toast, ToastAction, DEFAULT_DURATION,
+};
 use chrono::Utc;
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, Window};
@@ -79,6 +83,8 @@ pub struct Workspace {
     /// Posts the local notifications of runs that end or wait while the app is away.
     run_notifier: Entity<RunNotifier>,
     navigator: Option<WeakEntity<Navigator>>,
+    /// The root tab shown under the pushed screens.
+    tab: Tab,
     screens: Option<Screens>,
     sessions: SessionsSnapshot,
     ui: UiSnapshot,
@@ -88,6 +94,7 @@ pub struct Workspace {
     /// The session last opened from the list: highlighted, with its relations drawn.
     pub focused_session_id: Option<String>,
     pub collapsed_projects: HashSet<String>,
+    pub collapsed_groups: HashSet<String>,
     pub collapsed_delegations: HashSet<String>,
     pub unfolded_groups: HashSet<String>,
     drafts: HashMap<String, Entity<ComposerModel>>,
@@ -171,9 +178,11 @@ impl Workspace {
             automations,
             run_notifier: cx.new(RunNotifier::new),
             navigator: None,
+            tab: Tab::default(),
             screens: None,
             focused_session_id: None,
             collapsed_projects: HashSet::new(),
+            collapsed_groups: HashSet::new(),
             collapsed_delegations: HashSet::new(),
             unfolded_groups: HashSet::new(),
             drafts: HashMap::new(),
@@ -256,15 +265,89 @@ impl Workspace {
     }
 
     pub fn layout(&self) -> SessionListLayout {
+        let sessions = self.sessions();
+        let quiet_session_ids: HashSet<String> = sessions
+            .iter()
+            .filter(|s| {
+                s.id.parse::<TaskId>()
+                    .is_ok_and(|id| self.automations.is_quiet(id))
+            })
+            .map(|s| s.id.clone())
+            .collect();
         SessionListLayout::build(LayoutInput {
-            sessions: &self.sessions(),
+            sessions: &sessions,
             open_projects: &self.projects.open_projects,
             scratch_project_ids: &self.projects.scratch_project_ids,
             pins: &self.preferences.pins,
+            viewed_at: &self.preferences.viewed_at,
+            quiet_session_ids: &quiet_session_ids,
             sort_mode: self.preferences.sort_mode,
+            group_mode: self.preferences.group_mode,
+            chat_order: self.preferences.chat_order,
+            filters: &self.preferences.filters,
             nest_delegations: self.preferences.nest_delegations,
             collapsed_delegations: &self.collapsed_delegations,
+            now: Utc::now(),
         })
+    }
+
+    /// Attention state of a session in open/scratch projects (`None` when idle & read).
+    pub fn inbox_state(&self, session: &SessionSummary) -> Option<InboxState> {
+        let quiet = session
+            .id
+            .parse::<TaskId>()
+            .is_ok_and(|id| self.automations.is_quiet(id));
+        session_inbox_state(
+            session,
+            self.preferences.viewed_at.get(&session.id).copied(),
+            quiet,
+        )
+    }
+
+    /// All sessions in open or scratch projects that currently carry an inbox attention state.
+    pub fn inbox_items(&self) -> Vec<InboxItem> {
+        let open: HashSet<&str> = self
+            .projects
+            .open_projects
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        self.sessions()
+            .into_iter()
+            .filter(|s| {
+                open.contains(s.project_id.as_str())
+                    || self.projects.scratch_project_ids.contains(&s.project_id)
+            })
+            .filter_map(|s| {
+                let state = self.inbox_state(&s)?;
+                Some(InboxItem {
+                    id: s.id,
+                    state,
+                    updated_at: s.updated_at,
+                    created_at: s.created_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Unread / waiting session count for the left panel's Inbox badge.
+    pub fn inbox_unread_count(&self) -> Option<usize> {
+        let items = self.inbox_items();
+        unread_count(&items, None)
+    }
+
+    /// What the tab bar's badges count: sessions waiting or unread, and
+    /// automations whose last run is unread.
+    pub fn tab_badges(&self) -> TabBadges {
+        TabBadges {
+            inbox: self.inbox_unread_count().unwrap_or(0),
+            automations: self
+                .automations
+                .automations()
+                .into_iter()
+                .filter(|a| a.unread)
+                .count(),
+        }
     }
 
     pub fn related(&self) -> HashSet<String> {
@@ -371,6 +454,18 @@ impl Workspace {
 
     pub fn navigator(&self) -> Option<Entity<Navigator>> {
         self.navigator.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Shows `tab` at the root of the stack.
+    pub fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
     }
 
     pub fn close_session(&self, session_id: &str, cx: &mut App) {
@@ -521,6 +616,121 @@ impl Workspace {
         self.write_ui(move |ui| async move { ui.set_sort_mode(mode).await }, cx);
     }
 
+    pub fn set_group_mode(&self, mode: SessionGroupMode, cx: &mut Context<Self>) {
+        self.write_ui(move |ui| async move { ui.set_group_mode(mode).await }, cx);
+    }
+
+    pub fn set_chat_order(&self, order: ChatOrder, cx: &mut Context<Self>) {
+        self.write_ui(move |ui| async move { ui.set_chat_order(order).await }, cx);
+    }
+
+    pub fn toggle_show_option(&self, option: ShowOption, cx: &mut Context<Self>) {
+        let next = self.preferences.show.toggled(option);
+        self.write_ui(move |ui| async move { ui.set_show_options(next).await }, cx);
+    }
+
+    pub fn toggle_session_icons(&self, cx: &mut Context<Self>) {
+        let next = !self.preferences.session_icons;
+        self.write_ui(
+            move |ui| async move { ui.set_session_icons(next).await },
+            cx,
+        );
+    }
+
+    pub fn toggle_nest_delegations(&self, cx: &mut Context<Self>) {
+        let next = !self.preferences.nest_delegations;
+        self.write_ui(
+            move |ui| async move { ui.set_nest_delegations(next).await },
+            cx,
+        );
+    }
+
+    pub fn toggle_status_filter(&self, filter: StatusFilter, cx: &mut Context<Self>) {
+        let mut next = self.preferences.filters.clone();
+        if !next.status.remove(&filter) {
+            next.status.insert(filter);
+        }
+        self.write_ui(move |ui| async move { ui.set_filters(&next).await }, cx);
+    }
+
+    pub fn toggle_pr_filter(&self, filter: PullRequestFilter, cx: &mut Context<Self>) {
+        let mut next = self.preferences.filters.clone();
+        if !next.pull_request.remove(&filter) {
+            next.pull_request.insert(filter);
+        }
+        self.write_ui(move |ui| async move { ui.set_filters(&next).await }, cx);
+    }
+
+    pub fn reset_filters(&self, cx: &mut Context<Self>) {
+        let next = SidebarFilters::default();
+        self.write_ui(move |ui| async move { ui.set_filters(&next).await }, cx);
+    }
+
+    /// Marks a session viewed without moving `focused_session_id` (e.g. Inbox paging).
+    pub fn mark_viewed_quietly(&self, session_id: &str, cx: &mut Context<Self>) {
+        let (sessions, ui) = (self.services.sessions.clone(), self.services.ui.clone());
+        let automations = self.automations.clone();
+        let id = session_id.to_owned();
+        cx.spawn(async move |_, _| {
+            sessions.hold(std::slice::from_ref(&id)).await;
+            let _ = ui.mark_viewed(&id, Utc::now()).await;
+            if let Ok(task_id) = id.parse::<TaskId>() {
+                if let Some(auto) = automations.automation_for_session(task_id) {
+                    if auto.unread {
+                        automations.mark_read(auto.id).await;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Marks every unread finished session and unread automation run as read.
+    pub fn mark_all_read(&self, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        let entries: Vec<(String, chrono::DateTime<Utc>)> = self
+            .sessions()
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    self.marker(s),
+                    Some(StatusMarker::CompletedUnread | StatusMarker::FailedUnread)
+                )
+            })
+            .map(|s| (s.id.clone(), s.updated_at.max(now)))
+            .collect();
+        let automations = self.automations.clone();
+        let unread_automations: Vec<_> = automations
+            .automations()
+            .into_iter()
+            .filter(|a| a.unread)
+            .map(|a| a.id)
+            .collect();
+        let ui = self.services.ui.clone();
+        cx.spawn(async move |_, _| {
+            let _ = ui.mark_all_viewed(entries).await;
+            for id in unread_automations {
+                automations.mark_read(id).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Updates a session's icon on the paired desktop (`PATCH /v1/sessions/:id`).
+    pub fn set_session_icon(&self, session_id: &str, icon: &str, cx: &mut Context<Self>) {
+        let sessions = self.services.sessions.clone();
+        let id = session_id.to_owned();
+        let icon = icon.to_owned();
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = sessions.set_icon(&id, &icon).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast("Failed to update icon", Some(error.message), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_section(&self, section: SessionListSection, cx: &mut Context<Self>) {
         let mut sections = self.preferences.collapsed_sections.clone();
         if !sections.remove(&section) {
@@ -537,18 +747,33 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Collapse every project group, or expand them all when all are collapsed.
+    pub fn toggle_session_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        toggle(&mut self.collapsed_groups, key);
+        cx.notify();
+    }
+
+    /// Collapse every project or status/date group, or expand them all when all are collapsed.
     pub fn toggle_all_projects(&mut self, cx: &mut Context<Self>) {
-        let ids: HashSet<String> = self
-            .layout()
-            .projects
-            .into_iter()
-            .map(|g| g.project.id)
-            .collect();
-        if ids.is_subset(&self.collapsed_projects) {
-            self.collapsed_projects.retain(|id| !ids.contains(id));
+        let layout = self.layout();
+        if layout.group_mode == SessionGroupMode::Project {
+            let ids: HashSet<String> = layout.projects.into_iter().map(|g| g.project.id).collect();
+            if ids.is_subset(&self.collapsed_projects) {
+                self.collapsed_projects.retain(|id| !ids.contains(id));
+            } else {
+                self.collapsed_projects.extend(ids);
+            }
         } else {
-            self.collapsed_projects.extend(ids);
+            let keys: HashSet<String> = layout
+                .groups
+                .into_iter()
+                .filter(|g| g.title.is_some())
+                .map(|g| g.key)
+                .collect();
+            if keys.is_subset(&self.collapsed_groups) {
+                self.collapsed_groups.retain(|k| !keys.contains(k));
+            } else {
+                self.collapsed_groups.extend(keys);
+            }
         }
         cx.notify();
     }
@@ -813,9 +1038,11 @@ mod automation_tests {
             note: None,
             summary: None,
             agent: AgentKind::claude_code(),
+            last_executor: None,
             model: None,
             branch: None,
             target_branch: None,
+            merge_state: None,
             icon: None,
             created_at: at,
             updated_at: at,

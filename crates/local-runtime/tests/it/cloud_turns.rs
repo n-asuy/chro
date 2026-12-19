@@ -57,7 +57,8 @@ async fn diverged_turn(
     let pool = runtime.db().pool();
     let project = ProjectRecord::ensure_with_name_hint(pool, &checkout.to_string_lossy(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let session = TaskRecord::new(project.id, "cloud", None);
     session.insert(pool).await.unwrap();
     let mut turn = TaskRun::new_local(session.id, None);
@@ -237,6 +238,7 @@ async fn agents_the_cloud_image_lacks_cannot_start_in_cloud() {
                 resume_session_id: None,
                 force_new_attempt: None,
                 task_id: None,
+                create_task_id: None,
                 executor_profile_id: Some(ExecutorProfileId::new(agent)),
                 image_ids: None,
                 use_worktree: None,
@@ -276,7 +278,8 @@ async fn a_session_moves_between_turns_when_nothing_holds_it() {
     let pool = runtime.db().pool();
     let project = ProjectRecord::ensure_with_name_hint(pool, &checkout.to_string_lossy(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let session = TaskRecord::new(project.id, "move", None);
     session.insert(pool).await.unwrap();
     let mut turn = TaskRun::new_local(session.id, None);

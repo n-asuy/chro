@@ -487,6 +487,18 @@ impl PromptInput {
         true
     }
 
+    /// Where the text area was last laid out, in window coordinates.
+    #[cfg(test)]
+    pub(crate) fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.scroll_handle.bounds()
+    }
+
+    /// How far the text area is scrolled.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll_handle.offset()
+    }
+
     pub fn is_composing(&self) -> bool {
         self.marked_range.is_some()
     }

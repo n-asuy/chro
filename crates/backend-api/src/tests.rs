@@ -134,3 +134,55 @@ fn read_deadlines_use_the_installed_host_clock() {
         .unwrap_err();
     assert!(format!("{error:#}").contains("operation timed out"));
 }
+
+#[test]
+fn a_refused_git_operation_carries_the_failure_the_server_named() {
+    let mut runtime = crate::test_support::TestRuntime::new();
+    let fixture = Fixture::new(
+        409,
+        r#"{"error":{"message":"worktree has uncommitted changes: a.rs","git":"worktree_dirty"}}"#,
+    );
+    let client = Backend::new(fixture);
+    let error = runtime
+        .pool
+        .run_until(client.merge_run(
+            backend_protocol::RunId::from_uuid(uuid::Uuid::from_u128(1)),
+            &backend_protocol::MergeTaskRunRequest::default(),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        crate::backend::refusal(&error),
+        Some(crate::backend::Refusal {
+            detail: "worktree has uncommitted changes: a.rs",
+            git: Some(backend_protocol::GitFailure::WorktreeDirty),
+        })
+    );
+    assert_eq!(
+        error.to_string(),
+        "run merge failed: 409 Conflict: worktree has uncommitted changes: a.rs"
+    );
+}
+
+#[test]
+fn a_plain_refusal_names_no_git_failure() {
+    let mut runtime = crate::test_support::TestRuntime::new();
+    let client = Backend::new(Fixture::new(400, "bad request: invalid"));
+    let error = runtime
+        .pool
+        .run_until(client.merge_run(
+            backend_protocol::RunId::from_uuid(uuid::Uuid::from_u128(1)),
+            &backend_protocol::MergeTaskRunRequest::default(),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        crate::backend::refusal(&error),
+        Some(crate::backend::Refusal {
+            detail: "bad request: invalid",
+            git: None,
+        })
+    );
+    assert_eq!(
+        error.to_string(),
+        "run merge failed: 400 Bad Request: bad request: invalid"
+    );
+}

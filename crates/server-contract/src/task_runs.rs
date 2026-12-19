@@ -31,6 +31,8 @@ pub struct StartExecutionSessionRequest {
     pub resume_session_id: Option<String>,
     pub force_new_attempt: Option<bool>,
     pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_task_id: Option<TaskId>,
     pub executor_profile_id: Option<ExecutorProfileId>,
     pub image_ids: Option<Vec<Uuid>>,
     pub use_worktree: Option<bool>,

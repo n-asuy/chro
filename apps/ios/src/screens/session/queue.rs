@@ -23,6 +23,19 @@ pub fn headline(count: usize) -> String {
     format!("{count} in queue")
 }
 
+/// Maximum height of the scrollable queue rows when the software keyboard is closed (~3.4 rows).
+pub const QUEUE_MAX_HEIGHT: f32 = 152.;
+/// Maximum height of the scrollable queue rows while the software keyboard is open (~2.1 rows).
+pub const QUEUE_MAX_HEIGHT_IME: f32 = 96.;
+
+pub fn queue_rows_max_height(ime_open: bool) -> f32 {
+    if ime_open {
+        QUEUE_MAX_HEIGHT_IME
+    } else {
+        QUEUE_MAX_HEIGHT
+    }
+}
+
 /// The row a dragged queue item is dropped on.
 #[derive(Clone)]
 struct DraggedItem {
@@ -60,6 +73,7 @@ impl Render for DraggedItem {
 pub fn composer_header(
     screen: &SessionScreen,
     shown: &SessionConversation,
+    ime_open: bool,
     cx: &mut Context<SessionScreen>,
 ) -> Option<AnyElement> {
     let cleaned = screen.worktree_deleted(cx);
@@ -75,22 +89,34 @@ pub fn composer_header(
                 header.child(super::notices::cleaned_workspace(cx))
             })
             .when(!shown.queue.is_empty(), |header| {
-                header.child(queue_list(screen, shown, cx))
+                header.child(queue_list(screen, shown, ime_open, cx))
             })
             .into_any_element(),
     )
 }
 
-/// `.queue`: the waiting messages, reorderable by their grip.
+/// `.queue`: the waiting messages, collapsible and capped in height so a large
+/// queue never pushes the conversation or the composer off screen.
 pub fn queue_list(
     screen: &SessionScreen,
     shown: &SessionConversation,
+    ime_open: bool,
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
     let p = cx.palette().clone();
     let queue = &shown.queue;
+    let collapsed = screen.memory.queue_collapsed && screen.queue_edit.is_none();
+    let next_preview = collapsed
+        .then(|| {
+            queue
+                .first()
+                .map(|item| queued_message_preview(&item.prompt).text)
+        })
+        .flatten()
+        .filter(|text| !text.is_empty());
     let order: Vec<String> = queue.iter().map(|q| q.id.clone()).collect();
     div()
+        .id("session-queue")
         .mt(px(-4.))
         .flex()
         .flex_col()
@@ -98,25 +124,68 @@ pub fn queue_list(
         .bg(alpha(p.muted, 0.3))
         .border_1()
         .border_color(alpha(p.border, 0.8))
+        .overflow_hidden()
         .child(
             div()
-                .h(px(34.))
+                .id("session-queue-toggle")
+                .min_h(px(36.))
                 .px(px(12.))
                 .flex()
+                .flex_row()
                 .items_center()
-                .text_style(TextStyle::new(13.))
+                .gap(px(6.))
+                .text_style(TextStyle::new(13.).weight(500.))
                 .text_color(p.t300)
-                .child(headline(queue.len())),
+                .active(|s| s.bg(alpha(p.pressed, 0.5)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_queue_collapsed(cx);
+                }))
+                .child(icon(
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    14.,
+                    p.t300,
+                ))
+                .child(div().flex_none().child(headline(queue.len())))
+                .when_some(next_preview, |bar, preview| {
+                    bar.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ml(px(4.))
+                            .text_right()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_style(TextStyle::new(12.5))
+                            .text_color(alpha(p.t300, 0.75))
+                            .child(preview),
+                    )
+                }),
         )
-        .child(div().h(px(1.)).bg(alpha(p.border, 0.7)))
-        .child(
-            div().py(px(2.)).flex().flex_col().children(
-                queue
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| row(screen, item, index, &order, cx)),
-            ),
-        )
+        .when(!collapsed, |container| {
+            container
+                .child(div().h(px(1.)).bg(alpha(p.border, 0.7)))
+                .child(
+                    div()
+                        .id("session-queue-rows")
+                        .max_h(px(queue_rows_max_height(ime_open)))
+                        .overflow_y_scroll()
+                        .py(px(2.))
+                        .flex()
+                        .flex_col()
+                        .children(
+                            queue
+                                .iter()
+                                .enumerate()
+                                .map(|(index, item)| row(screen, item, index, &order, cx)),
+                        ),
+                )
+        })
         .into_any_element()
 }
 
@@ -285,6 +354,16 @@ fn row(
 }
 
 impl SessionScreen {
+    pub(super) fn toggle_queue_collapsed(&mut self, cx: &mut Context<Self>) {
+        if self.queue_edit.is_some() {
+            self.queue_edit = None;
+            self.memory.queue_collapsed = true;
+        } else {
+            self.memory.queue_collapsed = !self.memory.queue_collapsed;
+        }
+        cx.notify();
+    }
+
     pub(super) fn begin_queue_edit(
         &mut self,
         id: String,
@@ -299,6 +378,7 @@ impl SessionScreen {
         // The person just asked to edit this row: the field takes the keyboard.
         let focus = field.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         self.queue_edit = Some(QueueEdit { id, field });
         cx.notify();
     }
@@ -365,5 +445,8 @@ mod tests {
     #[test]
     fn the_headline_counts_the_queue() {
         assert_eq!(headline(2), "2 in queue");
+        assert_eq!(queue_rows_max_height(false), QUEUE_MAX_HEIGHT);
+        assert_eq!(queue_rows_max_height(true), QUEUE_MAX_HEIGHT_IME);
+        assert!(queue_rows_max_height(true) < queue_rows_max_height(false));
     }
 }

@@ -56,6 +56,7 @@ fn alive(pid: i32) -> bool {
 async fn runtime(temp: &tempfile::TempDir) -> LocalRuntime {
     LocalRuntime::bootstrap(RuntimeOptions {
         db_path: Some(temp.path().join(format!("{}.db", Uuid::new_v4()))),
+        chats_dir: None,
     })
     .await
     .unwrap()

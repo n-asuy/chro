@@ -3,15 +3,18 @@
 //! Pinned / Projects / Chats sections, delegation nesting, folding long
 //! sections, and what each row shows.
 use crate::services::projects::ProjectSummary;
-use crate::services::sessions::SessionSummary;
-use crate::services::ui_state::{SessionListSection, SessionSortMode};
-use chrono::{DateTime, Utc};
+use crate::services::sessions::{MergeState, SessionSummary};
+use crate::services::ui_state::{
+    ChatOrder, PullRequestFilter, SessionGroupMode, SessionListSection, SessionSortMode,
+    SidebarFilters, StatusFilter,
+};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A session's stored status and live flags as one state. Awaiting input wins
 /// over running; an attached run reads as running whatever the status says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunState {
     NeedsInput,
     Running,
@@ -22,6 +25,15 @@ pub enum RunState {
 }
 
 impl RunState {
+    pub const GROUP_ORDER: [Self; 6] = [
+        Self::NeedsInput,
+        Self::Running,
+        Self::Pending,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
     pub fn of(session: &SessionSummary) -> Self {
         if session.awaiting_input {
             return Self::NeedsInput;
@@ -37,6 +49,142 @@ impl RunState {
             _ => Self::Pending,
         }
     }
+
+    pub const fn status_rank(self) -> u8 {
+        match self {
+            Self::NeedsInput => 0,
+            Self::Running => 1,
+            Self::Failed => 2,
+            Self::Pending => 3,
+            Self::Completed => 4,
+            Self::Cancelled => 5,
+        }
+    }
+
+    pub const fn group_key(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "status:needs_input",
+            Self::Running => "status:running",
+            Self::Pending => "status:pending",
+            Self::Completed => "status:completed",
+            Self::Failed => "status:failed",
+            Self::Cancelled => "status:cancelled",
+        }
+    }
+
+    pub const fn group_label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "Needs input",
+            Self::Running => "Running",
+            Self::Pending => "Pending",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DateBucket {
+    Today,
+    Yesterday,
+    Last7,
+    Last30,
+    Older,
+}
+
+impl DateBucket {
+    pub const ORDER: [Self; 5] = [
+        Self::Today,
+        Self::Yesterday,
+        Self::Last7,
+        Self::Last30,
+        Self::Older,
+    ];
+
+    pub fn of(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+        const DAY_MILLIS: i64 = 86_400_000;
+        let updated_millis = updated_at.timestamp_millis();
+        let Some(local_now) = Local.timestamp_millis_opt(now.timestamp_millis()).single() else {
+            return Self::Older;
+        };
+        let Some(midnight) = local_now.date_naive().and_hms_opt(0, 0, 0) else {
+            return Self::Older;
+        };
+        let Some(today) = Local
+            .from_local_datetime(&midnight)
+            .earliest()
+            .map(|d| d.timestamp_millis())
+        else {
+            return Self::Older;
+        };
+        if updated_millis >= today {
+            Self::Today
+        } else if updated_millis >= today - DAY_MILLIS {
+            Self::Yesterday
+        } else if updated_millis >= today - 7 * DAY_MILLIS {
+            Self::Last7
+        } else if updated_millis >= today - 30 * DAY_MILLIS {
+            Self::Last30
+        } else {
+            Self::Older
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Today => "date:today",
+            Self::Yesterday => "date:yesterday",
+            Self::Last7 => "date:last7",
+            Self::Last30 => "date:last30",
+            Self::Older => "date:older",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::Last7 => "Previous 7 days",
+            Self::Last30 => "Previous 30 days",
+            Self::Older => "Older",
+        }
+    }
+}
+
+pub fn apply_chat_order(sessions: &mut [SessionSummary], order: ChatOrder) {
+    if order == ChatOrder::Status {
+        sessions.sort_by_key(|s| RunState::of(s).status_rank());
+    }
+}
+
+pub fn matches_filters(
+    filters: &SidebarFilters,
+    session: &SessionSummary,
+    marker: Option<StatusMarker>,
+) -> bool {
+    let unread = matches!(
+        marker,
+        Some(StatusMarker::CompletedUnread | StatusMarker::FailedUnread)
+    );
+    let state = RunState::of(session);
+    let status = filters.status.is_empty()
+        || filters.status.iter().any(|status| match status {
+            StatusFilter::Unread => unread,
+            StatusFilter::NeedsInput => state == RunState::NeedsInput,
+            StatusFilter::Running => state == RunState::Running,
+            StatusFilter::Failed => state == RunState::Failed,
+            StatusFilter::Pending => state == RunState::Pending,
+            StatusFilter::Completed => state == RunState::Completed,
+        });
+    let pr_bucket = match session.merge_state {
+        Some(MergeState::Open) => PullRequestFilter::Open,
+        Some(MergeState::Merged) => PullRequestFilter::Merged,
+        None => PullRequestFilter::None,
+    };
+    let pull_request = filters.pull_request.is_empty() || filters.pull_request.contains(&pr_bucket);
+    let environment = filters.environment.is_empty() || filters.environment.contains("computer");
+    status && pull_request && environment
 }
 
 /// Leading glyph of a session row; None draws the hollow circle.
@@ -507,14 +655,25 @@ pub struct ProjectGroup {
     pub rows: Vec<SessionListRow>,
 }
 
-/// The left panel as rows: Pinned (flat), one group per open project, and
-/// Chats (scratch sessions). A session belongs when its project is open or a
-/// scratch project; pinned sessions leave their group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionGroup {
+    pub key: String,
+    pub title: Option<String>,
+    pub rows: Vec<SessionListRow>,
+}
+
+/// The left panel as rows: Pinned (flat), plus either Projects + Chats (under
+/// `SessionGroupMode::Project`) or `groups` under `Sessions` (`Status`, `Date`,
+/// `None`). A session belongs when its project is open or a scratch project;
+/// pinned sessions leave their group.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SessionListLayout {
+    pub group_mode: SessionGroupMode,
+    pub filtering: bool,
     pub pinned: Vec<SessionListRow>,
     pub projects: Vec<ProjectGroup>,
     pub chats: Vec<SessionListRow>,
+    pub groups: Vec<SessionGroup>,
 }
 
 pub struct LayoutInput<'a> {
@@ -522,15 +681,21 @@ pub struct LayoutInput<'a> {
     pub open_projects: &'a [ProjectSummary],
     pub scratch_project_ids: &'a BTreeSet<String>,
     pub pins: &'a HashMap<String, DateTime<Utc>>,
+    pub viewed_at: &'a HashMap<String, DateTime<Utc>>,
+    pub quiet_session_ids: &'a HashSet<String>,
     pub sort_mode: SessionSortMode,
+    pub group_mode: SessionGroupMode,
+    pub chat_order: ChatOrder,
+    pub filters: &'a SidebarFilters,
     pub nest_delegations: bool,
     pub collapsed_delegations: &'a HashSet<String>,
+    pub now: DateTime<Utc>,
 }
 
 impl SessionListLayout {
     pub fn build(input: LayoutInput<'_>) -> Self {
         let open: HashSet<&str> = input.open_projects.iter().map(|p| p.id.as_str()).collect();
-        let inbox: Vec<SessionSummary> = input
+        let all_inbox: Vec<SessionSummary> = input
             .sessions
             .iter()
             .filter(|s| {
@@ -539,12 +704,34 @@ impl SessionListLayout {
             })
             .cloned()
             .collect();
+        let filtering = input.filters.is_active();
+        let inbox: Vec<SessionSummary> = if filtering {
+            all_inbox
+                .iter()
+                .filter(|s| {
+                    let marker = StatusMarker::derive(
+                        s,
+                        input.viewed_at.get(&s.id).copied(),
+                        input.quiet_session_ids.contains(&s.id),
+                    );
+                    matches_filters(input.filters, s, marker)
+                })
+                .cloned()
+                .collect()
+        } else {
+            all_inbox.clone()
+        };
         let (pinned, unpinned): (Vec<_>, Vec<_>) = inbox
             .iter()
             .cloned()
             .partition(|s| input.pins.contains_key(&s.id));
-        let unpinned = sort_sessions(&unpinned, input.sort_mode);
-        let rank = tree_rank(input.sort_mode);
+        let mut unpinned = sort_sessions(&unpinned, input.sort_mode);
+        apply_chat_order(&mut unpinned, input.chat_order);
+        let rank = if input.chat_order == ChatOrder::Status {
+            TreeRank::Root
+        } else {
+            tree_rank(input.sort_mode)
+        };
         let rows = |list: Vec<SessionSummary>| {
             build_rows(
                 &list,
@@ -553,29 +740,94 @@ impl SessionListLayout {
                 rank,
             )
         };
-        let projects = order_projects(
-            &input
-                .open_projects
-                .iter()
-                .filter(|p| !input.scratch_project_ids.contains(&p.id))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &inbox,
-            input.sort_mode,
-        )
-        .into_iter()
-        .map(|project| ProjectGroup {
-            rows: rows(
-                unpinned
-                    .iter()
-                    .filter(|s| s.project_id == project.id)
-                    .cloned()
-                    .collect(),
-            ),
-            project,
-        })
-        .collect();
+
+        let mut projects = Vec::new();
+        let mut chats = Vec::new();
+        let mut groups = Vec::new();
+
+        match input.group_mode {
+            SessionGroupMode::Project => {
+                projects = order_projects(
+                    &input
+                        .open_projects
+                        .iter()
+                        .filter(|p| !input.scratch_project_ids.contains(&p.id))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    &all_inbox,
+                    input.sort_mode,
+                )
+                .into_iter()
+                .map(|project| ProjectGroup {
+                    rows: rows(
+                        unpinned
+                            .iter()
+                            .filter(|s| s.project_id == project.id)
+                            .cloned()
+                            .collect(),
+                    ),
+                    project,
+                })
+                .filter(|group| !filtering || !group.rows.is_empty())
+                .collect();
+                chats = rows(
+                    unpinned
+                        .iter()
+                        .filter(|s| input.scratch_project_ids.contains(&s.project_id))
+                        .cloned()
+                        .collect(),
+                );
+            }
+            SessionGroupMode::None => {
+                if !unpinned.is_empty() {
+                    groups.push(SessionGroup {
+                        key: "all".into(),
+                        title: None,
+                        rows: rows(unpinned),
+                    });
+                }
+            }
+            SessionGroupMode::Status => {
+                let mut buckets: HashMap<RunState, Vec<SessionSummary>> = HashMap::new();
+                for session in unpinned {
+                    buckets
+                        .entry(RunState::of(&session))
+                        .or_default()
+                        .push(session);
+                }
+                for state in RunState::GROUP_ORDER {
+                    if let Some(bucket) = buckets.remove(&state) {
+                        groups.push(SessionGroup {
+                            key: state.group_key().into(),
+                            title: Some(state.group_label().into()),
+                            rows: rows(bucket),
+                        });
+                    }
+                }
+            }
+            SessionGroupMode::Date => {
+                let mut buckets: HashMap<DateBucket, Vec<SessionSummary>> = HashMap::new();
+                for session in unpinned {
+                    buckets
+                        .entry(DateBucket::of(session.updated_at, input.now))
+                        .or_default()
+                        .push(session);
+                }
+                for bucket in DateBucket::ORDER {
+                    if let Some(list) = buckets.remove(&bucket) {
+                        groups.push(SessionGroup {
+                            key: bucket.key().into(),
+                            title: Some(bucket.label().into()),
+                            rows: rows(list),
+                        });
+                    }
+                }
+            }
+        }
+
         Self {
+            group_mode: input.group_mode,
+            filtering,
             pinned: build_rows(
                 &sort_pinned(&pinned, input.pins),
                 false,
@@ -583,13 +835,8 @@ impl SessionListLayout {
                 TreeRank::Root,
             ),
             projects,
-            chats: rows(
-                unpinned
-                    .iter()
-                    .filter(|s| input.scratch_project_ids.contains(&s.project_id))
-                    .cloned()
-                    .collect(),
-            ),
+            chats,
+            groups,
         }
     }
 
@@ -599,6 +846,11 @@ impl SessionListLayout {
             SessionListSection::Pinned => self.pinned.len(),
             SessionListSection::Projects => self.projects.len(),
             SessionListSection::Chats => self.chats.len(),
+            SessionListSection::Sessions => self
+                .groups
+                .iter()
+                .map(|g| if g.title.is_none() { g.rows.len() } else { 1 })
+                .sum(),
         }
     }
 
@@ -608,6 +860,7 @@ impl SessionListLayout {
             .iter()
             .chain(self.projects.iter().flat_map(|g| g.rows.iter()))
             .chain(&self.chats)
+            .chain(self.groups.iter().flat_map(|g| g.rows.iter()))
             .map(|r| r.session.id.clone())
             .collect()
     }
@@ -662,9 +915,11 @@ pub(crate) mod tests {
             note: None,
             summary: None,
             agent: AgentKind::claude_code(),
+            last_executor: None,
             model: None,
             branch: None,
             target_branch: None,
+            merge_state: None,
             icon: None,
             created_at: at(minutes_ago),
             updated_at: at(minutes_ago),
@@ -858,9 +1113,15 @@ pub(crate) mod tests {
             ],
             scratch_project_ids: &scratch,
             pins: &pins,
+            viewed_at: &HashMap::new(),
+            quiet_session_ids: &HashSet::new(),
             sort_mode: SessionSortMode::Recent,
+            group_mode: SessionGroupMode::Project,
+            chat_order: ChatOrder::Updated,
+            filters: &SidebarFilters::default(),
             nest_delegations: false,
             collapsed_delegations: &HashSet::new(),
+            now: at(0),
         });
         assert_eq!(ids(&layout.pinned), [("f", 0), ("a", 0)]);
         let groups: Vec<_> = layout
@@ -872,6 +1133,106 @@ pub(crate) mod tests {
         assert_eq!(ids(&layout.chats), [("c", 0)]);
         assert_eq!(layout.count(SessionListSection::Projects), 3);
         assert_eq!(layout.visible_order(), ["f", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn status_grouping_chat_order_and_filters_follow_the_desktop_rules() {
+        let project = |id: &str, name: &str| ProjectSummary {
+            id: id.into(),
+            name: name.into(),
+            path: format!("/{id}"),
+            is_git_repository: true,
+            badge_color: None,
+        };
+        let mut waiting = session("w", "p1", "Waiting", 20);
+        waiting.awaiting_input = true;
+        waiting.merge_state = Some(MergeState::Open);
+
+        let mut running = session("r", "p1", "Running", 15);
+        running.is_running = true;
+
+        let mut done_merged = session("m", "p2", "Merged", 5);
+        done_merged.merge_state = Some(MergeState::Merged);
+
+        let done_read = session("d", "p1", "Read", 10);
+
+        let sessions = vec![done_merged, done_read, running, waiting];
+        let open = [project("p1", "One"), project("p2", "Two")];
+        let viewed: HashMap<String, DateTime<Utc>> = [("d".to_owned(), at(0))].into();
+
+        // Status order under flat grouping puts NeedsInput -> Running -> Completed (preserving recency tie).
+        let flat = SessionListLayout::build(LayoutInput {
+            sessions: &sessions,
+            open_projects: &open,
+            scratch_project_ids: &BTreeSet::new(),
+            pins: &HashMap::new(),
+            viewed_at: &viewed,
+            quiet_session_ids: &HashSet::new(),
+            sort_mode: SessionSortMode::Recent,
+            group_mode: SessionGroupMode::None,
+            chat_order: ChatOrder::Status,
+            filters: &SidebarFilters::default(),
+            nest_delegations: false,
+            collapsed_delegations: &HashSet::new(),
+            now: at(0),
+        });
+        assert_eq!(flat.count(SessionListSection::Sessions), 4);
+        assert_eq!(flat.visible_order(), ["w", "r", "m", "d"]);
+
+        // Status grouping creates named bands in SESSION_STATE_ORDER.
+        let by_status = SessionListLayout::build(LayoutInput {
+            sessions: &sessions,
+            open_projects: &open,
+            scratch_project_ids: &BTreeSet::new(),
+            pins: &HashMap::new(),
+            viewed_at: &viewed,
+            quiet_session_ids: &HashSet::new(),
+            sort_mode: SessionSortMode::Recent,
+            group_mode: SessionGroupMode::Status,
+            chat_order: ChatOrder::Updated,
+            filters: &SidebarFilters::default(),
+            nest_delegations: false,
+            collapsed_delegations: &HashSet::new(),
+            now: at(0),
+        });
+        let bands: Vec<_> = by_status
+            .groups
+            .iter()
+            .map(|g| (g.title.as_deref(), g.rows.len()))
+            .collect();
+        assert_eq!(
+            bands,
+            [
+                (Some("Needs input"), 1),
+                (Some("Running"), 1),
+                (Some("Completed"), 2),
+            ]
+        );
+        assert_eq!(by_status.count(SessionListSection::Sessions), 3);
+
+        // Filtering by Unread + PR Merged narrows down to only `m` and omits empty project `p1`.
+        let mut filters = SidebarFilters::default();
+        filters.status.insert(StatusFilter::Unread);
+        filters.pull_request.insert(PullRequestFilter::Merged);
+        let filtered = SessionListLayout::build(LayoutInput {
+            sessions: &sessions,
+            open_projects: &open,
+            scratch_project_ids: &BTreeSet::new(),
+            pins: &HashMap::new(),
+            viewed_at: &viewed,
+            quiet_session_ids: &HashSet::new(),
+            sort_mode: SessionSortMode::Recent,
+            group_mode: SessionGroupMode::Project,
+            chat_order: ChatOrder::Updated,
+            filters: &filters,
+            nest_delegations: false,
+            collapsed_delegations: &HashSet::new(),
+            now: at(0),
+        });
+        assert!(filtered.filtering);
+        assert_eq!(filtered.projects.len(), 1);
+        assert_eq!(filtered.projects[0].project.id, "p2");
+        assert_eq!(filtered.visible_order(), ["m"]);
     }
 
     #[test]

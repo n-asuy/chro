@@ -10,7 +10,12 @@ pub(super) async fn drive_app_events(client: Backend, api: SharedApiState) {
         match event {
             backend_protocol::AppEventStreamEvent::Entry(backend_protocol::LogEntry::UiEvent(
                 payload,
-            )) => api.publish_ui_event(payload),
+            )) => match payload.kind {
+                // The services own the project list; the window sees the
+                // reloaded list rather than the announcement.
+                backend_protocol::UiEventKind::ProjectsChanged => api.mark_projects_stale(),
+                _ => api.publish_ui_event(payload),
+            },
             backend_protocol::AppEventStreamEvent::Disconnected(error) => {
                 tracing::warn!(target: "backend", %error, "app-event stream disconnected");
             }

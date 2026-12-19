@@ -13,7 +13,9 @@ use anyhow::Result;
 
 use crate::client::BackendClient;
 use crate::identity::{verify_server_binary, IdentityPolicy};
-use crate::process::{pick_free_port, resolve_binary, LaunchSpec, ServerProcess, SERVER_DB_ENV};
+use crate::process::{
+    pick_free_port, resolve_binary, LaunchSpec, PhonePort, ServerProcess, SERVER_DB_ENV,
+};
 use crate::status::{BackendHandle, BackendPhase};
 
 const MAX_START_ATTEMPTS: usize = 3;
@@ -56,6 +58,13 @@ pub struct BackendConfig {
     /// Production launches require the current wire revision and capabilities.
     /// An adjacent package manifest, when supplied, also verifies the binary hash.
     pub identity_policy: IdentityPolicy,
+    /// Ephemeral unless the caller launches the user's own database; see
+    /// [`PhonePort`].
+    pub phone_port: PhonePort,
+    /// The user's chats folder, for the user's own database only. Left out
+    /// when `CHRO_GPUI_SERVER_DB` swaps the database, so a substituted
+    /// database keeps its chats beside itself.
+    pub chats_dir: Option<PathBuf>,
 }
 
 impl BackendConfig {
@@ -67,7 +76,19 @@ impl BackendConfig {
             dev_events_dir: None,
             health_deadline: Duration::from_secs(15),
             identity_policy: IdentityPolicy::CompatibleContract,
+            phone_port: PhonePort::Ephemeral,
+            chats_dir: None,
         }
+    }
+
+    pub fn with_chats_dir(mut self, chats_dir: Option<PathBuf>) -> Self {
+        self.chats_dir = chats_dir;
+        self
+    }
+
+    pub fn with_phone_port(mut self, phone_port: PhonePort) -> Self {
+        self.phone_port = phone_port;
+        self
     }
 
     pub fn with_config_path(mut self, config_path: Option<PathBuf>) -> Self {
@@ -78,6 +99,12 @@ impl BackendConfig {
     pub fn with_dev_events_dir(mut self, dev_events_dir: Option<PathBuf>) -> Self {
         self.dev_events_dir = dev_events_dir;
         self
+    }
+
+    fn launch_chats_dir(&self, effective_db_path: &std::path::Path) -> Option<PathBuf> {
+        self.chats_dir
+            .clone()
+            .filter(|_| effective_db_path == self.db_path)
     }
 
     fn effective_db_path(&self) -> PathBuf {
@@ -175,6 +202,8 @@ async fn start_inner(
                 config_path: config.config_path.clone(),
                 dev_events_dir: config.dev_events_dir.clone(),
                 auth_token: std::sync::Arc::from(uuid::Uuid::new_v4().simple().to_string()),
+                phone_port: config.phone_port,
+                chats_dir: config.launch_chats_dir(&db_path),
             };
             let mut candidate = ServerProcess::launch(spec)?;
             progress(BackendStartupStage::Spawned);
@@ -284,6 +313,32 @@ mod tests {
         assert!(should_retry_startup(StartupWaitFailure::Exited, 2));
         assert!(!should_retry_startup(StartupWaitFailure::Exited, 3));
         assert!(!should_retry_startup(StartupWaitFailure::TimedOut, 1));
+    }
+
+    #[test]
+    fn the_chats_folder_belongs_to_the_configured_database() {
+        let chats = PathBuf::from("/Users/me/Documents/Chro");
+        let config = BackendConfig::new(PathBuf::from("/data/db.sqlite"));
+        assert_eq!(config.launch_chats_dir(&config.db_path.clone()), None);
+        let config = config.with_chats_dir(Some(chats.clone()));
+        assert_eq!(
+            config.launch_chats_dir(std::path::Path::new("/data/db.sqlite")),
+            Some(chats)
+        );
+        assert_eq!(
+            config.launch_chats_dir(std::path::Path::new("/tmp/other.sqlite")),
+            None
+        );
+    }
+
+    #[test]
+    fn phone_port_is_ephemeral_unless_the_caller_owns_the_database() {
+        // Tests and probes must never take the ports phones paired with the
+        // user's own database dial.
+        let config = BackendConfig::new(PathBuf::from("/tmp/chro/db.sqlite"));
+        assert_eq!(config.phone_port, PhonePort::Ephemeral);
+        let config = config.with_phone_port(PhonePort::Remembered);
+        assert_eq!(config.phone_port, PhonePort::Remembered);
     }
 
     #[test]

@@ -8,6 +8,7 @@ async fn config_updates_persist_and_report_unwritable_destinations() {
     // belong to their own authenticated boundaries.
     let runtime = local_runtime::LocalRuntime::bootstrap(local_runtime::RuntimeOptions {
         db_path: Some(temp.path().join("test.db")),
+        chats_dir: None,
     })
     .await
     .unwrap();
@@ -42,4 +43,28 @@ async fn config_updates_persist_and_report_unwritable_destinations() {
         saved["show_hidden_entries"], updated.show_hidden_entries,
         "the last persisted config is intact"
     );
+}
+
+/// Chats live beside the database unless the server names their folder.
+#[tokio::test]
+async fn chats_root_is_beside_the_database_unless_given() {
+    let _env = super::support::environment().await;
+    let temp = tempfile::tempdir().unwrap();
+    super::support::configure(&temp);
+    let beside = local_runtime::LocalRuntime::bootstrap(local_runtime::RuntimeOptions {
+        db_path: Some(temp.path().join("beside.db")),
+        chats_dir: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(beside.chats_root(), temp.path().join("chats"));
+
+    let documents = temp.path().join("Documents").join("Chro");
+    let given = local_runtime::LocalRuntime::bootstrap(local_runtime::RuntimeOptions {
+        db_path: Some(temp.path().join("given.db")),
+        chats_dir: Some(documents.clone()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(given.chats_root(), documents);
 }

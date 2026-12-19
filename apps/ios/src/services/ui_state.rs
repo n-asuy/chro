@@ -47,22 +47,24 @@ impl SessionSortMode {
     }
 }
 
-/// The three fixed bands of the left panel, in the desktop's order.
+/// The fixed bands of the left panel, in the desktop's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SessionListSection {
     Pinned,
     Projects,
     Chats,
+    Sessions,
 }
 
 impl SessionListSection {
-    pub const ALL: [Self; 3] = [Self::Pinned, Self::Projects, Self::Chats];
+    pub const ALL: [Self; 4] = [Self::Pinned, Self::Projects, Self::Chats, Self::Sessions];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pinned => "pinned",
             Self::Projects => "projects",
             Self::Chats => "chats",
+            Self::Sessions => "sessions",
         }
     }
 
@@ -71,7 +73,350 @@ impl SessionListSection {
             Self::Pinned => "Pinned",
             Self::Projects => "Projects",
             Self::Chats => "Chats",
+            Self::Sessions => "Sessions",
         }
+    }
+}
+
+/// How unpinned sessions are grouped in the left panel (`crates/shell/src/session_grouping.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SessionGroupMode {
+    #[default]
+    Project,
+    Status,
+    Date,
+    None,
+}
+
+impl SessionGroupMode {
+    pub const ALL: [Self; 4] = [Self::Project, Self::Status, Self::Date, Self::None];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Status => "status",
+            Self::Date => "date",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "project" => Some(Self::Project),
+            "status" => Some(Self::Status),
+            "date" => Some(Self::Date),
+            "none" => Some(Self::None),
+            // Environment grouping falls back to Project on phone if set on desktop.
+            "environment" => Some(Self::Project),
+            _ => Option::None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Status => "Status",
+            Self::Date => "Updated",
+            Self::None => "None",
+        }
+    }
+}
+
+/// How chats are ordered inside each group (`crates/shell/src/sidebar_view.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ChatOrder {
+    #[default]
+    Updated,
+    Status,
+}
+
+impl ChatOrder {
+    pub const ALL: [Self; 2] = [Self::Updated, Self::Status];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Status => "status",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "status" => Self::Status,
+            _ => Self::Updated,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Updated => "Updated",
+            Self::Status => "Status",
+        }
+    }
+}
+
+/// Optional row details toggled in Customize (`workspace-layout:sidebar-show:v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShowOption {
+    UpdatedTime,
+    PullRequest,
+    Environment,
+    Branch,
+    Summary,
+}
+
+impl ShowOption {
+    pub const ALL: [Self; 5] = [
+        Self::UpdatedTime,
+        Self::PullRequest,
+        Self::Environment,
+        Self::Branch,
+        Self::Summary,
+    ];
+
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::UpdatedTime => "updated-time",
+            Self::PullRequest => "pull-request",
+            Self::Environment => "environment",
+            Self::Branch => "branch",
+            Self::Summary => "summary",
+        }
+    }
+
+    pub const fn default_shown(self) -> bool {
+        matches!(
+            self,
+            Self::UpdatedTime | Self::PullRequest | Self::Environment
+        )
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UpdatedTime => "Updated time",
+            Self::PullRequest => "Pull request",
+            Self::Environment => "Environment",
+            Self::Branch => "Branch",
+            Self::Summary => "Summary line",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShowOptions {
+    pub updated_time: bool,
+    pub pull_request: bool,
+    pub environment: bool,
+    pub branch: bool,
+    pub summary: bool,
+}
+
+impl Default for ShowOptions {
+    fn default() -> Self {
+        Self {
+            updated_time: ShowOption::UpdatedTime.default_shown(),
+            pull_request: ShowOption::PullRequest.default_shown(),
+            environment: ShowOption::Environment.default_shown(),
+            branch: ShowOption::Branch.default_shown(),
+            summary: ShowOption::Summary.default_shown(),
+        }
+    }
+}
+
+impl ShowOptions {
+    pub fn from_value(value: Option<&Value>) -> Self {
+        let stored = value.and_then(Value::as_object);
+        let pick = |option: ShowOption| {
+            stored
+                .and_then(|map| map.get(option.storage_key()))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| option.default_shown())
+        };
+        Self {
+            updated_time: pick(ShowOption::UpdatedTime),
+            pull_request: pick(ShowOption::PullRequest),
+            environment: pick(ShowOption::Environment),
+            branch: pick(ShowOption::Branch),
+            summary: pick(ShowOption::Summary),
+        }
+    }
+
+    pub fn get(&self, option: ShowOption) -> bool {
+        match option {
+            ShowOption::UpdatedTime => self.updated_time,
+            ShowOption::PullRequest => self.pull_request,
+            ShowOption::Environment => self.environment,
+            ShowOption::Branch => self.branch,
+            ShowOption::Summary => self.summary,
+        }
+    }
+
+    pub fn toggled(mut self, option: ShowOption) -> Self {
+        let slot = match option {
+            ShowOption::UpdatedTime => &mut self.updated_time,
+            ShowOption::PullRequest => &mut self.pull_request,
+            ShowOption::Environment => &mut self.environment,
+            ShowOption::Branch => &mut self.branch,
+            ShowOption::Summary => &mut self.summary,
+        };
+        *slot = !*slot;
+        self
+    }
+
+    pub fn to_value(self) -> Value {
+        Value::Object(
+            ShowOption::ALL
+                .into_iter()
+                .map(|option| {
+                    (
+                        option.storage_key().to_owned(),
+                        Value::Bool(self.get(option)),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StatusFilter {
+    NeedsInput,
+    Running,
+    Unread,
+    Failed,
+    Pending,
+    Completed,
+}
+
+impl StatusFilter {
+    pub const ALL: [Self; 6] = [
+        Self::NeedsInput,
+        Self::Running,
+        Self::Unread,
+        Self::Failed,
+        Self::Pending,
+        Self::Completed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "needs-input",
+            Self::Running => "running",
+            Self::Unread => "unread",
+            Self::Failed => "failed",
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "Needs input",
+            Self::Running => "Running",
+            Self::Unread => "Unread",
+            Self::Failed => "Failed",
+            Self::Pending => "Pending",
+            Self::Completed => "Completed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PullRequestFilter {
+    Open,
+    Merged,
+    None,
+}
+
+impl PullRequestFilter {
+    pub const ALL: [Self; 3] = [Self::Open, Self::Merged, Self::None];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Merged => "merged",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Pull request open",
+            Self::Merged => "Merged",
+            Self::None => "No pull request",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SidebarFilters {
+    pub status: BTreeSet<StatusFilter>,
+    pub pull_request: BTreeSet<PullRequestFilter>,
+    pub environment: BTreeSet<String>,
+}
+
+impl SidebarFilters {
+    pub fn from_value(value: Option<&Value>) -> Self {
+        let Some(stored) = value.and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let strings = |field: &str| {
+            stored
+                .get(field)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        Self {
+            status: strings("status")
+                .iter()
+                .filter_map(|v| StatusFilter::parse(v))
+                .collect(),
+            pull_request: strings("pull-request")
+                .iter()
+                .filter_map(|v| PullRequestFilter::parse(v))
+                .collect(),
+            environment: strings("environment").into_iter().collect(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !(self.status.is_empty() && self.pull_request.is_empty() && self.environment.is_empty())
+    }
+
+    pub fn to_value(&self) -> Value {
+        let list =
+            |values: Vec<String>| Value::Array(values.into_iter().map(Value::String).collect());
+        Value::Object(Map::from_iter([
+            (
+                "status".to_owned(),
+                list(self.status.iter().map(|s| s.as_str().into()).collect()),
+            ),
+            (
+                "pull-request".to_owned(),
+                list(
+                    self.pull_request
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "environment".to_owned(),
+                list(self.environment.iter().cloned().collect()),
+            ),
+        ]))
     }
 }
 
@@ -80,6 +425,10 @@ pub mod keys {
     pub const PINS: &str = "workspace-layout:pinned-sessions:v1";
     pub const VIEWED_AT: &str = "session:read-state:v1";
     pub const SORT_MODE: &str = "workspace-layout:projects-sort-mode:v1";
+    pub const GROUP_MODE: &str = "workspace-layout:session-group-mode:v1";
+    pub const CHAT_ORDER: &str = "workspace-layout:sidebar-chat-order:v1";
+    pub const SHOW: &str = "workspace-layout:sidebar-show:v1";
+    pub const FILTERS: &str = "workspace-layout:sidebar-filters:v1";
     pub const COLLAPSED_SECTIONS: &str = "workspace-layout:projects-collapsed-sections:v1";
     pub const NEST_DELEGATIONS: &str = "workspace-layout:nest-delegations:v1";
     pub const SESSION_ICONS: &str = "workspace-layout:session-icons:v1";
@@ -95,6 +444,10 @@ pub struct SessionListPreferences {
     /// Session id to last view, the read watermark.
     pub viewed_at: HashMap<String, DateTime<Utc>>,
     pub sort_mode: SessionSortMode,
+    pub group_mode: SessionGroupMode,
+    pub chat_order: ChatOrder,
+    pub show: ShowOptions,
+    pub filters: SidebarFilters,
     pub collapsed_sections: BTreeSet<SessionListSection>,
     /// Settings → Workspace; off unless set.
     pub nest_delegations: bool,
@@ -127,6 +480,18 @@ impl SessionListPreferences {
                 .and_then(Value::as_str)
                 .and_then(SessionSortMode::parse)
                 .unwrap_or_default(),
+            group_mode: state
+                .get(keys::GROUP_MODE)
+                .and_then(Value::as_str)
+                .and_then(SessionGroupMode::parse)
+                .unwrap_or_default(),
+            chat_order: state
+                .get(keys::CHAT_ORDER)
+                .and_then(Value::as_str)
+                .map(ChatOrder::parse)
+                .unwrap_or_default(),
+            show: ShowOptions::from_value(state.get(keys::SHOW)),
+            filters: SidebarFilters::from_value(state.get(keys::FILTERS)),
             collapsed_sections,
             nest_delegations: state
                 .get(keys::NEST_DELEGATIONS)
@@ -310,6 +675,62 @@ impl UiStateService {
     pub async fn set_sort_mode(&self, mode: SessionSortMode) -> Result<(), ApiError> {
         self.write(vec![(keys::SORT_MODE, Some(Value::from(mode.as_str())))])
             .await
+    }
+
+    pub async fn set_group_mode(&self, mode: SessionGroupMode) -> Result<(), ApiError> {
+        self.write(vec![(keys::GROUP_MODE, Some(Value::from(mode.as_str())))])
+            .await
+    }
+
+    pub async fn set_chat_order(&self, order: ChatOrder) -> Result<(), ApiError> {
+        self.write(vec![(keys::CHAT_ORDER, Some(Value::from(order.as_str())))])
+            .await
+    }
+
+    pub async fn set_show_options(&self, show: ShowOptions) -> Result<(), ApiError> {
+        self.write(vec![(keys::SHOW, Some(show.to_value()))]).await
+    }
+
+    pub async fn set_session_icons(&self, enabled: bool) -> Result<(), ApiError> {
+        self.write(vec![(keys::SESSION_ICONS, Some(Value::Bool(enabled)))])
+            .await
+    }
+
+    pub async fn set_nest_delegations(&self, enabled: bool) -> Result<(), ApiError> {
+        self.write(vec![(keys::NEST_DELEGATIONS, Some(Value::Bool(enabled)))])
+            .await
+    }
+
+    pub async fn set_filters(&self, filters: &SidebarFilters) -> Result<(), ApiError> {
+        let value = filters.is_active().then(|| filters.to_value());
+        self.write(vec![(keys::FILTERS, value)]).await
+    }
+
+    /// Marks all given `(session_id, watermark)` pairs viewed in a single UI-state write.
+    pub async fn mark_all_viewed(
+        &self,
+        entries: Vec<(String, DateTime<Utc>)>,
+    ) -> Result<(), ApiError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.update(keys::VIEWED_AT, |marks| {
+            let mut marks = marks
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let existing = date_map(Some(&Value::Object(marks.clone())));
+            let mut changed = false;
+            for (session_id, at) in entries {
+                if existing.get(&session_id).is_some_and(|prev| *prev >= at) {
+                    continue;
+                }
+                marks.insert(session_id, Value::String(iso_string(at)));
+                changed = true;
+            }
+            changed.then_some(Some(Value::Object(marks)))
+        })
+        .await
     }
 
     /// The collapsed sections, in the desktop's section order.

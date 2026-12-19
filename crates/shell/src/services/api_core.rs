@@ -105,6 +105,7 @@ impl SharedApiState {
             ui_feed_notify: Arc::default(),
             ui_flush_notify: Arc::default(),
             command_flush_notify: Arc::default(),
+            projects_stale: Arc::default(),
         };
         let feed = UiFeedReceiver::new(api.clone());
         (api, feed)
@@ -227,6 +228,17 @@ impl SharedApiState {
     /// The backend project list, including projects with no tasks.
     pub fn projects(&self) -> Vec<backend_protocol::Project> {
         self.inner.lock().unwrap().core.projects.to_vec()
+    }
+
+    /// The held project list is out of date: the runtime registered or
+    /// changed a project on another client's behalf.
+    pub(super) fn mark_projects_stale(&self) {
+        self.projects_stale.notify_one();
+    }
+
+    /// Completes once the project list went out of date since it last did.
+    pub(super) async fn projects_went_stale(&self) {
+        self.projects_stale.notified().await;
     }
 
     pub fn publish_backend(&self, phase: BackendState) {

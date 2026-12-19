@@ -2,17 +2,19 @@
 //! and the right panel; and the find bar over the conversation.
 use super::{find, FindState, SessionScreen};
 use crate::screens::dock::{self, DockContext};
+use crate::screens::sessions::layout::session_icon;
+use crate::screens::sessions::sheets::SessionIconSheet;
 use crate::services::conversation::SessionConversation;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::search_field::bare_input;
-use crate::ui::{icon, Action};
+use crate::ui::{glyphs, icon, Action};
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, Context, IntoElement, ListOffset,
     SharedString, Window,
 };
 
 impl SessionScreen {
-    /// The 48pt header: the blue Back, the title, Find, and the right panel.
+    /// The 48pt header: the blue Back, the session icon & title, Find, and the right panel.
     pub(super) fn header(
         &mut self,
         shown: &SessionConversation,
@@ -26,6 +28,11 @@ impl SessionScreen {
             .as_ref()
             .map(|f| f.title.clone())
             .unwrap_or_default();
+        let current_icon = self
+            .summary(cx)
+            .and_then(|s| s.icon)
+            .unwrap_or_else(|| "chat".to_owned());
+        let icon_name = session_icon(Some(current_icon.as_str())).to_owned();
         let title_area = match &self.title_edit {
             Some((field, _)) => div()
                 .flex_1()
@@ -38,26 +45,55 @@ impl SessionScreen {
                 .child(field.clone())
                 .into_any_element(),
             None => div()
-                .id("session-title")
                 .flex_1()
                 .min_w_0()
-                .min_h(px(44.))
-                .px(px(8.))
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
-                .text_style(crate::ui::text::NAV_TITLE)
-                .text_color(p.fg)
+                .gap(px(2.))
                 .child(
                     div()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(title.clone()),
+                        .id("session-icon-picker")
+                        .size(px(34.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .active(|s| s.bg(p.pressed))
+                        .child(glyphs::session_icon(&icon_name, 16.5, p.t300))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let sheets = this.shell.sheets.clone();
+                            let view = SessionIconSheet::view(
+                                this.workspace.clone(),
+                                this.session_id.clone(),
+                                cx,
+                            );
+                            sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+                        })),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.begin_title_edit(title.clone(), window, cx)
-                }))
+                .child(
+                    div()
+                        .id("session-title")
+                        .min_w_0()
+                        .min_h(px(44.))
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .text_style(crate::ui::text::NAV_TITLE)
+                        .text_color(p.fg)
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(title.clone()),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_title_edit(title.clone(), window, cx)
+                        })),
+                )
                 .into_any_element(),
         };
         let panel = self.panels.clone().filter(|_| !self.is_scratch(cx));
@@ -122,6 +158,7 @@ impl SessionScreen {
         });
         let focus = field.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         let blur = cx.on_blur(&focus, window, |this, _, cx| this.commit_title(cx));
         self.title_edit = Some((field, blur));
         cx.notify();
@@ -183,6 +220,7 @@ impl SessionScreen {
         });
         let focus = input.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         self.find_query = Some(String::new());
         self.find = Some(FindState { input, index: 0 });
         cx.notify();

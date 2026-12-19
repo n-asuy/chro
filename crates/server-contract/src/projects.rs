@@ -23,6 +23,9 @@ pub struct ProjectRecord {
 pub struct ProjectEnvelope {
     pub project: ProjectRecord,
     pub is_general: bool,
+    /// See [`Project::is_current_general`].
+    #[serde(default)]
+    pub is_current_general: bool,
 }
 
 impl From<ProjectEnvelope> for Project {
@@ -41,6 +44,7 @@ impl From<ProjectEnvelope> for Project {
             created_at: record.created_at,
             updated_at: record.updated_at,
             is_general: envelope.is_general,
+            is_current_general: envelope.is_current_general,
         }
     }
 }

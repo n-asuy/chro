@@ -60,6 +60,7 @@ impl FeedbackSheet {
         cx.observe(&field, |_, _, cx| cx.notify()).detach();
         let focus = field.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         self.field = Some(field);
         self.category = Some(category);
         cx.notify();

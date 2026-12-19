@@ -1,4 +1,5 @@
-//! Sidebar-only session preferences stored in the backend UI-state document.
+//! Session-list preferences (sidebar and inbox) stored in the backend UI-state
+//! document.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
@@ -9,6 +10,7 @@ pub const PIN_STORAGE_KEY: &str = "workspace-layout:pinned-sessions:v1";
 pub const SORT_STORAGE_KEY: &str = "workspace-layout:projects-sort-mode:v1";
 pub const COLLAPSED_SECTIONS_STORAGE_KEY: &str = "workspace-layout:projects-collapsed-sections:v1";
 pub const NEST_DELEGATIONS_STORAGE_KEY: &str = "workspace-layout:nest-delegations:v1";
+pub const INBOX_RESULTS_STORAGE_KEY: &str = "workspace-layout:inbox-results:v1";
 
 pub type PinMap = BTreeMap<String, String>;
 
@@ -145,6 +147,7 @@ impl<T: Clone + Default> SharedChoice<T> {
 
 static SHARED_PINS: OnceLock<Mutex<SharedChoice<PinMap>>> = OnceLock::new();
 static SHARED_NEST_DELEGATIONS: OnceLock<Mutex<SharedChoice<bool>>> = OnceLock::new();
+static SHARED_INBOX_RESULTS: OnceLock<Mutex<SharedChoice<bool>>> = OnceLock::new();
 static SHARED_COLLAPSED_SECTIONS: OnceLock<Mutex<SharedChoice<CollapsedSections>>> =
     OnceLock::new();
 
@@ -170,6 +173,37 @@ pub fn toggle_nest_delegations_shared(ui_state: &Map<String, Value>) -> bool {
         &SHARED_NEST_DELEGATIONS,
         || read_nest_delegations(ui_state),
         |nest| *nest = !*nest,
+    )
+}
+
+/// Whether unread results join the inbox beside the sessions awaiting a
+/// decision. Off unless the persisted value says otherwise; anything but a
+/// boolean is ignored.
+pub fn read_inbox_results(ui_state: &Map<String, Value>) -> bool {
+    ui_state
+        .get(INBOX_RESULTS_STORAGE_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The inbox scope: the user's choice once they have made one this session,
+/// otherwise the persisted snapshot.
+pub fn inbox_scope(ui_state: &Map<String, Value>) -> crate::inbox::InboxScope {
+    let results = SharedChoice::current(&SHARED_INBOX_RESULTS)
+        .unwrap_or_else(|| read_inbox_results(ui_state));
+    if results {
+        crate::inbox::InboxScope::DecisionsAndResults
+    } else {
+        crate::inbox::InboxScope::Decisions
+    }
+}
+
+/// Flips the choice and returns the value to persist.
+pub fn toggle_inbox_results_shared(ui_state: &Map<String, Value>) -> bool {
+    SharedChoice::update(
+        &SHARED_INBOX_RESULTS,
+        || read_inbox_results(ui_state),
+        |results| *results = !*results,
     )
 }
 
@@ -306,6 +340,18 @@ mod tests {
             collapsed_sections_value(&state),
         );
         assert_eq!(read_collapsed_sections(&ui_state), state);
+    }
+
+    #[test]
+    fn inbox_results_stay_out_unless_a_boolean_turns_them_on() {
+        let mut ui_state = Map::new();
+        assert!(!read_inbox_results(&ui_state));
+        for stale in [serde_json::json!("true"), serde_json::json!(1), Value::Null] {
+            ui_state.insert(INBOX_RESULTS_STORAGE_KEY.into(), stale);
+            assert!(!read_inbox_results(&ui_state));
+        }
+        ui_state.insert(INBOX_RESULTS_STORAGE_KEY.into(), Value::Bool(true));
+        assert!(read_inbox_results(&ui_state));
     }
 
     #[test]

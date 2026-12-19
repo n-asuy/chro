@@ -40,6 +40,7 @@ mod housekeeping;
 pub(crate) mod log_writer;
 mod merge_auto_archive;
 pub mod perf;
+mod projects;
 pub mod remote_host;
 mod run_replay;
 pub mod session_context;
@@ -71,6 +72,10 @@ pub use workspace::{canonicalize_path, ProjectFileService};
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeOptions {
     pub db_path: Option<PathBuf>,
+    /// Where general-purpose chats keep their folders; `None` keeps them in
+    /// `chats` beside the database, so every server sharing a database
+    /// agrees on it unless it is told otherwise.
+    pub chats_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -115,6 +120,13 @@ pub enum RuntimeError {
     /// changed (a message started, arrived or was withdrawn).
     #[error("the session's queue changed; reload it and try again")]
     QueueChanged,
+    /// A rebase whose only effect would be to drop a fork's starting point.
+    #[error(
+        "this session was forked from an earlier point and has no commits of its own yet, \
+         so rebasing would replace that starting point with the base branch and nothing else. \
+         Commit its work first, or start a new session on the base branch."
+    )]
+    RebaseWouldDiscardForkAnchor,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -235,7 +247,7 @@ pub struct LocalRuntime {
     /// Directory holding the resolved database. Roots that must stay stable
     /// for every process sharing this database (like the chats root) are
     /// derived from it rather than from build-time paths.
-    data_dir: PathBuf,
+    chats_root: PathBuf,
     session_sweeper: session_processes::SessionSweeper,
     archived_worktree_limit: ArchivedWorktreeLimit,
     merge_auto_archive: MergeAutoArchive,
@@ -256,11 +268,11 @@ impl LocalRuntime {
         self.container.supervisor().resume().await
     }
 
-    /// Persistent root for general-purpose ("scratch") chats, next to the
-    /// database so every build sharing that database agrees on it. Each chat
-    /// runs in a per-task subfolder underneath.
+    /// Persistent root for general-purpose ("scratch") chats; see
+    /// [`RuntimeOptions::chats_dir`]. Each chat runs in a per-task subfolder
+    /// underneath.
     pub fn chats_root(&self) -> PathBuf {
-        self.data_dir.join("chats")
+        self.chats_root.clone()
     }
     /// Whether any of the runs' logs holds any of `texts` (newest run first).
     pub async fn run_logs_mention(
@@ -349,7 +361,7 @@ impl LocalRuntime {
     /// Open the database and every service, and start the background
     /// housekeeping.
     pub async fn bootstrap(options: RuntimeOptions) -> Result<Self, RuntimeError> {
-        let RuntimeOptions { db_path } = options;
+        let RuntimeOptions { db_path, chats_dir } = options;
 
         let resolved_db_path = db_path.clone().unwrap_or_else(DBService::default_path);
         let logs_dir = resolved_db_path
@@ -408,10 +420,12 @@ impl LocalRuntime {
             session_sweeper: session_processes::SessionSweeper::default(),
             archived_worktree_limit: ArchivedWorktreeLimit::default(),
             merge_auto_archive: MergeAutoArchive::default(),
-            data_dir: resolved_db_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf(),
+            chats_root: chats_dir.unwrap_or_else(|| {
+                resolved_db_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("chats")
+            }),
         };
 
         runtime.start_background_housekeeping();

@@ -870,6 +870,7 @@ pub struct SessionQueueCommandResult {
 pub struct QueuedPrompt {
     pub origin_tab: Option<Uuid>,
     pub task_id: Option<TaskId>,
+    pub create_task_id: Option<TaskId>,
     pub project_id: Option<ProjectId>,
     pub project_path: Option<String>,
     pub title: String,
@@ -1247,7 +1248,7 @@ pub struct PendingReviewAction {
 pub struct ReviewActionResult {
     pub scope: backend_protocol::GitScope,
     pub operation: ReviewOperation,
-    pub result: Result<(), String>,
+    pub result: Result<(), crate::git_error::GitError>,
 }
 
 /// Where the backend is, as the host reports it.

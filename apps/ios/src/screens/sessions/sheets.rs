@@ -1,20 +1,22 @@
 //! The session list's sheets: the sort, "Open another project", a project's
 //! archive, a project's menu and colour, and a session row's menu (the
 //! desktop's context menus).
-use super::layout::relative_time;
+use super::layout::{relative_time, session_icon, SESSION_ICONS};
 use super::list::tool_button;
 use super::removal::text as removal_text;
 use super::store::{self, Workspace};
 use crate::services::projects::{ProjectBadgeColor, ProjectSummary};
 use crate::services::sessions::{ArchivedSession, ContinuationCheckout, SessionSummary};
-use crate::services::ui_state::SessionSortMode;
+use crate::services::ui_state::{
+    ChatOrder, PullRequestFilter, SessionGroupMode, SessionSortMode, ShowOption, StatusFilter,
+};
 use crate::shell::{FolderPickerContext, Route};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
-use crate::ui::{icon, sheet_header};
+use crate::ui::text_input::TextInput;
+use crate::ui::{glyphs, icon, sheet_header};
 use chrono::Utc;
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, AnyView, App, Context, ElementId, Entity, IntoElement,
     Task, WeakEntity, Window,
@@ -774,6 +776,21 @@ impl Render for SessionRowMenu {
                             .ok();
                     }))
                     .into_any_element(),
+                MenuChoice::new("row-icon", "Change icon")
+                    .icon("sparkles")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Some(workspace) = this.workspace.upgrade() else {
+                            return;
+                        };
+                        let sheets = workspace.read(cx).shell.sheets.clone();
+                        let view = SessionIconSheet::view(
+                            this.workspace.clone(),
+                            this.session_id.clone(),
+                            cx,
+                        );
+                        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+                    }))
+                    .into_any_element(),
                 continue_row.into_any_element(),
                 menu::separator(cx).into_any_element(),
                 MenuChoice::new("row-archive", "Archive")
@@ -797,5 +814,428 @@ impl Render for SessionRowMenu {
                     }))
                     .into_any_element(),
             ]))
+    }
+}
+
+/// 48-icon session icon picker sheet (`SESSION_ICONS`), synced via `PATCH /v1/sessions/:id`.
+pub struct SessionIconSheet {
+    workspace: WeakEntity<Workspace>,
+    session_id: String,
+}
+
+impl SessionIconSheet {
+    pub fn view(workspace: WeakEntity<Workspace>, session_id: String, cx: &mut App) -> AnyView {
+        cx.new(|cx| {
+            if let Some(entity) = workspace.upgrade() {
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            Self {
+                workspace,
+                session_id,
+            }
+        })
+        .into()
+    }
+}
+
+impl Render for SessionIconSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let current = self
+            .workspace
+            .upgrade()
+            .and_then(|w| w.read(cx).session(&self.session_id))
+            .map(|s| session_icon(s.icon.as_deref()).to_owned())
+            .unwrap_or_else(|| "chat".to_owned());
+        let close = cx.listener(|this, _, _, cx| dismiss(&this.workspace, cx));
+        let rows = SESSION_ICONS.chunks(6).enumerate().map(|(row_ix, chunk)| {
+            div()
+                .id(ElementId::Name(format!("icon-row-{row_ix}").into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .children(chunk.iter().copied().map(|name| {
+                    let selected = current == name;
+                    div()
+                        .id(ElementId::Name(format!("session-icon-{name}").into()))
+                        .size(px(44.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .when(selected, |cell| {
+                            cell.bg(p.primary.opacity(0.14))
+                                .border_1()
+                                .border_color(p.primary.opacity(0.45))
+                        })
+                        .active(|s| s.bg(p.pressed))
+                        .child(glyphs::session_icon(
+                            name,
+                            20.,
+                            if selected { p.primary } else { p.t200 },
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let id = this.session_id.clone();
+                            this.workspace
+                                .update(cx, |w, cx| w.set_session_icon(&id, name, cx))
+                                .ok();
+                            dismiss(&this.workspace, cx);
+                        }))
+                }))
+        });
+        div()
+            .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+            .flex()
+            .flex_col()
+            .child(sheet_header("Change icon", close, cx))
+            .child(
+                div()
+                    .id("session-icon-grid")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .pb(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(rows),
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomizeLevel {
+    Root,
+    Grouping,
+    Ordering,
+    Show,
+    StatusFilter,
+    PrFilter,
+}
+
+/// The left panel's Customize menu (`crates/shell/src/shell/sidebar_customize.rs`):
+/// grouping, chat & project ordering, row details, status/PR filters, and quick actions.
+pub struct CustomizeSheet {
+    workspace: WeakEntity<Workspace>,
+    level: CustomizeLevel,
+}
+
+impl CustomizeSheet {
+    pub fn view(workspace: WeakEntity<Workspace>, cx: &mut App) -> AnyView {
+        cx.new(|cx| {
+            if let Some(entity) = workspace.upgrade() {
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            Self {
+                workspace,
+                level: CustomizeLevel::Root,
+            }
+        })
+        .into()
+    }
+}
+
+impl Render for CustomizeSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workspace_entity) = self.workspace.upgrade() else {
+            return div();
+        };
+        let prefs = workspace_entity.read(cx).preferences().clone();
+        let close = cx.listener(|this, _, _, cx| dismiss(&this.workspace, cx));
+        let back = cx.listener(|this, _, _, cx| {
+            this.level = CustomizeLevel::Root;
+            cx.notify();
+        });
+
+        match self.level {
+            CustomizeLevel::Grouping => {
+                let rows: Vec<AnyElement> = SessionGroupMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        MenuChoice::new(
+                            ElementId::Name(format!("group-{}", mode.as_str()).into()),
+                            mode.label(),
+                        )
+                        .checked(prefs.group_mode == mode)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.set_group_mode(mode, cx))
+                                .ok();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(menu::back_header("Back", "Grouping", back, close, cx))
+                    .child(menu::menu(rows))
+            }
+            CustomizeLevel::Ordering => {
+                let p = cx.palette().clone();
+                let mut rows: Vec<AnyElement> = Vec::new();
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .pt(px(6.))
+                        .pb(px(2.))
+                        .text_style(TextStyle::new(12.).weight(600.))
+                        .text_color(p.t300)
+                        .child("Chats")
+                        .into_any_element(),
+                );
+                for order in ChatOrder::ALL {
+                    rows.push(
+                        MenuChoice::new(
+                            ElementId::Name(format!("chat-order-{}", order.as_str()).into()),
+                            order.label(),
+                        )
+                        .checked(prefs.chat_order == order)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.set_chat_order(order, cx))
+                                .ok();
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                rows.push(menu::separator(cx).into_any_element());
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .pt(px(6.))
+                        .pb(px(2.))
+                        .text_style(TextStyle::new(12.).weight(600.))
+                        .text_color(p.t300)
+                        .child("Projects & tie-breaker")
+                        .into_any_element(),
+                );
+                for mode in SessionSortMode::ALL {
+                    rows.push(
+                        MenuChoice::new(
+                            ElementId::Name(format!("sort-{}", mode.as_str()).into()),
+                            mode.label(),
+                        )
+                        .checked(prefs.sort_mode == mode)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.set_sort_mode(mode, cx))
+                                .ok();
+                        }))
+                        .into_any_element(),
+                    );
+                }
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(menu::back_header("Back", "Ordering", back, close, cx))
+                    .child(menu::menu(rows))
+            }
+            CustomizeLevel::Show => {
+                let mut rows: Vec<AnyElement> = [
+                    ShowOption::UpdatedTime,
+                    ShowOption::PullRequest,
+                    ShowOption::Branch,
+                    ShowOption::Summary,
+                ]
+                .into_iter()
+                .map(|option| {
+                    MenuChoice::new(
+                        ElementId::Name(format!("show-{}", option.storage_key()).into()),
+                        option.label(),
+                    )
+                    .checked(prefs.show.get(option))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workspace
+                            .update(cx, |w, cx| w.toggle_show_option(option, cx))
+                            .ok();
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+                rows.push(menu::separator(cx).into_any_element());
+                rows.push(
+                    MenuChoice::new("show-session-icons", "Session icons")
+                        .checked(prefs.session_icons)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.toggle_session_icons(cx))
+                                .ok();
+                        }))
+                        .into_any_element(),
+                );
+                rows.push(
+                    MenuChoice::new("show-nest-delegations", "Nest delegations")
+                        .checked(prefs.nest_delegations)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.toggle_nest_delegations(cx))
+                                .ok();
+                        }))
+                        .into_any_element(),
+                );
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(menu::back_header("Back", "Show", back, close, cx))
+                    .child(menu::menu(rows))
+            }
+            CustomizeLevel::StatusFilter => {
+                let rows: Vec<AnyElement> = StatusFilter::ALL
+                    .into_iter()
+                    .map(|filter| {
+                        MenuChoice::new(
+                            ElementId::Name(format!("filter-status-{}", filter.as_str()).into()),
+                            filter.label(),
+                        )
+                        .checked(prefs.filters.status.contains(&filter))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.toggle_status_filter(filter, cx))
+                                .ok();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(menu::back_header("Back", "Status filter", back, close, cx))
+                    .child(menu::menu(rows))
+            }
+            CustomizeLevel::PrFilter => {
+                let rows: Vec<AnyElement> = PullRequestFilter::ALL
+                    .into_iter()
+                    .map(|filter| {
+                        MenuChoice::new(
+                            ElementId::Name(format!("filter-pr-{}", filter.as_str()).into()),
+                            filter.label(),
+                        )
+                        .checked(prefs.filters.pull_request.contains(&filter))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.toggle_pr_filter(filter, cx))
+                                .ok();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(menu::back_header(
+                        "Back",
+                        "Pull request filter",
+                        back,
+                        close,
+                        cx,
+                    ))
+                    .child(menu::menu(rows))
+            }
+            CustomizeLevel::Root => {
+                let status_count = prefs.filters.status.len();
+                let pr_count = prefs.filters.pull_request.len();
+                let mut rows: Vec<AnyElement> = vec![
+                    MenuChoice::new("customize-grouping", "Grouping")
+                        .icon("folder")
+                        .value(prefs.group_mode.label())
+                        .disclosure()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.level = CustomizeLevel::Grouping;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    MenuChoice::new("customize-ordering", "Ordering")
+                        .icon("arrow-down-up")
+                        .value(prefs.chat_order.label())
+                        .disclosure()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.level = CustomizeLevel::Ordering;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    MenuChoice::new("customize-show", "Show")
+                        .icon("eye")
+                        .disclosure()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.level = CustomizeLevel::Show;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    menu::separator(cx).into_any_element(),
+                    MenuChoice::new("customize-filter-status", "Filter by status")
+                        .icon("list-filter")
+                        .value(if status_count > 0 {
+                            status_count.to_string()
+                        } else {
+                            String::new()
+                        })
+                        .disclosure()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.level = CustomizeLevel::StatusFilter;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    MenuChoice::new("customize-filter-pr", "Filter by pull request")
+                        .icon("git-pull-request")
+                        .value(if pr_count > 0 {
+                            pr_count.to_string()
+                        } else {
+                            String::new()
+                        })
+                        .disclosure()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.level = CustomizeLevel::PrFilter;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ];
+                if prefs.filters.is_active() {
+                    rows.push(
+                        MenuChoice::new("customize-reset-filters", "Reset filters")
+                            .icon("rotate-ccw")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace.update(cx, |w, cx| w.reset_filters(cx)).ok();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                rows.push(menu::separator(cx).into_any_element());
+                rows.push(
+                    MenuChoice::new("customize-mark-all-read", "Mark all as read")
+                        .icon("check")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace.update(cx, |w, cx| w.mark_all_read(cx)).ok();
+                            dismiss(&this.workspace, cx);
+                        }))
+                        .into_any_element(),
+                );
+                rows.push(
+                    MenuChoice::new("customize-collapse-all", "Collapse / expand groups")
+                        .icon("chevrons-down-up")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.toggle_all_projects(cx))
+                                .ok();
+                            dismiss(&this.workspace, cx);
+                        }))
+                        .into_any_element(),
+                );
+                div()
+                    .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+                    .flex()
+                    .flex_col()
+                    .child(sheet_header("Customize", close, cx))
+                    .child(menu::menu(rows))
+            }
+        }
     }
 }

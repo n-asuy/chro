@@ -444,10 +444,26 @@ impl Render for BranchFactsSheet {
     }
 }
 
-/// The message navigator's list: jump to a past prompt.
+/// Target of one entry in the message navigator: a turn already rendered in
+/// `screen.rows`, or an earlier turn in the run window whose log will replay on
+/// demand before jumping to it.
+#[derive(Clone, Debug)]
+pub enum NavTarget {
+    LoadedRow(String),
+    EarlierRun(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct NavItem {
+    pub target: NavTarget,
+    pub label: String,
+    pub active: bool,
+}
+
+/// The message navigator's list: jump to any past prompt.
 pub struct MessageNav {
-    /// Each prompt's row key and its first line.
-    pub items: Vec<(String, String)>,
+    pub items: Vec<NavItem>,
+    pub has_older_beyond_items: bool,
     pub screen: WeakEntity<SessionScreen>,
     pub sheets: Entity<Sheets>,
 }
@@ -455,13 +471,13 @@ pub struct MessageNav {
 impl Render for MessageNav {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let active = self.items.last().map(|(key, _)| key.clone());
         div()
             .flex()
             .flex_col()
-            .child(sheet_header(
+            .child(counted_header(
                 "Jump to a past message",
-                close(&self.sheets),
+                self.items.len(),
+                &self.sheets,
                 cx,
             ))
             .child(
@@ -474,14 +490,37 @@ impl Render for MessageNav {
                     .pb(px(8.))
                     .flex()
                     .flex_col()
-                    .children(self.items.iter().enumerate().map(|(n, (key, label))| {
-                        let (screen, sheets, key) =
-                            (self.screen.clone(), self.sheets.clone(), key.clone());
+                    .when(self.has_older_beyond_items, |list| {
+                        let (screen, sheets) = (self.screen.clone(), self.sheets.clone());
+                        list.child(
+                            sheet_row("message-nav-load-older".into(), true, cx)
+                                .text_color(p.primary)
+                                .child(icon("arrow-up", 15., p.primary))
+                                .child("Load older messages…")
+                                .on_click(move |_, _, cx| {
+                                    sheets.update(cx, |sheets, cx| sheets.dismiss(cx));
+                                    screen.update(cx, |screen, cx| screen.load_earlier(cx)).ok();
+                                }),
+                        )
+                    })
+                    .children(self.items.iter().enumerate().map(|(n, item)| {
+                        let (screen, sheets, target) = (
+                            self.screen.clone(),
+                            self.sheets.clone(),
+                            item.target.clone(),
+                        );
+                        let is_active = item.active;
                         sheet_row(SharedString::from(format!("message-nav-{n}")), true, cx)
-                            .when(Some(&key) == active.as_ref(), |row| {
-                                row.bg(alpha(p.fg, 0.05))
-                            })
-                            .text_color(p.t200)
+                            .when(is_active, |row| row.bg(alpha(p.primary, 0.08)))
+                            .text_color(if is_active { p.fg } else { p.t200 })
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .flex_none()
+                                    .text_style(TextStyle::new(11.5).mono())
+                                    .text_color(if is_active { p.primary } else { p.t300 })
+                                    .child(format!("{}", n + 1)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -489,12 +528,18 @@ impl Render for MessageNav {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(label.clone()),
+                                    .when(is_active, |d| d.font_weight(gpui::FontWeight(500.)))
+                                    .child(item.label.clone()),
                             )
                             .on_click(move |_, _, cx| {
                                 sheets.update(cx, |sheets, cx| sheets.dismiss(cx));
                                 screen
-                                    .update(cx, |screen, cx| screen.jump_to(&key, cx))
+                                    .update(cx, |screen, cx| match &target {
+                                        NavTarget::LoadedRow(key) => screen.jump_to(key, cx),
+                                        NavTarget::EarlierRun(run_id) => {
+                                            screen.jump_to_earlier_run(run_id.clone(), cx)
+                                        }
+                                    })
                                     .ok();
                             })
                     })),

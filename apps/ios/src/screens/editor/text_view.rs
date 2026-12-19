@@ -4,15 +4,16 @@
 //! through the platform's text input (`EntityInputHandler`), over the
 //! document's `TextBuffer` (character indices; the platform counts UTF-16).
 use super::document::Document;
+use crate::bridge::edit_menu::{self, EditAction, EditMenuSpec};
 use crate::services::diff::{self};
 use crate::theme::{ThemeExt, FAMILY, MONO_FAMILY};
 use crate::ui::code_palette::CodePalette;
 use gpui::{
-    fill, font, point, px, relative, rgb, rgba, size, App, Bounds, Context, DispatchPhase, Element,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId,
-    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollHandle, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine,
+    fill, font, point, px, relative, rgb, rgba, size, App, Bounds, ClipboardItem, Context,
+    DispatchPhase, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, GlobalElementId, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    LongPressEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Style,
+    TextAlign, TextRun, TouchPhase, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use std::ops::Range;
 
@@ -313,16 +314,127 @@ impl TextView {
     }
 
     fn tap(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let was_focused = self.focus.is_focused(window);
+        let old_selection = self.selection(cx);
         let line_height = self.line_height(cx);
-        if let Some(index) = self.index_at(position, line_height) {
+        let index = self.index_at(position, line_height);
+        let editable = self.document.read(cx).is_editable();
+        if editable {
+            window.focus(&self.focus, cx);
+            window.request_virtual_keyboard();
+        }
+        if let Some(index) = index {
+            let tapped_selection = !old_selection.is_empty() && old_selection.contains(&index);
+            let tapped_focused_caret =
+                was_focused && old_selection.is_empty() && index == old_selection.end;
+            if editable && was_focused && (tapped_selection || tapped_focused_caret) {
+                self.open_edit_menu(position, window, cx);
+                return;
+            }
+            edit_menu::dismiss(window);
             self.marked = None;
             self.document.update(cx, |d, cx| d.select(index..index, cx));
+        }
+        cx.notify();
+    }
+
+    fn long_press(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.line_height(cx);
+        let selection = self.selection(cx);
+        if let Some(index) = self.index_at(position, line_height) {
+            if selection.is_empty() || !selection.contains(&index) {
+                self.marked = None;
+                self.document.update(cx, |d, cx| d.select(index..index, cx));
+            }
         }
         if self.document.read(cx).is_editable() {
             window.focus(&self.focus, cx);
             window.request_virtual_keyboard();
         }
+        self.open_edit_menu(position, window, cx);
         cx.notify();
+    }
+
+    fn open_edit_menu(
+        &mut self,
+        fallback_point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editable = self.document.read(cx).is_editable();
+        let text = self.text(cx);
+        let char_len = text.chars().count();
+        let selection = self.selection(cx);
+        let line_height = self.line_height(cx);
+        let target = self
+            .bounds
+            .and_then(|b| {
+                let at = self.position_of(selection.start, line_height)?;
+                Some(Bounds::new(
+                    b.origin + self.text_origin() + at,
+                    size(px(4.), line_height),
+                ))
+            })
+            .unwrap_or_else(|| Bounds::new(fallback_point, size(px(4.), line_height)));
+        let spec = EditMenuSpec {
+            target,
+            can_cut: editable && !selection.is_empty(),
+            can_copy: !selection.is_empty(),
+            can_paste: editable && edit_menu::clipboard_has_text(cx),
+            can_select_all: char_len > 0 && selection != (0..char_len),
+        };
+        let weak = cx.entity().downgrade();
+        edit_menu::present(spec, window, cx, move |action, window, cx| {
+            weak.update(cx, |this, cx| {
+                let text = this.text(cx);
+                let sel = this.selection(cx);
+                let slice = || -> String {
+                    text.chars()
+                        .skip(sel.start)
+                        .take(sel.end.saturating_sub(sel.start))
+                        .collect()
+                };
+                match action {
+                    EditAction::Copy => {
+                        if !sel.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(slice()));
+                        }
+                    }
+                    EditAction::Cut => {
+                        if editable && !sel.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(slice()));
+                            this.document.update(cx, |d, cx| d.edit(sel, "", cx));
+                            window.notify_text_input_changed(&this.focus);
+                            cx.notify();
+                        }
+                    }
+                    EditAction::Paste => {
+                        if editable {
+                            if let Some(pasted) = edit_menu::read_clipboard_text(cx) {
+                                this.marked = None;
+                                this.document.update(cx, |d, cx| d.edit(sel, &pasted, cx));
+                                window.notify_text_input_changed(&this.focus);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    EditAction::SelectAll => {
+                        let total = text.chars().count();
+                        this.document.update(cx, |d, cx| d.select(0..total, cx));
+                        window.notify_text_selection_changed(&this.focus);
+                        cx.notify();
+                        let weak = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.open_edit_menu(fallback_point, window, cx)
+                            })
+                            .ok();
+                        });
+                    }
+                }
+            })
+            .ok();
+        });
     }
 
     /// Hardware keys on the development window (the phone's keyboard edits through the input handler).
@@ -590,6 +702,20 @@ impl Element for TextElement {
                 && target.is_hovered(window)
             {
                 tap_view.update(cx, |view, cx| view.tap(event.position, window, cx));
+            }
+        });
+        let press_view = self.view.clone();
+        let press_target = hitbox.clone();
+        window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble
+                && event.phase == TouchPhase::Started
+                && !window.default_prevented()
+                && press_target.is_hovered(window)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                let position = event.position;
+                press_view.update(cx, |view, cx| view.long_press(position, window, cx));
             }
         });
 

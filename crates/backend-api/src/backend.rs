@@ -45,6 +45,7 @@ use backend_protocol::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use server_contract::GitFailure;
 use ui_core::host::{HostError, Method, Request, Response, Transport};
 
 use super::rt;
@@ -348,30 +349,77 @@ fn body_text(response: &Response) -> String {
     String::from_utf8_lossy(&response.body).into_owned()
 }
 
-/// Prefer the server's structured message; fall back to the trimmed body.
-fn server_error_detail(body: &str) -> String {
+/// The server's structured refusal, if the body is one; else the trimmed body.
+fn server_error(body: &str) -> (String, Option<GitFailure>) {
+    if let Ok(refusal) = serde_json::from_str::<server_contract::RpcErrorBody>(body) {
+        return (refusal.error.message, refusal.error.git);
+    }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(message) = value
-            .pointer("/error/message")
+            .get("message")
             .and_then(serde_json::Value::as_str)
-            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
             .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
         {
-            return message.to_owned();
+            return (message.to_owned(), None);
         }
     }
-    body.trim().to_owned()
+    (body.trim().to_owned(), None)
 }
 
-/// `op failed: STATUS[: detail]`, the failure of a non-success response.
-fn status_failure(response: &Response, operation: &str) -> anyhow::Error {
-    let status = Status(response.status);
-    let detail = server_error_detail(&body_text(response));
-    if detail.is_empty() {
-        anyhow!("{operation} failed: {status}")
-    } else {
-        anyhow!("{operation} failed: {status}: {detail}")
+/// A non-success answer: `op failed: STATUS[: detail]`, keeping the Git
+/// failure the server named so callers never classify the text.
+#[derive(Debug)]
+struct StatusFailure {
+    operation: String,
+    status: u16,
+    detail: String,
+    git: Option<GitFailure>,
+}
+
+impl std::fmt::Display for StatusFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} failed: {}",
+            self.operation,
+            Status(self.status)
+        )?;
+        if !self.detail.is_empty() {
+            write!(formatter, ": {}", self.detail)?;
+        }
+        Ok(())
     }
+}
+
+impl std::error::Error for StatusFailure {}
+
+fn status_failure(response: &Response, operation: &str) -> anyhow::Error {
+    let (detail, git) = server_error(&body_text(response));
+    anyhow!(StatusFailure {
+        operation: operation.to_owned(),
+        status: response.status,
+        detail,
+        git,
+    })
+}
+
+/// What the server said when it refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal<'a> {
+    /// The server's message; empty when the body carried none.
+    pub detail: &'a str,
+    pub git: Option<GitFailure>,
+}
+
+/// The server's refusal behind a failed call, if it got that far.
+pub fn refusal(error: &anyhow::Error) -> Option<Refusal<'_>> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<StatusFailure>())
+        .map(|failure| Refusal {
+            detail: &failure.detail,
+            git: failure.git,
+        })
 }
 
 fn decode<T: DeserializeOwned>(response: &Response) -> Result<T> {

@@ -194,7 +194,7 @@ pub(crate) async fn create(
     Extension(caller): Extension<Caller>,
     Json(body): Json<NewAutomation>,
 ) -> V1Result<AutomationView> {
-    let project = selectors::project_ensuring(state.pool(), &body.project).await?;
+    let project = selectors::project_ensuring(state.runtime(), &body.project).await?;
     let session_id = match body.session.as_deref() {
         Some(selector) => Some(selectors::session(state.pool(), caller, selector).await?.id),
         None => None,

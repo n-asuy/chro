@@ -867,3 +867,56 @@ async fn path_references_resolve_against_the_worktree_then_the_project() {
     );
     world.client.link().stop();
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_active_run_whose_log_opens_before_its_executor_starts_stays_live_and_resubscribes() {
+    let world = World::new().await;
+    let mut feed = world.service.open(SESSION_ID);
+    world
+        .runs(json!({"r1": run("r1", "pending", "2026-12-04T10:00:00Z")}))
+        .await;
+    world
+        .sessions(json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "Ship it"}}))
+        .await;
+    let initial = until(&mut feed, "pending turn", |c| c.entries.len() == 2).await;
+    assert_eq!(kinds(&initial), ["user:Ship it", "loading"]);
+
+    // Server returns an empty Finished replay before the executor registers its live log stream.
+    let first_sub = world.subscription(LOG_STREAM, json!({"id": "r1"})).await;
+    world.log("r1", json!({"finished": true})).await;
+    tokio::time::advance(Duration::from_millis(350)).await;
+    for _ in 0..40 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        kinds(&feed.current()),
+        ["user:Ship it", "loading"],
+        "the active run keeps its working sentinel across an empty startup replay"
+    );
+
+    // Wait for follow_log to open a fresh subscription and deliver the live entries once running.
+    let mut second_sub = first_sub.clone();
+    for _ in 0..200 {
+        second_sub = world.subscription(LOG_STREAM, json!({"id": "r1"})).await;
+        if second_sub != first_sub {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(
+        second_sub, first_sub,
+        "follow_log resubscribes for the active run"
+    );
+    world
+        .runs(json!({"r1": run("r1", "running", "2026-12-04T10:00:00Z")}))
+        .await;
+    world
+        .log("r1", entries(vec![assistant("Working now.")]))
+        .await;
+    let streaming = until(&mut feed, "live assistant output", |c| c.entries.len() == 3).await;
+    assert_eq!(
+        kinds(&streaming),
+        ["user:Ship it", "assistant:Working now.", "loading"]
+    );
+    world.client.link().stop();
+}

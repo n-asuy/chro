@@ -3984,7 +3984,11 @@ mod lifetime {
             })
         });
         draw(&clock, cx);
-        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.open_browser_tab(cx)));
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_browser_tab("about:blank".into(), cx)
+            })
+        });
         draw(&clock, cx);
         cx.update(|_, cx| {
             let shell = shell.read(cx);

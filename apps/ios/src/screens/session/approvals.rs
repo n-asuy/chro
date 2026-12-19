@@ -168,6 +168,7 @@ fn option_row(
 /// Applies a step of the question flow; the last answer responds.
 fn update_flow(
     screen: &mut SessionScreen,
+    window: Option<&mut Window>,
     change: impl FnOnce(&mut QuestionFlow) -> Option<ApprovalResponse>,
     cx: &mut Context<SessionScreen>,
 ) {
@@ -184,14 +185,21 @@ fn update_flow(
             .update(cx, |input, cx| input.set_content(other, cx));
     }
     if let Some(outcome) = outcome {
+        if let Some(window) = window {
+            window.blur(cx);
+        }
         screen.respond(approval_id, outcome, cx);
     }
     cx.notify();
 }
 
 /// Answers the current question with the Other field's text.
-pub fn submit_other(screen: &mut SessionScreen, cx: &mut Context<SessionScreen>) {
-    update_flow(screen, QuestionFlow::submit_other, cx);
+pub fn submit_other(
+    screen: &mut SessionScreen,
+    window: &mut Window,
+    cx: &mut Context<SessionScreen>,
+) {
+    update_flow(screen, Some(window), QuestionFlow::submit_other, cx);
 }
 
 /// The agent's AskUserQuestion, one question at a time.
@@ -233,7 +241,7 @@ pub fn question_card(
                 flow.is_selected(n),
                 false,
                 question.multi_select,
-                move |this, _, cx| update_flow(this, |flow| flow.pick(n), cx),
+                move |this, window, cx| update_flow(this, Some(window), |flow| flow.pick(n), cx),
                 cx,
             )
         })
@@ -257,9 +265,10 @@ pub fn question_card(
                     .justify_center()
                     .child(icon("arrow-right", 14., p.bg)),
             )
-            .on_click(
-                cx.listener(|this, _, _, cx| update_flow(this, QuestionFlow::submit_other, cx)),
-            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                update_flow(this, Some(window), QuestionFlow::submit_other, cx);
+            }))
             .into_any_element()
     } else {
         number_chip(
@@ -269,8 +278,13 @@ pub fn question_card(
             cx,
         )
     };
+    let other_input = screen.other_input.clone();
+    let other_focus = other_input.read(cx).focus_handle();
+    let press_input = other_input.clone();
     options.push(
         div()
+            .id("question-other-row")
+            .relative()
             .flex()
             .flex_row()
             .items_center()
@@ -281,14 +295,23 @@ pub fn question_card(
             .min_h(px(48.))
             .rounded(px(6.))
             .when(flow.is_other_selected(), |row| row.bg(p.bg80))
+            .child(crate::ui::long_press::long_press_target(
+                move |window, cx| {
+                    press_input.update(cx, |input, cx| input.open_edit_menu(window, cx));
+                },
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_style(TextStyle::new(15.).weight(500.).line_height(1.375))
-                    .child(screen.other_input.clone()),
+                    .child(other_input),
             )
             .child(trailing)
+            .on_click(move |_, window, cx| {
+                window.focus(&other_focus, cx);
+                window.request_virtual_keyboard();
+            })
             .into_any_element(),
     );
     let content = vec![
@@ -328,9 +351,10 @@ pub fn question_card(
             .pb(px(8.))
             .when(flow.shows_back(), |footer| {
                 footer.child(ghost("question-back", "Back", "arrow-left", true).on_click(
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         update_flow(
                             this,
+                            Some(window),
                             |flow| {
                                 flow.back();
                                 None
@@ -347,9 +371,11 @@ pub fn question_card(
                     .flex_row()
                     .gap(px(4.))
                     .child(
-                        ghost("question-skip", "Skip", "arrow-right", false).on_click(
-                            cx.listener(|this, _, _, cx| update_flow(this, QuestionFlow::skip, cx)),
-                        ),
+                        ghost("question-skip", "Skip", "arrow-right", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                update_flow(this, Some(window), QuestionFlow::skip, cx)
+                            },
+                        )),
                     )
                     .when(flow.shows_continue(), |buttons| {
                         let enabled = flow.can_continue();
@@ -371,8 +397,13 @@ pub fn question_card(
                                 .text_style(TextStyle::new(13.5).weight(500.))
                                 .child(flow.continue_title())
                                 .when(enabled, |b| {
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        update_flow(this, QuestionFlow::continue_multi, cx)
+                                    b.on_click(cx.listener(|this, _, window, cx| {
+                                        update_flow(
+                                            this,
+                                            Some(window),
+                                            QuestionFlow::continue_multi,
+                                            cx,
+                                        )
                                     }))
                                 }),
                         )
@@ -516,5 +547,5 @@ pub fn mcp_card(
 /// Picks option `n` of the current question, as a tap on its row does.
 #[cfg(test)]
 pub fn pick_for_tests(screen: &mut SessionScreen, n: usize, cx: &mut Context<SessionScreen>) {
-    update_flow(screen, |flow| flow.pick(n), cx);
+    update_flow(screen, None, |flow| flow.pick(n), cx);
 }

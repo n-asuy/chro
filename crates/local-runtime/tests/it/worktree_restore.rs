@@ -44,7 +44,8 @@ async fn reclaimed_session() -> Fixture {
     let pool = runtime.db().pool();
     let project = ProjectRecord::ensure_with_name_hint(pool, repo.to_string_lossy().as_ref(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let mut task = TaskRecord::new(project.id, "reclaimed", None);
     task.branch = Some(BRANCH.into());
     task.worktree_deleted = true;

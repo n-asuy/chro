@@ -22,8 +22,8 @@ use mobile_link::routes::{self, Scoped};
 use serde::Deserialize;
 use serde_json::Value;
 use server_contract::{
-    CommitRequest, DiscardFilesRequest, FileChangeStatus, GitStatusResponse, MergeTaskRunRequest,
-    RebaseTaskRunRequest, StageRequest, UnstageRequest,
+    CommitRequest, DiscardFilesRequest, FileChangeStatus, GitFailure, GitStatusResponse,
+    MergeTaskRunRequest, RebaseTaskRunRequest, StageRequest, UnstageRequest,
 };
 use tokio::sync::mpsc;
 
@@ -281,54 +281,49 @@ impl GitVerb {
     }
 }
 
-const PUSH_REJECT_HINTS: [&str; 5] = [
-    "fetch first",
-    "non-fast-forward",
-    "remote contains work",
-    "failed to push some refs",
-    "rejected",
-];
-
-const RULES: [(&[&str], &str); 12] = [
-    (&["authentication failed", "could not read username"], "Authentication failed. Check your credentials."),
-    (&["permission denied", "publickey"], "Permission denied. Check your SSH key or access."),
-    (&["repository not found"], "Repository not found. Check the remote URL."),
-    (&["could not read from remote repository", "no such remote"], "Unable to access the remote repository."),
-    (&["no upstream", "set upstream", "@{u}"], "No upstream branch set. Publish or set upstream."),
-    // Read before the broad "conflict" rule, which would otherwise claim it.
-    (&["nothing to merge"], "Already up to date. This branch has no changes left to merge."),
-    (&["no commits of its own yet"], "This session continues an earlier one and has no commits of its own yet. Rebasing now would only drop the point it continues from. Commit its work first, or start a new session on the base branch."),
-    (&["merge conflict", "rebase conflict", "conflict"], "Merge conflict detected. Resolve conflicts and retry."),
-    (&["rebase in progress"], "Rebase in progress. Resolve or abort before retrying."),
-    (&["not a git repository"], "This folder is not a Git repository."),
-    (&["could not resolve host", "failed to connect", "connection timed out", "unable to access"], "Network error. Check your connection."),
-    (&["local changes would be overwritten"], "Local changes would be overwritten. Commit or stash first."),
-];
-
-/// lib/git-error.ts `resolveGitError`: a failed git operation's message as a
-/// sentence the user can act on. The first matching rule wins; an unmatched
-/// message is quoted; an empty one names the verb.
-pub fn git_error_message(message: &str, verb: GitVerb) -> String {
-    let trimmed = message.trim();
-    let normalized = if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("bad request:") {
-        trimmed[12..].trim()
-    } else {
-        trimmed
-    };
-    let lower = normalized.to_lowercase();
-    if lower.contains("git push") && PUSH_REJECT_HINTS.iter().any(|h| lower.contains(h)) {
-        return "Remote has new changes. Pull before pushing.".into();
+/// The sentence for a failure the desktop named.
+fn failure_sentence(failure: GitFailure) -> &'static str {
+    match failure {
+        GitFailure::WorktreeDirty => {
+            "There are uncommitted changes. Commit or stash them, then try again."
+        }
+        GitFailure::MergeConflict => "Merge conflict detected. Resolve conflicts and retry.",
+        GitFailure::RebaseInProgress => "Rebase in progress. Resolve or abort before retrying.",
+        GitFailure::NothingToMerge => {
+            "Already up to date. This branch has no changes left to merge."
+        }
+        GitFailure::BranchesDiverged => {
+            "The base branch has new commits. Rebase first, then merge."
+        }
+        GitFailure::ForkHasNoCommits => {
+            "This session continues an earlier one and has no commits of its own yet. \
+             Rebasing now would only drop the point it continues from. Commit its work first, \
+             or start a new session on the base branch."
+        }
+        GitFailure::NotRepository => "This folder is not a Git repository.",
+        GitFailure::NoUpstream => "No upstream branch set. Publish or set upstream.",
+        GitFailure::PushRejected => "Remote has new changes. Pull before pushing.",
+        GitFailure::AuthFailed => "Authentication failed. Check your credentials.",
+        GitFailure::PermissionDenied => "Permission denied. Check your SSH key or access.",
+        GitFailure::RepositoryNotFound => "Repository not found. Check the remote URL.",
+        GitFailure::RemoteUnreachable => "Unable to access the remote repository.",
+        GitFailure::Network => "Network error. Check your connection.",
     }
-    if let Some((_, sentence)) = RULES
-        .iter()
-        .find(|(hints, _)| hints.iter().any(|h| lower.contains(h)))
-    {
-        return (*sentence).into();
+}
+
+/// A failed git operation as a sentence the user can act on: the failure the
+/// desktop named, else its message quoted, else the verb. The message is
+/// never searched for keywords; it may carry status wording such as
+/// "409 Conflict" that says nothing about Git.
+pub fn git_error_message(error: &ApiError, verb: GitVerb) -> String {
+    if let Some(failure) = error.git {
+        return failure_sentence(failure).into();
     }
-    if normalized.is_empty() {
+    let message = error.message.trim();
+    if message.is_empty() {
         verb.fallback().into()
     } else {
-        format!("Git error: {normalized}")
+        format!("Git error: {message}")
     }
 }
 
@@ -728,6 +723,7 @@ mod tests {
     use super::*;
     use crate::services::checkout::testing::*;
     use serde_json::json;
+    use server_contract::operator::ErrorCode;
     use std::collections::HashSet;
 
     #[test]
@@ -767,25 +763,34 @@ mod tests {
 
     #[test]
     fn git_errors_become_sentences() {
+        let named = |failure, message: &str| ApiError {
+            git: Some(failure),
+            ..ApiError::new(ErrorCode::GitConflict, message)
+        };
         assert_eq!(
-            git_error_message("Bad request: CONFLICT (content)", GitVerb::Rebase),
-            "Merge conflict detected. Resolve conflicts and retry."
+            git_error_message(
+                &named(
+                    GitFailure::WorktreeDirty,
+                    "worktree has uncommitted changes: a.rs"
+                ),
+                GitVerb::Merge
+            ),
+            "There are uncommitted changes. Commit or stash them, then try again."
         );
         assert_eq!(
-            git_error_message("git push failed: rejected (fetch first)", GitVerb::Push),
+            git_error_message(&named(GitFailure::PushRejected, ""), GitVerb::Push),
             "Remote has new changes. Pull before pushing."
         );
         assert_eq!(
-            git_error_message("nothing to merge, conflict free", GitVerb::Merge),
-            "Already up to date. This branch has no changes left to merge."
+            git_error_message(
+                &ApiError::new(ErrorCode::GitConflict, "HTTP 409 Conflict"),
+                GitVerb::Merge
+            ),
+            "Git error: HTTP 409 Conflict"
         );
         assert_eq!(
-            git_error_message("  ", GitVerb::Commit),
+            git_error_message(&ApiError::new(ErrorCode::Internal, "  "), GitVerb::Commit),
             "Failed to commit."
-        );
-        assert_eq!(
-            git_error_message("weird", GitVerb::Pull),
-            "Git error: weird"
         );
     }
 
@@ -866,8 +871,11 @@ mod tests {
                 ("POST", "/rpc/task-runs/r/git/push") => {
                     assert!(body.is_null());
                     reply(
-                        400,
-                        json!({"message": "git push: rejected (non-fast-forward)"}),
+                        409,
+                        json!({"error": {
+                            "message": "git command failed: ! [rejected] main -> main (non-fast-forward)",
+                            "git": "push_rejected"
+                        }}),
                     )
                 }
                 ("GET", "/rpc/task-runs/r/git/diff") => {
@@ -901,7 +909,7 @@ mod tests {
         service.stage(&scope, &["b.ts".into()]).await.unwrap();
         let refused = service.push(&scope).await.unwrap_err();
         assert_eq!(
-            git_error_message(&refused.message, GitVerb::Push),
+            git_error_message(&refused, GitVerb::Push),
             "Remote has new changes. Pull before pushing."
         );
         let changes = service.changes(&scope, Some("main")).await.unwrap();

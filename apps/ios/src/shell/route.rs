@@ -1,6 +1,6 @@
-//! The screens pushed above the workspace's left panel.
+//! The screens pushed above the workspace's root tabs.
 
-/// A pushed screen. The root of the stack is the left panel.
+/// A pushed screen. The root of the stack is the selected tab (`Tab`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     /// The project overview tab ("Home").

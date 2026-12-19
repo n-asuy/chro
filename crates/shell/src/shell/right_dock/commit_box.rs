@@ -13,6 +13,11 @@ const GENERATING_TOOLTIP: &str = "Generating commit message. Click to stop.";
 const STAGE_FIRST_TOOLTIP: &str = "Stage at least one file to generate a message";
 const CLEAR_FIRST_TOOLTIP: &str = "Clear the message to regenerate";
 
+/// The message's text area grows from this height to three lines, then
+/// scrolls. The input owns the limit: its scroll view is what clips the text.
+pub(in crate::shell) const MESSAGE_MIN_HEIGHT: f32 = 36.0;
+pub(in crate::shell) const MESSAGE_MAX_HEIGHT: f32 = 60.0;
+
 /// The repository state the commit box is drawn from.
 pub(super) struct CommitBoxModel {
     pub scope: backend_protocol::GitScope,
@@ -150,7 +155,7 @@ impl ChroShell {
                     Err(error) => {
                         let locale = shell.locale();
                         let message = crate::git_error::resolve_git_error(
-                            &error.to_string(),
+                            &error.into(),
                             locale.original_text(T::GitGenerateCommitMessageFailed),
                             locale,
                         );
@@ -213,8 +218,6 @@ impl ChroShell {
             format!("review-commit-message-{scope_key}"),
             field_node,
             input_chrome(&input, cx)
-                .min_h(px(44.0))
-                .max_h(px(64.0))
                 .pl(px(8.0))
                 .pr(px(30.0))
                 .py(px(4.0))
@@ -619,7 +622,7 @@ mod window_tests {
     fn finish_commit(
         shell: &Entity<ChroShell>,
         scope: backend_protocol::GitScope,
-        result: Result<(), String>,
+        result: Result<(), crate::git_error::GitError>,
         clock: &ManualClock,
         cx: &mut gpui::VisualTestContext,
     ) {
@@ -673,7 +676,10 @@ mod window_tests {
         finish_commit(
             &shell,
             scope,
-            Err("pre-commit hook failed".into()),
+            Err(crate::git_error::GitError {
+                failure: None,
+                message: "pre-commit hook failed".into(),
+            }),
             &clock,
             cx,
         );
@@ -682,6 +688,40 @@ mod window_tests {
         assert_eq!(press_commit(&shell, scope, cx), ["Fix the greeting"]);
         finish_commit(&shell, scope, Ok(()), &clock, cx);
         assert_eq!(message(&shell, cx), "", "a landed commit empties the field");
+    }
+
+    #[gpui::test]
+    fn a_long_message_scrolls_inside_the_field(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock.clone(), Default::default(), cx);
+        let cx = &mut window_cx;
+        let scope = open_source_control(&shell, &clock, cx);
+        let key = format!("review-commit-message-{}", review_scope_key(scope));
+        act(&shell, key, accesskit::Action::Focus, None, cx);
+        let long = "Add the phone directory script and the review skills. ".repeat(12);
+        type_message(&shell, scope, &long, &clock, cx);
+
+        let field = control(&shell, "Commit message", cx).bounds;
+        let commit = control(&shell, "Commit", cx).bounds;
+        let text = cx.update(|_, cx| {
+            shell.read(cx).review_commit_inputs[&scope]
+                .read(cx)
+                .viewport_bounds()
+        });
+        let text_bottom = f64::from(f32::from(text.bottom()));
+        assert!(
+            text_bottom <= field.y1 && text_bottom <= commit.y0,
+            "the text stays inside its field, above Commit: text {text:?} field {field:?} commit {commit:?}"
+        );
+        let offset = cx.update(|_, cx| {
+            shell.read(cx).review_commit_inputs[&scope]
+                .read(cx)
+                .scroll_offset()
+        });
+        assert!(
+            offset.y < px(0.0),
+            "the field scrolls to the caret at the end of the message: {offset:?}"
+        );
     }
 
     #[gpui::test]

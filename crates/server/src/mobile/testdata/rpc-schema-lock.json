@@ -267,6 +267,7 @@
           "dev_script": "null",
           "git_repo_path": "string",
           "id": "string",
+          "is_current_general": "boolean",
           "is_general": "boolean",
           "name": "string",
           "setup_script": "null",
@@ -276,6 +277,7 @@
       ]
     },
     "GET /rpc/projects/:project_id": {
+      "is_current_general": "boolean",
       "is_general": "boolean",
       "project": {
         "badge_color": "null",
@@ -713,6 +715,7 @@
         "dev_script": "null",
         "git_repo_path": "string",
         "id": "string",
+        "is_current_general": "boolean",
         "is_general": "boolean",
         "name": "string",
         "setup_script": "null",

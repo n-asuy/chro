@@ -2,6 +2,7 @@
 //! any other code a route or the device dispatcher answers with.
 use mobile_link::client::{LinkError, RawResponse};
 use server_contract::operator::ErrorCode;
+use server_contract::GitFailure;
 use std::fmt;
 
 /// An error code of the operator API, or any other code a route or the
@@ -34,6 +35,8 @@ impl ApiCode {
 pub struct ApiError {
     pub code: ApiCode,
     pub message: String,
+    /// Why the desktop refused a Git operation, when it said.
+    pub git: Option<GitFailure>,
 }
 
 impl fmt::Display for ApiError {
@@ -47,6 +50,7 @@ impl ApiError {
         Self {
             code: ApiCode::Known(code),
             message: message.into(),
+            git: None,
         }
     }
 
@@ -67,6 +71,7 @@ impl From<LinkError> for ApiError {
                 return Self {
                     code: ApiCode::parse(&rpc.code),
                     message: rpc.message,
+                    git: None,
                 }
             }
             LinkError::RequestTooLarge => ErrorCode::InvalidRequest,
@@ -92,6 +97,7 @@ pub fn envelope_result<T: serde::de::DeserializeOwned>(
             envelope.into_result().map_err(|e| ApiError {
                 code: ApiCode::Known(e.code),
                 message: e.message,
+                git: None,
             })
         }
         RawResponse::Text { status, text, .. } => Err(ApiError::new(

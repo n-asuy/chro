@@ -386,7 +386,9 @@ impl ChroShell {
             format!("Commit message ({} to commit)", secondary_shortcut("Enter")),
         );
         let target = cx.weak_entity();
-        input.update(cx, |input, _cx| {
+        input.update(cx, |input, cx| {
+            input.set_min_height(super::right_dock::MESSAGE_MIN_HEIGHT, cx);
+            input.set_max_height(super::right_dock::MESSAGE_MAX_HEIGHT, cx);
             input.set_on_submit(move |message, _window, cx| {
                 let message = message.to_string();
                 let _ = target.update(cx, |shell, cx| {

@@ -12,9 +12,6 @@ pub enum SessionCardStatus {
     Failed,
 }
 impl SessionCardStatus {
-    pub fn needs_user(self) -> bool {
-        self != Self::Running
-    }
     pub fn needs_answer(self) -> bool {
         matches!(self, Self::Waiting | Self::Failed)
     }

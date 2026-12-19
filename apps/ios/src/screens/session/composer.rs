@@ -42,11 +42,12 @@ impl SendControls {
 /// The conversation's parts of the composer, built each time it is drawn.
 pub fn parts(
     screen: &SessionScreen,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SessionScreen>,
 ) -> ComposerParts {
     let dictation = crate::bridge::dictation::Dictation::shared(cx);
-    let shown = screen.shown();
+    let shown = screen.effective_shown(cx);
+    let ime_open = window.insets().ime.bottom > px(0.);
     let composer = screen.composer.read(cx);
     // Words being dictated into this composer can be sent before they are in the draft.
     let dictation = dictation.read(cx);
@@ -60,7 +61,7 @@ pub fn parts(
         composer.is_uploading(),
     );
     ComposerParts {
-        header: super::queue::composer_header(screen, &shown, cx)
+        header: super::queue::composer_header(screen, &shown, ime_open, cx)
             .into_iter()
             .collect(),
         accessory: super::sheets::refs_button(screen, &shown, cx),

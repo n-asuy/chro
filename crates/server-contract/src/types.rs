@@ -190,7 +190,14 @@ pub struct Project {
     pub badge_color: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Holds general-purpose chats rather than a repository. Older builds
+    /// keyed their chats on other roots, so several projects can be General.
     pub is_general: bool,
+    /// The General project new chats are created in: the one keyed on this
+    /// server's chats root. Implies `is_general`. Clients pick a chat
+    /// destination by this flag, never by `is_general` alone.
+    #[serde(default)]
+    pub is_current_general: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

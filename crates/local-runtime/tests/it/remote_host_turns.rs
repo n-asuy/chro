@@ -89,6 +89,7 @@ fn on_host(s: &Setup, prompt: &str) -> StartExecutionSessionParams {
         resume_session_id: None,
         force_new_attempt: None,
         task_id: None,
+        create_task_id: None,
         executor_profile_id: None,
         image_ids: None,
         use_worktree: None,
@@ -517,7 +518,8 @@ async fn delegating_with_a_host_location_starts_the_child_on_the_host() {
     let project =
         db::models::ProjectRecord::ensure_with_name_hint(pool, &s.repo.to_string_lossy(), None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
     let parent = TaskRecord::new(project.id, "parent", None);
     parent.insert(pool).await.unwrap();
 

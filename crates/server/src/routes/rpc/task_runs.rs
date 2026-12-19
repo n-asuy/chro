@@ -232,6 +232,7 @@ async fn start_execution_session(
         resume_session_id: payload.resume_session_id.clone(),
         force_new_attempt: payload.force_new_attempt,
         task_id: payload.task_id.map(Into::into),
+        create_task_id: payload.create_task_id.map(Into::into),
         executor_profile_id: super::wire::request(payload.executor_profile_id.clone())?,
         image_ids: payload.image_ids.clone(),
         use_worktree: payload.use_worktree,
@@ -858,7 +859,7 @@ async fn get_task_run_with_task(
     Ok(Json(TaskRunTaskProjectResponse {
         task_run: super::wire::response(bundle.run)?,
         task: super::wire::response(bundle.task)?,
-        project: super::projects::resolve_project_list_item(state.pool(), bundle.project).await?,
+        project: super::projects::resolve_project_list_item(&state, bundle.project).await?,
     }))
 }
 

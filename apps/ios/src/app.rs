@@ -1,9 +1,11 @@
 //! The app's root: pairing, host choice, connecting, or the workspace.
 use crate::bridge::camera::{camera_access, CameraAccess, CameraPermission, QrScanner};
 use crate::launch::{LaunchOptions, Screen};
+use crate::screens::automations::AutomationsScreen;
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::screens::home::launcher::{LauncherKind, ProjectLauncherScreen};
 use crate::screens::home::pickers::ModelSheet;
+use crate::screens::inbox::InboxScreen;
 use crate::screens::onboarding::flow::{OnboardingFlow, Step};
 use crate::screens::onboarding::folder_picker::FolderPickerScreen;
 use crate::screens::session::SessionScreen;
@@ -16,18 +18,18 @@ use crate::services::conversation::ConversationService;
 use crate::services::pairing::{HostConnection, HostLinks, PairingError, PairingSource};
 use crate::shell::{
     FileLocation, FolderPickerContext, Navigator, PanelRoute, Route, ScreenFactory, Sheets, Shell,
-    Toasts,
+    Tab, TabBar, Toasts,
 };
 use crate::store::HostRecord;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::text_input::TextInput;
 use crate::ui::{
     self, footer, icon, label, nav_bar, sheet_header, sheet_menu, step_header, text, Action,
     BigButton, MenuItem,
 };
-use fluid_ui::text_input::TextInput;
 use gpui::{
-    div, prelude::*, px, AnyView, App, Context, Entity, IntoElement, SharedString, Task,
-    WeakEntity, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, IntoElement, SharedString,
+    Task, WeakEntity, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,7 +50,7 @@ pub struct AppRoot {
     links: HostLinks,
     shell: Shell,
     options: LaunchOptions,
-    /// The workspace's screens over the active desktop's left panel.
+    /// The workspace's screens over the active desktop's root tabs.
     navigator: Option<Entity<Navigator>>,
     /// The right dock's services and memory for the active desktop.
     panels: Option<Rc<Panels>>,
@@ -61,7 +63,7 @@ pub struct AppRoot {
     /// A `chro://pair` link: shown over everything until it pairs or is dismissed.
     link_code: Option<LinkCode>,
     watch: Option<Task<()>>,
-    /// The colour around the workspace's left panel (the safe areas), as its root screen paints it.
+    /// The colour above the workspace's root tab (the top safe area), as the tab paints it.
     left_panel_edge: Option<gpui::Hsla>,
     /// The active desktop's settings, flags and cloud sign-in; the guard keeps the sign-in read.
     system: Option<(SystemContext, KeepFresh)>,
@@ -188,6 +190,8 @@ impl AppRoot {
             Screen::HostList
             | Screen::HostMenu
             | Screen::List
+            | Screen::Inbox
+            | Screen::Automations
             | Screen::Palette
             | Screen::Home
             | Screen::NewSessionModel
@@ -431,13 +435,13 @@ impl AppRoot {
         let scale = self.options.motion_scale;
         let shell = self.shell.clone();
         let system = self.system();
+        let panels = self.panels.clone();
         self.navigator = self.links.active().map(|active| {
             let client = active.client.clone();
-            let left_panel: AnyView = cx
-                .new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, cx))
+            let tabs: AnyView = cx
+                .new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, panels, cx))
                 .into();
-            let navigator =
-                cx.new(|_| Navigator::new(left_panel, factory).with_motion_scale(scale));
+            let navigator = cx.new(|_| Navigator::new(tabs, factory).with_motion_scale(scale));
             cx.observe(&navigator, |_, _, cx| cx.notify()).detach();
             navigator
         });
@@ -587,7 +591,11 @@ impl Render for AppRoot {
             (Phase::Workspace, Some(navigator)) => navigator.clone().into_any_element(),
             (Phase::Connecting | Phase::Workspace, _) => self.connecting(cx).into_any_element(),
         };
-        // The left panel's own colour reaches the screen edges while it is on top.
+        // The workspace's stack pads its own screens at the bottom: the root
+        // tabs reach the window's edge, under their bar.
+        let stack_shown = self.phase() == Phase::Workspace && self.navigator.is_some();
+        let bottom = if stack_shown { px(0.) } else { insets.bottom };
+        // The root tab's own colour reaches the top edge while it is on top.
         let panel_on_top = self.phase() == Phase::Workspace
             && self
                 .navigator
@@ -605,13 +613,7 @@ impl Render for AppRoot {
             .font_family(crate::theme::FAMILY)
             .line_height(gpui::relative(crate::theme::NATURAL_LINE_HEIGHT))
             .text_color(p.fg)
-            .child(
-                div()
-                    .size_full()
-                    .pt(insets.top)
-                    .pb(insets.bottom)
-                    .child(content),
-            )
+            .child(div().size_full().pt(insets.top).pb(bottom).child(content))
             .child(crate::bridge::native::cover_marker(
                 self.shell.sheets.read(cx).is_presented(),
             ))
@@ -906,6 +908,7 @@ impl PairingScreen {
     fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.input.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
     }
 
     /// The code field, focused.
@@ -1175,8 +1178,12 @@ impl PairingScreen {
                 }),
                 cx,
             ))
-            .child(
+            .child({
+                let focus = self.input.read(cx).focus_handle();
+                let press_input = self.input.clone();
                 div()
+                    .id("pairing-code-field")
+                    .relative()
                     .mx(px(20.))
                     .mt(px(18.))
                     .min_h(px(48.))
@@ -1189,13 +1196,22 @@ impl PairingScreen {
                     .border_1()
                     .border_color(border)
                     .overflow_hidden()
+                    .child(crate::ui::long_press::long_press_target(
+                        move |window, cx| {
+                            press_input.update(cx, |input, cx| input.open_edit_menu(window, cx));
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .text_style(text::BODY)
                             .child(self.input.clone()),
-                    ),
-            )
+                    )
+                    .on_click(move |_, window, cx| {
+                        window.focus(&focus, cx);
+                        window.request_virtual_keyboard();
+                    })
+            })
             .when_some(failure, |screen, message| {
                 screen
                     .child(
@@ -1335,14 +1351,23 @@ fn instruction(number: u8, content: &'static str, cx: &App) -> impl IntoElement 
         )
 }
 
-/// The workspace's left panel, the root of its navigation stack: the session
-/// list (or the first-launch page when no project is open), onboarding while
-/// the desktop is not set up, and the refusal banner over a desktop that will
-/// not talk to this phone.
+/// The root of the workspace's navigation stack: the selected tab under the
+/// tab bar (or the first-launch page when no project is open), onboarding
+/// while the desktop is not set up, and the refusal banner over a desktop
+/// that will not talk to this phone.
 pub struct WorkspaceRoot {
     root: Entity<AppRoot>,
     workspace: Entity<Workspace>,
+    client: crate::services::Client,
+    panels: Option<Rc<Panels>>,
     list: Entity<SessionListScreen>,
+    /// The other tabs' screens, each built when its tab is first shown and
+    /// kept, so a tab is found as it was left.
+    inbox: Option<Entity<InboxScreen>>,
+    automations: Option<Entity<AutomationsScreen>>,
+    search: Option<AnyView>,
+    /// The bar, and the task that follows the taps on the system's one.
+    tab_bar: Option<(TabBar, Task<()>)>,
     onboarding: Onboarding,
     launch_applied: bool,
 }
@@ -1369,11 +1394,12 @@ impl WorkspaceRoot {
         client: crate::services::Client,
         shell: Shell,
         system: Option<SystemContext>,
+        panels: Option<Rc<Panels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&root, |_, _, cx| cx.notify()).detach();
         let workspace = cx.new(|cx| {
-            let mut workspace = Workspace::new(client, shell, cx);
+            let mut workspace = Workspace::new(client.clone(), shell, cx);
             workspace.system = system;
             workspace
         });
@@ -1383,10 +1409,81 @@ impl WorkspaceRoot {
         Self {
             root,
             workspace,
+            client,
+            panels,
             list,
+            inbox: None,
+            automations: None,
+            search: None,
+            tab_bar: None,
             onboarding: Onboarding::Unknown,
             launch_applied: false,
         }
+    }
+
+    /// The selected tab's screen.
+    fn tab_screen(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
+        match tab {
+            Tab::Sessions => self.list.clone().into(),
+            Tab::Inbox => {
+                let (workspace, client, panels) = (
+                    self.workspace.clone(),
+                    self.client.clone(),
+                    self.panels.clone(),
+                );
+                self.inbox
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| InboxScreen::new(workspace, client, panels, cx))
+                    })
+                    .clone()
+                    .into()
+            }
+            Tab::Automations => {
+                let workspace = self.workspace.clone();
+                self.automations
+                    .get_or_insert_with(|| cx.new(|cx| AutomationsScreen::new(workspace, cx)))
+                    .clone()
+                    .into()
+            }
+            Tab::Search => {
+                let workspace = self.workspace.downgrade();
+                self.search
+                    .get_or_insert_with(|| SearchPalette::view(workspace, window, cx))
+                    .clone()
+            }
+        }
+    }
+
+    /// The tab bar over the bottom of the selected tab.
+    fn tab_bar(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = self.workspace.downgrade();
+        let (bar, _) = self.tab_bar.get_or_insert_with(|| {
+            let (bar, mut taps) = TabBar::new(window);
+            let workspace = workspace.clone();
+            let follow = cx.spawn(async move |_, cx| {
+                use futures::StreamExt;
+                while let Some(index) = taps.next().await {
+                    let Some(tab) = Tab::from_index(index) else {
+                        continue;
+                    };
+                    if workspace
+                        .update(cx, |workspace, cx| workspace.select_tab(tab, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            (bar, follow)
+        });
+        let badges = self.workspace.read(cx).tab_badges();
+        let on_select = Rc::new(move |tab: Tab, _: &mut Window, cx: &mut App| {
+            workspace
+                .update(cx, |workspace, cx| workspace.select_tab(tab, cx))
+                .ok();
+        });
+        bar.element(tab, badges, on_select, window, cx)
+            .into_any_element()
     }
 
     /// Asks the desktop whether it is set up once it is connected; asking an
@@ -1458,6 +1555,7 @@ impl WorkspaceRoot {
                 cx.notify();
             });
         }
+        let workspace_entity = self.workspace.clone();
         let weak = self.workspace.downgrade();
         let first_project = self
             .workspace
@@ -1467,11 +1565,16 @@ impl WorkspaceRoot {
             .iter()
             .find(|p| !self.workspace.read(cx).is_scratch(&p.id))
             .map(|p| p.id.clone());
-        match options.screen {
+        // Defer outside `Navigator::render`'s draw pass so `Navigator` repaints immediately.
+        window.defer(cx, move |window, cx| match options.screen {
+            Some(Screen::Inbox) => {
+                workspace_entity.update(cx, |w, cx| w.select_tab(Tab::Inbox, cx));
+            }
+            Some(Screen::Automations) => {
+                workspace_entity.update(cx, |w, cx| w.select_tab(Tab::Automations, cx));
+            }
             Some(Screen::Palette) => {
-                let view = SearchPalette::view(weak, window, cx);
-                let sheets = self.workspace.read(cx).shell.sheets.clone();
-                sheets.update(cx, |sheets, cx| sheets.present(view, true, cx));
+                workspace_entity.update(cx, |w, cx| w.select_tab(Tab::Search, cx));
             }
             Some(Screen::Home) => {
                 if let Some(project_id) = first_project {
@@ -1490,14 +1593,14 @@ impl WorkspaceRoot {
                     window,
                     cx,
                 );
-                let model = self.workspace.update(cx, |w, cx| w.draft(&project_id, cx));
+                let model = workspace_entity.update(cx, |w, cx| w.draft(&project_id, cx));
                 let view = ModelSheet::view(model, weak, cx);
-                let sheets = self.workspace.read(cx).shell.sheets.clone();
+                let sheets = workspace_entity.read(cx).shell.sheets.clone();
                 sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
             }
             Some(Screen::NewChat) => {
                 let target = weak.clone();
-                self.workspace.update(cx, |w, cx| {
+                workspace_entity.update(cx, |w, cx| {
                     w.open_scratch_chat(
                         move |project_id, window, cx| {
                             store::reset(
@@ -1536,11 +1639,12 @@ impl WorkspaceRoot {
                 | Screen::Skills,
             )
             | None => {}
-        }
+        });
     }
 
-    /// Tells the root which colour surrounds this screen: the list's panel
-    /// grey, or the page background of onboarding and the first-launch page.
+    /// Tells the root which colour is above this screen: the session list's
+    /// panel grey, or the page background of the other tabs, onboarding and
+    /// the first-launch page.
     fn report_edge(&self, refused: bool, cx: &mut Context<Self>) {
         let p = cx.palette();
         let shows_list = match self.onboarding {
@@ -1548,7 +1652,8 @@ impl WorkspaceRoot {
             _ => refused,
         } && {
             let workspace = self.workspace.read(cx);
-            !(workspace.is_loaded() && workspace.projects().open_projects.is_empty())
+            workspace.tab() == Tab::Sessions
+                && !(workspace.is_loaded() && workspace.projects().open_projects.is_empty())
         };
         let edge = if shows_list { p.muted } else { p.bg };
         if self.root.read(cx).left_panel_edge != Some(edge) {
@@ -1575,7 +1680,7 @@ impl WorkspaceRoot {
             .justify_center()
             .px(px(28.))
             .bg(p.bg)
-            .child(crate::ui::glyphs::chro_symbol(48.))
+            .child(crate::ui::glyphs::chro_symbol(48., p.fg))
             .child(
                 div()
                     .pt(px(14.))
@@ -1623,19 +1728,33 @@ impl Render for WorkspaceRoot {
         self.check_onboarding(connection, cx);
         let refused = connection.is_refused();
         self.report_edge(refused, cx);
+        // Pages without the tab bar end above the home indicator and the keyboard.
+        let bottom = window.insets().effective().bottom;
+        let page = |content: AnyElement| div().size_full().pb(bottom).child(content);
+        let mut bar = None;
         let body = match &self.onboarding {
-            Onboarding::Needed(flow) if !refused => flow.clone().into_any_element(),
+            Onboarding::Needed(flow) if !refused => page(flow.clone().into_any_element()),
             // A refusal shows over the workspace, which it keeps read-only.
             Onboarding::Unknown | Onboarding::Checking { .. } if !refused => {
-                div().size_full().bg(p.bg).into_any_element()
+                div().size_full().bg(p.bg)
             }
             _ => {
                 self.apply_launch_screen(window, cx);
-                let workspace = self.workspace.read(cx);
-                if workspace.is_loaded() && workspace.projects().open_projects.is_empty() {
-                    self.first_launch(cx).into_any_element()
+                let (tab, no_project) = {
+                    let workspace = self.workspace.read(cx);
+                    (
+                        workspace.tab(),
+                        workspace.is_loaded() && workspace.projects().open_projects.is_empty(),
+                    )
+                };
+                if no_project {
+                    page(self.first_launch(cx).into_any_element()).bg(p.bg)
                 } else {
-                    self.list.clone().into_any_element()
+                    // A desktop that refuses the phone leaves nothing to switch to.
+                    if !refused {
+                        bar = Some(self.tab_bar(tab, window, cx));
+                    }
+                    div().size_full().child(self.tab_screen(tab, window, cx))
                 }
             }
         };
@@ -1643,6 +1762,7 @@ impl Render for WorkspaceRoot {
             .relative()
             .size_full()
             .child(body)
+            .children(bar)
             .when(refused, |screen| {
                 screen
                     // The workspace stays visible but takes no touches.

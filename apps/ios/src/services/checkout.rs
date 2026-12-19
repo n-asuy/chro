@@ -357,23 +357,19 @@ fn unexpected(_: serde_json::Error) -> ApiError {
     ApiError::new(ErrorCode::Internal, "Unexpected response from the desktop.")
 }
 
-/// The text of an error answer, as the desktop shows it (`desktopFetch` throws the body text).
+/// The text of an error answer, as the desktop shows it, with the Git
+/// failure the desktop named.
 pub fn refusal(response: &RawResponse) -> ApiError {
     let status = response.status();
-    let text = match response {
-        RawResponse::Text { text, .. } => text.clone(),
-        RawResponse::Json { body, .. } => match body {
-            Value::Null => String::new(),
-            Value::String(text) => text.clone(),
-            Value::Object(object) => object
-                .get("message")
-                .or_else(|| object.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| body.to_string()),
-            other => other.to_string(),
-        },
-        RawResponse::Binary { .. } => String::new(),
+    let (text, git) = match response {
+        RawResponse::Text { text, .. } => (text.clone(), None),
+        RawResponse::Json { body, .. } => {
+            match serde_json::from_value::<server_contract::RpcErrorBody>(body.clone()) {
+                Ok(refusal) => (refusal.error.message, refusal.error.git),
+                Err(_) => (body_text(body), None),
+            }
+        }
+        RawResponse::Binary { .. } => (String::new(), None),
     };
     let text = if text.trim().is_empty() {
         format!("Request failed with status {status}")
@@ -391,6 +387,21 @@ pub fn refusal(response: &RawResponse) -> ApiError {
     ApiError {
         code: ApiCode::Known(code),
         message: text,
+        git,
+    }
+}
+
+fn body_text(body: &Value) -> String {
+    match body {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Object(object) => object
+            .get("message")
+            .or_else(|| object.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| body.to_string()),
+        other => other.to_string(),
     }
 }
 
@@ -681,5 +692,19 @@ mod tests {
             body: Value::Null,
         });
         assert_eq!(empty.message, "Request failed with status 500");
+    }
+
+    #[test]
+    fn a_git_refusal_keeps_the_failure_the_desktop_named() {
+        let error = refusal(&RawResponse::Json {
+            status: 409,
+            body: json!({"error": {
+                "message": "worktree has uncommitted changes: a.rs",
+                "git": "worktree_dirty"
+            }}),
+        });
+        assert!(error.is(ErrorCode::GitConflict));
+        assert_eq!(error.message, "worktree has uncommitted changes: a.rs");
+        assert_eq!(error.git, Some(server_contract::GitFailure::WorktreeDirty));
     }
 }

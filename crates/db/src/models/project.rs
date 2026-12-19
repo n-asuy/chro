@@ -39,6 +39,14 @@ pub struct ProjectRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A project [`ProjectRecord::ensure_with_name_hint`] found or registered.
+#[derive(Debug, Clone)]
+pub struct EnsuredProject {
+    pub project: ProjectRecord,
+    /// Whether this call inserted the row (rather than finding it).
+    pub created: bool,
+}
+
 /// Preset palette names the client resolves to theme-aware CSS variables.
 /// Stored verbatim so a preset keeps adapting to light/dark; custom picks are
 /// stored as concrete hex instead.
@@ -137,14 +145,18 @@ impl ProjectRecord {
             .await
     }
 
-    /// Ensure a project exists for the repository path, creating it if necessary.
+    /// Ensure a project exists for the repository path, creating it if
+    /// necessary, and say which happened.
     pub async fn ensure_with_name_hint(
         pool: &Pool<Sqlite>,
         git_repo_path: &str,
         name_hint: Option<&str>,
-    ) -> Result<Self, sqlx::Error> {
+    ) -> Result<EnsuredProject, sqlx::Error> {
         if let Some(existing) = Self::find_by_git_repo_path(pool, git_repo_path).await? {
-            return Ok(existing);
+            return Ok(EnsuredProject {
+                project: existing,
+                created: false,
+            });
         }
 
         let resolved_name = name_hint
@@ -160,7 +172,10 @@ impl ProjectRecord {
 
         let project = ProjectRecord::new(resolved_name, git_repo_path.to_string());
         project.insert(pool).await?;
-        Ok(project)
+        Ok(EnsuredProject {
+            project,
+            created: true,
+        })
     }
 
     /// Persist the project row with every column as given.
@@ -242,15 +257,16 @@ impl ProjectRecord {
 
     /// Mark a project as backing general-purpose chats. Idempotent, and atomic
     /// per statement so concurrent registrations cannot drop each other.
+    /// Returns whether the project was not registered before.
     pub async fn register_general_project(
         pool: &Pool<Sqlite>,
         id: Uuid,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         sqlx::query("INSERT INTO app_meta (key, value) VALUES (?, json_array()) ON CONFLICT(key) DO NOTHING")
             .bind(GENERAL_PROJECT_IDS_KEY)
             .execute(pool)
             .await?;
-        sqlx::query(
+        let registered = sqlx::query(
             "UPDATE app_meta SET value = json_insert(value, '$[#]', ?2)
              WHERE key = ?1
                AND NOT EXISTS (SELECT 1 FROM json_each(app_meta.value) WHERE json_each.value = ?2)",
@@ -258,8 +274,9 @@ impl ProjectRecord {
         .bind(GENERAL_PROJECT_IDS_KEY)
         .bind(id.to_string())
         .execute(pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        Ok(registered > 0)
     }
 
     /// Register chats-root rows created before the registry existed: every
@@ -351,7 +368,8 @@ mod tests {
         let pool = migrated_pool().await;
         let project = ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         assert!(project.badge_color.is_none());
 
         let updated = ProjectRecord::set_badge_color(&pool, project.id, Some("#8a6ad2"))
@@ -366,6 +384,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensuring_says_whether_it_registered_the_project() {
+        let pool = migrated_pool().await;
+        let first = ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
+            .await
+            .unwrap();
+        let again = ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", Some("Other"))
+            .await
+            .unwrap();
+        assert!(first.created);
+        assert!(!again.created);
+        assert_eq!(again.project.id, first.project.id);
+    }
+
+    #[tokio::test]
     async fn general_registry_roundtrip_is_idempotent() {
         let pool = migrated_pool().await;
         assert!(ProjectRecord::general_project_ids(&pool)
@@ -375,15 +407,15 @@ mod tests {
 
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
-        ProjectRecord::register_general_project(&pool, first)
+        assert!(ProjectRecord::register_general_project(&pool, first)
             .await
-            .unwrap();
-        ProjectRecord::register_general_project(&pool, first)
+            .unwrap());
+        assert!(!ProjectRecord::register_general_project(&pool, first)
             .await
-            .unwrap();
-        ProjectRecord::register_general_project(&pool, second)
+            .unwrap());
+        assert!(ProjectRecord::register_general_project(&pool, second)
             .await
-            .unwrap();
+            .unwrap());
 
         let ids = ProjectRecord::general_project_ids(&pool).await.unwrap();
         assert_eq!(ids, HashSet::from([first, second]));
@@ -406,21 +438,25 @@ mod tests {
             Some("General"),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .project;
         let gpui = ProjectRecord::ensure_with_name_hint(
             &pool,
             "/checkouts/b/dev_assets/chats",
             Some("General"),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .project;
         let repo = ProjectRecord::ensure_with_name_hint(&pool, "/work/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let decoy =
             ProjectRecord::ensure_with_name_hint(&pool, "/work/general-repo", Some("General"))
                 .await
-                .unwrap();
+                .unwrap()
+                .project;
 
         ProjectRecord::adopt_legacy_general_projects(&pool)
             .await

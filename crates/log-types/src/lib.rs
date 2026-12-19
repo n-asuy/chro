@@ -54,6 +54,10 @@ pub enum UiEventKind {
     /// Settings changed outside the app's own settings screens (`chro
     /// settings set`); windows reload them.
     SettingsChanged,
+    /// A project was registered or one of its listed fields changed, by any
+    /// client (`chro project add`, a session started in a new folder);
+    /// windows reload the project list.
+    ProjectsChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

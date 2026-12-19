@@ -264,7 +264,7 @@ impl OnboardingFlow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(glyphs::chro_symbol(36.)),
+                            .child(glyphs::chro_symbol(36., p.fg)),
                     )
                     .child(
                         div()

@@ -140,6 +140,7 @@ fn stop_during_atomic_creation_cancels_the_created_run_without_a_second_send() {
             crate::services::suites::http_backend(format!("http://{address}")),
             api.clone(),
             Some(tab),
+            None,
             "/tmp/project".into(),
             RunPromptRequest {
                 prompt: "first turn".into(),
@@ -280,6 +281,7 @@ fn assert_queued_first_prompt_survives_stop(during_project_resolution: bool) {
         api.enqueue_prompt(QueuedPrompt {
             origin_tab: Some(tab),
             task_id: None,
+            create_task_id: None,
             project_id: (!during_project_resolution).then_some(project_id),
             project_path: during_project_resolution.then(|| "/tmp/project".into()),
             title: "first turn".into(),
@@ -418,6 +420,7 @@ fn detail_free_session_failures_reach_the_localized_fallback() {
                     client.clone(),
                     api.clone(),
                     tab,
+                    None,
                     "/tmp/project".into(),
                     request,
                 )
@@ -532,4 +535,131 @@ fn initial_ui_state_failure_stays_unloaded_and_retries() {
             >= 2
     );
     driver.abort();
+}
+
+fn project(id: u128, name: &str) -> backend_protocol::Project {
+    let at = Utc.with_ymd_and_hms(2026, 12, 17, 0, 0, 0).unwrap();
+    backend_protocol::Project {
+        id: ProjectId::from_uuid(Uuid::from_u128(id)),
+        slug: Some(format!("slug{id}")),
+        name: name.into(),
+        git_repo_path: format!("/work/{name}"),
+        setup_script: None,
+        dev_script: None,
+        cleanup_script: None,
+        copy_files: None,
+        badge_color: None,
+        created_at: at,
+        updated_at: at,
+        is_general: false,
+        is_current_general: false,
+    }
+}
+
+fn projects_response(projects: &[backend_protocol::Project]) -> ui_core::host::Response {
+    ui_core::host::Response {
+        status: 200,
+        content_type: Some("application/json".into()),
+        revision: None,
+        body: serde_json::to_vec(&serde_json::json!({ "projects": projects })).unwrap(),
+    }
+}
+
+/// A window loads the project list when it opens. A project registered
+/// afterwards from elsewhere (`chro project add`, another window) joins the
+/// list when the runtime announces it on the app event bus, without the
+/// window reopening, so `chro desktop open project:<id>` finds it.
+#[test]
+fn a_project_registered_while_the_window_is_open_joins_its_list() {
+    use super::scripted_transport::ScriptedTransport;
+    let mut runtime = rt::testing::TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    transport.hold.set(true);
+    let app_events = transport.accept();
+    let client = backend::Backend::new(transport.clone());
+    let (api, _feeds) = SharedApiState::new();
+    rt::spawn(app_event_driver::drive_app_events(
+        client.clone(),
+        api.clone(),
+    ));
+    runtime.settle();
+    assert_eq!(transport.opened_count(), 1, "the app event bus is open");
+    // The task stream is left unanswered: projects load on their own.
+    rt::spawn(session_driver::drive_task_feed(client, api.clone()));
+    runtime.settle();
+
+    let names = |api: &SharedApiState| {
+        api.projects()
+            .iter()
+            .map(|project| project.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        transport.requests.borrow().len(),
+        1,
+        "the list loads at launch"
+    );
+    transport.answer(projects_response(&[project(1, "opened")]));
+    runtime.settle();
+    assert_eq!(names(&api), ["opened"]);
+
+    app_events.json(serde_json::json!({
+        "type": "ui_event",
+        "payload": { "kind": "projects_changed" }
+    }));
+    runtime.settle();
+    assert_eq!(
+        transport.requests.borrow().len(),
+        2,
+        "the announcement reloads the list"
+    );
+    transport.answer(projects_response(&[
+        project(1, "opened"),
+        project(2, "added-from-cli"),
+    ]));
+    runtime.settle();
+    assert_eq!(names(&api), ["opened", "added-from-cli"]);
+}
+
+/// A change announced while the list is loading is not lost to the answer
+/// already on its way: the list is read once more after it.
+#[test]
+fn a_project_change_announced_during_a_load_is_read_after_it() {
+    use super::scripted_transport::ScriptedTransport;
+    let mut runtime = rt::testing::TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    transport.hold.set(true);
+    let app_events = transport.accept();
+    let client = backend::Backend::new(transport.clone());
+    let (api, _feeds) = SharedApiState::new();
+    rt::spawn(app_event_driver::drive_app_events(
+        client.clone(),
+        api.clone(),
+    ));
+    runtime.settle();
+    rt::spawn(session_driver::drive_task_feed(client, api.clone()));
+    runtime.settle();
+    for _ in 0..3 {
+        app_events.json(serde_json::json!({
+            "type": "ui_event",
+            "payload": { "kind": "projects_changed" }
+        }));
+    }
+    runtime.settle();
+    assert_eq!(transport.requests.borrow().len(), 1, "one load at a time");
+
+    transport.answer(projects_response(&[project(1, "opened")]));
+    runtime.settle();
+    assert_eq!(
+        transport.requests.borrow().len(),
+        2,
+        "the announcements are read by one more load"
+    );
+    transport.answer(projects_response(&[
+        project(1, "opened"),
+        project(2, "added-from-cli"),
+    ]));
+    runtime.settle();
+    assert_eq!(api.projects().len(), 2);
+    assert_eq!(transport.requests.borrow().len(), 2);
 }

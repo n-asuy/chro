@@ -4,13 +4,15 @@
 //! around it. The keyboard, IME composition and the iOS delete key reach it
 //! through the platform input handler; on macOS a few editing keys are bound
 //! for the development window.
+use crate::bridge::edit_menu::{self, EditAction, EditMenuSpec};
 use crate::theme::ThemeExt;
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds,
-    ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, IntoElement,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, ScrollEvent,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    Hitbox, HitboxBehavior, Hsla, IntoElement, KeyBinding, LayoutId, LongPressEvent, MouseButton,
+    MouseDownEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun,
+    TouchPhase, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use std::ops::Range;
 use std::rc::Rc;
@@ -101,13 +103,13 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         self.content = content.into();
-        let mut caret = caret.min(self.content.len());
-        while !self.content.is_char_boundary(caret) {
-            caret -= 1;
-        }
+        let caret = self.clamp_boundary(caret);
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
+        if self.content.is_empty() {
+            self.lines.clear();
+        }
         self.reveal_caret = true;
         self.native_dirty = true;
         cx.notify();
@@ -148,14 +150,111 @@ impl TextArea {
         self.focus_handle.clone()
     }
 
+    /// Focuses the field, opens the virtual keyboard, and presents the native
+    /// iOS edit menu (`Cut` / `Copy` / `Paste` / `Select All`) over the caret
+    /// or current selection.
+    pub fn open_edit_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enabled {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        window.request_virtual_keyboard();
+        let target = self.menu_target_bounds();
+        let range = self.sanitize_range(self.selected_range.clone());
+        let spec = EditMenuSpec {
+            target,
+            can_cut: !range.is_empty(),
+            can_copy: !range.is_empty(),
+            can_paste: edit_menu::clipboard_has_text(cx),
+            can_select_all: !self.content.is_empty() && range != (0..self.content.len()),
+        };
+        let weak = cx.entity().downgrade();
+        edit_menu::present(spec, window, cx, move |action, window, cx| {
+            weak.update(cx, |this, cx| this.apply_edit_action(action, window, cx))
+                .ok();
+        });
+    }
+
+    fn apply_edit_action(
+        &mut self,
+        action: EditAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        match action {
+            EditAction::Cut => self.cut(&Cut, window, cx),
+            EditAction::Copy => self.copy(&Copy, window, cx),
+            EditAction::Paste => {
+                if let Some(text) = edit_menu::read_clipboard_text(cx) {
+                    self.replace(None, &text, window, cx);
+                }
+            }
+            EditAction::SelectAll => {
+                self.selected_range = 0..self.content.len();
+                self.selection_reversed = false;
+                window.notify_text_selection_changed(&self.focus_handle);
+                cx.notify();
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    weak.update(cx, |this, cx| this.open_edit_menu(window, cx))
+                        .ok();
+                });
+            }
+        }
+    }
+
+    fn menu_target_bounds(&self) -> Bounds<Pixels> {
+        let Some(bounds) = self.bounds else {
+            return Bounds::new(point(px(0.), px(0.)), size(px(2.), self.line_height));
+        };
+        let range = self.sanitize_range(self.selected_range.clone());
+        let start = self
+            .position_for_index(range.start)
+            .unwrap_or_else(|| point(px(0.), px(0.)));
+        let end = self.position_for_index(range.end).unwrap_or(start);
+        if (end.y - start.y).abs() > px(1.) {
+            return Bounds::new(
+                bounds.origin + point(px(0.), start.y),
+                size(
+                    bounds.size.width.max(px(2.)),
+                    (end.y - start.y) + self.line_height,
+                ),
+            );
+        }
+        let from = start.x.min(end.x).max(px(0.));
+        let to = start.x.max(end.x).max(from + px(2.));
+        Bounds::from_corners(
+            bounds.origin + point(from, start.y),
+            bounds.origin + point(to, start.y + self.line_height),
+        )
+    }
+
+    fn is_near_caret(&self, position: Point<Pixels>) -> bool {
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
+        let caret = self
+            .position_for_index(self.cursor())
+            .unwrap_or_else(|| point(px(0.), px(0.)));
+        let caret_point = bounds.origin + point(caret.x, caret.y + self.line_height * 0.5);
+        (position.x - caret_point.x).abs() <= px(24.)
+            && (position.y - caret_point.y).abs() <= self.line_height + px(16.)
+    }
+
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_caret = true;
         self.native_dirty = false;
+        edit_menu::dismiss(window);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
         if let Some(handler) = self.on_change.clone() {
             let content = self.content.clone();
-            handler(&content, window, cx);
+            window.defer(cx, move |window, cx| {
+                handler(&content, window, cx);
+            });
         }
     }
 
@@ -167,7 +266,22 @@ impl TextArea {
         }
     }
 
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        let mut offset = offset.min(self.content.len());
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    fn sanitize_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.clamp_boundary(range.start);
+        let end = self.clamp_boundary(range.end).max(start);
+        start..end
+    }
+
     fn previous_boundary(&self, offset: usize) -> usize {
+        let offset = self.clamp_boundary(offset);
         self.content[..offset]
             .char_indices()
             .next_back()
@@ -175,6 +289,7 @@ impl TextArea {
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
+        let offset = self.clamp_boundary(offset);
         self.content[offset..]
             .chars()
             .next()
@@ -192,10 +307,15 @@ impl TextArea {
         if !self.enabled {
             return;
         }
-        let range = range
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = self.sanitize_range(
+            range
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
         self.content.replace_range(range.clone(), text);
+        if self.content.is_empty() {
+            self.lines.clear();
+        }
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
@@ -254,16 +374,15 @@ impl TextArea {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = edit_menu::read_clipboard_text(cx) {
             self.replace(None, &text, window, cx);
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_owned(),
-            ));
+        let range = self.sanitize_range(self.selected_range.clone());
+        if !range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_owned()));
         }
     }
 
@@ -283,18 +402,53 @@ impl TextArea {
         if !self.enabled {
             return;
         }
+        let was_focused = self.focus_handle.is_focused(window);
+        let old_selection = self.sanitize_range(self.selected_range.clone());
+        let old_cursor = self.clamp_boundary(self.cursor());
+
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
         let at = self.index_for_point(event.position);
+        let tapped_active_selection = !old_selection.is_empty() && old_selection.contains(&at);
+        let tapped_focused_caret = was_focused
+            && old_selection.is_empty()
+            && (self.content.is_empty()
+                || (at == old_cursor && self.is_near_caret(event.position)));
+        if was_focused && (tapped_active_selection || tapped_focused_caret) {
+            self.open_edit_menu(window, cx);
+            return;
+        }
+        edit_menu::dismiss(window);
         self.selected_range = at..at;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
+    fn on_long_press(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let at = self.index_for_point(position);
+        let selection = self.sanitize_range(self.selected_range.clone());
+        if selection.is_empty() || !selection.contains(&at) {
+            self.selected_range = at..at;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+        self.open_edit_menu(window, cx);
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(window.line_height());
         if self.max_lines.is_some() && delta.y != px(0.) {
+            edit_menu::dismiss(window);
             self.scroll_top = (self.scroll_top - delta.y).max(px(0.));
             self.reveal_caret = false;
             cx.stop_propagation();
@@ -304,6 +458,9 @@ impl TextArea {
 
     /// The content offset nearest a window point.
     fn index_for_point(&self, position: Point<Pixels>) -> usize {
+        if self.content.is_empty() {
+            return 0;
+        }
         let Some(bounds) = self.bounds else {
             return self.content.len();
         };
@@ -316,7 +473,7 @@ impl TextArea {
             .find(|l| l.top <= local.y)
             .or(self.lines.first())
         else {
-            return 0;
+            return self.content.len();
         };
         let within = point(local.x, local.y - shaped.top);
         let index = match shaped
@@ -325,15 +482,17 @@ impl TextArea {
         {
             Ok(i) | Err(i) => i,
         };
-        shaped.start + index.min(shaped.line.len())
+        self.clamp_boundary(shaped.start + index.min(shaped.line.len()))
     }
 
     /// The caret's top-left for a content offset, relative to the field.
     fn position_for_index(&self, offset: usize) -> Option<Point<Pixels>> {
+        if self.content.is_empty() || self.lines.is_empty() {
+            return Some(point(px(0.), -self.scroll_top));
+        }
         let shaped = self.lines.iter().rev().find(|l| l.start <= offset)?;
-        let position = shaped
-            .line
-            .position_for_index(offset - shaped.start, self.line_height)?;
+        let within = (offset - shaped.start).min(shaped.line.len());
+        let position = shaped.line.position_for_index(within, self.line_height)?;
         Some(point(position.x, position.y + shaped.top - self.scroll_top))
     }
 
@@ -349,7 +508,7 @@ impl TextArea {
     }
 
     fn utf8_to_utf16(&self, offset: usize) -> usize {
-        self.content[..offset.min(self.content.len())]
+        self.content[..self.clamp_boundary(offset)]
             .chars()
             .map(char::len_utf16)
             .sum()
@@ -394,7 +553,7 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.sanitize_range(self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_owned())
     }
@@ -443,11 +602,16 @@ impl EntityInputHandler for TextArea {
         if !self.enabled {
             return;
         }
-        let range = range_utf16
-            .map(|r| self.range_from_utf16(&r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = self.sanitize_range(
+            range_utf16
+                .map(|r| self.range_from_utf16(&r))
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
         self.content.replace_range(range.clone(), text);
+        if self.content.is_empty() {
+            self.lines.clear();
+        }
         self.marked_range = (!text.is_empty()).then(|| range.start..range.start + text.len());
         // IME selection coordinates are relative to the inserted text.
         let in_text = |utf16: usize| {
@@ -461,8 +625,13 @@ impl EntityInputHandler for TextArea {
             text.len()
         };
         self.selected_range = new_selected_range_utf16
-            .map(|s| range.start + in_text(s.start)..range.start + in_text(s.end))
+            .map(|s| {
+                let start = in_text(s.start);
+                let end = in_text(s.end).max(start);
+                range.start + start..range.start + end
+            })
             .unwrap_or(range.start + text.len()..range.start + text.len());
+        self.selection_reversed = false;
         self.changed(window, cx);
     }
 
@@ -578,10 +747,12 @@ struct TextAreaElement {
 
 struct Prepaint {
     lines: Vec<ShapedLine>,
+    is_placeholder: bool,
     line_height: Pixels,
     scroll_top: Pixels,
     quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
+    hitbox: Hitbox,
 }
 
 /// The height of shaped lines: each at least one line tall.
@@ -636,14 +807,18 @@ fn display_runs(
         strikethrough: None,
     };
     let runs = match (&area.marked_range, area.content.is_empty()) {
-        (Some(marked), false) => [
-            run(marked.start, false),
-            run(marked.end - marked.start, true),
-            run(text.len() - marked.end, false),
-        ]
-        .into_iter()
-        .filter(|r| r.len > 0)
-        .collect(),
+        (Some(marked), false) => {
+            let start = marked.start.min(text.len());
+            let end = marked.end.clamp(start, text.len());
+            [
+                run(start, false),
+                run(end - start, true),
+                run(text.len() - end, false),
+            ]
+            .into_iter()
+            .filter(|r| r.len > 0)
+            .collect()
+        }
         _ => vec![run(text.len(), false)],
     };
     (text, runs)
@@ -788,12 +963,16 @@ impl Element for TextAreaElement {
                 quads.push(fill(rect, highlight));
             }
         }
+        let is_placeholder = area.content.is_empty();
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         Prepaint {
             lines,
+            is_placeholder,
             line_height,
             scroll_top,
             quads,
             caret,
+            hitbox,
         }
     }
 
@@ -820,6 +999,20 @@ impl Element for TextAreaElement {
                 ElementInputHandler::new(bounds, self.area.clone()),
                 cx,
             );
+            let hitbox = prepaint.hitbox.clone();
+            let entity = self.area.clone();
+            window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.phase == TouchPhase::Started
+                    && !window.default_prevented()
+                    && hitbox.is_hovered(window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let position = event.position;
+                    entity.update(cx, |area, cx| area.on_long_press(position, window, cx));
+                }
+            });
         }
         let scroll_top = prepaint.scroll_top;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -845,7 +1038,12 @@ impl Element for TextAreaElement {
                 }
             }
         });
-        let lines = std::mem::take(&mut prepaint.lines);
+        let lines = if prepaint.is_placeholder {
+            prepaint.lines.clear();
+            Vec::new()
+        } else {
+            std::mem::take(&mut prepaint.lines)
+        };
         let line_height = prepaint.line_height;
         self.area.update(cx, |area, _| {
             area.lines = lines;
@@ -1022,6 +1220,21 @@ mod tests {
             assert!(area.focus_handle().is_focused(window));
             assert!(area.accepts_text_input(window, cx));
             assert_eq!(area.text_length_utf16(window, cx), Some(0));
+            assert_eq!(
+                area.selected_range(),
+                0..0,
+                "tapping over a placeholder never selects an offset into the placeholder"
+            );
+
+            // Typing directly into the tapped empty field (including IME composition)
+            // must insert at 0..0 rather than panicking against a placeholder offset.
+            area.replace_text_in_range(None, "a", window, cx);
+            assert_eq!(area.content(), "a");
+            area.replace_and_mark_text_in_range(None, "き", Some(1..1), window, cx);
+            assert_eq!(area.content(), "aき");
+            let bounds = area.bounds.unwrap();
+            assert!(area.bounds_for_range(2..2, bounds, window, cx).is_some());
+            area.unmark_text(window, cx);
 
             area.set_content("a😀き\n二行目", cx);
         });
@@ -1050,6 +1263,139 @@ mod tests {
             area.set_enabled(false);
             assert!(!area.accepts_text_input(window, cx));
         });
+    }
+
+    #[gpui::test]
+    fn tapping_before_repaint_after_content_shrinks_clamps_to_a_utf8_boundary(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{TouchEvent, TouchId, TouchPhase};
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = TextArea::build(cx);
+            area.update(cx, |area, cx| {
+                area.set_content("long ASCII content before shrink", cx);
+            });
+            TextAreaHost(area)
+        });
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        cx.run_until_parked();
+
+        // Replace with a single 3-byte character and tap near the right edge
+        // before the next frame reshapes `area.lines`.
+        let far_right = area.read_with(cx, |area, _| {
+            let bounds = area.bounds.unwrap();
+            point(bounds.right() - px(4.), bounds.center().y)
+        });
+        area.update(cx, |area, cx| area.set_content("き", cx));
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(2),
+                phase,
+                position: far_right,
+                predicted_position: None,
+                force: None,
+            });
+        }
+        area.update_in(cx, |area, window, cx| {
+            let selected = area.selected_range();
+            assert!(selected.end <= area.content().len());
+            assert!(area.content().is_char_boundary(selected.start));
+            area.replace_text_in_range(None, "!", window, cx);
+            assert_eq!(area.content(), "き!");
+        });
+    }
+
+    #[gpui::test]
+    fn on_change_can_read_and_update_the_same_text_area_without_reentrancy_panic(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = TextArea::build(cx);
+            let weak = area.downgrade();
+            area.update(cx, |area, cx| {
+                area.set_content("Title", cx);
+                area.set_on_change(move |content, _, cx| {
+                    if content.contains('\n') {
+                        let stripped = content.replace('\n', "");
+                        weak.update(cx, |area, cx| area.set_content(stripped, cx))
+                            .unwrap();
+                    }
+                });
+            });
+            TextAreaHost(area)
+        });
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        cx.run_until_parked();
+
+        area.update_in(cx, |area, window, cx| {
+            area.replace_text_in_range(None, "\n", window, cx);
+        });
+        area.read_with(cx, |area, _| assert_eq!(area.content(), "Title"));
+    }
+
+    #[gpui::test]
+    fn second_tap_on_focused_caret_presents_edit_menu_for_paste_and_select_all(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{TouchEvent, TouchId};
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted line".into())));
+
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = TextArea::build(cx);
+            area.update(cx, |area, _| area.set_placeholder("Ask anything..."));
+            TextAreaHost(area)
+        });
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        cx.run_until_parked();
+
+        let pt = area.read_with(cx, |area, _| {
+            let b = area.bounds.unwrap();
+            point(b.left() + px(8.), b.center().y)
+        });
+        // First tap focuses.
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position: pt,
+                predicted_position: None,
+                force: None,
+            });
+        }
+        assert!(edit_menu::active_spec_for_tests().is_none());
+
+        // Second tap on the focused caret presents Paste.
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(2),
+                phase,
+                position: pt,
+                predicted_position: None,
+                force: None,
+            });
+        }
+        let spec = edit_menu::active_spec_for_tests().expect("edit menu presented");
+        assert!(spec.can_paste);
+        assert!(edit_menu::trigger_for_tests(EditAction::Paste));
+        cx.run_until_parked();
+        area.read_with(cx, |area, _| assert_eq!(area.content(), "pasted line"));
+
+        // Re-open menu and trigger Select All -> Cut.
+        area.update_in(cx, |area, window, cx| area.open_edit_menu(window, cx));
+        let spec = edit_menu::active_spec_for_tests().expect("edit menu presented");
+        assert!(spec.can_select_all);
+        assert!(edit_menu::trigger_for_tests(EditAction::SelectAll));
+        cx.run_until_parked();
+        let spec = edit_menu::active_spec_for_tests().expect("re-presented with Cut/Copy");
+        assert!(spec.can_cut && spec.can_copy);
+        assert!(edit_menu::trigger_for_tests(EditAction::Cut));
+        cx.run_until_parked();
+        area.read_with(cx, |area, _| assert_eq!(area.content(), ""));
     }
 
     struct TextAreaHost(Entity<TextArea>);

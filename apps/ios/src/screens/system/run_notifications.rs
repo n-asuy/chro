@@ -372,10 +372,12 @@ mod tests {
             note: None,
             summary: None,
             agent: AgentKind::claude_code(),
+            last_executor: Some("CLAUDE_CODE".to_owned()),
             model: None,
             branch: None,
             target_branch: None,
             icon: None,
+            merge_state: None,
             created_at: at,
             updated_at: at,
         }

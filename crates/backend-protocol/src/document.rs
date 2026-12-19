@@ -12,12 +12,18 @@
 //! forgiving policy. Operations are deduplicated by target path, an out-of-order
 //! `replace` of a missing object member is retried as `add`, and an unapplicable
 //! operation is dropped without preventing later operations from landing.
+//!
+//! A typed read skips a row that no longer decodes, so one bad row cannot
+//! empty a whole list, but never silently: each distinct decode error is
+//! logged once per stream document with the collection key, an example row
+//! id, and how many rows share it.
 
 use anyhow::{Context, Result};
 use json_patch::{AddOperation, Patch, PatchOperation};
 use serde::Deserialize as _;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Accumulated state of one patch stream.
 #[derive(Debug, Clone)]
@@ -31,6 +37,36 @@ pub struct PatchDocument {
     /// Generic operations can change nested values independently from the
     /// sparse index. Keep their established fallback semantics thereafter.
     indexed_arrays_in_sync: bool,
+    /// `(collection key, serde error)` pairs already logged. Shared by the
+    /// clones a stream hands out per frame, so a row that stays malformed is
+    /// reported once per connection rather than once per frame.
+    reported_decode_errors: Arc<Mutex<HashSet<(String, String)>>>,
+}
+
+/// A typed read of one collection: the rows that decoded, and the ones that
+/// did not.
+#[derive(Debug)]
+pub struct DecodedCollection<T> {
+    pub key: String,
+    pub rows: Vec<T>,
+    pub rejected: Vec<RejectedRow>,
+}
+
+/// A row skipped by a typed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedRow {
+    /// The row's `id` field, when it has one.
+    pub id: Option<String>,
+    pub error: String,
+}
+
+/// Rejected rows of one collection that share a decode error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeErrorGroup {
+    pub key: String,
+    pub error: String,
+    pub count: usize,
+    pub example_id: Option<String>,
 }
 
 impl Default for PatchDocument {
@@ -39,6 +75,7 @@ impl Default for PatchDocument {
             root: json!({}),
             indexed_arrays: HashMap::new(),
             indexed_arrays_in_sync: true,
+            reported_decode_errors: Arc::default(),
         }
     }
 }
@@ -57,6 +94,7 @@ impl PatchDocument {
             root,
             indexed_arrays,
             indexed_arrays_in_sync: true,
+            reported_decode_errors: Arc::default(),
         }
     }
 
@@ -227,20 +265,95 @@ impl PatchDocument {
     /// Read a named collection as raw values. The container may be an array
     /// (order preserved) or an id-keyed object (values only).
     pub fn collection(&self, key: &str) -> Vec<Value> {
-        match self.root.get(key) {
-            Some(Value::Array(items)) => items.clone(),
-            Some(Value::Object(map)) => map.values().cloned().collect(),
-            _ => Vec::new(),
-        }
+        self.collection_values(key).cloned().collect()
     }
 
-    /// Deserialize a named collection into `T`, skipping values that do not
-    /// match. Streams may carry sentinel rows a typed view ignores.
-    pub fn collection_as<T: serde::de::DeserializeOwned>(&self, key: &str) -> Vec<T> {
-        self.collection(key)
+    fn collection_values(&self, key: &str) -> impl Iterator<Item = &Value> {
+        let (items, values) = match self.root.get(key) {
+            Some(Value::Array(items)) => (Some(items.iter()), None),
+            Some(Value::Object(map)) => (None, Some(map.values())),
+            _ => (None, None),
+        };
+        items
             .into_iter()
-            .filter_map(|value| serde_json::from_value(value).ok())
-            .collect()
+            .flatten()
+            .chain(values.into_iter().flatten())
+    }
+
+    /// Deserialize a named collection into `T`. A row that does not decode
+    /// is skipped so the rest of the list still shows, and its error is
+    /// logged once per stream document (see [`Self::unreported_decode_errors`]).
+    pub fn collection_as<T: serde::de::DeserializeOwned>(&self, key: &str) -> Vec<T> {
+        let decoded = self.decode_collection(key);
+        for group in self.unreported_decode_errors(&decoded) {
+            tracing::warn!(
+                target: "backend",
+                collection = %group.key,
+                example_id = group.example_id.as_deref().unwrap_or("<none>"),
+                rows = group.count,
+                error = %group.error,
+                "skipped stream rows that do not decode"
+            );
+        }
+        decoded.rows
+    }
+
+    /// Deserialize a named collection into `T`, keeping every row that does
+    /// not decode alongside the ones that do.
+    pub fn decode_collection<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> DecodedCollection<T> {
+        let mut decoded = DecodedCollection {
+            key: key.to_string(),
+            rows: Vec::new(),
+            rejected: Vec::new(),
+        };
+        for value in self.collection_values(key) {
+            match T::deserialize(value) {
+                Ok(row) => decoded.rows.push(row),
+                Err(error) => decoded.rejected.push(RejectedRow {
+                    id: value.get("id").map(|id| match id {
+                        Value::String(id) => id.clone(),
+                        other => other.to_string(),
+                    }),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        decoded
+    }
+
+    /// Group a typed read's rejected rows by error, returning only the
+    /// groups this stream document has not reported yet and marking them
+    /// reported. A snapshot of thousands of rows broken the same way yields
+    /// one group.
+    pub fn unreported_decode_errors<T>(
+        &self,
+        decoded: &DecodedCollection<T>,
+    ) -> Vec<DecodeErrorGroup> {
+        let mut groups: Vec<DecodeErrorGroup> = Vec::new();
+        let mut group_by_error: HashMap<&str, usize> = HashMap::new();
+        for rejected in &decoded.rejected {
+            match group_by_error.get(rejected.error.as_str()) {
+                Some(&index) => groups[index].count += 1,
+                None => {
+                    group_by_error.insert(&rejected.error, groups.len());
+                    groups.push(DecodeErrorGroup {
+                        key: decoded.key.clone(),
+                        error: rejected.error.clone(),
+                        count: 1,
+                        example_id: rejected.id.clone(),
+                    });
+                }
+            }
+        }
+        let mut reported = self
+            .reported_decode_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        groups.retain(|group| reported.insert((group.key.clone(), group.error.clone())));
+        groups
     }
 
     pub fn root(&self) -> &Value {
@@ -546,6 +659,82 @@ mod tests {
         let rows: Vec<Row> = doc.collection_as("entries");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "a");
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct TaskRow {
+        id: String,
+        title: String,
+    }
+
+    #[test]
+    fn decoding_a_collection_keeps_good_rows_and_reports_the_malformed_one() {
+        let doc = PatchDocument::with_root(json!({ "tasks": {
+            "a": {"id": "a", "title": "first"},
+            "b": {"id": "b", "title": 7},
+            "c": {"id": "c", "title": "third"},
+        }}));
+
+        let decoded = doc.decode_collection::<TaskRow>("tasks");
+
+        let ids: Vec<&str> = decoded.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(decoded.rows[1].title, "third");
+        assert_eq!(decoded.rejected.len(), 1);
+        assert_eq!(decoded.rejected[0].id.as_deref(), Some("b"));
+        assert!(
+            decoded.rejected[0].error.contains("invalid type"),
+            "the serde error is kept: {}",
+            decoded.rejected[0].error
+        );
+    }
+
+    #[test]
+    fn a_rejected_row_without_an_id_is_still_reported() {
+        let doc = PatchDocument::with_root(json!({ "tasks": [{"title": "orphan"}] }));
+
+        let decoded = doc.decode_collection::<TaskRow>("tasks");
+
+        assert!(decoded.rows.is_empty());
+        assert_eq!(decoded.rejected.len(), 1);
+        assert_eq!(decoded.rejected[0].id, None);
+        assert!(decoded.rejected[0].error.contains("missing field `id`"));
+    }
+
+    #[test]
+    fn each_distinct_decode_error_is_reported_once_per_stream_document() {
+        let rows: Vec<Value> = (0..1000)
+            .map(|index| json!({"id": format!("bad-{index}")}))
+            .chain([
+                json!({"id": "odd", "title": false}),
+                json!({"id": "ok", "title": "t"}),
+            ])
+            .collect();
+        let doc = PatchDocument::with_root(json!({ "tasks": rows }));
+
+        let first = doc.unreported_decode_errors(&doc.decode_collection::<TaskRow>("tasks"));
+        assert_eq!(first.len(), 2, "one report per distinct error: {first:?}");
+        let missing = first
+            .iter()
+            .find(|group| group.error.contains("missing field `title`"))
+            .expect("missing-field group");
+        assert_eq!(missing.count, 1000);
+        assert_eq!(missing.example_id.as_deref(), Some("bad-0"));
+
+        // Later frames of the same stream carry clones of its document.
+        let later_frame = doc.clone();
+        assert!(later_frame
+            .unreported_decode_errors(&later_frame.decode_collection::<TaskRow>("tasks"))
+            .is_empty());
+
+        // A new connection starts a new document and reports again.
+        let reconnected = PatchDocument::with_root(doc.root().clone());
+        assert_eq!(
+            reconnected
+                .unreported_decode_errors(&reconnected.decode_collection::<TaskRow>("tasks"))
+                .len(),
+            2
+        );
     }
 
     #[test]

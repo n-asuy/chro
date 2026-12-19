@@ -3,7 +3,7 @@
 //! separators, hints, and the second level's back header.
 use super::{icon, text};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
-use fluid_ui::text_input::TextInput;
+use crate::ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, ElementId, Entity, IntoElement, SharedString,
     Window,
@@ -302,8 +302,10 @@ pub fn two_line(
 pub fn search_field(input: &Entity<TextInput>, cx: &App) -> gpui::Stateful<gpui::Div> {
     let p = cx.palette();
     let focus = input.read(cx).focus_handle();
+    let press_input = input.clone();
     div()
         .id("sheet-search")
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -314,6 +316,9 @@ pub fn search_field(input: &Entity<TextInput>, cx: &App) -> gpui::Stateful<gpui:
         .rounded(px(4.))
         .border_1()
         .border_color(p.border)
+        .child(super::long_press::long_press_target(move |window, cx| {
+            press_input.update(cx, |input, cx| input.open_edit_menu(window, cx));
+        }))
         .child(icon("search", 15., p.t300))
         .child(
             div()
@@ -322,7 +327,10 @@ pub fn search_field(input: &Entity<TextInput>, cx: &App) -> gpui::Stateful<gpui:
                 .text_color(p.fg)
                 .child(input.clone()),
         )
-        .on_click(move |_, window, cx| window.focus(&focus, cx))
+        .on_click(move |_, window, cx| {
+            window.focus(&focus, cx);
+            window.request_virtual_keyboard();
+        })
 }
 
 /// A bare text input for a sheet's search, already focused when `focus` is set.
@@ -337,6 +345,7 @@ pub fn search_input(
     if focus {
         let handle = input.read(cx).focus_handle();
         window.focus(&handle, cx);
+        window.request_virtual_keyboard();
     }
     input
 }

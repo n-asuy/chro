@@ -8,9 +8,9 @@ use crate::screens::dock::Panels;
 use crate::services::editor::extension;
 use crate::shell::FileLocation;
 use crate::theme::{TextStyle, TextStyled, ThemeExt, FAMILY};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon_button, sheet_header, sheet_menu, MenuItem};
 use editor_view::CsvGrid;
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, font, prelude::*, px, rgb, AnyView, App, Context, Entity, FontWeight, Hsla, IntoElement,
     SharedString, TextRun, WeakEntity, Window,
@@ -105,6 +105,7 @@ impl CsvScreen {
             });
             let focus = input.read(cx).focus_handle();
             window.focus(&focus, cx);
+            window.request_virtual_keyboard();
             cx.on_blur(&focus, window, |this, _, cx| this.commit(false, cx))
                 .detach();
             self.editing = Some(input);

@@ -763,9 +763,15 @@ impl ChroShell {
             self.edge.slots = Some(next);
             cx.notify();
         }
+        let results = crate::session_preferences::inbox_scope(&self.draft_ui_state)
+            == crate::inbox::InboxScope::DecisionsAndResults;
         let waiting = dots
             .iter()
-            .filter(|dot| matches!(dot.status, Status::Waiting | Status::Done))
+            .filter(|dot| match dot.status {
+                Status::Waiting => true,
+                Status::Done => results,
+                _ => false,
+            })
             .map(|dot| dot.id.clone())
             .collect::<Vec<_>>();
         if self.edge.panel != Panel::Unread {

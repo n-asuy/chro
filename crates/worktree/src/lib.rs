@@ -968,7 +968,8 @@ mod tests {
         let project =
             db::models::ProjectRecord::ensure_with_name_hint(&pool, &repo.to_string_lossy(), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .project;
         let mut task = db::models::TaskRecord::new(project.id, "owner", None);
         task.id = OWNER;
         task.status = db::types::TaskStatus::Completed;

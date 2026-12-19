@@ -3,13 +3,10 @@
 //! folder.
 use crate::screens::sessions::layout::{Badge, LeadingMarker, StatusMarker};
 use crate::services::composer::AgentKind;
-use crate::theme::{Palette, TextStyle, TextStyled};
-use gpui::{
-    div, img, prelude::*, px, svg, AnyElement, Hsla, Image, ImageFormat, IntoElement, SharedString,
-};
-use std::sync::{Arc, OnceLock};
+use crate::theme::Palette;
+use gpui::{div, prelude::*, px, svg, AnyElement, Hsla, IntoElement, SharedString};
 
-/// A tinted glyph of the app's catalogs (`session-icon/…`, `brand/…`).
+/// A tinted glyph of the app's catalogs (`session-icon/…`, `brand/…`, `file-type/…`).
 pub fn glyph(path: impl Into<SharedString>, size: f32, color: Hsla) -> impl IntoElement {
     svg()
         .path(path.into())
@@ -23,63 +20,87 @@ pub fn session_icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
     glyph(format!("session-icon/{name}.svg"), size, color)
 }
 
-/// The glyph left of a session title; None draws the hollow circle.
+/// Wraps a glyph with an optional corner dot badge and a cutout ring in `cutout`
+/// (shared by session rows and the Inbox button).
+pub fn icon_badge(
+    glyph: AnyElement,
+    badge: Option<Badge>,
+    size: f32,
+    p: &Palette,
+    cutout: Hsla,
+) -> AnyElement {
+    let unit = size / 16.;
+    let corner = |diameter: f32, color: Hsla| {
+        let offset = size - unit / 2. - diameter / 2.;
+        div()
+            .absolute()
+            .left(px(offset))
+            .top(px(offset))
+            .size(px(diameter))
+            .rounded_full()
+            .bg(color)
+    };
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(glyph)
+        .when_some(badge, |d, badge| {
+            let dot = if badge == Badge::Completed {
+                p.dot
+            } else {
+                p.amber
+            };
+            d.child(corner(10. * unit, cutout))
+                .child(corner(7. * unit, dot))
+        })
+        .into_any_element()
+}
+
+/// The glyph left of a session title when session icons are off: a quiet filled
+/// dot for ordinary read rows, matching the desktop sidebar.
 pub fn status_marker(marker: Option<StatusMarker>, size: f32, p: &Palette) -> AnyElement {
     match marker {
         Some(StatusMarker::FailedUnread) => {
-            super::icon("triangle-alert", size + 3., p.amber).into_any_element()
+            super::icon("triangle-alert", size + 2., p.amber).into_any_element()
         }
         Some(StatusMarker::CompletedUnread) => div()
             .size(px(size))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(size * 22. / 24.)).rounded_full().bg(p.dot))
+            .child(div().size(px(size * 20. / 24.)).rounded_full().bg(p.dot))
             .into_any_element(),
         Some(StatusMarker::Cleaned) => super::icon("circle-slash", size, p.t400).into_any_element(),
-        None => super::icon("circle", size, p.t400).into_any_element(),
+        None => div()
+            .size(px(size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(6.)).rounded_full().bg(p.t400))
+            .into_any_element(),
     }
 }
 
-/// What leads a session row: the clock or the session icon (each with its
-/// unread badge), or the status mark. `cutout` is the colour behind the row,
-/// which the badge's ring is drawn in.
+/// What leads a session row: the automation `calendar-check` or the session
+/// icon (each with its unread badge), or the status mark. `cutout` is the
+/// colour behind the row, which the badge's ring is drawn in.
 pub fn leading_marker(marker: &LeadingMarker, size: f32, p: &Palette, cutout: Hsla) -> AnyElement {
-    let badged = |glyph: AnyElement, badge: Option<Badge>| {
-        let unit = size / 16.;
-        let corner = |diameter: f32, color: Hsla| {
-            let offset = size - unit / 2. - diameter / 2.;
-            div()
-                .absolute()
-                .left(px(offset))
-                .top(px(offset))
-                .size(px(diameter))
-                .rounded_full()
-                .bg(color)
-        };
-        div()
-            .relative()
-            .size(px(size))
-            .child(glyph)
-            .when_some(badge, |d, badge| {
-                let dot = if badge == Badge::Completed {
-                    p.dot
-                } else {
-                    p.amber
-                };
-                d.child(corner(10. * unit, cutout))
-                    .child(corner(7. * unit, dot))
-            })
-            .into_any_element()
-    };
     match marker {
-        LeadingMarker::Clock(badge) => badged(
-            super::icon("clock", size, p.t300).into_any_element(),
+        LeadingMarker::Clock(badge) => icon_badge(
+            super::icon("calendar-check", size, p.t300).into_any_element(),
             *badge,
+            size,
+            p,
+            cutout,
         ),
-        LeadingMarker::Icon(name, badge) => {
-            badged(session_icon(name, size, p.t300).into_any_element(), *badge)
-        }
+        LeadingMarker::Icon(name, badge) => icon_badge(
+            session_icon(name, size, p.t300).into_any_element(),
+            *badge,
+            size,
+            p,
+            cutout,
+        ),
         LeadingMarker::Status(status) => status_marker(*status, 11., p),
     }
 }
@@ -93,51 +114,15 @@ pub fn activity(awaiting_input: bool, size: f32, p: &Palette) -> AnyElement {
     }
 }
 
-fn png(cell: &'static OnceLock<Arc<Image>>, bytes: &'static [u8]) -> Arc<Image> {
-    cell.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
-        .clone()
-}
-
-static CLAUDE: OnceLock<Arc<Image>> = OnceLock::new();
-static CHRO_SYMBOL: OnceLock<Arc<Image>> = OnceLock::new();
-
-/// An agent's mark beside its name: the Claude and Codex logos, a letter for the rest.
+/// An agent's bundled brand mark beside its name.
 pub fn agent_logo(agent: &AgentKind, size: f32, color: Hsla) -> AnyElement {
-    let letter = |text: String, scale: f32| {
-        div()
-            .size(px(size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_style(TextStyle::new(size * scale).weight(700.))
-            .text_color(color)
-            .child(text)
-            .into_any_element()
-    };
-    match agent.raw() {
-        "CLAUDE_CODE" => img(png(
-            &CLAUDE,
-            include_bytes!("../../assets/brand/agent-claude.png"),
-        ))
-        .size(px(size))
-        .flex_none()
-        .into_any_element(),
-        "CODEX" => glyph("brand/agent-codex.svg", size, color).into_any_element(),
-        "PI" => letter("π".into(), 19. / 24.),
-        "ANTIGRAVITY" => letter("A".into(), 19. / 24.),
-        "HERMES" => letter("☤".into(), 20. / 24.),
-        _ => letter(agent.display_name().chars().take(1).collect(), 19. / 24.),
-    }
+    super::agent_logo::agent_logo_or_fallback(agent.raw(), &agent.display_name(), size, color)
 }
 
-/// The chro symbol: a one-colour mark.
-pub fn chro_symbol(size: f32) -> impl IntoElement {
-    img(png(
-        &CHRO_SYMBOL,
-        include_bytes!("../../assets/brand/chro-symbol.png"),
-    ))
-    .size(px(size))
-    .flex_none()
+/// The Chro mark: a one-colour vector mark tinted with `color` so it reads on
+/// light and dark surfaces alike.
+pub fn chro_symbol(size: f32, color: Hsla) -> impl IntoElement {
+    glyph("brand/chro-mark.svg", size, color)
 }
 
 /// components/folder-icon.tsx: the solid folder of the overview header.

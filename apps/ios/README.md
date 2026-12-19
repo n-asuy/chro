@@ -2,8 +2,8 @@
 
 Chro for iPhone is a Rust/GPUI app: Cargo package `ios`, executable
 `chro-ios`, bundle identifier `com.chro-ai.ios`. GPUI owns the process; UIKit
-is used only for the camera, web views, photos, speech and notifications
-(`src/bridge`). The phone talks to the desktop's embedded server over the
+is used only for the camera, web views, photos, speech, notifications and
+the tab bar (`src/bridge`). The phone talks to the desktop's embedded server over the
 end-to-end encrypted mobile link (`mobile-link`, feature `client`, handshake
 v3). The desktop still accepts handshake v2 for TestFlight builds of the
 retired SwiftUI app until this app has shipped.

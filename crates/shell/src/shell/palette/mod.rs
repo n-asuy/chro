@@ -148,7 +148,7 @@ impl ChroShell {
         match item {
             PaletteItem::Command(command) if command.id == "new-chat" => self.open_general_chat(cx),
             PaletteItem::Command(command) if command.id == "open-browser" => {
-                self.open_browser_tab(cx)
+                self.open_browser_tab("about:blank".into(), cx)
             }
             PaletteItem::Command(command) if command.id == "open-terminal" => {
                 self.open_terminal_tab(window, cx)

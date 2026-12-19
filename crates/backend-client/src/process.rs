@@ -108,6 +108,22 @@ pub struct LaunchSpec {
     pub dev_events_dir: Option<PathBuf>,
     pub auth_token: Arc<str>,
     pub discovery_path: PathBuf,
+    pub phone_port: PhonePort,
+    /// `--chats-dir`; `None` leaves the folder to the server.
+    pub chats_dir: Option<PathBuf>,
+}
+
+/// Which port the server's phone listener takes. Paired phones dial the
+/// endpoint they were given at pairing, so the port must survive restarts for
+/// the database those phones belong to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhonePort {
+    /// The server's own plan: the port remembered beside the database, then
+    /// the default port and its fallbacks. For the user's own database.
+    Remembered,
+    /// Any free port, never remembered. For tests and isolated profiles, so
+    /// they cannot take the ports phones paired with the user's database dial.
+    Ephemeral,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -122,6 +138,8 @@ impl std::fmt::Debug for LaunchSpec {
             .field("dev_events_dir", &self.dev_events_dir)
             .field("auth_token", &"<redacted>")
             .field("discovery_path", &self.discovery_path)
+            .field("phone_port", &self.phone_port)
+            .field("chats_dir", &self.chats_dir)
             .finish()
     }
 }
@@ -142,12 +160,21 @@ impl LaunchSpec {
             "127.0.0.1".into(),
             "--port".into(),
             self.port.to_string(),
-            "--mobile-port".into(),
-            "0".into(),
+        ]);
+        if self.phone_port == PhonePort::Ephemeral {
+            args.extend(["--mobile-port".into(), "0".into()]);
+        }
+        args.extend([
             "--db-path".into(),
             self.db_path.to_string_lossy().into_owned(),
             "--no-open".into(),
         ]);
+        if let Some(chats_dir) = &self.chats_dir {
+            args.extend([
+                "--chats-dir".into(),
+                chats_dir.to_string_lossy().into_owned(),
+            ]);
+        }
         if perf_enabled(std::env::var("CHRO_PERF").ok().as_deref()) {
             args.push("--perf".into());
         }
@@ -656,6 +683,8 @@ mod tests {
             dev_events_dir: Some(PathBuf::from("/data/dev-events/backend")),
             auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
             discovery_path: PathBuf::from("/data/sidecar-v1.json"),
+            phone_port: PhonePort::Ephemeral,
+            chats_dir: None,
         };
         assert_eq!(
             spec.args(),
@@ -687,6 +716,58 @@ mod tests {
             ..spec
         };
         assert_eq!(embedded.args().first().unwrap(), EMBEDDED_SERVER_ARG);
+    }
+
+    #[test]
+    fn remembered_phone_port_leaves_the_choice_to_the_server() {
+        // Without `--mobile-port` the server tries the port it remembered
+        // beside the database first, so paired phones keep their endpoint
+        // across launches.
+        let spec = LaunchSpec {
+            binary: PathBuf::from("/opt/bin/chro-server"),
+            embedded: true,
+            port: 4321,
+            db_path: PathBuf::from("/data/server.db"),
+            config_path: None,
+            dev_events_dir: None,
+            auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
+            discovery_path: PathBuf::from("/data/sidecar-v1.json"),
+            phone_port: PhonePort::Remembered,
+            chats_dir: None,
+        };
+        assert_eq!(
+            spec.args(),
+            vec![
+                EMBEDDED_SERVER_ARG,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "4321",
+                "--db-path",
+                "/data/server.db",
+                "--no-open"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chats_folder_is_passed_to_the_server() {
+        let spec = LaunchSpec {
+            binary: PathBuf::from("/opt/bin/chro-server"),
+            embedded: true,
+            port: 4321,
+            db_path: PathBuf::from("/data/server.db"),
+            config_path: None,
+            dev_events_dir: None,
+            auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
+            discovery_path: PathBuf::from("/data/sidecar-v1.json"),
+            phone_port: PhonePort::Remembered,
+            chats_dir: Some(PathBuf::from("/Users/me/Documents/Chro")),
+        };
+        assert_eq!(
+            spec.args()[spec.args().len() - 2..],
+            ["--chats-dir", "/Users/me/Documents/Chro"]
+        );
     }
 
     #[test]

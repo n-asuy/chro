@@ -480,7 +480,8 @@ mod tests {
         let pool = migrated_pool().await;
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let mut saved = automation(project.id);
         saved.insert(&pool).await.unwrap();
         saved.enabled = false;

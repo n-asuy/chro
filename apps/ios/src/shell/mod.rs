@@ -1,15 +1,17 @@
-//! The app's chrome that every screen shares: the navigation stack, the bottom
-//! sheet and the toast.
+//! The app's chrome that every screen shares: the navigation stack, the root
+//! tabs and their bar, the bottom sheet and the toast.
 mod motion;
 mod navigator;
 mod route;
 mod sheets;
+pub mod tabs;
 mod toasts;
 
 pub use motion::Motion;
 pub use navigator::{Navigator, ScreenFactory};
 pub use route::{FileLocation, FolderPickerContext, PanelRoute, Route};
 pub use sheets::Sheets;
+pub use tabs::{Tab, TabBadges, TabBar};
 pub use toasts::{Toast, ToastAction, Toasts, DEFAULT_DURATION};
 
 use gpui::Entity;

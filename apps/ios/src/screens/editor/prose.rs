@@ -22,8 +22,8 @@ use crate::theme::{
 };
 use crate::ui::search_field::bare_input;
 use crate::ui::text_area::TextArea;
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, icon_button};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, AnyElement, App, Context, ElementId, Entity, FontStyle,
     FontWeight, HighlightStyle, Hsla, InteractiveText, IntoElement, ScrollHandle, SharedString,
@@ -312,14 +312,17 @@ impl ProseFileScreen {
         let weak = cx.entity().downgrade();
         title.update(cx, |field, cx| {
             field.set_content(stem(&location.path).to_owned(), cx);
-            // Return (a typed new line) commits the title.
+            // Return (a typed new line) commits the title. Defer mutating `title`
+            // until the active `EntityInputHandler` lease on `title` finishes.
             field.set_on_change(move |content, window, cx| {
                 if content.contains('\n') {
                     let typed = content.replace('\n', "");
-                    weak.update(cx, |this, cx| {
-                        this.title
-                            .update(cx, |field, cx| field.set_content(typed, cx));
-                        this.rename(window, cx);
+                    weak.update(cx, |_, cx| {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.title
+                                .update(cx, |field, cx| field.set_content(typed, cx));
+                            this.rename(window, cx);
+                        });
                     })
                     .ok();
                 }
@@ -442,6 +445,7 @@ impl ProseFileScreen {
             })
         });
         window.focus(&input.read(cx).focus_handle(), cx);
+        window.request_virtual_keyboard();
         self.find = Some(input);
         cx.notify();
     }
@@ -520,6 +524,7 @@ impl ProseFileScreen {
             cx.notify();
         });
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         self.editing = Some(Editing {
             line,
             field,

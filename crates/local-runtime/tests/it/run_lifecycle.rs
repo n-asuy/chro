@@ -81,7 +81,8 @@ async fn registered_run_by(runtime: &LocalRuntime, agent: Option<ExecutorProfile
     let pool = runtime.db().pool();
     let project = ProjectRecord::ensure_with_name_hint(pool, "/tmp/lifecycle-repo", None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let task = TaskRecord::new(project.id, "lifecycle", None);
     task.insert(pool).await.unwrap();
     let mut run = TaskRun::new_local(task.id, None);

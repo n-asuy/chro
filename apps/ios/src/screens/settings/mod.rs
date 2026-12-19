@@ -14,9 +14,9 @@ use crate::services::model::notify_on_change;
 use crate::services::settings::{DeviceSettings, SettingsModel, SettingsPane, ThemeChoice};
 use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
 use crate::ui::text_area::TextArea;
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, text};
 use components::{done_button, option_row, sheet_header};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, ClickEvent, Context, Entity, IntoElement,
     SharedString, Window, WindowAppearance,

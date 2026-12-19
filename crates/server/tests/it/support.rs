@@ -151,7 +151,8 @@ impl Workspace {
             Some(name),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .project;
         Self {
             server,
             runtime,

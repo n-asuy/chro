@@ -812,3 +812,573 @@ fn the_header_renames_and_finds_and_the_prompt_area_edits_the_queue_and_aborts_a
     );
     desk.client.link().stop();
 }
+
+#[gpui::test]
+fn ask_user_question_other_field_focuses_for_uikit_keyboard_and_submits_on_ios_return(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{EntityInputHandler, TouchEvent, TouchId, TouchPhase};
+
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("running")),
+    );
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
+        envelope(json!({"refs": []})),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    desk.push(
+        RUNS,
+        task.clone(),
+        patch(
+            "/task_runs",
+            json!({"r1": {"id": "r1", "status": "running", "created_at": "2026-12-04T10:00:00Z"}}),
+        ),
+    );
+    desk.push(
+        SESSIONS,
+        task,
+        patch(
+            "/task_sessions",
+            json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "Deploy"}}),
+        ),
+    );
+    wait_for(cx, &screen, "the live turn", |s| s.rows.len() >= 3);
+    desk.push(
+        LOGS,
+        json!({"id": "r1"}),
+        json!({"JsonPatch": [{"op": "replace", "path": "/entries", "value": [
+            normalized(json!({"type": "assistant_message"}), "Checking."),
+        ]}, {"op": "add", "path": "/approvals/a1", "value": {
+            "id": "a1",
+            "task_run_id": "r1",
+            "status": {"status": "pending"},
+            "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{
+                "question": "Which target?",
+                "header": "Target",
+                "options": [
+                    {"label": "debug", "description": ""},
+                    {"label": "release", "description": "slower"}
+                ],
+                "multiSelect": false
+            }]}
+        }}]}),
+    );
+    wait_for(cx, &screen, "the question card", |s| s.question.is_some());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let other_input = screen.read_with(cx, |s, _| s.other_input.clone());
+    let input_bounds = other_input
+        .read_with(cx, |input, _| input.painted_bounds())
+        .expect("other_input painted inside question card");
+
+    // Tap the outer padding of `#question-other-row` (outside the inner text
+    // box, over the trailing number chip) to verify the whole 48pt row focuses
+    // `other_input`, then tap inside `other_input` itself.
+    let chip_point = gpui::point(input_bounds.right() + px(16.0), input_bounds.center().y);
+    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+        cx.simulate_event(TouchEvent {
+            id: TouchId(1),
+            phase,
+            position: chip_point,
+            predicted_position: None,
+            force: None,
+        });
+    }
+    other_input.update_in(cx, |input, window, cx| {
+        assert!(input.focus_handle().is_focused(window));
+        window.blur(cx);
+    });
+
+    let input_center = input_bounds.center();
+    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+        cx.simulate_event(TouchEvent {
+            id: TouchId(2),
+            phase,
+            position: input_center,
+            predicted_position: None,
+            force: None,
+        });
+    }
+
+    other_input.update_in(cx, |input, window, cx| {
+        assert!(input.focus_handle().is_focused(window));
+        assert!(input.accepts_text_input(window, cx));
+        assert_eq!(input.text_length_utf16(window, cx), Some(0));
+
+        input.replace_text_in_range(None, "staging cluster", window, cx);
+    });
+    cx.run_until_parked();
+    screen.read_with(cx, |s, _| {
+        let (_, flow) = s.question.as_ref().expect("question active");
+        assert_eq!(flow.other_text(), "staging cluster");
+    });
+
+    desk.route(
+        "POST /v1/approvals/a1/respond",
+        envelope(json!({"status": "approved"})),
+    );
+    other_input.update_in(cx, |input, window, cx| {
+        input.replace_text_in_range(None, "\n", window, cx);
+    });
+    wait_for(cx, &screen, "the custom answer", |_| {
+        !desk.requests("POST", "/v1/approvals/a1/respond").is_empty()
+    });
+    assert_eq!(
+        desk.requests("POST", "/v1/approvals/a1/respond")[0].params["body"],
+        json!({"decision": "approve", "answers": {"Which target?": "staging cluster"}})
+    );
+    desk.client.link().stop();
+}
+
+struct RemountHost {
+    client: Client,
+    shell: Shell,
+    screen: Option<Entity<SessionScreen>>,
+}
+
+impl RemountHost {
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SessionScreen> {
+        let client = self.client.clone();
+        let shell = self.shell.clone();
+        let screen = cx.new(|cx| {
+            SessionScreen::new(
+                SESSION_ID.into(),
+                SessionContext {
+                    service: ConversationService::new(client),
+                    shell,
+                    on_back: std::rc::Rc::new(|_, _| {}),
+                    panels: None,
+                    system: None,
+                },
+                window,
+                cx,
+            )
+        });
+        self.screen = Some(screen.clone());
+        cx.notify();
+        screen
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.screen = None;
+        cx.notify();
+    }
+}
+
+impl Render for RemountHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(393.))
+            .h(px(852.))
+            .flex()
+            .flex_col()
+            .when_some(self.screen.clone(), |d, screen| d.child(screen))
+    }
+}
+
+fn open_remount_host<'a>(
+    cx: &'a mut TestAppContext,
+    desk: &Desk,
+) -> (
+    Entity<RemountHost>,
+    Entity<SessionScreen>,
+    &'a mut VisualTestContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::theme::Theme::install_for_tests(cx);
+        fluid_ui::init(fluid_ui::Appearance::Light, true, cx);
+    });
+    let client = desk.client.clone();
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        let shell = Shell {
+            sheets: cx.new(|_| Sheets::new(None)),
+            toasts: cx.new(|_| Toasts::default()),
+        };
+        let workspace = cx.new(|cx| Workspace::new(client.clone(), shell.clone(), cx));
+        cx.set_global(ActiveWorkspace(workspace.downgrade()));
+        cx.set_global(HeldWorkspace(workspace));
+        let mut host = RemountHost {
+            client,
+            shell,
+            screen: None,
+        };
+        host.open(window, cx);
+        host
+    });
+    let screen = host.read_with(cx, |h, _| h.screen.clone().unwrap());
+    (host, screen, cx)
+}
+
+#[gpui::test]
+fn a_large_queue_stays_bounded_in_phone_viewport_and_collapses_across_visits(
+    cx: &mut TestAppContext,
+) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("running")),
+    );
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
+        envelope(json!({"refs": []})),
+    );
+    let (host, screen, cx) = open_remount_host(cx, &desk);
+
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    desk.push(
+        RUNS,
+        task.clone(),
+        patch(
+            "/task_runs",
+            json!({"r1": {"id": "r1", "status": "running", "created_at": "2026-12-04T10:00:00Z"}}),
+        ),
+    );
+    desk.push(
+        SESSIONS,
+        task,
+        patch(
+            "/task_sessions",
+            json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "vorpal craft PMO"}}),
+        ),
+    );
+    let mut queued = serde_json::Map::new();
+    for seq in 1..=32 {
+        let id = format!("q{seq}");
+        queued.insert(
+            id.clone(),
+            json!({"id": id, "seq": seq, "prompt": format!("Queued task #{seq}")}),
+        );
+    }
+    desk.push(
+        "/streams/tasks/:task_id/queue",
+        json!({"task_id": SESSION_ID}),
+        patch("/session_queue", Value::Object(queued)),
+    );
+    wait_for(cx, &screen, "32 queued items", |s| {
+        s.rows.len() >= 3 && s.streamed.queue.len() == 32
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let expanded_height = screen.read_with(cx, |s, _| s.list.viewport_bounds().size.height);
+    assert!(
+        expanded_height > px(350.),
+        "32 queued items must never crush the conversation viewport (got {expanded_height:?})"
+    );
+
+    screen.update(cx, |s, cx| s.toggle_queue_collapsed(cx));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let collapsed_height = screen.read_with(cx, |s, _| {
+        assert!(s.memory.queue_collapsed);
+        s.list.viewport_bounds().size.height
+    });
+    assert!(
+        collapsed_height > expanded_height + px(100.),
+        "collapsing the queue reclaims vertical space ({expanded_height:?} -> {collapsed_height:?})"
+    );
+
+    // Editing a queued item temporarily reveals the list; toggling again cancels and collapses.
+    screen.update_in(cx, |s, window, cx| {
+        let prompt = s.streamed.queue[0].prompt.clone();
+        s.begin_queue_edit("q1".into(), &prompt, window, cx);
+        assert!(s.queue_edit.is_some());
+        s.toggle_queue_collapsed(cx);
+        assert!(s.queue_edit.is_none());
+        assert!(s.memory.queue_collapsed);
+    });
+
+    // Leaving and reopening the session preserves the collapsed queue state.
+    drop(screen);
+    host.update(cx, |h, cx| h.close(cx));
+    cx.run_until_parked();
+    let reopened = host.update_in(cx, |h, window, cx| h.open(window, cx));
+    reopened.read_with(cx, |s, _| {
+        assert!(s.memory.queue_collapsed);
+    });
+    desk.client.link().stop();
+}
+
+#[gpui::test]
+fn reopening_a_session_after_sending_or_while_running_keeps_live_progress_and_follows_tail(
+    cx: &mut TestAppContext,
+) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
+        envelope(json!({"refs": []})),
+    );
+    let messages = format!("/rpc/tasks/{SESSION_ID}/messages");
+    desk.route(
+        &format!("POST {messages}"),
+        json!({"status": 200, "body": {}}),
+    );
+    let (host, screen, cx) = open_remount_host(cx, &desk);
+
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    desk.push(
+        RUNS,
+        task.clone(),
+        patch(
+            "/task_runs",
+            json!({"r1": {"id": "r1", "status": "completed", "created_at": "2026-12-04T10:00:00Z"}}),
+        ),
+    );
+    desk.push(
+        SESSIONS,
+        task,
+        patch(
+            "/task_sessions",
+            json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "First prompt"}}),
+        ),
+    );
+    desk.push(
+        LOGS,
+        json!({"id": "r1"}),
+        json!({"JsonPatch": [{"op": "replace", "path": "/entries", "value": [
+            normalized(json!({"type": "assistant_message"}), "First reply."),
+        ]}]}),
+    );
+    desk.push(LOGS, json!({"id": "r1"}), json!({"finished": true}));
+    wait_for(cx, &screen, "initial turn and facts", |s| {
+        s.streamed.history == History::Loaded && s.streamed.facts.is_some() && s.rows.len() == 3
+    });
+
+    // Scroll away, send a follow-up, and immediately leave the screen before streams deliver r2.
+    screen.update_in(cx, |s, window, cx| {
+        s.jump_to("r1:synthetic-user-s1", cx);
+        assert!(!s.list.is_following_tail());
+        type_draft(s, "Second prompt", cx);
+        s.submit(window, cx);
+        assert!(s.list.is_following_tail());
+        assert!(s.pending.is_some());
+    });
+    drop(screen);
+    host.update(cx, |h, cx| h.close(cx));
+    cx.run_until_parked();
+
+    // Wait for the detached send request to complete while the screen is closed!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desk.requests("POST", &messages).is_empty() && Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        desk.requests("POST", &messages).len(),
+        1,
+        "leaving the screen must not abort an in-flight message send"
+    );
+
+    // Reopen before RUNS_STREAM replays r2: pending prompt + live shimmer stay visible at tail.
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("running")),
+    );
+    let reopened = host.update_in(cx, |h, window, cx| h.open(window, cx));
+    reopened.read_with(cx, |s, _| {
+        assert!(
+            s.pending.is_some(),
+            "pending follow-up survives screen transition"
+        );
+        assert!(
+            s.list.is_following_tail(),
+            "active turn opens following tail"
+        );
+        let k = keys(s);
+        assert_eq!(
+            k[k.len() - 3..],
+            [
+                format!("{SESSION_ID}:pending-prompt"),
+                format!("steps:{SESSION_ID}:pending-loading"),
+                "foot".into()
+            ]
+        );
+    });
+
+    // Now test reopening when a turn started remotely/from queue while away (pending == None)
+    // and facts report running before RUNS_STREAM delivers the new run.
+    reopened.update(cx, |s, cx| {
+        s.pending = None;
+        s.jump_to("r1:synthetic-user-s1", cx);
+        assert!(!s.list.is_following_tail());
+    });
+    drop(reopened);
+    host.update(cx, |h, cx| h.close(cx));
+    cx.run_until_parked();
+
+    let reopened2 = host.update_in(cx, |h, window, cx| h.open(window, cx));
+    wait_for(cx, &reopened2, "running facts on re-entry", |s| {
+        s.streamed.is_running()
+    });
+    reopened2.update(cx, |s, cx| {
+        assert!(
+            s.list.is_following_tail(),
+            "discovering an active turn on re-entry re-engages tail following"
+        );
+        let k = keys(s);
+        assert_eq!(
+            k[k.len() - 2..],
+            [format!("steps:{SESSION_ID}:live-working"), "foot".into()],
+            "a running session with cached turns shows a live working shimmer before RUNS_STREAM catches up"
+        );
+        // Scrolling up during a running turn reveals the floating live progress pill; tapping follow_tail hides it.
+        s.jump_to("r1:synthetic-user-s1", cx);
+        assert!(!s.list.is_following_tail());
+        let shown = s.effective_shown(cx);
+        assert!(s.jump_to_latest_pill(&shown, cx).is_some());
+        s.follow_tail(cx);
+        assert!(s.list.is_following_tail());
+        assert!(s.jump_to_latest_pill(&shown, cx).is_none());
+    });
+
+    desk.client.link().stop();
+}
+
+#[gpui::test]
+fn pinned_prompt_renders_over_tall_replies_and_message_nav_jumps_to_unloaded_earlier_prompts(
+    cx: &mut TestAppContext,
+) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
+        envelope(json!({"refs": []})),
+    );
+    let (_host, screen, cx) = open_remount_host(cx, &desk);
+
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    let mut runs = serde_json::Map::new();
+    let mut sessions = serde_json::Map::new();
+    for n in 1..=5 {
+        let rid = format!("r{n}");
+        let sid = format!("s{n}");
+        runs.insert(
+            rid.clone(),
+            json!({
+                "id": rid,
+                "status": "completed",
+                "created_at": format!("2026-12-04T10:0{n}:00Z")
+            }),
+        );
+        sessions.insert(
+            sid.clone(),
+            json!({
+                "id": sid,
+                "task_run_id": format!("r{n}"),
+                "prompt": format!("Prompt #{n}")
+            }),
+        );
+    }
+    desk.push(RUNS, task.clone(), patch("/task_runs", Value::Object(runs)));
+    desk.push(
+        SESSIONS,
+        task,
+        patch("/task_sessions", Value::Object(sessions)),
+    );
+    let tall_reply = (1..=140)
+        .map(|line| format!("Line {line} of a tall final report."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    for n in 3..=5 {
+        let rid = format!("r{n}");
+        let body = if n == 5 {
+            tall_reply.as_str()
+        } else {
+            "Short reply."
+        };
+        desk.push(
+            LOGS,
+            json!({"id": rid}),
+            json!({"JsonPatch": [{"op": "replace", "path": "/entries", "value": [
+                normalized(json!({"type": "assistant_message"}), body),
+            ]}]}),
+        );
+        desk.push(
+            LOGS,
+            json!({"id": format!("r{n}")}),
+            json!({"finished": true}),
+        );
+    }
+    wait_for(cx, &screen, "initial three turns", |s| {
+        s.streamed.history == History::Loaded
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    screen.update_in(cx, |s, window, cx| {
+        let shown = s.effective_shown(cx);
+        assert_eq!(
+            shown
+                .earlier_prompts
+                .iter()
+                .map(|p| p.prompt.as_str())
+                .collect::<Vec<_>>(),
+            ["Prompt #1", "Prompt #2"],
+            "older turns in the window expose their prompts before log replay"
+        );
+        let prompt_ix = s
+            .rows
+            .iter()
+            .position(|r| r.key() == "r5:synthetic-user-s5")
+            .expect("r5 prompt present");
+        assert_eq!(
+            s.list.measured_heights(prompt_ix..prompt_ix + 1),
+            vec![None],
+            "r5 prompt lies above OVERDRAW when opened at the tail of a tall reply"
+        );
+        assert!(
+            s.pinned_prompt(window, cx).is_some(),
+            "pinned prompt must still render at the top when its row is above OVERDRAW"
+        );
+    });
+
+    // Jumping to unloaded r1 replays r1..r2 and scrolls straight to r1's prompt.
+    screen.update(cx, |s, cx| s.jump_to_earlier_run("r1".into(), cx));
+    for n in 1..=2 {
+        let rid = format!("r{n}");
+        desk.push(
+            LOGS,
+            json!({"id": rid}),
+            json!({"JsonPatch": [{"op": "replace", "path": "/entries", "value": [
+                normalized(json!({"type": "assistant_message"}), &format!("Reply #{n}")),
+            ]}]}),
+        );
+        desk.push(
+            LOGS,
+            json!({"id": format!("r{n}")}),
+            json!({"finished": true}),
+        );
+    }
+    wait_for(cx, &screen, "earlier jump to r1", |s| {
+        !s.is_loading_earlier && s.rows.iter().any(|r| r.key() == "r1:synthetic-user-s1")
+    });
+    screen.read_with(cx, |s, cx| {
+        assert!(s.effective_shown(cx).earlier_prompts.is_empty());
+        let r1_ix = s
+            .rows
+            .iter()
+            .position(|r| r.key() == "r1:synthetic-user-s1")
+            .unwrap();
+        assert_eq!(s.list.logical_scroll_top().item_ix, r1_ix);
+        assert!(!s.list.is_following_tail());
+    });
+
+    desk.client.link().stop();
+}

@@ -1070,11 +1070,10 @@ impl ClaudeLogProcessor {
                 }
                 ClaudeStreamEvent::ContentBlockStop { .. } => {}
                 ClaudeStreamEvent::MessageDelta { .. } => {}
-                ClaudeStreamEvent::MessageStop => {
-                    if let Some(message_id) = self.streaming_message_id.take() {
-                        let _ = self.streaming_messages.remove(&message_id);
-                    }
-                }
+                // The streamed entry indices stay until the complete
+                // `assistant` message claims them: Claude Code sends it before
+                // `message_stop`, Grok after.
+                ClaudeStreamEvent::MessageStop => self.streaming_message_id = None,
                 ClaudeStreamEvent::Unknown => {}
             },
             ClaudeJson::Result {
@@ -1084,6 +1083,10 @@ impl ClaudeLogProcessor {
                 errors,
                 ..
             } => {
+                // The turn is over: a message interrupted before its complete
+                // line will never get one.
+                self.streaming_messages.clear();
+                self.streaming_message_id = None;
                 if is_error.unwrap_or(false) {
                     // A malformed-tool-call abort or a server-side API-error
                     // abort each carry a clean, user-facing explanation and a
@@ -2135,6 +2138,48 @@ mod tests {
             NormalizedEntryType::Thinking
         ));
         assert_eq!(entries[0].content, "Let me think...");
+    }
+
+    /// Grok sends the complete `assistant` message only after `message_stop`;
+    /// Claude Code sends it before. Either order must update the entries the
+    /// deltas already streamed instead of adding a second copy.
+    #[test]
+    fn final_message_after_message_stop_replaces_streamed_entries() {
+        let mut processor = ClaudeLogProcessor::new();
+        let provider = EntryIndexProvider::new();
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_0","role":"assistant","model":"grok-4.7","content":[]}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan."}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":1}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            r#"{"type":"assistant","message":{"id":"msg_0","role":"assistant","model":"grok-4.7","content":[{"type":"thinking","thinking":"Plan.","signature":"s"},{"type":"text","text":"Done."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#,
+        ];
+        let mut entries: std::collections::BTreeMap<usize, NormalizedEntry> = Default::default();
+        for line in lines {
+            let json: ClaudeJson = serde_json::from_str(line).unwrap();
+            for patch in processor.normalize_entries(&json, "/tmp", &provider) {
+                if let Some((index, entry)) = extract_normalized_entry_from_patch(&patch) {
+                    entries.insert(index, entry);
+                }
+            }
+        }
+        let shown: Vec<_> = entries
+            .values()
+            .filter(|e| {
+                matches!(
+                    e.entry_type,
+                    NormalizedEntryType::Thinking | NormalizedEntryType::AssistantMessage
+                )
+            })
+            .map(|e| e.content.as_str())
+            .collect();
+        assert_eq!(shown, ["Plan.", "Done."]);
+        assert!(processor.streaming_messages.is_empty());
     }
 
     #[test]

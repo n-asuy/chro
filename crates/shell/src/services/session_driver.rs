@@ -42,8 +42,9 @@ struct CbaseEventFollower {
 /// session list when its inputs or relative-time labels change. Unrelated
 /// command/persistence wakeups do not rebuild the task projection.
 ///
-/// Projects (for their names) are fetched once and refreshed when a task
-/// references an unseen project; ids that stay missing after a refresh are
+/// Projects (for their names) are fetched at launch and refreshed when the
+/// runtime announces a project change or a task references an unseen
+/// project; ids that stay missing after a refresh are
 /// negatively cached so an orphaned task cannot trigger a refetch per event.
 /// Sessions asked about per request; the server answers at most 200 by id.
 const SESSION_CHECK_BATCH: usize = 200;
@@ -682,6 +683,7 @@ async fn dispatch_prompt(client: Backend, api: SharedApiState, queued: QueuedPro
     let QueuedPrompt {
         origin_tab,
         task_id,
+        create_task_id,
         project_id,
         project_path,
         title: _,
@@ -774,12 +776,25 @@ async fn dispatch_prompt(client: Backend, api: SharedApiState, queued: QueuedPro
         publish_prompt_failed(&api, origin_tab, "Project workspace is unavailable".into());
         return;
     };
-    let _ = create_prompt(client, api, origin_tab, workspace_path, request).await;
+    let _ = create_prompt(
+        client,
+        api,
+        origin_tab,
+        create_task_id,
+        workspace_path,
+        request,
+    )
+    .await;
 }
 
 /// Task snapshots and relative-time refreshes have no dependency on command
 /// dispatch or UI-state HTTP. A project refresh never holds either consumer.
-async fn drive_task_feed(client: Backend, api: SharedApiState) {
+///
+/// The project list loads at launch and again when the runtime announces a
+/// project change or a task names a project the list lacks. One fetch is out
+/// at a time, so an older answer never replaces a newer one; a change
+/// announced during a fetch is read by a fetch after it.
+pub(super) async fn drive_task_feed(client: Backend, api: SharedApiState) {
     let (projects_tx, mut project_results) = rt::sync::mpsc::unbounded_channel();
     let refresh_projects = |missing: Vec<ProjectId>| {
         let client = client.clone();
@@ -791,6 +806,7 @@ async fn drive_task_feed(client: Backend, api: SharedApiState) {
     api.mark_launch("projects_requested_ms");
     refresh_projects(Vec::new());
     let mut fetching = true;
+    let mut stale_while_fetching = false;
     let mut known_missing = HashSet::new();
     let mut tasks: Vec<Task> = Vec::new();
     let mut labels = super::relative_time_clock::RelativeTimeClock::default();
@@ -836,6 +852,18 @@ async fn drive_task_feed(client: Backend, api: SharedApiState) {
                             api.publish_projects(api.projects());
                         }
                     }
+                    if std::mem::take(&mut stale_while_fetching) {
+                        refresh_projects(Vec::new());
+                        fetching = true;
+                    }
+                }
+            }
+            () = api.projects_went_stale().fuse() => {
+                if fetching {
+                    stale_while_fetching = true;
+                } else {
+                    refresh_projects(Vec::new());
+                    fetching = true;
                 }
             }
             _ = tick.tick().fuse() => {},

@@ -542,6 +542,9 @@ pub struct SharedApiState {
     ui_feed_notify: Arc<rt::sync::Notify>,
     ui_flush_notify: Arc<rt::sync::Notify>,
     command_flush_notify: Arc<rt::sync::Notify>,
+    /// Set when the runtime announces a project change; the project feed
+    /// reads the list again.
+    projects_stale: Arc<rt::sync::Notify>,
 }
 
 #[cfg(test)]

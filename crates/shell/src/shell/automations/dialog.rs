@@ -1209,6 +1209,7 @@ mod tests {
                     "created_at": "2026-12-01T00:00:00Z",
                     "updated_at": "2026-12-01T00:00:00Z",
                     "is_general": true,
+                    "is_current_general": true,
                 }))
                 .expect("a project");
                 let id = chats.id;

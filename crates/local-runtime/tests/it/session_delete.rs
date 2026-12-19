@@ -49,7 +49,8 @@ async fn session_worktree() -> Fixture {
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .project;
 
     Fixture {
         temp,

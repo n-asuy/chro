@@ -1,5 +1,5 @@
-//! "Where would you like to go?": the quick switcher (command-palette.tsx,
-//! palette-navigation.ts). Browsing lists commands, sessions that need the
+//! "Where would you like to go?": the Search tab, from the desktop's quick
+//! switcher (command-palette.tsx, palette-navigation.ts). Browsing lists commands, sessions that need the
 //! user, then a short recency list. Searching ranks commands, projects and
 //! sessions: a title prefix beats a title substring beats a project-name-only
 //! match.
@@ -7,16 +7,17 @@ use super::layout::{relative_time, LeadingMarker, RunState, StatusMarker};
 use super::store::{self, Workspace};
 use crate::services::projects::ProjectSummary;
 use crate::services::sessions::SessionSummary;
+use crate::shell::tabs::covered_bottom;
 use crate::shell::Route;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
-use crate::ui::{glyphs, icon, sheet_header};
+use crate::ui::text_input::TextInput;
+use crate::ui::{glyphs, icon, nav_bar};
 use chrono::{DateTime, Utc};
 use domain_rules::palette::{
     rank_palette, Attention, PaletteEntry, PaletteSectionId, PaletteSessionKey,
 };
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, ElementId, Entity, IntoElement, Task,
     WeakEntity, Window,
@@ -180,13 +181,6 @@ impl SearchPalette {
         }));
     }
 
-    fn dismiss(&self, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            let sheets = workspace.read(cx).shell.sheets.clone();
-            sheets.update(cx, |sheets, cx| sheets.dismiss(cx));
-        }
-    }
-
     fn row(
         &self,
         item: &PaletteItem,
@@ -201,7 +195,6 @@ impl SearchPalette {
                 .icon("square-pen")
                 .highlighted(highlighted)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.dismiss(cx);
                     let target = this.workspace.clone();
                     this.workspace
                         .update(cx, |w, cx| {
@@ -227,7 +220,6 @@ impl SearchPalette {
                 MenuRow::new(ElementId::Name(format!("palette-project-{index}").into()))
                     .highlighted(highlighted)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dismiss(cx);
                         let route = Route::Home {
                             project_id: id.clone(),
                         };
@@ -261,7 +253,6 @@ impl SearchPalette {
                 MenuRow::new(ElementId::Name(format!("palette-session-{index}").into()))
                     .highlighted(highlighted)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dismiss(cx);
                         let id = id.clone();
                         this.workspace
                             .update(cx, |w, cx| w.open_session(&id, window, cx))
@@ -307,7 +298,7 @@ impl SearchPalette {
 }
 
 impl Render for SearchPalette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(workspace) = self.workspace.upgrade() else {
             return div();
         };
@@ -377,14 +368,13 @@ impl Render for SearchPalette {
                 index += 1;
             }
         }
-        let close = cx.listener(|this, _, _, cx| this.dismiss(cx));
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .size_full()
             .flex()
             .flex_col()
-            // command-palette.tsx titles its dialog "Search" (for screen readers); the phone shows it.
-            .child(sheet_header("Search", close, cx))
+            .bg(cx.palette().bg)
+            .child(nav_bar("Search", None, None, cx))
             .child(
                 div()
                     .px(px(10.))
@@ -398,6 +388,8 @@ impl Render for SearchPalette {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    // The last rows scroll clear of the tab bar and the keyboard.
+                    .pb(covered_bottom(&window.insets()))
                     .child(menu::menu(rows)),
             )
     }

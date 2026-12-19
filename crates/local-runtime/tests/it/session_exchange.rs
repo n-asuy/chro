@@ -6,7 +6,8 @@ use uuid::Uuid;
 async fn insert_task(runtime: &LocalRuntime) -> Uuid {
     let project = ProjectRecord::ensure_with_name_hint(runtime.db().pool(), "/tmp/repo", None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let task = TaskRecord::new(project.id, "test task", None);
     task.insert(runtime.db().pool()).await.unwrap();
     task.id

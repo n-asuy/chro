@@ -962,18 +962,25 @@ impl ComposerView {
                         .children(pills),
                 )
             })
-            .child(
+            .child({
+                let press_input = input.clone();
                 div()
                     .id("composer-editor")
+                    .relative()
                     .min_h(px(24.))
                     .text_style(COMPOSER_TEXT)
                     .text_color(p.fg)
+                    .child(crate::ui::long_press::long_press_target(
+                        move |window, cx| {
+                            press_input.update(cx, |area, cx| area.open_edit_menu(window, cx));
+                        },
+                    ))
                     .child(input)
                     .on_click(move |_, window, cx| {
                         window.focus(&focus, cx);
                         window.request_virtual_keyboard();
-                    }),
-            )
+                    })
+            })
             .children(dictation_ui::dictation_live_words(
                 &self.dictation,
                 &target,

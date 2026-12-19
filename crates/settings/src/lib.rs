@@ -19,7 +19,7 @@ pub use profile::{
     agent_config_dir, app_data_dir, cloud_sessions_beta_enabled, debug_asset_dir,
     isolated_app_data_dir, isolated_server_config_path, migrate_legacy_server_data,
     remote_hosts_beta_enabled, runtime_file_candidates, server_data_dir, server_database_path,
-    set_app_data_dir_override, settings_path, ASSET_DIR_ENV,
+    set_app_data_dir_override, settings_path, user_chats_dir, ASSET_DIR_ENV, CHATS_FOLDER_NAME,
 };
 #[cfg(feature = "native")]
 pub use shell_hooks::ShellHooks;

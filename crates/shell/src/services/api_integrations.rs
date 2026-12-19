@@ -725,7 +725,7 @@ impl SharedApiState {
         &self,
         scope: backend_protocol::GitScope,
         operation: ReviewOperation,
-        result: Result<(), String>,
+        result: Result<(), crate::git_error::GitError>,
     ) {
         let mut inner = self.inner.lock().unwrap();
         inner

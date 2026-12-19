@@ -47,7 +47,8 @@ impl Fixture {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .project;
         Self {
             temp,
             runtime,

@@ -37,11 +37,6 @@ use crate::{
 
 const FOLLOW_UP_MISSING_SESSION_ID_ERROR: &str =
     "cannot follow up because the previous executor session id is not available yet";
-/// Refusal for a rebase whose only effect would be to drop a fork's anchor.
-const REBASE_WOULD_DISCARD_FORK_ANCHOR: &str =
-    "this session was forked from an earlier point and has no commits of its own yet, \
-     so rebasing would replace that starting point with the base branch and nothing else. \
-     Commit its work first, or start a new session on the base branch.";
 
 #[derive(Debug, Clone)]
 pub struct MergeOutcome {
@@ -155,6 +150,9 @@ pub struct StartExecutionSessionParams {
     pub resume_session_id: Option<String>,
     pub force_new_attempt: Option<bool>,
     pub task_id: Option<Uuid>,
+    /// Client-chosen id for a brand-new task so its optimistic row and the
+    /// task row streamed during provisioning share one identity.
+    pub create_task_id: Option<Uuid>,
     pub executor_profile_id: Option<ExecutorProfileId>,
     pub image_ids: Option<Vec<Uuid>>,
     /// If false, skip worktree creation and work directly in workspace_path.
@@ -788,6 +786,7 @@ impl<'a> TaskService<'a> {
                 resume_session_id: None,
                 force_new_attempt: Some(false),
                 task_id: Some(task.id),
+                create_task_id: None,
                 executor_profile_id,
                 image_ids: None,
                 use_worktree: None,
@@ -1314,6 +1313,11 @@ impl<'a> TaskService<'a> {
         &self,
         params: StartExecutionSessionParams,
     ) -> Result<ExecutionSessionStart, RuntimeError> {
+        if params.task_id.is_some() && params.create_task_id.is_some() {
+            return Err(RuntimeError::BadRequest(
+                "cannot specify both task_id and create_task_id",
+            ));
+        }
         let resumed_task = match (&params.resume_session_id, params.force_new_attempt) {
             (Some(session_id), force) if force != Some(true) => {
                 match TaskSession::latest_run_id_by_external_session(self.pool(), session_id)
@@ -1373,6 +1377,7 @@ impl<'a> TaskService<'a> {
             resume_session_id,
             force_new_attempt: _,
             task_id,
+            create_task_id,
             executor_profile_id,
             image_ids,
             use_worktree,
@@ -1491,8 +1496,7 @@ impl<'a> TaskService<'a> {
 
         let repo_path = workspace_path.clone();
         let repo_path_str = repo_path.to_string_lossy().into_owned();
-        let project =
-            ProjectRecord::ensure_with_name_hint(self.pool(), &repo_path_str, None).await?;
+        let project = self.runtime.ensure_project(&repo_path_str, None).await?;
         // A general-purpose ("scratch") chat runs under a chats root rather
         // than a real repo: its hidden "General" project is recorded in the
         // general-project registry, and each chat is isolated in its own
@@ -1523,11 +1527,22 @@ impl<'a> TaskService<'a> {
             run.executor = Some(stored_executor.clone());
             (task, run)
         } else {
+            if let Some(create_task_id) = create_task_id {
+                if TaskRecord::find_by_id(self.pool(), create_task_id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(RuntimeError::BadRequest("task already exists"));
+                }
+            }
             let prompt_text = provided_prompt.clone().unwrap_or_default();
             let title = infer_task_title(&prompt_text);
             let description = infer_task_description(&prompt_text);
             let mut task =
                 TaskRecord::new_with_prompt(project.id, title, description, Some(prompt_text));
+            if let Some(create_task_id) = create_task_id {
+                task.id = create_task_id;
+            }
             task.home_dir = home_dir_from_refs(&context_refs);
             task.insert(self.pool()).await?;
             self.runtime().events().task_created(task.id).await;
@@ -2278,6 +2293,7 @@ impl<'a> TaskService<'a> {
                         resume_session_id: None,
                         force_new_attempt: Some(true),
                         task_id: Some(task_id),
+                        create_task_id: None,
                         executor_profile_id,
                         image_ids,
                         use_worktree,
@@ -2321,6 +2337,7 @@ impl<'a> TaskService<'a> {
                         resume_session_id: None,
                         force_new_attempt: Some(false),
                         task_id: Some(task_id),
+                        create_task_id: None,
                         executor_profile_id,
                         image_ids,
                         use_worktree,
@@ -2550,7 +2567,7 @@ impl<'a> TaskService<'a> {
             .git()
             .resolve_commit_sha(&repo_path, &branch_name);
         if rebase_would_only_discard_anchor(branch_tip.as_deref(), anchor_commit.as_deref()) {
-            return Err(RuntimeError::BadRequest(REBASE_WOULD_DISCARD_FORK_ANCHOR));
+            return Err(RuntimeError::RebaseWouldDiscardForkAnchor);
         }
 
         let old_base = old_base_branch.unwrap_or(default_target_branch.clone());

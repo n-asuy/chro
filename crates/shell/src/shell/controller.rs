@@ -1877,6 +1877,8 @@ impl ChroShell {
                 backend_protocol::UiEventKind::OpenSettings => self.open_settings(cx),
                 backend_protocol::UiEventKind::AutomationsChanged => self.refresh_automations(cx),
                 backend_protocol::UiEventKind::SettingsChanged => self.reload_settings(),
+                // Applied by the services' project feed, never forwarded.
+                backend_protocol::UiEventKind::ProjectsChanged => {}
             }
         }
         if let Some(phase) = &feed.backend_phase {
@@ -2235,31 +2237,43 @@ impl ChroShell {
         let mut promoted = false;
         for promotion in feed.task_promotions {
             let tab_id = TabId(promotion.origin_tab);
+            let task_id = promotion.task.id;
             let had_pending_overlay = self
                 .sessions
                 .read(cx)
                 .local()
                 .pending_task_rows
                 .contains_key(&tab_id);
-            let is_blank_session = self
-                .surface_tab(tab_id)
-                .is_some_and(|tab| matches!(tab.kind, TabKind::Session { task_id: None, .. }));
-            if !is_blank_session {
+            let already_listed = self.sessions.read(cx).backend_task(task_id).is_some();
+            let owns_tab = self.surface_tab(tab_id).is_some_and(|tab| {
+                matches!(
+                    tab.kind,
+                    TabKind::Overview | TabKind::Session { task_id: None, .. }
+                ) || matches!(
+                    tab.kind,
+                    TabKind::Session {
+                        task_id: Some(existing),
+                        ..
+                    } if existing == task_id
+                )
+            });
+            if !owns_tab {
                 if had_pending_overlay {
                     self.write_local(cx, |local| {
                         local.pending_task_rows.remove(&tab_id);
-                        local
-                            .promoted_tasks
-                            .insert(promotion.task.id, promotion.task);
+                        if !already_listed {
+                            local.promoted_tasks.insert(task_id, promotion.task);
+                        }
                     });
                 }
                 continue;
             }
-            let task_id = promotion.task.id;
             let task_title = promotion.task.title.clone();
             self.write_local(cx, |local| {
                 local.pending_task_rows.remove(&tab_id);
-                local.promoted_tasks.insert(task_id, promotion.task.clone());
+                if !already_listed {
+                    local.promoted_tasks.insert(task_id, promotion.task.clone());
+                }
             });
             if let Some(surface) = self
                 .session_cards
@@ -2286,6 +2300,7 @@ impl ChroShell {
             let task_key = PromptQueueKey::Task(task_id);
             if let Some(mut pending_item) = self.session_ui.prompt_queues.remove(&pending_key) {
                 pending_item.request.task_id = Some(task_id);
+                pending_item.request.create_task_id = None;
                 pending_item.request.project_id = None;
                 pending_item.request.project_path = None;
                 let keep_pending = self
@@ -2304,6 +2319,7 @@ impl ChroShell {
                 if send_now.queue_key == pending_key {
                     send_now.queue_key = task_key;
                     send_now.item.request.task_id = Some(task_id);
+                    send_now.item.request.create_task_id = None;
                     send_now.item.request.project_id = None;
                     send_now.item.request.project_path = None;
                 }
@@ -3060,6 +3076,11 @@ impl ChroShell {
                     was_stopping
                 });
                 self.set_tab_run_id(tab_id, task_id, None, cx);
+                if self.active_surface_tab().map(|tab| tab.id) == Some(tab_id)
+                    && self.task_id_for_tab(tab_id) == Some(task_id)
+                {
+                    self.session_ui.active_task = Some(task_id);
+                }
                 self.session_ui.prompt_errors.remove(&tab_id);
                 if was_stopping {
                     self.api.request_prompt_cancel(PromptCancelRequest {
@@ -3214,6 +3235,7 @@ impl ChroShell {
         item.request.origin_tab = Some(tab_id.as_uuid());
         item.request.task_id = task_id;
         if task_id.is_some() {
+            item.request.create_task_id = None;
             item.request.project_id = None;
             item.request.project_path = None;
         }
@@ -3232,9 +3254,12 @@ impl ChroShell {
             return true;
         }
 
+        let create_task_id = TaskId::from_uuid(Uuid::new_v4());
+        item.request.create_task_id = Some(create_task_id);
         self.begin_pending_task_overlay(
             tab_id,
             task_id,
+            Some(create_task_id),
             item.request.project_id,
             item.request.prompt.clone(),
             cx,
@@ -3556,6 +3581,7 @@ impl ChroShell {
         let request = QueuedPrompt {
             origin_tab: Some(origin_tab.as_uuid()),
             task_id,
+            create_task_id: None,
             project_id,
             project_path,
             title,
@@ -3600,9 +3626,13 @@ impl ChroShell {
                 );
             }
             (ComposerSubmitIntent::Send, _) => {
+                let mut request = request;
+                let create_task_id = task_id.is_none().then(|| TaskId::from_uuid(Uuid::new_v4()));
+                request.create_task_id = create_task_id;
                 self.begin_pending_task_overlay(
                     origin_tab,
                     task_id,
+                    create_task_id,
                     request.project_id,
                     request.prompt.clone(),
                     cx,
@@ -3651,6 +3681,7 @@ impl ChroShell {
         let request = QueuedPrompt {
             origin_tab: Some(origin_tab.as_uuid()),
             task_id: Some(task_id),
+            create_task_id: None,
             project_id: None,
             project_path: None,
             title: infer_task_title(prompt, self.utc_now()),
@@ -3666,7 +3697,14 @@ impl ChroShell {
             target_branch,
             execution_location: self.cloud_submission_location(origin_tab, cx),
         };
-        self.begin_pending_task_overlay(origin_tab, Some(task_id), None, prompt.to_string(), cx);
+        self.begin_pending_task_overlay(
+            origin_tab,
+            Some(task_id),
+            None,
+            None,
+            prompt.to_string(),
+            cx,
+        );
         self.write_local(cx, |local| {
             local.pending_prompts.insert(
                 origin_tab,
@@ -3876,11 +3914,11 @@ impl ChroShell {
         self.open_new_session_in_pane(pane_id, cx);
     }
 
-    pub(super) fn open_browser_tab(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_browser_tab(&mut self, url: String, cx: &mut Context<Self>) {
         self.workspace.layout.open_tab(
             TabKind::Browser {
                 browser_id: Some(BrowserViewId::new()),
-                url: Some("about:blank".into()),
+                url: Some(url),
             },
             OpenTabOptions::default(),
         );
@@ -4976,12 +5014,7 @@ impl ChroShell {
         });
         let general = (!active_is_general)
             .then(|| {
-                self.sessions
-                    .read(cx)
-                    .backend_projects()
-                    .iter()
-                    .find(|project| project.is_general)
-                    .map(|project| project.id)
+                crate::open_projects::current_general(self.sessions.read(cx).backend_projects())
             })
             .flatten();
         crate::open_projects::choices(
@@ -7879,6 +7912,21 @@ impl ChroShell {
         }
     }
 
+    pub(super) fn toggle_inbox_results(&mut self, cx: &mut Context<Self>) {
+        let results = crate::session_preferences::toggle_inbox_results_shared(&self.draft_ui_state);
+        let value = serde_json::Value::Bool(results);
+        self.draft_ui_state.insert(
+            crate::session_preferences::INBOX_RESULTS_STORAGE_KEY.into(),
+            value.clone(),
+        );
+        self.api.set_ui_value(
+            crate::session_preferences::INBOX_RESULTS_STORAGE_KEY.into(),
+            Some(value),
+        );
+        self.sync_inbox(cx);
+        cx.notify();
+    }
+
     pub(super) fn toggle_nest_delegations(&mut self, cx: &mut Context<Self>) {
         let nest = crate::session_preferences::toggle_nest_delegations_shared(&self.draft_ui_state);
         let value = serde_json::Value::Bool(nest);
@@ -9288,7 +9336,16 @@ mod new_session_tests {
             })
         });
         assert!(submitted, "the prompt was sent");
-        let provisional = TaskId::from_uuid(sent.as_uuid());
+        let provisional = cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let provisional = shell.sessions.read(cx).local().pending_task_rows[&sent]
+                .task
+                .id;
+            let queued = shell.api.drain_prompts();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].create_task_id, Some(provisional));
+            provisional
+        });
         let row = |shell: &ChroShell, id: TaskId, cx: &App| {
             shell
                 .sessions
@@ -9315,9 +9372,9 @@ mod new_session_tests {
         };
         let idle = SessionActivity::Idle(SessionOutcome::New);
 
-        // This send's own task, stamped when it was sent, and another
-        // client's task, the newest in the project, arrive before the create
-        // result.
+        // Even if a server ignores `create_task_id` and streams a task with a
+        // different id alongside another client's task before the create
+        // result, the send keeps its own provisional row rather than guessing.
         let (own, foreign) = cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
                 let own = streamed(shell, 7, "Own", 0, cx);
@@ -9369,6 +9426,120 @@ mod new_session_tests {
             assert_eq!(activity(shell, foreign.id, cx), idle);
             assert_eq!(shell.pending_task_route(own.id, cx), Some((sent, false)));
             assert_eq!(shell.task_id_for_tab(sent), Some(own.id));
+            assert_eq!(shell.session_ui.active_task, Some(own.id));
+        });
+    }
+
+    /// When the backend creates the task with the send's `create_task_id` and
+    /// broadcasts it on the task stream while worktree provisioning is still
+    /// running, the sidebar shows one merged row instead of two spinning rows.
+    #[gpui::test]
+    fn a_streamed_new_session_merges_with_its_provisional_row_before_the_create_result_arrives(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut window_cx) = opened_window(cx);
+        let cx = &mut window_cx;
+        press_new_session(&shell, cx);
+        let sent = active_tab_id(&shell, cx);
+        let submitted = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.submit_tab_composer(sent, "sp版でキーボードが開くが、文字入力する".into(), cx)
+            })
+        });
+        assert!(submitted, "the prompt was sent");
+
+        let (create_task_id, project_id) = cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let overlay = &shell.sessions.read(cx).local().pending_task_rows[&sent];
+            let queued = shell.api.drain_prompts();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].create_task_id, Some(overlay.task.id));
+            (overlay.task.id, overlay.task.project_id)
+        });
+
+        // The server inserts the task under `create_task_id` and marks it
+        // in-progress before `start_execution_session` finishes worktree setup.
+        let (own, foreign) = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let mut own = optimistic_new_task_row(
+                    TabId(create_task_id.into_uuid()),
+                    project_id,
+                    "sp版でキーボードが開くが、文字入力する".into(),
+                    shell.utc_now() + chrono::Duration::milliseconds(20),
+                );
+                own.status = backend_protocol::TaskStatus::InProgress;
+                let foreign = optimistic_new_task_row(
+                    TabId(Uuid::from_u128(88)),
+                    project_id,
+                    "Foreign session".into(),
+                    shell.utc_now() + chrono::Duration::milliseconds(30),
+                );
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(vec![own.clone(), foreign.clone()], cx)
+                });
+                (own, foreign)
+            })
+        });
+
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let displayed = shell.sessions.read(cx).display_tasks();
+            let matching = displayed
+                .tasks
+                .iter()
+                .filter(|task| task.title.starts_with("sp版でキーボードが開くが"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matching.len(),
+                1,
+                "streamed task and optimistic overlay must merge into a single sidebar row: {:?}",
+                displayed.tasks
+            );
+            assert_eq!(matching[0].id, create_task_id);
+            assert_eq!(
+                shell.session_activity(matching[0], cx),
+                SessionActivity::Running
+            );
+            assert_eq!(
+                shell.pending_task_route(create_task_id, cx),
+                Some((sent, true))
+            );
+            assert_eq!(shell.pending_task_route(foreign.id, cx), None);
+        });
+
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_prompt_dispatch_result(
+                    PromptDispatchResult {
+                        origin_tab: sent.as_uuid(),
+                        status: PromptDispatchStatus::Accepted {
+                            task_id: own.id,
+                            run_id: backend_protocol::RunId::from_uuid(Uuid::from_u128(99)),
+                        },
+                    },
+                    cx,
+                );
+                shell
+                    .api
+                    .publish_task_promotion(crate::services::TaskPromotion {
+                        origin_tab: sent.as_uuid(),
+                        task: own.clone(),
+                    });
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let displayed = shell.sessions.read(cx).display_tasks();
+            let matching = displayed
+                .tasks
+                .iter()
+                .filter(|task| task.id == create_task_id)
+                .count();
+            assert_eq!(matching, 1);
+            assert_eq!(shell.session_ui.active_task, Some(create_task_id));
+            assert_eq!(shell.task_id_for_tab(sent), Some(create_task_id));
         });
     }
 

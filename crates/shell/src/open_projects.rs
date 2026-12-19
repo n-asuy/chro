@@ -218,6 +218,18 @@ pub fn from_project(project: &backend_protocol::Project) -> OpenProjectTab {
 
 /// The projects a new-session picker offers: the chat project first, then the
 /// open projects whose name or path contains `query`.
+/// The General project new chats are created in. Older builds left General
+/// projects on other chats roots; only the backend knows which one is
+/// current, so this never falls back to another General project.
+pub fn current_general(
+    projects: &[backend_protocol::Project],
+) -> Option<backend_protocol::ProjectId> {
+    projects
+        .iter()
+        .find(|project| project.is_current_general)
+        .map(|project| project.id)
+}
+
 pub fn choices(
     general: Option<backend_protocol::ProjectId>,
     open: &[OpenProjectTab],
@@ -357,7 +369,25 @@ mod tests {
             created_at: now,
             updated_at: now,
             is_general,
+            is_current_general: false,
         }
+    }
+
+    #[test]
+    fn the_current_general_project_is_the_one_the_backend_names() {
+        let repo = backend_project(1, "Repo", false);
+        let legacy = backend_project(2, "General", true);
+        let current = backend_project(3, "General", true);
+        let current = backend_protocol::Project {
+            is_current_general: true,
+            ..current
+        };
+
+        assert_eq!(
+            current_general(&[repo.clone(), legacy.clone(), current.clone()]),
+            Some(current.id)
+        );
+        assert_eq!(current_general(&[repo, legacy]), None);
     }
 
     fn session_in(project: &backend_protocol::Project, created_at: &str) -> backend_protocol::Task {

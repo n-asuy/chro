@@ -228,11 +228,12 @@ pub(super) fn create_prompt(
     client: Backend,
     api: SharedApiState,
     origin_tab: Option<Uuid>,
+    create_task_id: Option<TaskId>,
     workspace_path: String,
     request: RunPromptRequest,
 ) -> rt::JoinHandle<()> {
     rt::spawn(async move {
-        let body = new_session_request(workspace_path, request);
+        let body = new_session_request(workspace_path, create_task_id, request);
         let started = match client.start_execution_session(&body).await {
             Ok(started) => started,
             Err(error) => {
@@ -285,6 +286,7 @@ pub(super) fn create_prompt(
 
 pub(super) fn new_session_request(
     workspace_path: String,
+    create_task_id: Option<TaskId>,
     request: RunPromptRequest,
 ) -> backend_protocol::StartExecutionSessionRequest {
     backend_protocol::StartExecutionSessionRequest {
@@ -296,6 +298,7 @@ pub(super) fn new_session_request(
         resume_session_id: None,
         force_new_attempt: Some(request.mode == backend_protocol::TaskMessageMode::New),
         task_id: None,
+        create_task_id,
         executor_profile_id: request.executor_profile_id,
         image_ids: request.image_ids,
         use_worktree: request.use_worktree,
@@ -787,20 +790,16 @@ pub(super) async fn consume_historic_run_stream(
     }
 }
 
-/// Pick the project a composer-created task lands in: the hidden General
-/// project (matching the original app's scratch-chat behavior) if present,
-/// otherwise the first known project. On an empty backend the General project
-/// is created on demand so a first-run composer submission still works.
+/// Pick the project a composer-created task with no destination lands in:
+/// the current General project. When the list does not name one yet, the
+/// backend ensures it, so the chat never lands in a stale chats root of an
+/// older build or in an unrelated repository.
 pub(super) async fn target_project(
     client: &Backend,
     projects: &mut Vec<backend_protocol::Project>,
 ) -> Option<ProjectId> {
-    if let Some(project) = projects
-        .iter()
-        .find(|p| p.is_general)
-        .or_else(|| projects.first())
-    {
-        return Some(project.id);
+    if let Some(id) = crate::open_projects::current_general(projects) {
+        return Some(id);
     }
     match client.ensure_general_project().await {
         Ok(general) => {

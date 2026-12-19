@@ -160,6 +160,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             is_general: false,
+            is_current_general: false,
         }
     }
 

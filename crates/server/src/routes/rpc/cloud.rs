@@ -285,6 +285,7 @@ async fn start(
             resume_session_id: body.resume_session_id,
             force_new_attempt: None,
             task_id: None,
+            create_task_id: None,
             image_ids: None,
             use_worktree: Some(false),
             target_branch: None,

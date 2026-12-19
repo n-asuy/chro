@@ -14,8 +14,8 @@ use crate::shell::{FileLocation, PanelRoute};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::long_press::long_press_target;
 use crate::ui::scope_switch::{scope_switch, ScopeOption};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, BigButton};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyView, App, ClickEvent, Context, Entity, IntoElement, ScrollHandle,
     SharedString, Task, Window,
@@ -334,6 +334,7 @@ impl FilesPanel {
         });
         let focus = input.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
         // Leaving the field commits too.
         let blur_entry = entry;
         cx.on_blur(&focus, window, move |this, _, cx| {
@@ -525,8 +526,8 @@ impl FilesPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(is_directory, |c| {
-                        c.child(icon(
+                    .child(if is_directory {
+                        icon(
                             if row.is_expanded {
                                 "chevron-down"
                             } else {
@@ -534,7 +535,10 @@ impl FilesPanel {
                             },
                             16.,
                             p.t400,
-                        ))
+                        )
+                        .into_any_element()
+                    } else {
+                        crate::ui::file_type_icons::render(&path, 15., p.fg, p.t400)
                     }),
             )
             .child(

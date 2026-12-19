@@ -128,7 +128,8 @@ mod tests {
     async fn session(pool: &Pool<Sqlite>, name: &str) -> TaskRecord {
         let project = ProjectRecord::ensure_with_name_hint(pool, &format!("/tmp/{name}"), None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let task = TaskRecord::new(project.id, name, None);
         task.insert(pool).await.unwrap();
         task

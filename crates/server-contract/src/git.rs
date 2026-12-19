@@ -169,9 +169,90 @@ pub struct DiffQuery {
     pub base: Option<String>,
 }
 
+/// Why a Git operation was refused, decided by the server where Git's own
+/// error is still typed. Clients choose their copy from this and never from
+/// the message text, which carries transport and status wording.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFailure {
+    /// The checkout has uncommitted changes the operation would overwrite.
+    WorktreeDirty,
+    /// The operation stopped on conflicting changes.
+    MergeConflict,
+    RebaseInProgress,
+    /// The branch has nothing the target does not already contain.
+    NothingToMerge,
+    /// The target moved ahead of the branch, so a merge needs a rebase first.
+    BranchesDiverged,
+    /// A forked session with no commits of its own would only lose its
+    /// starting point by rebasing.
+    ForkHasNoCommits,
+    NotRepository,
+    NoUpstream,
+    /// The remote has commits the push does not include.
+    PushRejected,
+    AuthFailed,
+    PermissionDenied,
+    RepositoryNotFound,
+    RemoteUnreachable,
+    Network,
+}
+
+impl GitFailure {
+    /// Failures that describe the repository's state rather than a bad
+    /// request or an unreachable remote.
+    pub const fn is_state_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::WorktreeDirty
+                | Self::MergeConflict
+                | Self::RebaseInProgress
+                | Self::NothingToMerge
+                | Self::BranchesDiverged
+                | Self::ForkHasNoCommits
+                | Self::PushRejected
+        )
+    }
+}
+
+/// Body of a refused RPC request: `{"error": {"message", "git"?}}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcErrorBody {
+    pub error: RpcError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcError {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitFailure>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_refusal_names_its_failure_beside_the_message() {
+        let body = RpcErrorBody {
+            error: RpcError {
+                message: "worktree has uncommitted changes: a.rs".into(),
+                git: Some(GitFailure::WorktreeDirty),
+            },
+        };
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"error": {
+                "message": "worktree has uncommitted changes: a.rs",
+                "git": "worktree_dirty"
+            }})
+        );
+        assert_eq!(serde_json::from_value::<RpcErrorBody>(value).unwrap(), body);
+        let plain: RpcErrorBody =
+            serde_json::from_value(serde_json::json!({"error": {"message": "x"}})).unwrap();
+        assert_eq!(plain.error.git, None);
+    }
 
     #[test]
     fn git_responses_retain_the_original_mixed_naming_rules() {

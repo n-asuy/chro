@@ -368,9 +368,10 @@ pub fn run_entries(
     result
 }
 
-/// The run whose log streams live: the running run, which stays live until its
-/// log's `finished` even after the runs stream turns it terminal (a cleanup race
-/// can publish the status first). A finished log is not live again.
+/// The run whose log streams live: the running or pending active run, which
+/// stays live until its log's `finished` even after the runs stream turns it
+/// terminal (a cleanup race can publish the status first). A finished log is
+/// not live again.
 pub fn live_run(
     runs: &[Run],
     logs: &std::collections::HashMap<String, RunLog>,
@@ -380,6 +381,7 @@ pub fn live_run(
     if let Some(running) = runs
         .iter()
         .find(|r| r.status == "running" && is_open(&r.id))
+        .or_else(|| runs.iter().find(|r| r.is_active() && is_open(&r.id)))
     {
         return Some(running.id.clone());
     }
@@ -656,6 +658,16 @@ mod tests {
             container_ref: None,
         };
         let mut logs = std::collections::HashMap::new();
+        assert_eq!(
+            live_run(&[run("p", "pending")], &logs, None).as_deref(),
+            Some("p"),
+            "a pending run already streams as live"
+        );
+        assert_eq!(
+            live_run(&[run("p", "pending"), run("a", "running")], &logs, None).as_deref(),
+            Some("a"),
+            "a running run takes precedence over a pending one"
+        );
         assert_eq!(
             live_run(&[run("a", "running")], &logs, None).as_deref(),
             Some("a")

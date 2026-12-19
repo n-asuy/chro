@@ -1,8 +1,14 @@
-//! The workspace's navigation stack: the left panel at the root, screens
-//! pushed above it sliding in from the right, and the edge swipe that takes
-//! the top one back. Screens come from a factory; a route the factory does
-//! not build yet is not offered (`can_open`), so no control opens a screen
-//! that is not there.
+//! The workspace's navigation stack: the root tabs at the bottom of it,
+//! screens pushed above them sliding in from the right, and the edge swipe
+//! that takes the top one back. Screens come from a factory; a route the
+//! factory does not build yet is not offered (`can_open`), so no control
+//! opens a screen that is not there.
+//!
+//! The root reaches the window's bottom edge, so its tab bar can sit over the
+//! home indicator; pushed screens end above the home indicator and the
+//! keyboard. The screen under the top one is clipped to what the top one
+//! leaves uncovered, which takes its UIKit views (drawn above everything
+//! GPUI draws) out of the way of the screen sliding over them.
 use super::motion::Motion;
 use super::route::Route;
 use crate::theme::ThemeExt;
@@ -197,36 +203,57 @@ impl Render for Navigator {
             window.request_animation_frame();
         }
         let bg = cx.palette().bg;
-        // The screen on top (the leaving one while popping) and the one under it.
-        let (top, under): (Option<AnyView>, AnyView) = match &self.transition {
-            Some(Transition::Popping { page, .. }) => (
-                Some(page.view.clone()),
-                self.pages
-                    .last()
-                    .map_or(self.root.clone(), |p| p.view.clone()),
+        let bottom = window.insets().effective().bottom;
+        // The screen on top (the leaving one while popping) and the one under
+        // it, each with whether it is a pushed screen.
+        let page = |page: &Page| (page.view.clone(), true);
+        let root = || (self.root.clone(), false);
+        let (top, under): (Option<AnyView>, (AnyView, bool)) = match &self.transition {
+            Some(Transition::Popping { page: leaving, .. }) => (
+                Some(leaving.view.clone()),
+                self.pages.last().map_or_else(root, page),
             ),
             _ => match self.pages.len() {
-                0 => (None, self.root.clone()),
+                0 => (None, root()),
                 n => (
                     Some(self.pages[n - 1].view.clone()),
                     if n >= 2 {
-                        self.pages[n - 2].view.clone()
+                        page(&self.pages[n - 2])
                     } else {
-                        self.root.clone()
+                        root()
                     },
                 ),
             },
         };
-        let layer = || div().absolute().top_0().bottom_0().w(width).bg(bg);
+        let (under, under_is_pushed) = under;
+        let layer = |pushed: bool| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(width)
+                .bg(bg)
+                .when(pushed, |layer| layer.pb(bottom))
+        };
+        let covered = if top.is_some() { visible } else { 0. };
         div()
             .id("navigator")
             .relative()
             .size_full()
             .overflow_hidden()
             .child(
-                layer()
-                    .left(width * (-PARALLAX * if top.is_some() { visible } else { 0. }))
-                    .child(under),
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(width * (1. - covered))
+                    .overflow_hidden()
+                    .child(
+                        layer(under_is_pushed)
+                            .left(width * (-PARALLAX * covered))
+                            .child(under),
+                    ),
             )
             .when_some(top, |stack, top| {
                 stack.child(
@@ -241,7 +268,7 @@ impl Render for Navigator {
                             )
                         })
                         .child(
-                            layer()
+                            layer(true)
                                 .left(width * (1. - visible))
                                 .shadow(vec![BoxShadow {
                                     color: gpui::hsla(0., 0., 0., 0.12 * visible),
@@ -368,6 +395,53 @@ mod tests {
             assert!(nav.replace_top(home("y"), window, cx));
             assert_eq!(nav.top(), Some(&home("y")));
         });
+    }
+
+    #[gpui::test]
+    fn a_uikit_view_of_the_screen_under_the_top_one_is_hidden(cx: &mut TestAppContext) {
+        use crate::bridge::native::{NativeSlot, PlatformView, Shown};
+        use std::cell::RefCell;
+
+        struct Log(Rc<RefCell<Vec<Shown>>>);
+        impl PlatformView for Log {
+            fn apply(&mut self, shown: Shown) {
+                self.0.borrow_mut().push(shown);
+            }
+            fn detach(&mut self) {}
+        }
+
+        struct Root(NativeSlot);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.element())
+            }
+        }
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let slot = NativeSlot::new(Box::new(Log(log.clone())));
+        let (nav, cx) = cx.add_window_view(move |_, cx| {
+            let root = cx.new(|_| Root(slot)).into();
+            let factory = ScreenFactory {
+                has: Rc::new(|_, _| true),
+                build: Rc::new(|_, _, cx| Some(cx.new(|_| Screen("page")).into())),
+            };
+            Navigator::new(root, factory)
+        });
+        cx.run_until_parked();
+        let last = || log.borrow().last().copied();
+        assert!(
+            matches!(last(), Some(Shown::At { .. })),
+            "shown at the root"
+        );
+
+        nav.update_in(cx, |nav, window, cx| nav.reset(vec![home("p")], window, cx));
+        cx.run_until_parked();
+        assert_eq!(last(), Some(Shown::Hidden), "covered by the pushed screen");
+
+        nav.update_in(cx, |nav, window, cx| nav.reset(Vec::new(), window, cx));
+        cx.run_until_parked();
+        assert!(matches!(last(), Some(Shown::At { .. })), "back at the root");
     }
 
     #[gpui::test]

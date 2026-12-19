@@ -161,6 +161,7 @@ impl ChroShell {
         &mut self,
         tab_id: TabId,
         task_id: Option<TaskId>,
+        create_task_id: Option<TaskId>,
         project_id: Option<backend_protocol::ProjectId>,
         prompt: String,
         cx: &mut Context<Self>,
@@ -186,16 +187,20 @@ impl ChroShell {
         let Some(project_id) = project_id else {
             return;
         };
+        let mut task = optimistic_new_task_row(
+            tab_id,
+            project_id,
+            derive_pending_task_title(&prompt),
+            timestamp,
+        );
+        if let Some(create_task_id) = create_task_id {
+            task.id = create_task_id;
+        }
         self.write_local(cx, |local| {
             local.pending_task_rows.insert(
                 tab_id,
                 PendingTaskOverlay {
-                    task: optimistic_new_task_row(
-                        tab_id,
-                        project_id,
-                        derive_pending_task_title(&prompt),
-                        timestamp,
-                    ),
+                    task,
                     target: None,
                     submitted_at: timestamp,
                 },
@@ -1200,13 +1205,8 @@ impl ChroShell {
             .get(&tab_id)
             .map(|state| state.branch_query.as_str())
             .unwrap_or_default();
-        let general = self
-            .sessions
-            .read(cx)
-            .backend_projects()
-            .iter()
-            .find(|project| project.is_general)
-            .map(|project| project.id);
+        let general =
+            crate::open_projects::current_general(self.sessions.read(cx).backend_projects());
         crate::open_projects::choices(general, &self.session_ui.open_project_tabs, query)
     }
 

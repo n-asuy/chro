@@ -877,7 +877,7 @@ pub(super) async fn drain_review_requests(client: &Backend, api: &SharedApiState
             let operation = pending.action.operation();
             let result = execute_review_action(&client, pending.scope, pending.action)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(crate::git_error::GitError::from);
             api.publish_review_action_result(pending.scope, operation, result);
             // Merge/rebase failures may leave conflicts and every
             // successful mutation changes status/diff. Refresh in

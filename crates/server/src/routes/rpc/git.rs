@@ -139,9 +139,7 @@ fn status_response(
     git_service: &GitService,
     path: &StdPath,
 ) -> Result<GitStatusResponse, ApiError> {
-    let status = git_service
-        .status(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let status = git_service.status(path)?;
 
     let current_branch = git_service.get_current_branch(path).ok();
     let (commits_ahead, commits_behind) = git_service.get_remote_status(path).unwrap_or((0, 0));
@@ -162,9 +160,7 @@ fn decorated_tree_response(
     git_service: &GitService,
     path: &StdPath,
 ) -> Result<DecoratedTreeResponse, ApiError> {
-    let status = git_service
-        .status(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let status = git_service.status(path)?;
 
     let decorations = build_git_decorations(&status);
 
@@ -194,20 +190,14 @@ fn branches_response(
     git_service: &GitService,
     path: &StdPath,
 ) -> Result<BranchListResponse, ApiError> {
-    if !git_service.is_repository(path)
-        || git_service
-            .is_head_unborn(path)
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?
-    {
+    if !git_service.is_repository(path) || git_service.is_head_unborn(path)? {
         return Ok(BranchListResponse {
             branches: Vec::new(),
             is_repository: false,
             default_branch: None,
         });
     }
-    let branches = git_service
-        .list_branches(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let branches = git_service.list_branches(path)?;
     Ok(BranchListResponse {
         branches: super::wire::response(branches)?,
         is_repository: true,
@@ -226,9 +216,7 @@ fn stage_response(
     path: &StdPath,
     paths: &[String],
 ) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .stage(path, paths)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.stage(path, paths)?;
     status_response(git_service, path)
 }
 
@@ -237,9 +225,7 @@ fn unstage_response(
     path: &StdPath,
     paths: &[String],
 ) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .unstage(path, paths)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.unstage(path, paths)?;
     status_response(git_service, path)
 }
 
@@ -251,9 +237,7 @@ fn commit_response(
     if message.trim().is_empty() {
         return Err(ApiError::BadRequest("commit message is required".into()));
     }
-    let commit_sha = git_service
-        .commit_staged(path, message)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let commit_sha = git_service.commit_staged(path, message)?;
     Ok(CommitResponse { commit_sha })
 }
 
@@ -285,15 +269,13 @@ fn diff_response(
         None => return Ok(WorkingDiffResponse { diffs: Vec::new() }),
     };
 
-    let diffs = git_service
-        .get_diffs(
-            DiffTarget::Worktree {
-                worktree_path: path,
-                base_commit,
-            },
-            None,
-        )
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let diffs = git_service.get_diffs(
+        DiffTarget::Worktree {
+            worktree_path: path,
+            base_commit,
+        },
+        None,
+    )?;
     let entries = diffs
         .into_iter()
         .filter_map(|diff| {
@@ -305,16 +287,12 @@ fn diff_response(
 }
 
 fn push_response(git_service: &GitService, path: &StdPath) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .push(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.push(path)?;
     status_response(git_service, path)
 }
 
 fn pull_response(git_service: &GitService, path: &StdPath) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .pull(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.pull(path)?;
     status_response(git_service, path)
 }
 
@@ -322,9 +300,7 @@ fn discard_response(
     git_service: &GitService,
     path: &StdPath,
 ) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .discard_all(path)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.discard_all(path)?;
     status_response(git_service, path)
 }
 
@@ -333,9 +309,7 @@ fn discard_files_response(
     path: &StdPath,
     paths: &[String],
 ) -> Result<GitStatusResponse, ApiError> {
-    git_service
-        .discard_files(path, paths)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    git_service.discard_files(path, paths)?;
     status_response(git_service, path)
 }
 
@@ -482,8 +456,7 @@ async fn init_repository(
     let path = get_project_path(&state, &project_id).await?;
     Ok(Json(
         blocking_git(move |git| {
-            git.init_repository(&path)
-                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            git.init_repository(&path)?;
             Ok(current_branch_response(&git, &path))
         })
         .await?,
@@ -627,8 +600,7 @@ fn commit_message_context(
     git: &GitService,
     path: &StdPath,
 ) -> Result<git::CommitMessageContext, ApiError> {
-    git.commit_message_context(path)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))
+    Ok(git.commit_message_context(path)?)
 }
 
 async fn generate_commit_message(
@@ -701,6 +673,7 @@ mod unborn_tests {
                 resume_session_id: None,
                 force_new_attempt: None,
                 task_id: None,
+                create_task_id: None,
                 executor_profile_id: None,
                 image_ids: None,
                 selected_skill_ids: Vec::new(),

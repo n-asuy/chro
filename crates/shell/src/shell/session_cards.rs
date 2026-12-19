@@ -402,7 +402,11 @@ impl ChroShell {
             .iter()
             .map(|t| t.id)
             .collect();
-        self.inbox_panel.pager.sync(&sessions, &existing);
+        self.inbox_panel.pager.sync(
+            &sessions,
+            &existing,
+            crate::session_preferences::inbox_scope(&self.draft_ui_state),
+        );
         if let Some(id) = self.inbox_panel.pager.cursor {
             self.prepare_session_card("inbox", SessionCardTarget::Session(id), cx);
             self.mark_card_viewed(id, cx);
@@ -1135,6 +1139,7 @@ impl ChroShell {
         let count = crate::inbox::unread_count(
             &self.inbox_sessions(crate::inbox::SessionOrder::Indicator, cx),
             self.inbox_panel.open.then_some(&self.inbox_panel.pager),
+            crate::session_preferences::inbox_scope(&self.draft_ui_state),
         );
         // The edge's coloured ring belongs to edge tiles. The main window
         // marks unread the way its left panel does: a corner badge, with the

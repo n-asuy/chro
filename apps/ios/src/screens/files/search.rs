@@ -10,8 +10,8 @@ use crate::shell::FileLocation;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::elevation::raised_shadow;
 use crate::ui::search_field::{bare_input, search_field};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, text};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, rgba, App, Context, Entity, HighlightStyle, Hsla, IntoElement,
     SharedString, StyledText, Task, Window,
@@ -97,6 +97,7 @@ impl SearchPanel {
             .update(cx, |input, cx| input.set_content(query, cx));
         let focus = self.input.read(cx).focus_handle();
         window.focus(&focus, cx);
+        window.request_virtual_keyboard();
     }
 
     /// Mirrors the field into the dock's memory, then searches (after 200 ms)
@@ -632,7 +633,7 @@ impl SearchPanel {
                 14.,
                 p.t300,
             )))
-            .child(div().opacity(0.6).child(icon("file-text", 14., p.t300)))
+            .child(crate::ui::file_type_icons::render(&path, 14., p.fg, p.t300))
             .child(
                 div()
                     .flex_none()

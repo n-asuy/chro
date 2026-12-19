@@ -21,7 +21,7 @@ pub use automation::{
     Automation, AutomationNotify, AutomationOutcome, AutomationRun, AutomationTrigger,
 };
 pub use cloud_turn::{CloudTurn, CloudTurnOutcome};
-pub use project::{normalize_badge_color, ProjectRecord};
+pub use project::{normalize_badge_color, EnsuredProject, ProjectRecord};
 pub use session_list::{
     SessionCounts, SessionListItem, SessionPage, SessionQuery, SessionSort, SessionWindow,
 };

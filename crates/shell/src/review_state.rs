@@ -94,12 +94,11 @@ impl ReviewSnapshot {
     /// simply has no repository is a state, not a failure, so it is classified
     /// once here rather than surfaced as raw error text by every endpoint that
     /// hits it.
-    pub fn record_failure(&mut self, label: &str, error: impl std::fmt::Display) {
-        let message = error.to_string();
-        if crate::git_error::is_missing_repository(&message) {
+    pub fn record_failure(&mut self, label: &str, error: crate::git_error::GitError) {
+        if error.is_missing_repository() {
             self.repository_missing = true;
         } else {
-            self.warnings.push(format!("{label}: {message}"));
+            self.warnings.push(format!("{label}: {error}"));
         }
     }
 
@@ -283,13 +282,13 @@ impl ReviewStore {
         &mut self,
         scope: GitScope,
         operation: ReviewOperation,
-        result: Result<(), String>,
+        result: Result<(), crate::git_error::GitError>,
     ) {
         let state = self.state_mut(scope);
         if state.active_operation == Some(operation) {
             state.active_operation = None;
         }
-        state.last_error = result.err();
+        state.last_error = result.err().map(|error| error.message);
     }
 
     pub fn begin_live_diff(&mut self, scope: GitScope) -> bool {
@@ -593,16 +592,14 @@ mod tests {
         let mut store = ReviewStore::default();
         let generation = store.begin_refresh(scope(), RefreshTrigger::User);
         let mut snapshot = ReviewSnapshot::default();
-        snapshot.record_failure(
-            "Git status",
-            "git status failed: 400 Bad Request: bad request: git command failed: \
-             fatal: not a git repository (or any of the parent directories): .git",
-        );
-        snapshot.record_failure(
-            "Changed files tree",
-            "git decorated tree failed: 400 Bad Request: bad request: git command failed: \
-             fatal: not a git repository (or any of the parent directories): .git",
-        );
+        let not_repository = || crate::git_error::GitError {
+            failure: Some(server_contract::GitFailure::NotRepository),
+            message: "git command failed: fatal: not a git repository \
+                      (or any of the parent directories): .git"
+                .into(),
+        };
+        snapshot.record_failure("Git status", not_repository());
+        snapshot.record_failure("Changed files tree", not_repository());
         store.apply_refresh(scope(), generation, Ok(snapshot));
         let state = store.state(scope()).unwrap();
         assert!(state.snapshot.repository_missing);
@@ -614,7 +611,13 @@ mod tests {
     #[test]
     fn a_real_endpoint_failure_still_reaches_the_panel() {
         let mut snapshot = ReviewSnapshot::default();
-        snapshot.record_failure("Branch diff", "git diff failed: 500 Internal Server Error");
+        snapshot.record_failure(
+            "Branch diff",
+            crate::git_error::GitError {
+                failure: None,
+                message: "git diff failed: 500 Internal Server Error".into(),
+            },
+        );
         assert!(!snapshot.repository_missing);
         assert_eq!(
             snapshot.warnings,
@@ -626,7 +629,14 @@ mod tests {
     fn operation_failure_clears_busy_state_but_keeps_error_visible() {
         let mut store = ReviewStore::default();
         store.begin_operation(scope(), ReviewOperation::Push);
-        store.finish_operation(scope(), ReviewOperation::Push, Err("rejected".into()));
+        store.finish_operation(
+            scope(),
+            ReviewOperation::Push,
+            Err(crate::git_error::GitError {
+                failure: None,
+                message: "rejected".into(),
+            }),
+        );
         let state = store.state(scope()).unwrap();
         assert_eq!(state.active_operation, None);
         assert_eq!(state.last_error.as_deref(), Some("rejected"));

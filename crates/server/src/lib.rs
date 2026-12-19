@@ -29,6 +29,7 @@ mod auth;
 mod constants;
 mod cors;
 mod errors;
+mod git_failure;
 mod helpers;
 pub(crate) mod identifiers;
 #[allow(clippy::result_large_err)]
@@ -305,6 +306,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     analytics::dev::record_startup("runtime_bootstrap_started");
     let runtime = LocalRuntime::bootstrap(RuntimeOptions {
         db_path: args.db_path.clone(),
+        chats_dir: args.chats_dir(settings::user_chats_dir),
     })
     .await
     .context("failed to init runtime")?;

@@ -399,6 +399,14 @@ pub struct QueuedPrompt {
     pub prompt: String,
 }
 
+/// A prompt from an earlier finished turn in the run window whose full log has
+/// not been replayed yet, so the message navigator can still list and jump to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlierPrompt {
+    pub run_id: String,
+    pub prompt: String,
+}
+
 /// How a referenced session relates to this one (lib/session-relations.ts),
 /// strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -685,6 +693,9 @@ pub struct SessionConversation {
     pub history: History,
     /// Older turns exist that are not loaded yet ("Load earlier history").
     pub has_earlier_history: bool,
+    /// Prompts of older finished turns already known in the run window whose
+    /// logs have not been replayed yet, oldest first.
+    pub earlier_prompts: Vec<EarlierPrompt>,
     pub pending_approval: Option<PendingApproval>,
     pub queue: Vec<QueuedPrompt>,
     pub references: Vec<Reference>,
@@ -708,6 +719,7 @@ impl SessionConversation {
             is_loaded: false,
             history: History::Loading,
             has_earlier_history: false,
+            earlier_prompts: Vec::new(),
             pending_approval: None,
             queue: Vec::new(),
             references: Vec::new(),
@@ -735,6 +747,9 @@ impl SessionConversation {
         if shown.continuation.is_none() {
             shown.continuation = self.continuation.clone();
         }
+        if shown.earlier_prompts.is_empty() && shown.history != History::Loaded {
+            shown.earlier_prompts = self.earlier_prompts.clone();
+        }
         // The placeholders of a turn on its way belong to no run.
         let kept: Vec<&Entry> = self
             .entries
@@ -742,6 +757,9 @@ impl SessionConversation {
             .filter(|e| !e.run_id.is_empty())
             .collect();
         if shown.history == History::Loaded || kept.is_empty() {
+            shown
+                .earlier_prompts
+                .retain(|p| !shown.entries.iter().any(|e| e.run_id == p.run_id));
             return shown;
         }
         let kept_runs: std::collections::HashSet<&str> =
@@ -768,6 +786,9 @@ impl SessionConversation {
                 .cloned(),
         );
         shown.entries = entries;
+        shown
+            .earlier_prompts
+            .retain(|p| !shown.entries.iter().any(|e| e.run_id == p.run_id));
         shown
     }
 }

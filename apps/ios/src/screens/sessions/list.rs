@@ -1,13 +1,17 @@
-//! The left panel as the app's root screen: the list tools, New chat, and the
-//! Pinned / Projects / Chats sections.
-use super::layout::{preview, relative_time, ProjectGroup, SessionListRow};
-use super::palette::SearchPalette;
-use super::sheets::{ArchiveSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu, SortSheet};
+//! The Sessions tab, from the desktop's left panel (`crates/shell/src/shell/sidebar.rs`,
+//! `crates/shell/src/shell/render/mod.rs`): title bar tools, `New chat`, and
+//! the `Pinned` + `Projects` / `Chats` (or `Sessions`) bands with view
+//! customization. The left panel's Search, Inbox and Automations are tabs here.
+use super::layout::{preview, relative_time, Badge, ProjectGroup, SessionGroup, SessionListRow};
+use super::sheets::{ArchiveSheet, CustomizeSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu};
 use super::store::{self, Workspace};
+use crate::screens::automations::future_relative_time;
+use crate::screens::inbox::pr_badge;
 use crate::services::projects::ProjectBadgeColor;
-use crate::services::ui_state::SessionListSection;
+use crate::services::ui_state::{SessionGroupMode, SessionListSection};
+use crate::shell::tabs::covered_bottom;
 use crate::shell::Route;
-use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::{glyphs, icon};
 use chrono::Utc;
@@ -16,16 +20,17 @@ use gpui::{
     AnyView, App, Bounds, ClickEvent, Context, ElementId, Entity, Hsla, IntoElement, PathBuilder,
     Pixels, SharedString, Task, Window,
 };
+use server_contract::TaskId;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const ROW_TITLE: TextStyle = TextStyle::new(16.);
-pub const ROW_SUBLINE: TextStyle = TextStyle::new(13.5);
-pub const ROW_TRAILING: TextStyle = TextStyle::new(15.);
-const SECTION_HEADER: TextStyle = TextStyle::new(12.).weight(500.);
-const EMPTY_LIST: TextStyle = TextStyle::new(15.);
+pub const ROW_TITLE: TextStyle = TextStyle::new(15.5);
+pub const ROW_SUBLINE: TextStyle = TextStyle::new(13.);
+pub const ROW_TRAILING: TextStyle = TextStyle::new(13.5);
+const SECTION_HEADER: TextStyle = TextStyle::new(13.).weight(500.);
+const EMPTY_LIST: TextStyle = TextStyle::new(14.5);
 
 type Anchors = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
@@ -62,143 +67,107 @@ impl SessionListScreen {
         sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
     }
 
-    /// `.lp-top`: the desktop title bar's version chip and tools, right-aligned.
+    /// Top title bar: version chip, Agent status, Feedback and Settings, at the trailing edge.
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::screens::system::{
             open_agent_status, open_feedback, open_release_notes, open_settings, version_chip_label,
         };
-        let workspace = self.workspace.read(cx);
-        let (Some(system), navigator) = (workspace.system.clone(), workspace.navigator()) else {
-            return div();
-        };
         let p = cx.palette().clone();
+        let (system, navigator) = {
+            let workspace = self.workspace.read(cx);
+            (workspace.system.clone(), workspace.navigator())
+        };
+        let bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(44.))
+            .px(px(6.))
+            .child(div().flex_1());
+        let Some(system) = system else {
+            return bar;
+        };
         let (status, feedback, settings) = (system.clone(), system.clone(), system);
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(40.))
-            .px(px(6.))
-            .child(div().flex_1())
-            .when_some(navigator, |bar, navigator| {
-                bar.child(
-                    div()
-                        .id("version-chip")
-                        .h(px(32.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .text_style(TextStyle::new(12.5).weight(500.))
-                        .text_color(p.t300)
-                        .active(|s| s.bg(p.pressed))
-                        .child(version_chip_label())
-                        .on_click(move |_, window, cx| open_release_notes(&navigator, window, cx)),
-                )
-            })
-            .child(tool_button(
-                "agent-status",
-                "terminal",
-                18.,
-                cx,
-                move |_, _, cx| open_agent_status(&status, cx),
-            ))
-            .child(tool_button(
-                "feedback",
-                "message-square",
-                18.,
-                cx,
-                move |_, _, cx| open_feedback(&feedback, cx),
-            ))
-            .child(tool_button(
-                "settings",
-                "settings",
-                18.,
-                cx,
-                move |_, window, cx| open_settings(&settings, None, window, cx),
-            ))
+        bar.when_some(navigator, |bar, navigator| {
+            bar.child(
+                div()
+                    .id("version-chip")
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_style(TextStyle::new(12.5).weight(500.))
+                    .text_color(p.t300)
+                    .active(|s| s.bg(p.pressed))
+                    .child(version_chip_label())
+                    .on_click(move |_, window, cx| open_release_notes(&navigator, window, cx)),
+            )
+        })
+        .child(tool_button(
+            "agent-status",
+            "terminal",
+            18.,
+            cx,
+            move |_, _, cx| open_agent_status(&status, cx),
+        ))
+        .child(tool_button(
+            "feedback",
+            "message-square",
+            18.,
+            cx,
+            move |_, _, cx| open_feedback(&feedback, cx),
+        ))
+        .child(tool_button(
+            "settings",
+            "settings",
+            18.,
+            cx,
+            move |_, window, cx| open_settings(&settings, None, window, cx),
+        ))
     }
 
-    /// `.lp-head`: sort, collapse all, open another project, and search.
-    fn list_tools(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let workspace = self.workspace.clone();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(48.))
-            .px(px(6.))
-            .child(tool_button("sort", "arrow-down-up", 20., cx, {
-                let workspace = workspace.clone();
-                cx.listener(move |this, _, _, cx| {
-                    let view = SortSheet::view(workspace.downgrade(), cx);
-                    this.present(view, false, cx);
-                })
-            }))
-            .child(tool_button("collapse-all", "chevrons-down-up", 20., cx, {
-                let workspace = workspace.clone();
-                move |_, _, cx| workspace.update(cx, |w, cx| w.toggle_all_projects(cx))
-            }))
-            .child(tool_button("open-project", "plus", 20., cx, {
-                let workspace = workspace.clone();
-                cx.listener(move |this, _, _, cx| {
-                    let view = OpenProjectSheet::view(workspace.downgrade(), cx);
-                    this.present(view, false, cx);
-                })
-            }))
-            .child(div().flex_1())
-            .child(tool_button("search", "search", 20., cx, {
-                cx.listener(move |this, _, window, cx| {
-                    let view = SearchPalette::view(this.workspace.downgrade(), window, cx);
-                    this.present(view, true, cx);
-                })
-            }))
-    }
-
-    /// `.newchat`: opens New session on the hidden General project.
+    /// `New chat`, above the bands. Inbox, Automations and Search are tabs.
     fn new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let workspace = self.workspace.clone();
-        div().px(px(8.)).pb(px(4.)).child(
-            div()
-                .id("new-chat")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.))
-                .h(px(48.))
-                .px(px(12.))
-                .rounded(px(6.))
-                .text_color(p.t300)
-                .active(|s| s.text_color(p.fg))
-                .child(icon("square-pen", 19., p.t300))
-                .child(div().text_style(TextStyle::new(16.)).child("New chat"))
-                .on_click(move |_, window, cx| {
-                    let target = workspace.downgrade();
-                    workspace.update(cx, |w, cx| {
-                        w.open_scratch_chat(
-                            move |project_id, window, cx| {
-                                store::push(&target, Route::NewSession { project_id }, window, cx);
-                            },
-                            window,
-                            cx,
-                        )
-                    })
-                }),
+        div().px(px(8.)).pt(px(2.)).pb(px(4.)).child(
+            nav_row(
+                "new-chat",
+                glyphs::glyph("brand/navigation-down.svg", 17., p.t300).into_any_element(),
+                "New chat",
+                &p,
+            )
+            .on_click(move |_, window, cx| {
+                let target = workspace.downgrade();
+                workspace.update(cx, |w, cx| {
+                    w.open_scratch_chat(
+                        move |project_id, window, cx| {
+                            store::push(&target, Route::NewSession { project_id }, window, cx);
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            }),
         )
     }
 
     fn sections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let workspace = self.workspace.read(cx);
-        let layout = workspace.layout();
-        let related = workspace.related();
-        let collapsed = workspace.preferences().collapsed_sections.clone();
-        let scratch: Vec<String> = workspace
-            .projects()
-            .scratch_project_ids
-            .iter()
-            .cloned()
-            .collect();
+        let (layout, related, collapsed, scratch) = {
+            let workspace = self.workspace.read(cx);
+            (
+                workspace.layout(),
+                workspace.related(),
+                workspace.preferences().collapsed_sections.clone(),
+                workspace
+                    .projects()
+                    .scratch_project_ids
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
         let order: Vec<String> = layout
             .visible_order()
             .into_iter()
@@ -210,19 +179,24 @@ impl SessionListScreen {
             related: related.clone(),
             anchors: self.anchors.clone(),
         };
+
         if !layout.pinned.is_empty() {
             let open = !collapsed.contains(&SessionListSection::Pinned);
             column.push(self.section_header(
                 SessionListSection::Pinned,
-                layout.pinned.len(),
+                layout.count(SessionListSection::Pinned),
                 open,
+                false,
+                layout.filtering,
                 cx,
             ));
             if open {
                 let rows: Vec<AnyElement> = layout
                     .pinned
                     .iter()
-                    .map(|row| self.session_row(row, 10., true, &rows_context, None, window, cx))
+                    .map(|row| {
+                        self.session_row(row, 10., true, true, &rows_context, None, window, cx)
+                    })
                     .collect();
                 column.push(
                     div()
@@ -235,47 +209,110 @@ impl SessionListScreen {
                 );
             }
         }
-        let open = !collapsed.contains(&SessionListSection::Projects);
-        column.push(self.section_header(
-            SessionListSection::Projects,
-            layout.projects.len(),
-            open,
-            cx,
-        ));
-        if open {
-            let groups: Vec<AnyElement> = layout
-                .projects
-                .iter()
-                .map(|group| self.project_group(group, &rows_context, window, cx))
-                .collect();
-            column.push(
-                div()
-                    .pt(px(2.))
-                    .flex()
-                    .flex_col()
-                    .children(groups)
-                    .into_any_element(),
-            );
-        }
-        let open = !collapsed.contains(&SessionListSection::Chats);
-        column.push(self.section_header(SessionListSection::Chats, layout.chats.len(), open, cx));
-        if open {
-            let body = if layout.chats.is_empty() {
-                empty_line(12., cx).into_any_element()
-            } else {
-                self.foldable_rows(
-                    "chats".into(),
-                    scratch,
-                    &layout.chats,
-                    2.,
-                    10.,
-                    &rows_context,
-                    window,
+
+        if layout.group_mode == SessionGroupMode::Project {
+            let open = !collapsed.contains(&SessionListSection::Projects);
+            column.push(self.section_header(
+                SessionListSection::Projects,
+                layout.count(SessionListSection::Projects),
+                open,
+                true,
+                layout.filtering,
+                cx,
+            ));
+            if open {
+                if layout.projects.is_empty() {
+                    let body = if layout.filtering && layout.chats.is_empty() {
+                        self.no_matches_line(12., cx)
+                    } else if layout.filtering {
+                        div().into_any_element()
+                    } else {
+                        empty_line(12., "No open projects", cx).into_any_element()
+                    };
+                    column.push(div().pt(px(2.)).child(body).into_any_element());
+                } else {
+                    let groups: Vec<AnyElement> = layout
+                        .projects
+                        .iter()
+                        .map(|group| self.project_group(group, &rows_context, window, cx))
+                        .collect();
+                    column.push(
+                        div()
+                            .pt(px(2.))
+                            .flex()
+                            .flex_col()
+                            .children(groups)
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            if !(layout.filtering && layout.chats.is_empty()) {
+                let open = !collapsed.contains(&SessionListSection::Chats);
+                column.push(self.section_header(
+                    SessionListSection::Chats,
+                    layout.count(SessionListSection::Chats),
+                    open,
+                    false,
+                    layout.filtering,
                     cx,
-                )
-            };
-            column.push(div().pt(px(2.)).child(body).into_any_element());
+                ));
+                if open {
+                    let body = if layout.chats.is_empty() {
+                        empty_line(12., "No chats", cx).into_any_element()
+                    } else {
+                        self.foldable_rows(
+                            "chats".into(),
+                            scratch,
+                            &layout.chats,
+                            2.,
+                            10.,
+                            false,
+                            &rows_context,
+                            window,
+                            cx,
+                        )
+                    };
+                    column.push(div().pt(px(2.)).child(body).into_any_element());
+                }
+            }
+        } else {
+            let open = !collapsed.contains(&SessionListSection::Sessions);
+            column.push(self.section_header(
+                SessionListSection::Sessions,
+                layout.count(SessionListSection::Sessions),
+                open,
+                true,
+                layout.filtering,
+                cx,
+            ));
+            if open {
+                if layout.groups.is_empty() {
+                    let body = if layout.filtering {
+                        self.no_matches_line(12., cx)
+                    } else {
+                        empty_line(12., "No sessions", cx).into_any_element()
+                    };
+                    column.push(div().pt(px(2.)).child(body).into_any_element());
+                } else {
+                    let groups: Vec<AnyElement> = layout
+                        .groups
+                        .iter()
+                        .map(|group| self.session_group(group, &rows_context, window, cx))
+                        .collect();
+                    column.push(
+                        div()
+                            .pt(px(2.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(groups)
+                            .into_any_element(),
+                    );
+                }
+            }
         }
+
         let anchors = self.anchors.clone();
         div().relative().flex().flex_col().children(column).child(
             canvas(
@@ -289,12 +326,16 @@ impl SessionListScreen {
         )
     }
 
-    /// `.sec-h`: chevron, uppercase label, and the count while collapsed.
+    /// Natural sentence-case section header (`Pinned`, `Projects`, `Chats`, `Sessions`)
+    /// with disclosure chevron & collapsed count after the title, plus `Customize` and
+    /// `Add project` actions on the primary band (`Projects` / `Sessions`).
     fn section_header(
         &self,
         section: SessionListSection,
         count: usize,
         open: bool,
+        with_actions: bool,
+        filtering: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
@@ -303,40 +344,90 @@ impl SessionListScreen {
             .id(ElementId::Name(
                 format!("section-{}", section.as_str()).into(),
             ))
-            .mt(px(10.))
-            .h(px(32.))
-            .px(px(8.))
+            .mt(px(8.))
+            .h(px(36.))
+            .pl(px(10.))
+            .pr(px(4.))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
-            .text_color(p.t400)
+            .gap(px(5.))
+            .text_color(p.t300)
+            .child(div().text_style(SECTION_HEADER).child(section.title()))
             .child(icon(
                 if open {
                     "chevron-down"
                 } else {
                     "chevron-right"
                 },
-                14.,
+                13.5,
                 p.t400,
             ))
-            .child(
-                div()
-                    .text_style(SECTION_HEADER)
-                    .child(section.title().to_uppercase()),
-            )
             .when(!open && count > 0, |h| {
                 h.child(
                     div()
                         .text_style(TextStyle::new(12.).weight(500.))
+                        .text_color(p.t400)
                         .child(count.to_string()),
                 )
+            })
+            .child(div().flex_1())
+            .when(with_actions, |header| {
+                let customize_ws = self.workspace.downgrade();
+                let add_ws = self.workspace.downgrade();
+                header
+                    .child(
+                        div()
+                            .id("customize")
+                            .size(px(36.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .active(|s| s.bg(p.pressed))
+                            .child(glyphs::icon_badge(
+                                icon(
+                                    "list-filter",
+                                    16.5,
+                                    if filtering { p.primary } else { p.t300 },
+                                )
+                                .into_any_element(),
+                                filtering.then_some(Badge::Completed),
+                                16.5,
+                                &p,
+                                p.muted,
+                            ))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                let view = CustomizeSheet::view(customize_ws.clone(), cx);
+                                this.present(view, false, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("open-project")
+                            .size(px(36.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .active(|s| s.bg(p.pressed))
+                            .child(icon("folder-plus", 16.5, p.t300))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                let view = OpenProjectSheet::view(add_ws.clone(), cx);
+                                this.present(view, false, cx);
+                            })),
+                    )
             })
             .on_click(move |_, _, cx| workspace.update(cx, |w, cx| w.toggle_section(section, cx)))
             .into_any_element()
     }
 
-    /// `.proj` and its rows.
+    /// Project header with folder-colored `folder` / `folder-open` collapse toggle,
+    /// project title opening `Home`, and trailing `archive` + `plus` controls.
     fn project_group(
         &mut self,
         group: &ProjectGroup,
@@ -346,16 +437,23 @@ impl SessionListScreen {
     ) -> AnyElement {
         let p = cx.palette().clone();
         let project = group.project.clone();
-        let workspace = self.workspace.read(cx);
-        let open = !workspace.collapsed_projects.contains(&project.id);
-        let has_archived = workspace.has_archived(&project.id);
+        let (open, has_archived) = {
+            let workspace = self.workspace.read(cx);
+            (
+                !workspace.collapsed_projects.contains(&project.id),
+                workspace.has_archived(&project.id),
+            )
+        };
         let id = project.id.clone();
+        let folder_color: Hsla = ProjectBadgeColor::resolve(project.badge_color.as_deref())
+            .map(|c| rgb(c).into())
+            .unwrap_or(p.t300);
         let header = div()
             .id(ElementId::Name(format!("project-{id}").into()))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .min_h(px(44.))
             .pr(px(4.))
             .rounded(px(6.))
@@ -363,18 +461,17 @@ impl SessionListScreen {
             .child(
                 div()
                     .id(ElementId::Name(format!("project-toggle-{id}").into()))
-                    .size(px(44.))
+                    .w(px(38.))
+                    .h(px(44.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(px(6.))
                     .child(icon(
-                        if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        16.,
-                        p.t400,
+                        if open { "folder-open" } else { "folder" },
+                        17.5,
+                        folder_color,
                     ))
                     .on_click({
                         let workspace = self.workspace.clone();
@@ -385,10 +482,6 @@ impl SessionListScreen {
                         }
                     }),
             )
-            .when_some(
-                ProjectBadgeColor::resolve(project.badge_color.as_deref()),
-                |row, color| row.child(div().size(px(8.)).rounded_full().bg(rgb(color))),
-            )
             .child(
                 div()
                     .flex_1()
@@ -396,7 +489,7 @@ impl SessionListScreen {
                     .min_h(px(44.))
                     .flex()
                     .items_center()
-                    .text_style(TextStyle::new(16.))
+                    .text_style(TextStyle::new(15.5).weight(500.))
                     .text_color(p.t200)
                     .child(
                         div()
@@ -406,13 +499,22 @@ impl SessionListScreen {
                             .child(project.name.clone()),
                     ),
             )
-            .when(has_archived, |row| {
-                row.child(tool_button(
-                    ElementId::Name(format!("project-archive-{id}").into()),
-                    "archive",
-                    16.,
-                    cx,
-                    {
+            .child(
+                div()
+                    .id(ElementId::Name(format!("project-archive-{id}").into()))
+                    .size(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .active(|s| s.bg(p.pressed))
+                    .child(icon(
+                        "archive",
+                        15.5,
+                        if has_archived { p.t300 } else { p.t400 },
+                    ))
+                    .on_click({
                         let id = id.clone();
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
@@ -420,26 +522,31 @@ impl SessionListScreen {
                                 ArchiveSheet::view(this.workspace.downgrade(), id.clone(), cx);
                             this.present(view, false, cx);
                         })
-                    },
-                ))
-            })
-            .child(tool_button(
-                ElementId::Name(format!("project-new-{id}").into()),
-                "plus",
-                16.,
-                cx,
-                {
-                    let id = id.clone();
-                    let workspace = self.workspace.clone();
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        let route = Route::NewSession {
-                            project_id: id.clone(),
-                        };
-                        store::push(&workspace.downgrade(), route, window, cx);
-                    }
-                },
-            ))
+                    }),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("project-new-{id}").into()))
+                    .size(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .active(|s| s.bg(p.pressed))
+                    .child(icon("plus", 16.5, p.t300))
+                    .on_click({
+                        let id = id.clone();
+                        let workspace = self.workspace.clone();
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            let route = Route::NewSession {
+                                project_id: id.clone(),
+                            };
+                            store::push(&workspace.downgrade(), route, window, cx);
+                        }
+                    }),
+            )
             .on_click({
                 let workspace = self.workspace.clone();
                 let id = id.clone();
@@ -462,7 +569,7 @@ impl SessionListScreen {
         let body = if !open {
             None
         } else if group.rows.is_empty() {
-            Some(empty_line(20., cx).into_any_element())
+            Some(empty_line(20., "No chats", cx).into_any_element())
         } else {
             Some(self.foldable_rows(
                 format!("project:{id}"),
@@ -470,6 +577,7 @@ impl SessionListScreen {
                 &group.rows,
                 0.,
                 20.,
+                false,
                 rows,
                 window,
                 cx,
@@ -483,6 +591,127 @@ impl SessionListScreen {
             .into_any_element()
     }
 
+    /// Status / Date / None group under `Sessions`.
+    fn session_group(
+        &mut self,
+        group: &SessionGroup,
+        rows_context: &RowsContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let Some(title) = group.title.clone() else {
+            let children: Vec<AnyElement> = group
+                .rows
+                .iter()
+                .map(|row| self.session_row(row, 10., false, true, rows_context, None, window, cx))
+                .collect();
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(children)
+                .into_any_element();
+        };
+
+        let key = group.key.clone();
+        let open = !self.workspace.read(cx).collapsed_groups.contains(&key);
+        let toggle_ws = self.workspace.clone();
+        let toggle_key = key.clone();
+        let header = div()
+            .id(ElementId::Name(format!("session-group-{key}").into()))
+            .min_h(px(38.))
+            .px(px(10.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .active(|s| s.bg(p.pressed))
+            .child(icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                14.,
+                p.t400,
+            ))
+            .child(
+                div()
+                    .text_style(TextStyle::new(14.).weight(500.))
+                    .text_color(p.t200)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_style(TextStyle::new(12.).weight(500.))
+                    .text_color(p.t400)
+                    .child(group.rows.len().to_string()),
+            )
+            .on_click(move |_, _, cx| {
+                toggle_ws.update(cx, |w, cx| w.toggle_session_group(&toggle_key, cx));
+            });
+
+        let body = open.then(|| {
+            let children: Vec<AnyElement> = group
+                .rows
+                .iter()
+                .map(|row| self.session_row(row, 18., false, true, rows_context, None, window, cx))
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(children)
+                .into_any_element()
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(body)
+            .into_any_element()
+    }
+
+    fn no_matches_line(&self, leading: f32, cx: &mut Context<Self>) -> AnyElement {
+        let p = cx.palette().clone();
+        let workspace = self.workspace.clone();
+        div()
+            .py(px(10.))
+            .pl(px(leading))
+            .pr(px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_style(EMPTY_LIST)
+                    .text_color(p.t400)
+                    .child("No matching sessions"),
+            )
+            .child(
+                div()
+                    .id("reset-filters-inline")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .active(|s| s.bg(p.pressed))
+                    .text_style(TextStyle::new(12.5).weight(500.))
+                    .text_color(p.primary)
+                    .child("Reset")
+                    .on_click(move |_, _, cx| {
+                        workspace.update(cx, |w, cx| w.reset_filters(cx));
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// A section's rows folded to the preview with "Show N more". Rows the
     /// host has not sent yet count as hidden; showing them asks for the next page.
     #[allow(clippy::too_many_arguments)]
@@ -493,16 +722,21 @@ impl SessionListScreen {
         rows: &[SessionListRow],
         spacing: f32,
         base_padding: f32,
+        show_project_origin: bool,
         context: &RowsContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
-        let workspace = self.workspace.read(cx);
-        let unheld = workspace.unheld(&project_ids);
-        let focused = workspace.focused_session_id.clone();
+        let (unheld, focused, unfolded) = {
+            let workspace = self.workspace.read(cx);
+            (
+                workspace.unheld(&project_ids),
+                workspace.focused_session_id.clone(),
+                workspace.unfolded_groups.contains(&key),
+            )
+        };
         let folded_preview = preview(rows, focused.as_deref(), unheld);
-        let unfolded = workspace.unfolded_groups.contains(&key);
         let folded = folded_preview.hidden_count > 0 && !unfolded;
         // Unfolded with rows still on the host: offer those instead of folding.
         let more = if folded {
@@ -527,6 +761,7 @@ impl SessionListScreen {
                     row,
                     base_padding,
                     false,
+                    show_project_origin,
                     context,
                     fade.then_some(p.muted),
                     window,
@@ -548,7 +783,7 @@ impl SessionListScreen {
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
-                    .min_h(px(44.))
+                    .min_h(px(40.))
                     .pl(px(base_padding))
                     .text_color(p.t400)
                     .active(|s| s.text_color(p.t200))
@@ -618,15 +853,15 @@ impl SessionListScreen {
         cx.notify();
     }
 
-    /// `.srow`: marker, title (with the delegation count), subline, and the
-    /// trailing time or activity glyph. `fade` covers a folded section's last
-    /// row with the panel colour, as the desktop fades it out.
+    /// Session row honoring `ShowOptions` (`updated_time`, `pull_request`,
+    /// `branch`, `summary`) and scheduled automation `next_run_at`.
     #[allow(clippy::too_many_arguments)]
     fn session_row(
         &self,
         row: &SessionListRow,
         base_padding: f32,
         in_pinned: bool,
+        show_project_origin: bool,
         context: &RowsContext,
         fade: Option<Hsla>,
         _window: &mut Window,
@@ -635,9 +870,31 @@ impl SessionListScreen {
         let p = cx.palette().clone();
         let workspace = self.workspace.read(cx);
         let session = &row.session;
+        let show = workspace.preferences().show;
         let leading = workspace.leading_marker(session, true);
-        let subline = workspace.subline(row, in_pinned);
+        let subline = if show.summary {
+            workspace.subline(row, show_project_origin)
+        } else if show_project_origin {
+            workspace
+                .project_name(&session.project_id)
+                .map(super::layout::Subline::Project)
+        } else {
+            None
+        };
+        let branch = show
+            .branch
+            .then(|| session.branch.clone())
+            .flatten()
+            .filter(|b| !b.is_empty());
+        let pr = show.pull_request.then_some(session.merge_state).flatten();
         let focused = workspace.focused_session_id.as_deref() == Some(&session.id);
+        let next_run = (!session.is_running)
+            .then(|| session.id.parse::<TaskId>().ok())
+            .flatten()
+            .and_then(|id| workspace.automations.automation_for_session(id))
+            .filter(|a| a.enabled && !a.completed)
+            .and_then(|a| a.next_run_at);
+
         let id = session.id.clone();
         let marker = glyphs::leading_marker(
             &leading,
@@ -652,16 +909,25 @@ impl SessionListScreen {
         let anchors = context.anchors.clone();
         let anchor_id = id.clone();
         let related = context.related.contains(&id);
-        let trailing: AnyElement = if session.is_running {
-            glyphs::activity(session.awaiting_input, 16., &p)
+        let now = Utc::now();
+        let trailing: Option<AnyElement> = if session.is_running {
+            Some(glyphs::activity(session.awaiting_input, 16., &p))
         } else if row.hidden_needs_input {
-            icon("pause", 16., p.primary).into_any_element()
+            Some(icon("pause", 15., p.primary).into_any_element())
+        } else if show.updated_time {
+            let label = match next_run {
+                Some(next) => future_relative_time(next, now),
+                None => relative_time(session.updated_at, now),
+            };
+            Some(
+                div()
+                    .text_style(ROW_TRAILING)
+                    .text_color(p.t400)
+                    .child(label)
+                    .into_any_element(),
+            )
         } else {
-            div()
-                .text_style(ROW_TRAILING)
-                .text_color(p.t400)
-                .child(relative_time(session.updated_at, Utc::now()))
-                .into_any_element()
+            None
         };
         let delegation = (!in_pinned && row.descendant_count > 0).then(|| {
             let workspace = self.workspace.clone();
@@ -673,8 +939,8 @@ impl SessionListScreen {
                 .items_center()
                 .gap(px(1.))
                 .h(px(22.))
-                .pl(px(7.))
-                .pr(px(4.))
+                .pl(px(6.))
+                .pr(px(3.))
                 .text_color(p.t400)
                 .child(
                     div()
@@ -687,7 +953,7 @@ impl SessionListScreen {
                     } else {
                         "chevron-right"
                     },
-                    14.,
+                    13.5,
                     p.t400,
                 ))
                 .on_click(move |_, _, cx| {
@@ -695,6 +961,7 @@ impl SessionListScreen {
                     workspace.update(cx, |w, cx| w.toggle_delegation(&id, cx));
                 })
         });
+        let has_secondary = subline.is_some() || branch.is_some();
         let open_id = id.clone();
         let menu_id = id.clone();
         div()
@@ -704,10 +971,10 @@ impl SessionListScreen {
             .flex_row()
             .items_center()
             .gap(px(8.))
-            .min_h(px(56.))
-            .py(px(8.))
+            .min_h(if has_secondary { px(52.) } else { px(44.) })
+            .py(px(6.))
             .pl(px(base_padding + 16. * row.depth as f32))
-            .pr(px(12.))
+            .pr(px(10.))
             .rounded(px(6.))
             .when(focused, |r| r.bg(p.pressed))
             .active(|s| s.bg(p.pressed))
@@ -715,6 +982,7 @@ impl SessionListScreen {
                 div()
                     .relative()
                     .w(px(18.))
+                    .flex_none()
                     .flex()
                     .justify_center()
                     .child(marker)
@@ -766,15 +1034,37 @@ impl SessionListScreen {
                                 .text_color(p.t400)
                                 .child(subline.text()),
                         )
+                    })
+                    .when_some(branch, |column, branch_name| {
+                        column.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_style(TextStyle::new(12.))
+                                .text_color(p.t400)
+                                .child(icon("git-branch", 11., p.t400))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(branch_name),
+                                ),
+                        )
                     }),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.))
-                    .child(trailing),
+                    .gap(px(6.))
+                    .when_some(pr, |row, merge| row.child(pr_badge(merge, &p)))
+                    .children(trailing),
             )
             .when_some(fade, |row, color| {
                 let mut top = color;
@@ -820,7 +1110,6 @@ impl Render for SessionListScreen {
             .flex_col()
             .bg(p.muted)
             .child(self.title_bar(cx))
-            .child(self.list_tools(cx))
             .child(self.new_chat(cx))
             .child(
                 div()
@@ -829,10 +1118,44 @@ impl Render for SessionListScreen {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(8.))
-                    .pb(px(40.))
+                    // The last rows scroll clear of the tab bar.
+                    .pb(covered_bottom(&window.insets()) + px(24.))
                     .child(self.sections(window, cx)),
             )
     }
+}
+
+fn nav_row(
+    id: &'static str,
+    leading: AnyElement,
+    title: &'static str,
+    p: &Palette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(11.))
+        .min_h(px(42.))
+        .px(px(10.))
+        .rounded(px(7.))
+        .active(|s| s.bg(p.pressed))
+        .child(
+            div()
+                .w(px(20.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(leading),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_style(TextStyle::new(15.5))
+                .text_color(p.t200)
+                .child(title),
+        )
 }
 
 /// `.ib` at a given glyph size: 44×44 in tertiary text.
@@ -858,14 +1181,14 @@ pub fn tool_button(
 }
 
 /// `.empty-l`
-fn empty_line(leading: f32, cx: &App) -> impl IntoElement {
+fn empty_line(leading: f32, text: &'static str, cx: &App) -> impl IntoElement {
     div()
         .py(px(8.))
         .pl(px(leading))
         .pr(px(12.))
         .text_style(EMPTY_LIST)
         .text_color(cx.palette().t400)
-        .child("No chats")
+        .child(text)
 }
 
 /// `pressed` laid over `base`: the colour behind a focused row.

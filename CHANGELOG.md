@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.70
+
+- The inbox now holds only sessions waiting for your input and failed runs. Completed sessions stay marked in the session list; turn on Settings › Workspace › Show completed sessions in inbox to keep them in the inbox. The edge toolbar follows the same setting
+- New chats are kept in a Chro folder in your Documents folder, where you can find what an agent made. Chats from earlier versions stay where they were
+- Web links in a conversation open in a browser tab inside chro. Hold ⌘ (Ctrl on Windows and Linux) while clicking to open a link in your default browser. Email and phone links still open in the system
+- A project added with `chro project add`, or from another window, shows in open windows right away, and so does a change to a project's color
+- Zooming an image no longer leaves it blank while the sharper version loads, and SVG images stay sharp at high zoom
+- Git errors say what actually went wrong, on the desktop and in the iPhone app. A merge with uncommitted changes is no longer reported as a merge conflict, and a merge after the base branch moved ahead asks you to rebase first
+- Fixed a new chat or automation sometimes being created in an unrelated project, or in a chats folder left by an older version
+- Fixed a new session briefly showing as two spinning rows in the sidebar while its worktree was being prepared
+- Fixed an agent's question or approval request not appearing in a session that was already open when the turn started
+- Fixed Grok's replies and thinking appearing twice in the conversation
+- Fixed a long commit message overflowing the Source Control commit field. The field grows to three lines and then scrolls, and the text no longer runs under the Commit button
+- Fixed paired iPhones losing the desktop after the desktop app restarted: the desktop keeps the same port for phones across launches
+- The iPhone app has a tab bar with Sessions, Inbox, Automations and Search, with badges for sessions that need you and automations with unread runs
+- The iPhone session list matches the desktop's left panel: Pinned, Projects and Chats sections, and a Customize menu for grouping, ordering, row details, filters and Mark all as read. Change a session's icon from its row menu. Inbox pages through sessions that need you, with the conversation, approvals and a reply field. Automations lists scheduled, paused and completed automations: run one now, pause or resume it, or open its session. Each agent has its own icon, and files show icons for their type
+- Tapping a text field in the iPhone app opens the keyboard, including the pairing code and the Other answer to an agent's question. A long press on a field shows Cut, Copy, Paste and Select All
+- In the iPhone app, the pinned prompt stays visible above a long reply, and the message navigator lists every earlier prompt in the session, loading older messages when you pick one
+- In the iPhone app, a long message queue collapses to one line showing the next message, and when expanded it scrolls within a fixed height. Reopening a running session shows its live progress right away
+- Fixed the iPhone app crashing when typing into an empty text field, including while entering Japanese, or tapping a field right after its text got shorter
+
 ## 0.1.69
 
 - The desktop app is now a native app. It replaces the previous web view based app and installs as an update over it. Installer download names stay the same, and release notes in the app come from this changelog

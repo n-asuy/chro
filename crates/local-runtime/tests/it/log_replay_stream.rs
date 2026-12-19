@@ -8,7 +8,8 @@ use uuid::Uuid;
 async fn insert_run(runtime: &LocalRuntime) -> Uuid {
     let project = ProjectRecord::ensure_with_name_hint(runtime.db().pool(), "/tmp/repo", None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let task = TaskRecord::new(project.id, "test task", None);
     task.insert(runtime.db().pool()).await.unwrap();
     let run = TaskRun::new_local(task.id, None);
@@ -70,7 +71,8 @@ async fn a_live_run_streams_from_the_moment_its_row_exists() {
     let runtime = super::support::bootstrap_runtime(&temp).await;
     let project = ProjectRecord::ensure_with_name_hint(runtime.db().pool(), "/tmp/repo", None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     let task = TaskRecord::new(project.id, "test task", None);
     task.insert(runtime.db().pool()).await.unwrap();
     let run = TaskRun::new_local(task.id, Some("follow-up".into()));

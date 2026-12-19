@@ -109,50 +109,62 @@ async fn set_project_badge_color(
         ),
     };
 
-    let updated =
-        ProjectRecord::set_badge_color(state.pool(), project.id, normalized.as_deref()).await?;
+    let updated = state
+        .runtime()
+        .set_project_badge_color(project.id, normalized.as_deref())
+        .await?;
     Ok(Json(resolve_project_envelope(&state, updated).await?))
 }
 
-/// Wrap a project, resolving `is_general` from the persisted registry.
+/// Which projects hold general-purpose chats: the persisted registry, plus
+/// this server's chats root, which names the one new chats go to.
+struct GeneralProjects {
+    ids: std::collections::HashSet<Uuid>,
+    chats_root: String,
+}
+
+impl GeneralProjects {
+    async fn load(state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self {
+            ids: ProjectRecord::general_project_ids(state.pool()).await?,
+            chats_root: state.runtime.chats_root().to_string_lossy().into_owned(),
+        })
+    }
+
+    fn envelope(&self, project: ProjectRecord) -> Result<ProjectEnvelope, ApiError> {
+        let is_general = self.ids.contains(&project.id);
+        Ok(ProjectEnvelope {
+            is_general,
+            is_current_general: is_general && project.git_repo_path == self.chats_root,
+            project: super::wire::response(project)?,
+        })
+    }
+}
+
+/// Wrap a project, resolving its General flags.
 async fn resolve_project_envelope(
     state: &AppState,
     project: ProjectRecord,
 ) -> Result<ProjectEnvelope, ApiError> {
-    let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
-    Ok(ProjectEnvelope {
-        is_general: general_ids.contains(&project.id),
-        project: super::wire::response(project)?,
-    })
+    GeneralProjects::load(state).await?.envelope(project)
 }
 
-/// Wrap one project, resolving `is_general` from the persisted registry.
+/// Wrap one project as a list item, resolving its General flags.
 pub(super) async fn resolve_project_list_item(
-    pool: &sqlx::SqlitePool,
+    state: &AppState,
     project: ProjectRecord,
 ) -> Result<ProjectListItem, ApiError> {
-    let general_ids = ProjectRecord::general_project_ids(pool).await?;
-    Ok(ProjectEnvelope {
-        is_general: general_ids.contains(&project.id),
-        project: super::wire::response(project)?,
-    }
-    .into())
+    Ok(resolve_project_envelope(state, project).await?.into())
 }
 
 /// List every known project. Used by the cross-project inbox to resolve task
 /// `project_id`s to names without each project being open in the sidebar.
 async fn list_projects(State(state): State<AppState>) -> Result<Json<ProjectsEnvelope>, ApiError> {
-    let general_ids = ProjectRecord::general_project_ids(state.pool()).await?;
+    let general = GeneralProjects::load(&state).await?;
     let projects = ProjectRecord::list_all(state.pool())
         .await?
         .into_iter()
-        .map(|project| {
-            Ok(ProjectEnvelope {
-                is_general: general_ids.contains(&project.id),
-                project: super::wire::response(project)?,
-            }
-            .into())
-        })
+        .map(|project| Ok(general.envelope(project)?.into()))
         .collect::<Result<Vec<_>, ApiError>>()?;
     Ok(Json(ProjectsEnvelope { projects }))
 }
@@ -162,16 +174,17 @@ async fn ensure_project(
     Json(payload): Json<EnsureProjectRequest>,
 ) -> Result<Json<ProjectEnvelope>, ApiError> {
     let repo_path = payload.git_repo_path.trim();
-    let project = ProjectRecord::ensure_with_name_hint(
-        state.pool(),
-        if repo_path.is_empty() {
-            &payload.git_repo_path
-        } else {
-            repo_path
-        },
-        payload.name.as_deref(),
-    )
-    .await?;
+    let project = state
+        .runtime()
+        .ensure_project(
+            if repo_path.is_empty() {
+                &payload.git_repo_path
+            } else {
+                repo_path
+            },
+            payload.name.as_deref(),
+        )
+        .await?;
 
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
     Ok(Json(resolve_project_envelope(&state, project).await?))
@@ -185,27 +198,9 @@ async fn ensure_project(
 async fn ensure_general_project(
     State(state): State<AppState>,
 ) -> Result<Json<ProjectEnvelope>, ApiError> {
-    let chats_root = state.runtime.chats_root();
-    tokio::fs::create_dir_all(&chats_root)
-        .await
-        .map_err(|error| {
-            ApiError::Internal(format!(
-                "failed to create chats root {}: {error}",
-                chats_root.display()
-            ))
-        })?;
-    let project = ProjectRecord::ensure_with_name_hint(
-        state.pool(),
-        chats_root.to_string_lossy().as_ref(),
-        Some("General"),
-    )
-    .await?;
-    ProjectRecord::register_general_project(state.pool(), project.id).await?;
+    let project = state.runtime().ensure_general_project().await?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
-    Ok(Json(ProjectEnvelope {
-        project: super::wire::response(project)?,
-        is_general: true,
-    }))
+    Ok(Json(resolve_project_envelope(&state, project).await?))
 }
 
 async fn get_project(
@@ -784,7 +779,93 @@ async fn reveal_in_finder(
 
 #[cfg(test)]
 mod tests {
+    use axum::{body::Body, http::Request};
+    use db::models::ProjectRecord;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
     use super::content_revision;
+    use crate::{routes::api_router, test_support};
+
+    async fn call(app: &test_support::TestApp, request: Request<Body>) -> Value {
+        let response = api_router(app.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Chats roots of older builds stay General (their chats stay out of the
+    /// project list) but only the one keyed on this server's chats root is
+    /// where new chats go, and every response says which one that is.
+    #[tokio::test]
+    async fn only_the_general_project_at_the_chats_root_is_current() {
+        let app = test_support::app().await;
+        let legacy_root = app.dir.path().join("old-build").join("chats");
+        let legacy = ProjectRecord::ensure_with_name_hint(
+            app.pool(),
+            &legacy_root.to_string_lossy(),
+            Some("General"),
+        )
+        .await
+        .unwrap()
+        .project;
+        ProjectRecord::register_general_project(app.pool(), legacy.id)
+            .await
+            .unwrap();
+        let repo = app.project("repo").await;
+
+        let ensured = call(
+            &app,
+            Request::post("/rpc/projects/general")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ensured["is_general"], true);
+        assert_eq!(ensured["is_current_general"], true);
+        let current = ensured["project"]["id"].as_str().unwrap().to_owned();
+
+        let listed = call(
+            &app,
+            Request::get("/rpc/projects").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let flags = |id: &str| {
+            let project = listed["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|project| project["id"] == id)
+                .unwrap();
+            (
+                project["is_general"].clone(),
+                project["is_current_general"].clone(),
+            )
+        };
+        assert_eq!(flags(&current), (Value::Bool(true), Value::Bool(true)));
+        assert_eq!(
+            flags(&legacy.id.to_string()),
+            (Value::Bool(true), Value::Bool(false))
+        );
+        assert_eq!(
+            flags(&repo.id.to_string()),
+            (Value::Bool(false), Value::Bool(false))
+        );
+
+        let single = call(
+            &app,
+            Request::get(format!("/rpc/projects/{}", legacy.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(single["is_current_general"], false);
+    }
 
     #[test]
     fn content_revisions_are_stable_and_content_sensitive() {

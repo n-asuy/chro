@@ -27,14 +27,14 @@ use crate::services::conversation::cloud_result::CloudResult;
 use crate::services::conversation::links::LinkScope;
 use crate::services::conversation::{
     ApprovalResponse, ConflictBanner, ConversationFeed, ConversationService, Entry, EntryKind,
-    History, OriginHistory, PendingApproval, PendingFollowUp, SessionConversation,
+    History, OriginHistory, PendingApproval, PendingFollowUp, SessionConversation, SessionFacts,
 };
 use crate::shell::{Shell, Toast, DEFAULT_DURATION};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, Action};
 use chrono::{DateTime, Utc};
 use domain_rules::flags::Flag;
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, list, prelude::*, px, AnyView, App, Context, Entity, FollowMode, Global, IntoElement,
     ListAlignment, ListOffset, ListState, Pixels, SharedString, Subscription, Task, WeakEntity,
@@ -153,6 +153,35 @@ pub fn build_rows(conversation: &SessionConversation) -> (Vec<Row>, Vec<Option<u
     (rows, prompts)
 }
 
+/// Turns an Inbox session card shows (`crates/shell/src/inbox.rs::CARD_CONVERSATION_TURNS`).
+pub const CARD_CONVERSATION_TURNS: usize = 2;
+
+/// Tail rows for an embedded Inbox card: the session's last two turns, keeping
+/// streaming output and pending approvals live without loading earlier history.
+pub fn build_card_rows(conversation: &SessionConversation) -> (Vec<Row>, Vec<Option<usize>>) {
+    let approval_on_card = match &conversation.pending_approval {
+        Some(PendingApproval::Mcp { approval_id, .. }) => Some(approval_id.as_str()),
+        _ => None,
+    };
+    let dialog = conversation
+        .pending_approval
+        .as_ref()
+        .map(|a| a.approval_id().to_owned());
+    let mut rows = Vec::new();
+    let mut prompts = Vec::new();
+    let all_turns = layout::turns(&conversation.entries, approval_on_card);
+    let skip = all_turns.len().saturating_sub(CARD_CONVERSATION_TURNS);
+    let tail: Vec<_> = all_turns.into_iter().skip(skip).collect();
+    let count = tail.len();
+    for (index, turn) in tail.into_iter().enumerate() {
+        let shows_actions = layout::shows_message_actions(index, count, conversation.is_running());
+        push_turn(&mut rows, &mut prompts, turn, shows_actions, false, &dialog);
+    }
+    rows.push(Row::Foot);
+    prompts.push(None);
+    (rows, prompts)
+}
+
 fn push_turn(
     rows: &mut Vec<Row>,
     prompts: &mut Vec<Option<usize>>,
@@ -210,6 +239,8 @@ struct SessionMemory {
     steps_open: HashMap<String, bool>,
     tools_open: HashSet<String>,
     prompts_open: HashSet<String>,
+    queue_collapsed: bool,
+    pending: Option<PendingFollowUp>,
     position: Option<ReadingPosition>,
     last: Option<SessionConversation>,
 }
@@ -278,6 +309,8 @@ pub struct SessionScreen {
     find_query: Option<String>,
     /// The current match waits for its row to arrive before it is revealed.
     reveal_pending: bool,
+    /// An older turn requested from the message navigator, scrolled to once its log arrives.
+    pending_jump_run: Option<String>,
     /// The title being edited, and the subscription that commits it on blur.
     title_edit: Option<(Entity<TextInput>, Subscription)>,
     queue_edit: Option<queue::QueueEdit>,
@@ -285,6 +318,12 @@ pub struct SessionScreen {
     cloud_result: Option<CloudResult>,
     /// Whether a turn ran when the cloud result was last read.
     cloud_read: Option<bool>,
+    /// Whether this visit's run stream has delivered its initial snapshot.
+    runs_synced_on_visit: bool,
+    /// Whether the session had an active turn on the previous update.
+    was_running: bool,
+    /// Embedded inside Inbox: hides outer header/branch row and limits transcript to last 2 turns.
+    card_mode: bool,
     _watch: Task<()>,
     _tasks: Vec<Task<()>>,
 }
@@ -293,6 +332,25 @@ impl SessionScreen {
     pub fn new(
         session_id: String,
         context: SessionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(session_id, context, false, window, cx)
+    }
+
+    pub fn new_card(
+        session_id: String,
+        context: SessionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(session_id, context, true, window, cx)
+    }
+
+    fn build(
+        session_id: String,
+        context: SessionContext,
+        card_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -352,14 +410,14 @@ impl SessionScreen {
         // Return in the Other field answers a single-select question with it.
         let this = cx.entity().downgrade();
         other_input.update(cx, |input, _| {
-            input.set_on_submit(move |_, _, cx| {
+            input.set_on_submit(move |_, window, cx| {
                 this.update(cx, |this, cx| {
                     let single = this
                         .question
                         .as_ref()
                         .is_some_and(|(_, flow)| !flow.current().multi_select);
                     if single {
-                        approvals::submit_other(this, cx);
+                        approvals::submit_other(this, window, cx);
                     }
                 })
                 .ok();
@@ -369,8 +427,27 @@ impl SessionScreen {
         let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
         let feed = service.open(&session_id);
-        let streamed = memory.last.take().unwrap_or_else(|| feed.current());
-        let restore = memory.position.take();
+        let initial_feed = feed.current();
+        let runs_synced_on_visit = initial_feed.is_loaded;
+        let streamed = memory.last.take().unwrap_or(initial_feed);
+        let pending = memory
+            .pending
+            .take()
+            .filter(|p| !p.is_answered_by(&streamed));
+        let summary_running = workspace
+            .read(cx)
+            .session(&session_id)
+            .is_some_and(|s| s.is_running);
+        let is_active_turn = pending.is_some() || streamed.is_running() || summary_running;
+        composer.update(cx, |model, cx| {
+            model.set_running(streamed.is_running() || summary_running, cx)
+        });
+        let restore = if card_mode || is_active_turn {
+            memory.position = None;
+            None
+        } else {
+            memory.position.take()
+        };
         if restore.is_some() {
             list.pause_following_tail();
         }
@@ -392,7 +469,11 @@ impl SessionScreen {
             crate::services::model::notify_on_change(system.flags.changes(), cx);
             crate::services::model::notify_on_change(system.cloud.changes(), cx);
         }
-        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |this, _, cx| {
+            this.on_workspace_changed(cx);
+            cx.notify();
+        })
+        .detach();
 
         let mut screen = Self {
             session_id,
@@ -403,7 +484,7 @@ impl SessionScreen {
             system,
             feed: Some(feed),
             streamed,
-            pending: None,
+            pending,
             rows: Vec::new(),
             prompt_rows: Vec::new(),
             list,
@@ -425,27 +506,32 @@ impl SessionScreen {
             find: None,
             find_query: None,
             reveal_pending: false,
+            pending_jump_run: None,
             title_edit: None,
             queue_edit: None,
             cloud_result: None,
             cloud_read: None,
+            runs_synced_on_visit,
+            was_running: is_active_turn,
+            card_mode,
             _watch: watch,
             _tasks: Vec::new(),
         };
-        screen.sync_rows();
+        screen.sync_rows(cx);
         screen.adopt_project(cx);
-        let launch = crate::launch::LaunchOptions::current();
-        if let Some(query) = launch
-            .find
-            .filter(|_| launch.focused_session_id.as_deref() == Some(screen.session_id.as_str()))
-        {
-            screen.toggle_find(window, cx);
-            if let Some(find) = &screen.find {
-                find.input
-                    .update(cx, |input, cx| input.set_content(query.clone(), cx));
+        if !card_mode {
+            let launch = crate::launch::LaunchOptions::current();
+            if let Some(query) = launch.find.filter(|_| {
+                launch.focused_session_id.as_deref() == Some(screen.session_id.as_str())
+            }) {
+                screen.toggle_find(window, cx);
+                if let Some(find) = &screen.find {
+                    find.input
+                        .update(cx, |input, cx| input.set_content(query.clone(), cx));
+                }
+                screen.find_query = Some(query);
+                screen.reveal_pending = true;
             }
-            screen.find_query = Some(query);
-            screen.reveal_pending = true;
         }
         screen
     }
@@ -455,16 +541,19 @@ impl SessionScreen {
     fn remember(&mut self, cx: &mut App) {
         let mut memory = std::mem::take(&mut self.memory);
         memory.composer = Some(self.composer.clone());
+        memory.pending = self.pending.take();
         memory.last = Some(self.streamed.clone());
-        memory.position = (!self.list.is_following_tail())
-            .then(|| {
-                let top = self.list.logical_scroll_top();
-                self.rows.get(top.item_ix).map(|row| ReadingPosition {
-                    key: row.key().to_owned(),
-                    offset: top.offset_in_item,
+        if !self.card_mode {
+            memory.position = (!self.list.is_following_tail())
+                .then(|| {
+                    let top = self.list.logical_scroll_top();
+                    self.rows.get(top.item_ix).map(|row| ReadingPosition {
+                        key: row.key().to_owned(),
+                        offset: top.offset_in_item,
+                    })
                 })
-            })
-            .flatten();
+                .flatten();
+        }
         self.feed = None;
         if let Some(media) = &self.media {
             media.forget();
@@ -503,7 +592,7 @@ impl SessionScreen {
                 return;
             };
             this.update(cx, |this, cx| {
-                let is_running = this.streamed.is_running();
+                let is_running = this.effective_shown(cx).is_running();
                 let is_scratch = workspace
                     .upgrade()
                     .is_some_and(|w| w.read(cx).is_scratch(&seed.project_id));
@@ -528,7 +617,84 @@ impl SessionScreen {
         }
     }
 
+    /// What the screen draws: `shown()`, enriched while this visit's run stream
+    /// is still hydrating with live running state from the workspace session
+    /// list and a fallback working sentinel whenever a turn runs over loaded
+    /// history without a live trailing step yet.
+    pub(super) fn effective_shown(&self, cx: &App) -> SessionConversation {
+        let mut shown = self.shown();
+        let summary = (!self.runs_synced_on_visit)
+            .then(|| self.summary(cx))
+            .flatten();
+        if let Some(summary) = &summary {
+            match &mut shown.facts {
+                Some(facts) => {
+                    if summary.is_running {
+                        facts.is_running = true;
+                    }
+                    if summary.awaiting_input {
+                        facts.awaiting_input = true;
+                    }
+                }
+                None if summary.is_running || summary.awaiting_input => {
+                    shown.facts = Some(SessionFacts {
+                        title: summary.title.clone().unwrap_or_default(),
+                        project_id: summary.project_id.clone(),
+                        branch: summary.branch.clone(),
+                        worktree: None,
+                        is_running: summary.is_running,
+                        awaiting_input: summary.awaiting_input,
+                        status: summary.status.clone(),
+                    });
+                }
+                None => {}
+            }
+        }
+        let awaiting_input = shown.facts.as_ref().is_some_and(|f| f.awaiting_input)
+            || shown.pending_approval.is_some();
+        let has_tail_live_step = shown.entries.last().is_some_and(|entry| match &entry.kind {
+            EntryKind::Loading(_) => true,
+            EntryKind::Tool(tool) => tool.pending_approval_id().is_some(),
+            _ => false,
+        });
+        if shown.is_running()
+            && !awaiting_input
+            && !shown.entries.is_empty()
+            && (!self.runs_synced_on_visit || shown.active_run.is_none())
+            && !has_tail_live_step
+        {
+            let note = self.summary(cx).and_then(|s| s.note).unwrap_or_default();
+            shown.entries.push(Entry {
+                id: format!("{}:live-working", shown.session_id),
+                run_id: shown.active_run.clone().unwrap_or_default(),
+                timestamp: None,
+                kind: EntryKind::Loading(note),
+            });
+        }
+        shown
+    }
+
+    fn on_workspace_changed(&mut self, cx: &mut Context<Self>) {
+        if self.runs_synced_on_visit {
+            return;
+        }
+        let shown = self.effective_shown(cx);
+        let is_running = shown.is_running() || self.pending.is_some();
+        if !self.was_running && is_running {
+            self.restore = None;
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.list.scroll_to_end();
+        }
+        self.was_running = is_running;
+        self.composer
+            .update(cx, |model, cx| model.set_running(shown.is_running(), cx));
+        self.sync_rows(cx);
+    }
+
     fn receive(&mut self, incoming: SessionConversation, cx: &mut Context<Self>) {
+        if incoming.is_loaded {
+            self.runs_synced_on_visit = true;
+        }
         let incoming = self.streamed.keeping_loaded_turns(incoming);
         if self
             .pending
@@ -552,10 +718,17 @@ impl SessionScreen {
             _ => self.question = None,
         }
         self.streamed = incoming;
-        let is_running = self.streamed.is_running();
+        let shown = self.effective_shown(cx);
+        let is_running = shown.is_running() || self.pending.is_some();
+        if !self.was_running && is_running {
+            self.restore = None;
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.list.scroll_to_end();
+        }
+        self.was_running = is_running;
         self.composer
-            .update(cx, |model, cx| model.set_running(is_running, cx));
-        self.sync_rows();
+            .update(cx, |model, cx| model.set_running(shown.is_running(), cx));
+        self.sync_rows(cx);
         self.adopt_project(cx);
         if self.reveal_pending {
             self.reveal_match(cx);
@@ -659,27 +832,80 @@ impl SessionScreen {
         cx.notify();
     }
 
-    /// Brings the list's rows to the conversation shown: the rows that stayed
-    /// keep their measurements, a changed row is measured again.
-    fn sync_rows(&mut self) {
-        let (rows, prompts) = build_rows(&self.shown());
-        let common = self
+    /// Brings the list's rows to the conversation shown: both unchanged prefix
+    /// and unchanged suffix rows keep their measurements and scroll anchors,
+    /// while changed rows are measured again.
+    fn sync_rows(&mut self, cx: &App) {
+        let shown = self.effective_shown(cx);
+        let (rows, prompts) = if self.card_mode {
+            build_card_rows(&shown)
+        } else {
+            build_rows(&shown)
+        };
+        let was_following = self.list.is_following_tail();
+        let top = self.list.logical_scroll_top();
+        let anchor_after_loader =
+            (!was_following && top.item_ix == 0 && self.rows.first() == Some(&Row::HistoryLoader))
+                .then(|| self.rows.get(1).map(|r| r.key().to_owned()))
+                .flatten();
+
+        let old_len = self.rows.len();
+        let new_len = rows.len();
+        let prefix = self
             .rows
             .iter()
             .zip(&rows)
             .take_while(|(old, new)| old.key() == new.key())
             .count();
-        for (index, (old, new)) in self.rows.iter().zip(&rows).take(common).enumerate() {
-            if old != new {
+        let suffix = self.rows[prefix..]
+            .iter()
+            .rev()
+            .zip(rows[prefix..].iter().rev())
+            .take_while(|(old, new)| old.key() == new.key())
+            .count();
+        let old_end = old_len - suffix;
+        let new_end = new_len - suffix;
+        for index in 0..prefix {
+            if self.rows[index] != rows[index] {
                 self.list.remeasure_items(index..index + 1);
             }
         }
-        if common < self.rows.len() || common < rows.len() {
-            self.list
-                .splice(common..self.rows.len(), rows.len() - common);
+        if prefix != old_end || prefix != new_end {
+            self.list.splice(prefix..old_end, new_end - prefix);
+        }
+        for offset in 0..suffix {
+            let old_ix = old_end + offset;
+            let new_ix = new_end + offset;
+            if self.rows[old_ix] != rows[new_ix] {
+                self.list.remeasure_items(new_ix..new_ix + 1);
+            }
         }
         self.rows = rows;
         self.prompt_rows = prompts;
+
+        if let Some(target_run) = &self.pending_jump_run {
+            if let Some(index) = self.rows.iter().position(
+                |r| matches!(r, Row::Prompt { entry, inherited: false } if entry.run_id == *target_run),
+            ) {
+                self.list.pause_following_tail();
+                self.list.scroll_to(ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(0.),
+                });
+                self.pending_jump_run = None;
+                self.restore = None;
+                return;
+            }
+        }
+        if let Some(first_key) = anchor_after_loader.filter(|_| new_end > old_end) {
+            if let Some(index) = self.rows.iter().position(|r| r.key() == first_key) {
+                self.list.pause_following_tail();
+                self.list.scroll_to(ListOffset {
+                    item_ix: index.saturating_sub(1),
+                    offset_in_item: px(0.),
+                });
+            }
+        }
         if let Some(position) = &self.restore {
             if let Some(index) = self.rows.iter().position(|r| r.key() == position.key) {
                 self.list.scroll_to(ListOffset {
@@ -743,7 +969,8 @@ impl SessionScreen {
     /// wait); a sent turn shows at once. A refusal takes the turn back and
     /// returns `draft` to the composer.
     fn dispatch(&mut self, message: ComposedMessage, draft: Option<Draft>, cx: &mut Context<Self>) {
-        let delivery = if self.streamed.is_running() || !self.streamed.queue.is_empty() {
+        let current = self.effective_shown(cx);
+        let delivery = if current.is_running() || !current.queue.is_empty() {
             Delivery::Queue
         } else {
             Delivery::Send
@@ -751,40 +978,67 @@ impl SessionScreen {
         self.is_submitting = true;
         if delivery == Delivery::Send {
             self.pending = Some(PendingFollowUp::new(message.preview(), &self.streamed));
+            self.was_running = true;
         }
         // A send follows the end again: its prompt is the next content.
+        self.restore = None;
         self.list.set_follow_mode(FollowMode::Tail);
-        self.sync_rows();
+        self.list.scroll_to_end();
+        self.sync_rows(cx);
         let (composer, project) = {
             let model = self.composer.read(cx);
             (model.services().composer.clone(), model.project_id.clone())
         };
+        let composer_model = self.composer.clone();
+        let shell = self.shell.clone();
         let session_id = self.session_id.clone();
-        let task = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = async {
                 let payload = composer.payload(&project, &message).await?;
                 composer.deliver(&session_id, &payload, delivery).await
             }
             .await;
-            this.update(cx, |this, cx| {
-                this.is_submitting = false;
-                if let Err(error) = result {
-                    this.pending = None;
-                    if let Some(draft) = draft {
-                        this.composer
-                            .update(cx, |model, cx| model.restore_draft(draft, cx));
+            cx.update(|cx| {
+                if let Some(screen) = this.upgrade() {
+                    screen.update(cx, |this, cx| {
+                        this.is_submitting = false;
+                        if let Err(error) = result {
+                            this.pending = None;
+                            if let Some(draft) = draft {
+                                this.composer
+                                    .update(cx, |model, cx| model.restore_draft(draft, cx));
+                            }
+                            this.sync_rows(cx);
+                            this.toast("Failed to send message", Some(error.message), cx);
+                        }
+                        if let Some(feed) = &this.feed {
+                            feed.reload_facts();
+                        }
+                        cx.notify();
+                    });
+                } else if let Err(error) = result {
+                    if let Some(memory) = cx
+                        .default_global::<SessionMemories>()
+                        .0
+                        .get_mut(&session_id)
+                    {
+                        memory.pending = None;
                     }
-                    this.sync_rows();
-                    this.toast("Failed to send message", Some(error.message), cx);
+                    if let Some(draft) = draft {
+                        composer_model.update(cx, |model, cx| model.restore_draft(draft, cx));
+                    }
+                    let toast = Toast {
+                        title: SharedString::from("Failed to send message"),
+                        description: Some(SharedString::from(error.message)),
+                        action: None,
+                    };
+                    shell
+                        .toasts
+                        .update(cx, |toasts, cx| toasts.show(toast, DEFAULT_DURATION, cx));
                 }
-                if let Some(feed) = &this.feed {
-                    feed.reload_facts();
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        self._tasks.push(task);
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -865,7 +1119,7 @@ impl SessionScreen {
         self._tasks.push(task);
     }
 
-    fn load_earlier(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_earlier(&mut self, cx: &mut Context<Self>) {
         let Some(feed) = &self.feed else {
             return;
         };
@@ -905,9 +1159,10 @@ impl SessionScreen {
         cx.notify();
     }
 
-    /// Jumps to a turn's prompt (the message navigator), leaving the end.
-    fn jump_to(&mut self, key: &str, cx: &mut Context<Self>) {
+    /// Jumps to a turn's prompt (the message navigator or pinned prompt), leaving the end.
+    pub(super) fn jump_to(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(index) = self.rows.iter().position(|r| r.key() == key) {
+            self.pending_jump_run = None;
             self.list.pause_following_tail();
             self.list.scroll_to(ListOffset {
                 item_ix: index,
@@ -915,6 +1170,49 @@ impl SessionScreen {
             });
             cx.notify();
         }
+    }
+
+    /// Loads finished turns back through `run_id` and jumps directly to its prompt.
+    pub(super) fn jump_to_earlier_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        if let Some(index) = self.rows.iter().position(
+            |r| matches!(r, Row::Prompt { entry, inherited: false } if entry.run_id == run_id),
+        ) {
+            self.pending_jump_run = None;
+            self.list.pause_following_tail();
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+            return;
+        }
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        self.pending_jump_run = Some(run_id.clone());
+        self.is_loading_earlier = true;
+        self.list.pause_following_tail();
+        let load = feed.load_history_through(&run_id);
+        let task = cx.spawn(async move |this, cx| {
+            load.await;
+            this.update(cx, |this, cx| {
+                this.is_loading_earlier = false;
+                this.sync_rows(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self._tasks.push(task);
+        cx.notify();
+    }
+
+    /// Re-engages tail-following and scrolls straight to the end of the conversation.
+    pub(super) fn follow_tail(&mut self, cx: &mut Context<Self>) {
+        self.restore = None;
+        self.pending_jump_run = None;
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        cx.notify();
     }
 }
 
@@ -1007,7 +1305,7 @@ impl Render for SessionScreen {
             media.column.set(width - 2. * rows::GUTTER - 28.);
             media.scale.set(window.scale_factor());
         }
-        let shown = self.shown();
+        let shown = self.effective_shown(cx);
         let back: Action = {
             let this = cx.entity().downgrade();
             Box::new(move |window, cx| {
@@ -1020,9 +1318,12 @@ impl Render for SessionScreen {
             .flex()
             .flex_col()
             .bg(p.bg)
-            .child(self.header(&shown, back, window, cx))
-            .when_some(self.chip_row(&shown, cx), |screen, chips| {
-                screen.child(chips)
+            .when(!self.card_mode, |screen| {
+                screen
+                    .child(self.header(&shown, back, window, cx))
+                    .when_some(self.chip_row(&shown, cx), |screen, chips| {
+                        screen.child(chips)
+                    })
             })
             .child(self.conversation_area(&shown, window, cx))
             .child(self.prompt_area(&shown, window, cx))
@@ -1194,17 +1495,39 @@ impl SessionScreen {
                 .unwrap_or_else(|_| div().into_any_element())
         })
         .size_full();
+        let rendered_top = self.list.logical_scroll_top();
+        let rendered_following = self.list.is_following_tail();
+        let probe_list = self.list.clone();
+        let probe_entity = cx.entity().downgrade();
+        let sync_probe = gpui::canvas(
+            move |_, window, cx| {
+                if probe_list.logical_scroll_top() != rendered_top
+                    || probe_list.is_following_tail() != rendered_following
+                {
+                    let entity = probe_entity.clone();
+                    window.defer(cx, move |_, cx| {
+                        entity.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size(px(0.));
         let pinned = self.pinned_prompt(window, cx);
-        let nav = self.message_nav(cx);
+        let nav = self.message_nav(shown, cx);
         let find_bar = self.find_bar(shown, window, cx);
+        let jump_to_latest = self.jump_to_latest_pill(shown, cx);
         div()
             .id("conversation")
             .relative()
             .flex_1()
             .min_h_0()
             .child(rows)
+            .child(sync_probe)
             .when_some(pinned, |area, pinned| area.child(pinned))
             .when_some(nav, |area, nav| area.child(nav))
+            .when_some(jump_to_latest, |area, pill| area.child(pill))
             .when_some(find_bar, |area, bar| {
                 area.child(
                     div()
@@ -1216,6 +1539,89 @@ impl SessionScreen {
                 )
             })
             .into_any_element()
+    }
+
+    /// Floating bottom indicator when the user has scrolled away from the tail:
+    /// shows a live spinner + active step title while a turn runs, or a compact
+    /// down-arrow button when idle.
+    fn jump_to_latest_pill(
+        &self,
+        shown: &SessionConversation,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.card_mode || self.list.is_following_tail() || self.rows.len() <= 2 {
+            return None;
+        }
+        let p = cx.palette().clone();
+        let live_label = (shown.is_running() || self.pending.is_some()).then(|| {
+            self.rows
+                .iter()
+                .rev()
+                .find_map(|row| match row {
+                    Row::Steps { steps, .. } if steps.is_live => {
+                        Some(steps.header_text().to_owned())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "In Progress…".to_owned())
+        });
+        let control = match live_label {
+            Some(label) => div()
+                .id("jump-to-latest")
+                .min_h(px(36.))
+                .max_w(px(280.))
+                .px(px(12.))
+                .rounded_full()
+                .bg(p.bg)
+                .border_1()
+                .border_color(colors::alpha(p.primary, 0.35))
+                .shadow(crate::ui::elevation::raised_shadow(cx))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .active(|s| s.bg(p.pressed))
+                .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
+                .child(fluid_ui::spinner::spinner(p.primary, 13.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_style(TextStyle::new(12.5).weight(500.))
+                        .text_color(p.fg)
+                        .child(label),
+                )
+                .child(icon("arrow-down", 13.5, p.primary))
+                .into_any_element(),
+            None => div()
+                .id("jump-to-latest")
+                .size(px(36.))
+                .rounded_full()
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border)
+                .shadow(crate::ui::elevation::raised_shadow(cx))
+                .flex()
+                .items_center()
+                .justify_center()
+                .active(|s| s.bg(p.pressed))
+                .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
+                .child(icon("arrow-down", 15., p.t200))
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(10.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(control)
+                .into_any_element(),
+        )
     }
 
     /// The history could not be loaded: why, and Retry where there is history to ask for.
@@ -1277,22 +1683,26 @@ impl SessionScreen {
         let Row::Prompt { entry, .. } = self.rows.get(prompt_row)?.clone() else {
             return None;
         };
-        let height = self
-            .list
-            .measured_heights(prompt_row..prompt_row + 1)
-            .first()
-            .copied()
-            .flatten()?;
         // The next turn's prompt pushes the pinned one up as it arrives.
         let viewport = self.list.viewport_bounds();
         let next_prompt = (top.item_ix + 1..self.rows.len())
             .find(|ix| matches!(self.rows[*ix], Row::Prompt { .. }));
         let shift = next_prompt
             .and_then(|ix| self.list.bounds_for_item(ix))
-            .map(|bounds| (bounds.top() - viewport.top() - height).min(px(0.)))
+            .map(|bounds| {
+                let height = self
+                    .list
+                    .measured_heights(prompt_row..prompt_row + 1)
+                    .first()
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| rows::estimated_prompt_card_height(self, &entry, window));
+                (bounds.top() - viewport.top() - height).min(px(0.))
+            })
             .unwrap_or(px(0.));
         Some(
             div()
+                .id("pinned-prompt")
                 .absolute()
                 .top(shift)
                 .left_0()
@@ -1304,39 +1714,97 @@ impl SessionScreen {
         )
     }
 
-    /// The right-edge rail of past prompts: one tick per prompt, the newest
-    /// longer. Tapping opens the list to jump to one.
-    fn message_nav(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let prompts: Vec<(String, String)> = self
+    /// The right-edge rail of past prompts: includes earlier prompts in the run
+    /// window whose logs replay on demand, with the currently viewed turn
+    /// highlighted. Tapping opens the list to jump to any prompt.
+    fn message_nav(
+        &self,
+        shown: &SessionConversation,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let label_of = |raw: &str| {
+            let text = prompt_content::PromptContent::parse(raw).text;
+            layout::first_non_empty_line(&text).unwrap_or_else(|| raw.trim().to_owned())
+        };
+        let loaded_prompts: Vec<(String, String)> = self
             .rows
             .iter()
             .filter_map(|row| match row {
                 Row::Prompt {
                     entry,
                     inherited: false,
-                } => {
-                    let text = prompt_content::PromptContent::parse(
-                        entry.kind.user_content().unwrap_or_default(),
-                    )
-                    .text;
-                    let label = layout::first_non_empty_line(&text).unwrap_or_else(|| {
-                        entry
-                            .kind
-                            .user_content()
-                            .unwrap_or_default()
-                            .trim()
-                            .to_owned()
-                    });
-                    Some((entry.id.clone(), label))
-                }
+                } => Some((
+                    entry.id.clone(),
+                    label_of(entry.kind.user_content().unwrap_or_default()),
+                )),
                 _ => None,
             })
             .collect();
-        if prompts.len() < 2 {
+        let top = self.list.logical_scroll_top();
+        let current_loaded_key = if self.list.is_following_tail() && top.item_ix >= self.rows.len()
+        {
+            loaded_prompts.last().map(|(k, _)| k.clone())
+        } else {
+            let clamped = top.item_ix.min(self.rows.len().saturating_sub(1));
+            self.prompt_rows
+                .get(clamped)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    (0..=clamped).rev().find(|&ix| {
+                        matches!(
+                            self.rows.get(ix),
+                            Some(Row::Prompt {
+                                inherited: false,
+                                ..
+                            })
+                        )
+                    })
+                })
+                .and_then(|ix| match self.rows.get(ix) {
+                    Some(Row::Prompt {
+                        entry,
+                        inherited: false,
+                    }) => Some(entry.id.clone()),
+                    _ => None,
+                })
+                .or_else(|| loaded_prompts.last().map(|(k, _)| k.clone()))
+        };
+
+        let mut items: Vec<sheets::NavItem> = shown
+            .earlier_prompts
+            .iter()
+            .map(|earlier| sheets::NavItem {
+                target: sheets::NavTarget::EarlierRun(earlier.run_id.clone()),
+                label: label_of(&earlier.prompt),
+                active: false,
+            })
+            .collect();
+        for (key, label) in loaded_prompts {
+            let active = current_loaded_key.as_deref() == Some(key.as_str());
+            items.push(sheets::NavItem {
+                target: sheets::NavTarget::LoadedRow(key),
+                label,
+                active,
+            });
+        }
+        let has_older_beyond_items = shown.has_earlier_history && shown.earlier_prompts.is_empty();
+        if items.len() < 2 && !has_older_beyond_items {
             return None;
         }
         let p = cx.palette().clone();
-        let count = prompts.len();
+        let total = items.len();
+        let active_index = items
+            .iter()
+            .position(|item| item.active)
+            .unwrap_or_else(|| total.saturating_sub(1));
+        const MAX_RAIL_TICKS: usize = 20;
+        let tick_count = total.clamp(1, MAX_RAIL_TICKS);
+        let active_tick = if total <= 1 {
+            0
+        } else {
+            (active_index * (tick_count - 1) + (total - 1) / 2) / (total - 1)
+        };
         let this = cx.entity().downgrade();
         let shell = self.shell.clone();
         Some(
@@ -1359,8 +1827,8 @@ impl SessionScreen {
                         .items_end()
                         .justify_center()
                         .gap(px(6.))
-                        .children((0..count).map(|n| {
-                            let active = n + 1 == count;
+                        .children((0..tick_count).map(|n| {
+                            let active = n == active_tick;
                             div()
                                 .h(px(2.))
                                 .w(px(if active { 16. } else { 10. }))
@@ -1374,7 +1842,8 @@ impl SessionScreen {
                         .on_click(move |_, _, cx| {
                             let view: AnyView = cx
                                 .new(|_| sheets::MessageNav {
-                                    items: prompts.clone(),
+                                    items: items.clone(),
+                                    has_older_beyond_items,
                                     screen: this.clone(),
                                     sheets: shell.sheets.clone(),
                                 })
@@ -1433,7 +1902,15 @@ impl SessionScreen {
         };
         let cards: Vec<gpui::AnyElement> =
             cloud.into_iter().chain(banner).chain(approval).collect();
-        let max_card = window.viewport_size().height / 2.;
+        let insets = window.insets().effective();
+        let available = (window.viewport_size().height - insets.top - insets.bottom).max(px(200.));
+        let other_focused = self.other_input.read(cx).focus_handle().is_focused(window);
+        let hide_composer = other_focused && window.insets().ime.bottom > px(0.);
+        let max_card = if hide_composer {
+            (available - px(64.)).clamp(px(140.), px(400.))
+        } else {
+            (available * 0.55).clamp(px(140.), px(400.))
+        };
         div()
             .flex()
             .flex_col()
@@ -1444,7 +1921,8 @@ impl SessionScreen {
                         .id("approval-area")
                         .px(px(12.))
                         .pt(px(8.))
-                        .max_h(max_card.min(px(400.)))
+                        .when(hide_composer, |d| d.pb(px(8.)))
+                        .max_h(max_card)
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
@@ -1452,7 +1930,9 @@ impl SessionScreen {
                         .children(cards),
                 )
             })
-            .child(self.composer_view.clone())
+            .when(!hide_composer, |area| {
+                area.child(self.composer_view.clone())
+            })
             .into_any_element()
     }
 
@@ -1513,7 +1993,7 @@ impl SessionScreen {
         markdown::Extras {
             host: self.media.clone().map(|m| m as Rc<dyn markdown::ReplyHost>),
             find: self.find_highlight(entry_id, cx),
-            streaming: self.streamed.is_running() && in_last_turn,
+            streaming: self.effective_shown(cx).is_running() && in_last_turn,
         }
     }
 

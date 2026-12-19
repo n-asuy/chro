@@ -8,8 +8,8 @@ use crate::services::files::{file_name, naming, parent, FileTreeEntry, NewEntryK
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::search_field::{bare_input, search_field};
 use crate::ui::sheet_bar::{back, menu_separator, sheet_bar};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, sheet_menu, BigButton, MenuItem};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyView, App, AsyncApp, ClipboardItem, Context, Entity, IntoElement,
     SharedString, Window,

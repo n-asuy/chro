@@ -1962,7 +1962,8 @@ mod tests {
     async fn inserted_task(pool: &Pool<Sqlite>, title: &str, prompt: Option<&str>) -> TaskRecord {
         let project = crate::models::ProjectRecord::ensure_with_name_hint(pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let task = TaskRecord::new_with_prompt(project.id, title, None, prompt.map(str::to_string));
         task.insert(pool).await.unwrap();
         task
@@ -2068,7 +2069,8 @@ mod tests {
         let pool = migrated_pool().await;
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let mut task = TaskRecord::new_with_prompt(project.id, "Chosen name", None, None);
         task.title_pinned = true;
         task.insert(&pool).await.unwrap();
@@ -2087,7 +2089,8 @@ mod tests {
         let pool = migrated_pool().await;
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let mut task = TaskRecord::new_with_prompt(project.id, "source (2)", None, None);
         task.title_pinned = true;
         task.insert(&pool).await.unwrap();
@@ -2106,7 +2109,8 @@ mod tests {
     async fn inserted_pinned_task(pool: &Pool<Sqlite>, title: &str) -> TaskRecord {
         let project = crate::models::ProjectRecord::ensure_with_name_hint(pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let mut task = TaskRecord::new_with_prompt(project.id, title, None, None);
         task.title_pinned = true;
         task.insert(pool).await.unwrap();
@@ -2138,7 +2142,8 @@ mod tests {
         let pool = migrated_pool().await;
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let task = TaskRecord::new_with_prompt(project.id, "source (2)", None, None);
         task.insert(&pool).await.unwrap();
 
@@ -2233,7 +2238,8 @@ mod tests {
 
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let rows = [
             (
                 "inferred",
@@ -3335,7 +3341,8 @@ mod tests {
         before.run(&pool).await.unwrap();
         let project = crate::models::ProjectRecord::ensure_with_name_hint(&pool, "/tmp/repo", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         for (title, status) in [("archived", "cancelled"), ("open", "completed")] {
             sqlx::query(
                 "INSERT INTO task_records (id, project_id, title, status, created_at, updated_at)

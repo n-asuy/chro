@@ -903,7 +903,8 @@ mod tests {
         let pool = service.db.pool();
         let project = ProjectRecord::ensure_with_name_hint(pool, "/tmp/container-test", None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
         let task = TaskRecord::new(project.id, "running task", None);
         task.insert(pool).await.unwrap();
         let run_id = seed_run(service, task.id, run_status).await;
@@ -1149,5 +1150,69 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Cancelled);
         assert!(task.archived_at.is_some());
         assert_eq!(task.active_session_id, None);
+    }
+
+    /// An open session tab subscribes to a run's log stream as soon as its
+    /// pending row is registered, before the driver launches. Live approvals
+    /// created later during the turn must still reach that stream.
+    #[tokio::test]
+    async fn live_log_stream_opened_at_registration_receives_later_approvals() {
+        let (service, _temp) = build_service().await;
+        let pool = service.db.pool();
+        let project = ProjectRecord::ensure_with_name_hint(pool, "/tmp/container-test", None)
+            .await
+            .unwrap()
+            .project;
+        let task = TaskRecord::new(project.id, "open session", None);
+        task.insert(pool).await.unwrap();
+
+        let run = TaskRun::new_local(task.id, None);
+        service.supervisor.register(&run).await.unwrap();
+
+        let mut stream = service
+            .live_log_stream(run.id)
+            .await
+            .expect("registered run exposes its live log stream");
+
+        let (request, _waiter) = service
+            .approvals
+            .create_with_waiter(approvals::CreateApprovalRequest {
+                task_run_id: run.id,
+                tool_name: "AskUserQuestion".into(),
+                tool_input: serde_json::json!({
+                    "questions": [{
+                        "question": "Proceed?",
+                        "header": "Curino Revoke",
+                        "options": [
+                            { "label": "Yes", "description": "" },
+                            { "label": "No", "description": "" }
+                        ],
+                        "multiSelect": false
+                    }]
+                }),
+            })
+            .await
+            .unwrap();
+
+        let entry = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("live approval patch arrives without waiting for run completion")
+            .expect("stream stays open")
+            .expect("no stream error");
+        let LogEntry::JsonPatch(patch) = entry else {
+            panic!("expected approval json patch, got {entry:?}");
+        };
+        assert_eq!(
+            patch.pointer("/0/path").and_then(serde_json::Value::as_str),
+            Some(format!("/approvals/{}", request.id).as_str())
+        );
+        assert_eq!(
+            patch
+                .pointer("/0/value/status/status")
+                .and_then(serde_json::Value::as_str),
+            Some("pending")
+        );
+
+        service.supervisor.release(run.id).await;
     }
 }

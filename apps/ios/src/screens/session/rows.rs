@@ -38,30 +38,69 @@ pub fn history_loader(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -
     let loading = screen.is_loading_earlier;
     div()
         .w_full()
-        .pb(px(16.))
+        .pt(px(6.))
+        .pb(px(14.))
         .flex()
         .justify_center()
         .child(
             div()
                 .id("load-earlier")
-                .min_h(px(44.))
-                .px(px(12.))
+                .min_h(px(36.))
+                .px(px(14.))
                 .flex()
+                .flex_row()
                 .items_center()
-                .rounded(px(6.))
-                .text_style(TextStyle::new(13.).weight(500.))
-                .text_color(p.t300)
+                .gap(px(6.))
+                .rounded_full()
+                .bg(p.bg80)
+                .border_1()
+                .border_color(p.border)
+                .text_style(TextStyle::new(12.5).weight(500.))
+                .text_color(p.t200)
                 .when(!loading, |b| {
                     b.active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx)))
                 })
                 .child(if loading {
-                    "Loading earlier history..."
+                    fluid_ui::spinner::spinner(p.t300, 13.).into_any_element()
                 } else {
-                    "Load earlier history"
+                    icon("arrow-up", 13.5, p.t200).into_any_element()
+                })
+                .child(if loading {
+                    "Loading earlier messages…"
+                } else {
+                    "Load earlier messages"
                 }),
         )
         .into_any_element()
+}
+
+/// Estimated height of `prompt_card` before `ListState` has measured that row,
+/// used only when an incoming next prompt pushes the pinned header upward.
+pub fn estimated_prompt_card_height(
+    screen: &SessionScreen,
+    entry: &Entry,
+    window: &mut Window,
+) -> gpui::Pixels {
+    let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
+    let width = window.viewport_size().width - px(2. * GUTTER + 28.);
+    let lines = line_count(&content.text, width, window);
+    let overflows = lines > COLLAPSED_LINES || content.annotation_cards().next().is_some();
+    let open = screen.memory.prompts_open.contains(&entry.id);
+    let text_h = if content.text.is_empty() {
+        0.
+    } else if overflows && !open {
+        COLLAPSED_LINES as f32 * PROMPT_SIZE * PROMPT_LINE_HEIGHT + 6.
+    } else {
+        lines as f32 * PROMPT_SIZE * PROMPT_LINE_HEIGHT
+    };
+    let pills_h = if content.pills().next().is_some() {
+        30.
+    } else {
+        0.
+    };
+    let chevron_h = if overflows { 22. } else { 0. };
+    px(16. + text_h + pills_h + chevron_h)
 }
 
 /// How many lines `text` takes at the prompt's size in `width`.
@@ -202,6 +241,7 @@ pub fn prompt_card(
                         if open { std::f32::consts::PI } else { 0. },
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         let id = id.clone();
                         this.toggle(
                             row,
@@ -215,10 +255,21 @@ pub fn prompt_card(
                     })),
             )
         });
+    let jump_id = entry.id.clone();
     div()
+        .id(SharedString::from(format!(
+            "prompt-card-{}-{pinned}",
+            entry.id
+        )))
         .w_full()
         .px(px(GUTTER))
         .pt(px(4.))
+        .when(pinned, |d| {
+            d.pb(px(4.))
+                .border_b_1()
+                .border_color(alpha(p.border, 0.6))
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to(&jump_id, cx)))
+        })
         .bg(p.bg)
         .child(card)
         .into_any_element()
@@ -266,7 +317,10 @@ fn pill_button(
                 .flex()
                 .items_center()
                 .child(label)
-                .on_click(move |_, _, cx| media.view_prompt_image(name.clone(), path.clone(), cx))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    media.view_prompt_image(name.clone(), path.clone(), cx);
+                })
                 .into_any_element()
         }
         _ => label,

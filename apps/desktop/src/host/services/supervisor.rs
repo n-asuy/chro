@@ -226,11 +226,25 @@ fn publish_backend_state(broker: &BackendBroker, handle: &BackendHandle) {
     broker.publish(local_backend_response(handle.snapshot()), handle.phase());
 }
 
+/// Phones paired with the user's database keep dialing the same port across
+/// launches. An isolated profile has its own database and pairings, and must
+/// not take that port while the normal profile is closed.
+fn phone_port(isolated_profile: bool) -> backend_client::process::PhonePort {
+    use backend_client::process::PhonePort;
+    if isolated_profile {
+        PhonePort::Ephemeral
+    } else {
+        PhonePort::Remembered
+    }
+}
+
 async fn supervise_backend(broker: BackendBroker, metrics: LaunchMetrics) {
     let handle = BackendHandle::new();
     let config = BackendConfig::new(settings::server_database_path())
         .with_config_path(settings::isolated_server_config_path())
-        .with_dev_events_dir(Some(settings::app_data_dir().join("dev-events/backend")));
+        .with_dev_events_dir(Some(settings::app_data_dir().join("dev-events/backend")))
+        .with_phone_port(phone_port(settings::isolated_app_data_dir().is_some()))
+        .with_chats_dir(settings::user_chats_dir());
     let mut restart_generation = broker.restart_generation();
     let mut failure_count = 0usize;
     publish_backend_state(&broker, &handle);
@@ -322,6 +336,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn only_the_normal_profile_keeps_the_phone_port_across_launches() {
+        use backend_client::process::PhonePort;
+        assert_eq!(phone_port(false), PhonePort::Remembered);
+        assert_eq!(phone_port(true), PhonePort::Ephemeral);
+    }
 
     #[test]
     fn backend_restart_backoff_is_bounded() {

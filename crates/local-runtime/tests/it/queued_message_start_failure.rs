@@ -14,7 +14,8 @@ async fn adding_to_an_idle_backlog_acknowledges_the_item_when_the_head_cannot_st
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .project;
     let task = TaskRecord::new(project.id, "idle backlog", None);
     task.insert(pool).await.unwrap();
     SessionQueueItem::enqueue(pool, task.id, "earlier", None)

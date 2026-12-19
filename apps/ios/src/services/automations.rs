@@ -611,6 +611,15 @@ impl AutomationsModel {
         self.send_reads();
     }
 
+    /// Explicitly marks every run of `id` read and refreshes the list.
+    pub fn mark_read(&self, id: AutomationId) -> impl Future<Output = ()> + 'static {
+        let this = self.clone();
+        self.run(async move {
+            let _ = this.inner.service.mark_read(id).await;
+            this.refresh_now().await;
+        })
+    }
+
     fn send_reads(&self) {
         let reads = self.inner.state.update(|s| {
             let reads: Vec<Read> = to_mark_read(

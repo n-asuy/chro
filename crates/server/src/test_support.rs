@@ -114,6 +114,7 @@ pub(crate) async fn app() -> TestApp {
     let db_path = dir.path().join("chro.sqlite");
     let runtime = LocalRuntime::bootstrap(RuntimeOptions {
         db_path: Some(db_path.clone()),
+        chats_dir: None,
     })
     .await
     .expect("runtime boots");
@@ -145,6 +146,7 @@ impl TestApp {
         ProjectRecord::ensure_with_name_hint(self.state.pool(), &repo.to_string_lossy(), None)
             .await
             .expect("project")
+            .project
     }
 
     /// A task created the way the app creates one: stored, then published.

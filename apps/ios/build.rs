@@ -26,6 +26,7 @@ fn main() {
     for (dir, prefix) in [
         ("assets/session-icons", "session-icon"),
         ("assets/brand", "brand"),
+        ("assets/file-types", "file-type"),
     ] {
         for name in svg_names(dir) {
             glyphs.push_str(&format!(

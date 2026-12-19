@@ -158,6 +158,7 @@ pub struct SettingsCallbacks {
     pub on_show_hidden_entries: SettingsClick,
     pub on_nest_delegations: SettingsClick,
     pub on_session_icons: SettingsClick,
+    pub on_inbox_results: SettingsClick,
     pub on_system: SettingsClick,
     pub on_light: SettingsClick,
     pub on_dark: SettingsClick,
@@ -196,6 +197,7 @@ pub fn settings_pane(
     preferences: &PreferencesState,
     nest_delegations: bool,
     session_icons: bool,
+    inbox_results: bool,
     notification_config: &NotificationConfigState,
     menu_open: Option<SettingsMenu>,
     callbacks: SettingsCallbacks,
@@ -238,6 +240,7 @@ pub fn settings_pane(
         on_show_hidden_entries,
         on_nest_delegations,
         on_session_icons,
+        on_inbox_results,
         on_system,
         on_light,
         on_dark,
@@ -465,6 +468,14 @@ pub fn settings_pane(
                                         locale.original_text(T::SessionIconsCardTitle),
                                         locale.original_text(T::SessionIconsCardDescription),
                                         session_icons, false, true, on_session_icons,
+                                    ))
+                                })
+                                .when(active_section == SettingsSection::Workspace, |card| {
+                                    card.document_child(settings_toggle_row(
+                                        "preferences-inbox-results",
+                                        locale.original_text(T::InboxResultsCardTitle),
+                                        locale.original_text(T::InboxResultsCardDescription),
+                                        inbox_results, false, true, on_inbox_results,
                                     ))
                                 })
                                 .when(active_section == SettingsSection::General, |card| {

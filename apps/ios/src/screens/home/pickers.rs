@@ -11,8 +11,8 @@ use crate::services::sessions::{ComposerReference, ReferenceKind, SessionSummary
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
+use crate::ui::text_input::TextInput;
 use crate::ui::{glyphs, icon, sheet_header};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, ElementId, Entity, IntoElement, Task,
     WeakEntity, Window,

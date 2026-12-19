@@ -182,34 +182,15 @@ pub fn decode_json<T: DeserializeOwned>(response: RawResponse) -> Result<T, ApiE
                 ApiError::new(ErrorCode::Internal, format!("unexpected response: {e}"))
             })
         }
-        RawResponse::Json { status, body } => Err(ApiError::new(
-            status_code(status),
-            body.get("message")
-                .or_else(|| body.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("HTTP {status}")),
-        )),
-        RawResponse::Text { status, text, .. } => Err(ApiError::new(status_code(status), text)),
         RawResponse::Binary {
             status,
             content_type,
             ..
-        } => Err(ApiError::new(
+        } if (200..300).contains(&status) => Err(ApiError::new(
             ErrorCode::Internal,
             format!("HTTP {status} answered {content_type} instead of JSON"),
         )),
-    }
-}
-
-fn status_code(status: u16) -> ErrorCode {
-    match status {
-        400 | 422 => ErrorCode::InvalidRequest,
-        401 | 403 => ErrorCode::Unauthorized,
-        404 => ErrorCode::NotFound,
-        408 => ErrorCode::Timeout,
-        409 => ErrorCode::GitConflict,
-        _ => ErrorCode::Internal,
+        response => Err(checkout::refusal(&response)),
     }
 }
 

@@ -129,7 +129,8 @@ async fn session_scope_uses_first_run_and_includes_current_worktree() {
         Some("Diff fixture"),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .project;
     let mut task = db::models::TaskRecord::new(project.id, "Diff fixture", None);
     task.branch = Some("session".into());
     task.worktree_path = Some(worktree.to_string_lossy().into());

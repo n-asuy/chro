@@ -5,6 +5,7 @@ on:
     paths:
       - 'apps/api/**'
       - '.github/workflows/deploy-api.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -28,7 +29,9 @@ jobs:
       - run: cargo build --locked --release --target wasm32-unknown-unknown
   deploy:
     needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # The public release repository mirrors this workflow without the
+    # Cloudflare credentials, so only the source repository deploys.
+    if: github.ref == 'refs/heads/main' && github.repository != (vars.RELEASE_REPO || 'n-asuy/chro')
     runs-on: ubuntu-latest
     defaults:
       run:

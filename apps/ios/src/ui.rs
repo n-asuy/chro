@@ -11,6 +11,7 @@ pub mod agent_logo;
 pub mod code_palette;
 pub mod dictation;
 pub mod elevation;
+pub mod file_type_icons;
 pub mod fits;
 pub mod glyphs;
 pub mod long_press;
@@ -19,6 +20,7 @@ pub mod scope_switch;
 pub mod search_field;
 pub mod sheet_bar;
 pub mod text_area;
+pub mod text_input;
 
 include!(concat!(env!("OUT_DIR"), "/lucide.rs"));
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));

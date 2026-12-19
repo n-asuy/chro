@@ -18,8 +18,8 @@ use crate::services::files::file_name;
 use crate::services::preview::HtmlViewMode;
 use crate::shell::FileLocation;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, icon_button, nav_bar, search_field::bare_input};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, ClickEvent, Context, ElementId, Entity, Hsla,
     IntoElement, KeyDownEvent, SharedString, Window,
@@ -349,6 +349,7 @@ impl TextFileScreen {
             input.set_on_submit(move |_, _, cx| step(&stepper, 1, cx));
         });
         window.focus(&input.read(cx).focus_handle(), cx);
+        window.request_virtual_keyboard();
         self.find = Some(input);
         cx.notify();
     }

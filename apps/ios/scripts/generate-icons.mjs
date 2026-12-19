@@ -41,8 +41,8 @@ const ICONS = [
   "audio-lines", "globe", "eye", "hourglass", "hammer", "check@3", "list-plus", "mouse-pointer-click",
   // dictation
   "mic",
-  // automations
-  "clock",
+  // automations, inbox, pull requests and lock files
+  "clock", "calendar-check", "list-filter", "git-pull-request", "git-merge", "lock",
 ];
 
 const here = dirname(fileURLToPath(import.meta.url));

@@ -40,6 +40,7 @@ pub fn configure(temp: &tempfile::TempDir) {
 pub async fn bootstrap_runtime(temp: &tempfile::TempDir) -> LocalRuntime {
     LocalRuntime::bootstrap(RuntimeOptions {
         db_path: Some(temp.path().join("test.db")),
+        chats_dir: None,
     })
     .await
     .unwrap()

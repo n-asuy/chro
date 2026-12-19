@@ -17,8 +17,8 @@ use crate::ui::code_palette::CodePalette;
 use crate::ui::elevation::hairline_shadow;
 use crate::ui::long_press::long_press_target;
 use crate::ui::scope_switch::{scope_switch, ScopeOption};
+use crate::ui::text_input::TextInput;
 use crate::ui::{icon, sheet_menu, MenuItem};
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, prelude::*, px, rgb, AnyView, App, Context, Entity, Hsla, IntoElement, SharedString, Task,
     Window,
@@ -537,6 +537,7 @@ impl SourceControlPanel {
             .text_style(TextStyle::new(15.))
             .active(|s| s.bg(p.bg80))
             .child(status_glyph(entry.status, entry.untracked, &code, cx))
+            .child(crate::ui::file_type_icons::render(&path, 15., p.fg, p.t300))
             .child(
                 div()
                     .flex_1()

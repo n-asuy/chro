@@ -77,6 +77,7 @@ pub(crate) async fn send(
                     resume_session_id: None,
                     force_new_attempt: Some(false),
                     task_id: None,
+                    create_task_id: None,
                     executor_profile_id: Some(profile),
                     image_ids,
                     use_worktree: project.is_general.then_some(false),

@@ -20,7 +20,8 @@ async fn an_interrupting_message_stops_the_turn_and_goes_ahead_of_the_queue() {
     let project =
         ProjectRecord::ensure_with_name_hint(pool, missing.to_string_lossy().as_ref(), None)
             .await
-            .unwrap();
+            .unwrap()
+            .project;
     let task = TaskRecord::new(project.id, "busy", None);
     task.insert(pool).await.unwrap();
     let turn = TaskRun::new_local(task.id, None);

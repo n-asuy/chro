@@ -87,6 +87,7 @@ fn queued_prompt_keeps_its_submit_time_destination() {
     api.enqueue_prompt(QueuedPrompt {
         origin_tab: Some(origin),
         task_id: Some(target),
+        create_task_id: None,
         project_id: None,
         project_path: None,
         title: "first".into(),
@@ -107,6 +108,7 @@ fn queued_prompt_keeps_its_submit_time_destination() {
         vec![QueuedPrompt {
             origin_tab: Some(origin),
             task_id: Some(target),
+            create_task_id: None,
             project_id: None,
             project_path: None,
             title: "first".into(),
@@ -177,6 +179,7 @@ fn blank_session_prompt_keeps_its_project_destination() {
     api.enqueue_prompt(QueuedPrompt {
         origin_tab: Some(origin),
         task_id: None,
+        create_task_id: None,
         project_id: Some(project_id),
         project_path: Some("/ignored-when-id-is-known".into()),
         title: "project task".into(),
@@ -196,6 +199,7 @@ fn blank_session_prompt_keeps_its_project_destination() {
         vec![QueuedPrompt {
             origin_tab: Some(origin),
             task_id: None,
+            create_task_id: None,
             project_id: Some(project_id),
             project_path: Some("/ignored-when-id-is-known".into()),
             title: "project task".into(),
@@ -1068,8 +1072,10 @@ fn a_session_queue_command_reaches_the_driver_and_its_result_the_shell() {
 
 #[test]
 fn new_session_request_carries_the_first_prompt_and_context_atomically() {
+    let create_task_id = TaskId::from_uuid(Uuid::from_u128(0xdead_beef));
     let request = crate::services::conversation_driver::new_session_request(
         "/tmp/project".into(),
+        Some(create_task_id),
         RunPromptRequest {
             prompt: "First prompt\nDetails".into(),
             context_refs: vec![serde_json::from_value(
@@ -1088,6 +1094,7 @@ fn new_session_request_carries_the_first_prompt_and_context_atomically() {
     assert_eq!(request.context_refs.len(), 1);
     assert_eq!(request.context_refs[0].path.as_deref(), Some("src"));
     assert_eq!(request.task_id, None);
+    assert_eq!(request.create_task_id, Some(create_task_id));
     assert_eq!(request.prompt, "First prompt\nDetails");
     assert_eq!(request.workspace_path, "/tmp/project");
     assert_eq!(request.selected_skill_ids, ["skill"]);

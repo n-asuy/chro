@@ -4669,19 +4669,25 @@ impl ChroShell {
             .map(|_| backend_protocol::PathProbeScope::Task(task_id))
     }
 
-    fn activate_conversation_link(
+    pub(in crate::shell) fn activate_conversation_link(
         &mut self,
         tab_id: TabId,
         action: ConversationLinkAction,
         task_run_id: Option<backend_protocol::RunId>,
+        opener: crate::external_navigation::LinkOpener,
         cx: &mut Context<Self>,
     ) {
         match action {
             ConversationLinkAction::External(url) => {
                 if self.is_edge() {
+                    // The edge window has no tabs to hold a page.
                     if let Err(error) = crate::external_navigation::open(cx, &url) {
                         self.session_cards.side_panel.notice = Some(error.to_string());
                     }
+                } else if opener == crate::external_navigation::LinkOpener::InApp
+                    && ui_core::external_url::ExternalUrl::parse(&url).is_ok_and(|url| url.is_web())
+                {
+                    self.open_browser_tab(url, cx);
                 } else {
                     self.open_external_url(&url, cx);
                 }
@@ -5111,8 +5117,9 @@ impl ChroShell {
                         return;
                     };
                     cx.stop_propagation();
+                    let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                     let _ = shell.update(cx, |shell, cx| {
-                        shell.activate_conversation_link(tab_id, action, task_run_id, cx);
+                        shell.activate_conversation_link(tab_id, action, task_run_id, opener, cx);
                     });
                 })
             })
@@ -5369,8 +5376,9 @@ impl ChroShell {
                         return;
                     };
                     cx.stop_propagation();
+                    let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                     let _ = shell.update(cx, |shell, cx| {
-                        shell.activate_conversation_link(tab_id, action, task_run_id, cx);
+                        shell.activate_conversation_link(tab_id, action, task_run_id, opener, cx);
                     });
                 })
                 .child(element)
@@ -7108,11 +7116,13 @@ impl ChroShell {
                             return;
                         }
                         cx.stop_propagation();
+                        let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                         let _ = summary_shell.update(cx, |shell, cx| {
                             shell.activate_conversation_link(
                                 tab_id,
                                 action.clone(),
                                 Some(task_run_id),
+                                opener,
                                 cx,
                             );
                         });

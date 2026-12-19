@@ -9,6 +9,7 @@ mod target_picker;
 pub(super) use change_list::ChangeListState;
 use change_list::{ChangeListModel, ChangeListRow, ChangeListView, ChangeSection};
 use commit_box::CommitBoxModel;
+pub(super) use commit_box::{MESSAGE_MAX_HEIGHT, MESSAGE_MIN_HEIGHT};
 pub(super) use scope::*;
 use target_picker::BranchRowModel;
 pub(super) use target_picker::ReviewTargetMenu;

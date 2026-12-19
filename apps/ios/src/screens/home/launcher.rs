@@ -10,9 +10,9 @@ use crate::shell::{PanelRoute, Route};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
+use crate::ui::text_input::TextInput;
 use crate::ui::{glyphs, icon, nav_bar, sheet_header};
 use chrono::Utc;
-use fluid_ui::text_input::TextInput;
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, AnyView, App, Context,
     ElementId, Entity, IntoElement, WeakEntity, Window,

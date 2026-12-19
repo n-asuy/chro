@@ -164,6 +164,7 @@ pub(crate) struct RunSupervisor {
     approvals: Approvals,
     logs_dir: PathBuf,
     stores: MsgStoreMap,
+    ended: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
     session_tokens: SessionTokens,
     live: Arc<Mutex<HashMap<Uuid, LiveRun>>>,
     admission: Arc<Mutex<crate::turn_admission::TurnAdmission>>,
@@ -183,6 +184,7 @@ impl RunSupervisor {
             approvals,
             logs_dir,
             stores: Arc::default(),
+            ended: Arc::default(),
             session_tokens,
             live: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::default(),
@@ -227,12 +229,19 @@ impl RunSupervisor {
     /// The run's live store, registered if it has none yet. Clients follow
     /// a run's log as soon as its row reaches them, before it launches.
     pub(crate) async fn store_for(&self, run_id: Uuid) -> Arc<MsgStore> {
-        self.stores
+        let store = self
+            .stores
             .write()
             .await
             .entry(run_id)
             .or_insert_with(|| Arc::new(MsgStore::new()))
-            .clone()
+            .clone();
+        self.ended
+            .lock()
+            .await
+            .entry(run_id)
+            .or_insert_with(|| watch::channel(false).0);
+        store
     }
 
     /// Register a run about to execute: its live store, its row (pending)
@@ -278,16 +287,22 @@ impl RunSupervisor {
             .and_then(|live| live.log.clone())
     }
 
-    /// Resolves when the live run `run_id` has ended; `None` when it is not
-    /// live.
+    /// Resolves when the registered or live run `run_id` has ended; `None`
+    /// when it is neither registered nor running on this server.
     pub(crate) async fn ended(&self, run_id: Uuid) -> Option<BoxFuture<'static, ()>> {
-        let mut ended = self.live.lock().await.get(&run_id)?.ended.clone();
+        let mut ended = self.ended.lock().await.get(&run_id)?.subscribe();
         Some(
             async move {
                 let _ = ended.wait_for(|ended| *ended).await;
             }
             .boxed(),
         )
+    }
+
+    async fn signal_ended(&self, run_id: Uuid) {
+        if let Some(ended) = self.ended.lock().await.remove(&run_id) {
+            let _ = ended.send(true);
+        }
     }
 
     /// Launch `params`' run with `driver`. A run stopped before it launched
@@ -321,7 +336,13 @@ impl RunSupervisor {
             let store = self.store_for(run_id).await;
             let (log, writer) = run_log::open(&self.logs_dir, run_id, store).await?;
             let stop = CancellationToken::new();
-            let (ended_tx, ended) = watch::channel(false);
+            let ended = self
+                .ended
+                .lock()
+                .await
+                .entry(run_id)
+                .or_insert_with(|| watch::channel(false).0)
+                .subscribe();
             live.insert(
                 run_id,
                 LiveRun {
@@ -343,6 +364,7 @@ impl RunSupervisor {
             drop(live);
             if let Err(err) = launched {
                 self.live.lock().await.remove(&run_id);
+                self.release(run_id).await;
                 return Err(err);
             }
             normalize_live_log(
@@ -355,9 +377,10 @@ impl RunSupervisor {
             let run = RunContext { params, log, stop };
             tokio::spawn(async move {
                 supervisor
+                    .clone()
                     .supervise(runtime, run, writer, location, driver)
                     .await;
-                let _ = ended_tx.send(true);
+                supervisor.signal_ended(run_id).await;
             });
             Ok(())
         }
@@ -428,6 +451,7 @@ impl RunSupervisor {
         if let Some(store) = self.stores.write().await.remove(&run_id) {
             store.push(LogEntry::Finished);
         }
+        self.signal_ended(run_id).await;
     }
 
     /// At startup: every run left pending or running by an earlier process

@@ -16,7 +16,8 @@ pub use commit_message::CommitMessageContext;
 mod cli;
 pub mod decorated_tree;
 
-use cli::{GitCli, GitCliError};
+use cli::GitCli;
+pub use cli::GitCliError;
 pub use decorated_tree::{
     build_changed_files_tree, build_git_decorations, ChangedFileNode, DecorationStatus,
     GitDecorations, NodeKind,
@@ -56,6 +57,18 @@ pub enum GitServiceError {
     UnbornHead,
     #[error("rebase in progress; resolve or abort it before retrying")]
     RebaseInProgress,
+}
+
+impl GitServiceError {
+    /// libgit2 found no repository at the path it was asked to open.
+    pub fn is_missing_repository(&self) -> bool {
+        matches!(
+            self,
+            Self::Git(error)
+                if error.code() == git2::ErrorCode::NotFound
+                    && error.class() == git2::ErrorClass::Repository
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1141,11 +1154,26 @@ impl GitService {
         Ok(())
     }
 
-    /// Pull changes from remote repository
+    /// Pull changes from remote repository. A pull that stops with unmerged
+    /// paths is a conflict whatever Git printed: it reports conflicts on
+    /// stdout, while the failure detail is stderr's fetch progress.
     pub fn pull(&self, repo_path: impl AsRef<Path>) -> Result<(), GitServiceError> {
+        let repo_path = repo_path.as_ref();
         let git_cli = GitCli::new();
-        git_cli.pull(repo_path.as_ref())?;
-        Ok(())
+        match git_cli.pull(repo_path) {
+            Err(GitCliError::CommandFailed(detail)) => {
+                let conflicts = git_cli.get_conflicted_files(repo_path).unwrap_or_default();
+                if conflicts.is_empty() {
+                    Err(GitCliError::CommandFailed(detail).into())
+                } else {
+                    Err(GitServiceError::MergeConflicts(format!(
+                        "Pull stopped on conflicts in {}.",
+                        conflicts.join(", ")
+                    )))
+                }
+            }
+            result => Ok(result?),
+        }
     }
 
     /// Discard all changes in working directory
@@ -1702,6 +1730,73 @@ mod tests {
         assert_eq!(walk.count(), 1);
         git.ensure_branch_exists(tmp.path(), "ch/first-session", Some("current-branch"))
             .unwrap();
+    }
+
+    #[test]
+    fn opening_a_plain_folder_is_a_missing_repository() {
+        let dir = tempdir().unwrap();
+        let Err(error) = Repository::open(dir.path()) else {
+            panic!("a plain folder opened as a repository");
+        };
+        let error = GitServiceError::from(error);
+        assert!(error.is_missing_repository());
+        assert!(!GitServiceError::HeadMissing.is_missing_repository());
+    }
+
+    /// An origin with `shared.txt` committed and a clone of it.
+    fn origin_and_clone() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let (origin, _) = init_repo();
+        let service = GitService::new();
+        write_file(origin.path(), "shared.txt", "base\n");
+        service.commit_all(origin.path(), "base").unwrap();
+        let clone_dir = tempdir().unwrap();
+        let clone = clone_dir.path().join("clone");
+        GitCli::new()
+            .run(
+                origin.path(),
+                &[
+                    "clone",
+                    origin.path().to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+        GitCli::new()
+            .run(&clone, &["config", "pull.rebase", "false"])
+            .unwrap();
+        write_file(origin.path(), "shared.txt", "theirs\n");
+        service.commit_all(origin.path(), "theirs").unwrap();
+        (origin, clone_dir, clone)
+    }
+
+    #[test]
+    fn a_pull_that_stops_on_conflicting_edits_is_a_merge_conflict() {
+        let (_origin, _clone_dir, clone) = origin_and_clone();
+        let service = GitService::new();
+        write_file(&clone, "shared.txt", "ours\n");
+        service.commit_all(&clone, "ours").unwrap();
+
+        let result = service.pull(&clone);
+        assert!(
+            matches!(&result, Err(GitServiceError::MergeConflicts(message)) if message.contains("shared.txt")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_pull_refused_over_uncommitted_edits_keeps_gits_explanation() {
+        let (_origin, _clone_dir, clone) = origin_and_clone();
+        write_file(&clone, "shared.txt", "uncommitted\n");
+
+        let result = GitService::new().pull(&clone);
+        assert!(
+            matches!(&result, Err(GitServiceError::GitCLI(GitCliError::CommandFailed(detail))) if detail.contains("would be overwritten")),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(clone.join("shared.txt")).unwrap(),
+            "uncommitted\n"
+        );
     }
 
     fn init_repo() -> (tempfile::TempDir, Repository) {

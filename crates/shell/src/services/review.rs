@@ -36,20 +36,20 @@ pub(super) async fn load_review_snapshot(
     let mut snapshot = ReviewSnapshot::default();
     match status {
         Ok(status) => snapshot.status = Some(status),
-        Err(error) => snapshot.record_failure("Git status", error),
+        Err(error) => snapshot.record_failure("Git status", error.into()),
     }
     match decorated {
         Ok(decorated) => snapshot.decorated_tree = Some(decorated),
-        Err(error) => snapshot.record_failure("Changed files tree", error),
+        Err(error) => snapshot.record_failure("Changed files tree", error.into()),
     }
     match working {
         Ok(Some(diffs)) => snapshot.working_diffs = diffs.diffs,
         Ok(None) => snapshot.diffs_omitted = true,
-        Err(error) => snapshot.record_failure("Working diff", error),
+        Err(error) => snapshot.record_failure("Working diff", error.into()),
     }
     match branch_status {
         Ok(status) => snapshot.branch_status = status,
-        Err(error) => snapshot.record_failure("Branch status", error),
+        Err(error) => snapshot.record_failure("Branch status", error.into()),
     }
     match branches {
         Ok(branches) => {
@@ -61,7 +61,7 @@ pub(super) async fn load_review_snapshot(
             snapshot.default_branch = branches.default_branch;
             snapshot.branches = branches.branches;
         }
-        Err(error) => snapshot.record_failure("Branches", error),
+        Err(error) => snapshot.record_failure("Branches", error.into()),
     }
 
     snapshot.base_branch = match scope {
@@ -82,7 +82,7 @@ pub(super) async fn load_review_snapshot(
             .await
         {
             Ok(diffs) => snapshot.all_diffs = diffs.diffs,
-            Err(error) => snapshot.record_failure("Branch diff", error),
+            Err(error) => snapshot.record_failure("Branch diff", error.into()),
         }
     }
     Ok(snapshot)

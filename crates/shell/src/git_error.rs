@@ -1,193 +1,160 @@
-//! Actionable Git error projection shared by every native Git verb.
+//! A failed Git operation as the panels keep and word it.
 //!
-//! Matcher order and English copy mirror the pinned renderer's
-//! `src/lib/git-error.ts`; copy is projected through the selected catalog
-//! without changing classification semantics.
+//! The server names why it refused ([`GitFailure`]); the copy is chosen from
+//! that alone. The message is never searched for keywords: it carries HTTP
+//! status wording ("409 Conflict") that says nothing about Git.
 
+use server_contract::GitFailure;
 use ui_core::i18n::{Locale, TranslationKey as T};
 
-/// A scope whose folder has no repository at all. Shared by the display
-/// matcher and by callers that classify the failure instead of showing it.
-const MISSING_REPOSITORY_HINT: &str = "not a git repository";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitError {
+    /// Why the server refused, when it said.
+    pub failure: Option<GitFailure>,
+    /// The server's own message, or the whole error when it sent none.
+    pub message: String,
+}
 
-const PUSH_REJECT_HINTS: [&str; 5] = [
-    "fetch first",
-    "non-fast-forward",
-    "remote contains work",
-    "failed to push some refs",
-    "rejected",
-];
+impl From<&anyhow::Error> for GitError {
+    fn from(error: &anyhow::Error) -> Self {
+        let refusal = backend_api::backend::refusal(error);
+        let message = refusal
+            .map(|refusal| refusal.detail.trim())
+            .filter(|detail| !detail.is_empty())
+            .map_or_else(|| error.to_string(), str::to_owned);
+        Self {
+            failure: refusal.and_then(|refusal| refusal.git),
+            message,
+        }
+    }
+}
 
-fn normalize(message: &str) -> &str {
-    let message = message.trim();
-    const PREFIX: &str = "bad request:";
-    if message
-        .get(..PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
-    {
-        message[PREFIX.len()..].trim()
+impl From<anyhow::Error> for GitError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl GitError {
+    /// The folder has no repository at all: a state the panel explains, not
+    /// an operation that went wrong.
+    pub fn is_missing_repository(&self) -> bool {
+        self.failure == Some(GitFailure::NotRepository)
+    }
+}
+
+/// What to tell the user about a failed operation. `fallback` names the
+/// operation when there is nothing more specific to say.
+pub fn resolve_git_error(error: &GitError, fallback: &str, locale: Locale) -> String {
+    if let Some(failure) = error.failure {
+        return locale.original_text(failure_text(failure)).to_owned();
+    }
+    let message = error.message.trim();
+    if message.is_empty() {
+        fallback.to_owned()
     } else {
-        message
+        locale
+            .original_text(T::GitErrorWithDetails)
+            .replace("{message}", message)
     }
 }
 
-/// Whether a Git failure means the scope simply has no repository, rather than
-/// an operation having gone wrong. Panels render an explanatory empty state for
-/// this instead of an error.
-pub fn is_missing_repository(message: &str) -> bool {
-    normalize(message)
-        .to_lowercase()
-        .contains(MISSING_REPOSITORY_HINT)
-}
-
-pub fn resolve_git_error(message: &str, fallback: &str, locale: Locale) -> String {
-    let normalized = normalize(message);
-    let lower = normalized.to_lowercase();
-
-    if lower.contains("git push") && PUSH_REJECT_HINTS.iter().any(|hint| lower.contains(hint)) {
-        return locale.original_text(T::GitPushRejectedDescription).into();
+const fn failure_text(failure: GitFailure) -> T {
+    match failure {
+        GitFailure::WorktreeDirty => T::GitWorktreeDirty,
+        GitFailure::MergeConflict => T::GitMergeConflict,
+        GitFailure::RebaseInProgress => T::GitRebaseInProgress,
+        GitFailure::NothingToMerge => T::GitNothingToMerge,
+        GitFailure::BranchesDiverged => T::GitBranchesDiverged,
+        GitFailure::ForkHasNoCommits => T::GitForkAnchorRebaseBlocked,
+        GitFailure::NotRepository => T::GitNotRepository,
+        GitFailure::NoUpstream => T::GitNoUpstream,
+        GitFailure::PushRejected => T::GitPushRejectedDescription,
+        GitFailure::AuthFailed => T::GitAuthFailed,
+        GitFailure::PermissionDenied => T::GitPermissionDenied,
+        GitFailure::RepositoryNotFound => T::GitRepositoryNotFound,
+        GitFailure::RemoteUnreachable => T::GitRemoteAccessFailed,
+        GitFailure::Network => T::GitNetworkError,
     }
-
-    let mapped =
-        if lower.contains("authentication failed") || lower.contains("could not read username") {
-            Some(T::GitAuthFailed)
-        } else if lower.contains("permission denied") || lower.contains("publickey") {
-            Some(T::GitPermissionDenied)
-        } else if lower.contains("repository not found") {
-            Some(T::GitRepositoryNotFound)
-        } else if lower.contains("could not read from remote repository")
-            || lower.contains("no such remote")
-        {
-            Some(T::GitRemoteAccessFailed)
-        } else if lower.contains("no upstream")
-            || lower.contains("set upstream")
-            || lower.contains("@{u}")
-        {
-            Some(T::GitNoUpstream)
-        } else if lower.contains("nothing to merge") {
-            // Must precede the broad conflict matcher: server detail can mention
-            // conflicts even when the branch is already contained by its base.
-            Some(T::GitNothingToMerge)
-        } else if lower.contains("no commits of its own yet") {
-            Some(T::GitForkAnchorRebaseBlocked)
-        } else if lower.contains("merge conflict")
-            || lower.contains("rebase conflict")
-            || lower.contains("conflict")
-        {
-            Some(T::GitMergeConflict)
-        } else if lower.contains("rebase in progress") {
-            Some(T::GitRebaseInProgress)
-        } else if lower.contains(MISSING_REPOSITORY_HINT) {
-            Some(T::GitNotRepository)
-        } else if lower.contains("could not resolve host")
-            || lower.contains("failed to connect")
-            || lower.contains("connection timed out")
-            || lower.contains("unable to access")
-        {
-            Some(T::GitNetworkError)
-        } else if lower.contains("local changes would be overwritten") {
-            Some(T::GitLocalChanges)
-        } else {
-            None
-        };
-
-    mapped
-        .map(|key| locale.original_text(key).to_string())
-        .unwrap_or_else(|| {
-            if normalized.is_empty() {
-                fallback.to_string()
-            } else {
-                locale
-                    .original_text(T::GitErrorWithDetails)
-                    .replace("{message}", normalized)
-            }
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn named(failure: GitFailure, message: &str) -> GitError {
+        GitError {
+            failure: Some(failure),
+            message: message.into(),
+        }
+    }
+
+    fn unnamed(message: &str) -> GitError {
+        GitError {
+            failure: None,
+            message: message.into(),
+        }
+    }
+
     #[test]
-    fn rejected_push_wins_before_generic_matchers() {
+    fn uncommitted_changes_are_not_reported_as_a_conflict() {
+        let error = named(
+            GitFailure::WorktreeDirty,
+            "run merge failed: 409 Conflict: worktree has uncommitted changes: a.rs",
+        );
         assert_eq!(
-            resolve_git_error(
-                "git push failed: Updates were rejected because the remote contains work",
-                "Failed to push.",
-                Locale::En,
-            ),
-            "Remote has new changes. Pull before pushing."
+            resolve_git_error(&error, "Failed to merge changes.", Locale::Ja),
+            "コミットされていない変更があります。コミットまたは退避してから、もう一度実行してください。"
+        );
+        assert_eq!(
+            resolve_git_error(&error, "Failed to merge changes.", Locale::En),
+            "There are uncommitted changes. Commit or stash them, then try again."
         );
     }
 
     #[test]
-    fn nothing_to_merge_wins_before_the_conflict_matcher() {
+    fn the_copy_follows_the_named_failure_only() {
         assert_eq!(
             resolve_git_error(
-                "nothing to merge: no changes remain after conflict resolution",
-                "Failed to merge changes.",
-                Locale::En,
+                &named(GitFailure::MergeConflict, "pull stopped"),
+                "fallback",
+                Locale::En
             ),
-            "Already up to date. This branch has no changes left to merge."
-        );
-    }
-
-    #[test]
-    fn fork_anchor_rebase_refusal_has_actionable_copy() {
-        assert_eq!(
-            resolve_git_error(
-                "bad request: this session was forked from an earlier point and has no commits of its own yet",
-                "Rebase failed.",
-                Locale::En,
-            ),
-            "This session continues an earlier one and has no commits of its own yet. \
-             Rebasing now would only drop the point it continues from. Commit its work first, \
-             or start a new session on the base branch."
-        );
-    }
-
-    #[test]
-    fn fork_anchor_rebase_refusal_uses_the_selected_locale() {
-        assert_eq!(
-            resolve_git_error(
-                "bad request: no commits of its own yet",
-                "リベースに失敗しました。",
-                Locale::Ja,
-            ),
-            "このセッションは以前のセッションの続きで、まだ自身のコミットがありません。今リベースすると、続きの起点を捨てるだけになります。先に作業をコミットするか、ベースブランチで新しいセッションを開始してください。"
-        );
-    }
-
-    #[test]
-    fn missing_repository_is_recognized_through_transport_noise() {
-        assert!(is_missing_repository(
-            "git status failed: 400 Bad Request: bad request: git command failed: \
-             fatal: not a git repository (or any of the parent directories): .git"
-        ));
-        assert!(!is_missing_repository("bad request: rebase in progress"));
-    }
-
-    #[test]
-    fn known_errors_map_and_unknown_detail_survives() {
-        assert_eq!(
-            resolve_git_error("CONFLICT (content): src/lib.rs", "fallback", Locale::En),
             "Merge conflict detected. Resolve conflicts and retry."
         );
         assert_eq!(
-            resolve_git_error("bad request: rebase in progress", "fallback", Locale::En),
-            "Rebase in progress. Resolve or abort before retrying."
+            resolve_git_error(
+                &unnamed("rebase failed: CONFLICT (content): src/lib.rs"),
+                "fallback",
+                Locale::En
+            ),
+            "Git error: rebase failed: CONFLICT (content): src/lib.rs"
         );
         assert_eq!(
             resolve_git_error(
-                "bad request: refusing to merge unrelated histories",
-                "fallback",
-                Locale::En,
+                &named(GitFailure::ForkHasNoCommits, ""),
+                "リベースに失敗しました。",
+                Locale::Ja
             ),
-            "Git error: refusing to merge unrelated histories"
+            "このセッションは以前のセッションの続きで、まだ自身のコミットがありません。今リベースすると、続きの起点を捨てるだけになります。先に作業をコミットするか、ベースブランチで新しいセッションを開始してください。"
         );
         assert_eq!(
-            resolve_git_error("", "Rebase failed.", Locale::En),
+            resolve_git_error(&unnamed("  "), "Rebase failed.", Locale::En),
             "Rebase failed."
         );
+    }
+
+    #[test]
+    fn a_failed_call_keeps_the_servers_message_and_failure() {
+        let error = anyhow::anyhow!("transport closed");
+        assert_eq!(GitError::from(&error), unnamed("transport closed"));
+        assert!(named(GitFailure::NotRepository, "x").is_missing_repository());
+        assert!(!unnamed("fatal: not a git repository").is_missing_repository());
     }
 }

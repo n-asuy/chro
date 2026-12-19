@@ -372,7 +372,11 @@ mod tests {
         cx: &mut gpui::VisualTestContext,
     ) -> (TabId, usize, Handle) {
         open_fixture_project(shell, cx);
-        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.open_browser_tab(cx)));
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_browser_tab("about:blank".into(), cx)
+            })
+        });
         cx.run_until_parked();
         draw(cx);
         let tab_id = cx.update(|_, cx| {
@@ -443,5 +447,113 @@ mod tests {
             };
             assert_eq!(url.as_deref(), Some("https://example.test/after"));
         });
+    }
+
+    /// Clicks the conversation link `url` with `opener`, from the tab that
+    /// is active at the time, and draws the result.
+    fn click_conversation_link(
+        shell: &Entity<ChroShell>,
+        url: &str,
+        opener: crate::external_navigation::LinkOpener,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let tab_id = shell.active_surface_tab().map(|tab| tab.id);
+                shell.activate_conversation_link(
+                    tab_id.unwrap_or_default(),
+                    ConversationLinkAction::External(url.into()),
+                    None,
+                    opener,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    fn browser_tab_urls(
+        shell: &Entity<ChroShell>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<String> {
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .workspace
+                .layout
+                .tabs()
+                .into_iter()
+                .filter_map(|tab| match &tab.kind {
+                    TabKind::Browser { url, .. } => url.clone(),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn a_clicked_web_link_opens_in_a_browser_tab(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+
+        click_conversation_link(
+            &shell,
+            "http://127.0.0.1:14876/",
+            crate::external_navigation::LinkOpener::InApp,
+            cx,
+        );
+
+        assert_eq!(browser_tab_urls(&shell, cx), ["http://127.0.0.1:14876/"]);
+        let browser_surfaces = host
+            .created_surfaces()
+            .into_iter()
+            .filter(|spec| spec.kind == SurfaceKind::Browser)
+            .map(|spec| spec.resource)
+            .collect::<Vec<_>>();
+        assert_eq!(browser_surfaces, ["http://127.0.0.1:14876/"]);
+        assert_eq!(cx.opened_url(), None, "the system browser stays closed");
+    }
+
+    #[gpui::test]
+    fn a_secondary_click_opens_a_web_link_in_the_system_browser(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, _host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+
+        click_conversation_link(
+            &shell,
+            "https://example.test/page",
+            crate::external_navigation::LinkOpener::System,
+            cx,
+        );
+
+        assert!(browser_tab_urls(&shell, cx).is_empty());
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/page")
+        );
+    }
+
+    #[gpui::test]
+    fn mail_and_phone_links_go_to_the_system(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, _host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+
+        for url in ["mailto:support@example.test", "tel:+81-3-1234-5678"] {
+            click_conversation_link(
+                &shell,
+                url,
+                crate::external_navigation::LinkOpener::InApp,
+                cx,
+            );
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+        assert!(browser_tab_urls(&shell, cx).is_empty());
     }
 }

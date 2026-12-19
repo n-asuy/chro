@@ -70,6 +70,7 @@ async fn a_session_in_the_project_checkout_records_no_branch_of_its_own() {
             resume_session_id: None,
             force_new_attempt: None,
             task_id: None,
+            create_task_id: None,
             executor_profile_id: None,
             image_ids: None,
             use_worktree: Some(false),
@@ -101,7 +102,8 @@ async fn delegating_from_the_project_checkout_branches_from_its_checked_out_bran
     let pool = s.runtime.db().pool();
     let project = ProjectRecord::ensure_with_name_hint(pool, &s.repo.to_string_lossy(), None)
         .await
-        .unwrap();
+        .unwrap()
+        .project;
     // The state sessions recorded before the fix: working in the checkout,
     // under a branch name that does not exist.
     let parent = TaskRecord::new(project.id, "parent", None);
@@ -131,4 +133,39 @@ async fn delegating_from_the_project_checkout_branches_from_its_checked_out_bran
     assert_eq!(run.target_branch.as_deref(), Some("main"));
     let branch = child.branch.expect("the child works on its own branch");
     assert!(branch_exists(&s.repo, &branch), "{branch} was created");
+}
+
+#[tokio::test]
+async fn a_new_session_uses_the_caller_chosen_task_id_and_refuses_duplicates() {
+    let s = setup().await;
+    let chosen_id = uuid::Uuid::new_v4();
+    let params = || StartExecutionSessionParams {
+        execution_location: None,
+        prompt: Some("match the optimistic row".into()),
+        workspace_path: s.repo.clone(),
+        resume_session_id: None,
+        force_new_attempt: None,
+        task_id: None,
+        create_task_id: Some(chosen_id),
+        executor_profile_id: None,
+        image_ids: None,
+        use_worktree: Some(false),
+        target_branch: None,
+        selected_skill_ids: Vec::new(),
+        context_refs: Vec::new(),
+    };
+    let started = TaskService::new(&s.runtime)
+        .start_execution_session(params())
+        .await
+        .unwrap();
+    assert_eq!(started.task.id, chosen_id);
+
+    let duplicate = TaskService::new(&s.runtime)
+        .start_execution_session(params())
+        .await
+        .expect_err("reusing create_task_id must be rejected");
+    assert!(matches!(
+        duplicate,
+        local_runtime::RuntimeError::BadRequest("task already exists")
+    ));
 }

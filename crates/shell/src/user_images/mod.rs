@@ -18,7 +18,10 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 #[derive(Clone)]
@@ -28,8 +31,17 @@ impl Global for Owner {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     source: u64,
+    /// The variant's full size in device pixels.
     size: (u32, u32),
     turns: u8,
+    /// The part of a zoomed vector rasterized; `None` for all of it.
+    region: Option<policy::Region>,
+}
+impl Key {
+    /// The size of the decoded pixel buffer.
+    fn raster(self) -> (u32, u32) {
+        self.region.map_or(self.size, policy::Region::size)
+    }
 }
 struct Cached {
     image: Arc<RenderImage>,
@@ -152,13 +164,28 @@ struct Cache {
     images: HashMap<Key, Cached>,
     references: HashMap<Key, usize>,
     clock: u64,
-    pending: Option<Key>,
-    decode_task: Option<Task<()>>,
+    decoding: Option<Decoding>,
+}
+/// The one decode in flight. Dropping it cancels the job, and a job that
+/// already runs stops before it takes the decoder.
+struct Decoding {
+    key: Key,
+    cancelled: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 struct Lease {
     owner: Entity<Cache>,
     source: u64,
+    /// The variant the laid-out box wants.
     key: Option<Key>,
+    /// The variant painted last. It stands in, scaled, while `key` decodes,
+    /// so zooming or resizing never paints an empty box.
+    shown: Option<Key>,
     presented: bool,
 }
 
@@ -315,15 +342,16 @@ impl Cache {
             if let Some(image) = self.images.remove(&key) {
                 release_image(image.image, cx);
             }
-            if self.pending == Some(key) {
-                self.decode_task = None;
-                self.pending = None;
+            if self.decoding.as_ref().is_some_and(|job| job.key == key) {
+                self.decoding = None;
             }
         }
     }
 
-    fn release(&mut self, id: u64, key: Option<Key>, cx: &mut Context<Self>) {
-        self.change_variant(key, None, cx);
+    fn release(&mut self, id: u64, keys: [Option<Key>; 2], cx: &mut Context<Self>) {
+        for key in keys {
+            self.change_variant(key, None, cx);
+        }
         let Some(source) = self.sources.get_mut(&id) else {
             return;
         };
@@ -353,12 +381,46 @@ impl Cache {
             decoded_bytes = self.images.values().map(|image| image.bytes).sum::<u64>(),
             "released user image pixels and atlas frames"
         );
-        if self.pending.is_some_and(|key| key.source == id) {
+        if self
+            .decoding
+            .as_ref()
+            .is_some_and(|job| job.key.source == id)
+        {
             // Cancellation drops the future's output; a CPU job already running
             // may finish, but it can never upload a texture or resurrect a source.
-            self.decode_task = None;
-            self.pending = None;
+            self.decoding = None;
         }
+    }
+
+    /// The variant `lease` paints at `key`: that one once decoded, else the
+    /// one it painted last, in the same orientation.
+    fn present(
+        &mut self,
+        lease: &mut Lease,
+        key: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Shown {
+        let wanted = lease.key.replace(key);
+        self.change_variant(wanted, Some(key), cx);
+        match self.request(key, window, cx) {
+            Some(Ok(image)) => {
+                let shown = lease.shown.replace(key);
+                self.change_variant(shown, Some(key), cx);
+                Some(Ok((key, image)))
+            }
+            Some(Err(error)) => Some(Err(error)),
+            None => lease
+                .shown
+                .filter(|shown| shown.turns == key.turns)
+                .and_then(|shown| self.variant(shown)),
+        }
+    }
+
+    fn variant(&self, key: Key) -> Shown {
+        self.images
+            .get(&key)
+            .map(|cached| Ok((key, cached.image.clone())))
     }
 
     fn request(
@@ -378,7 +440,7 @@ impl Cache {
         }
         let bytes = source.bytes.clone();
         let input = source.input.clone();
-        if self.pending.is_some() {
+        if self.decoding.is_some() {
             window.request_animation_frame();
             return None;
         }
@@ -392,17 +454,17 @@ impl Cache {
             // loading another animation does not repeatedly evict this one.
             source
                 .frame_count
-                .map(|frames| policy::pixel_bytes(key.size, frames))
-                .unwrap_or(decode::BUDGET)
+                .map(|frames| policy::pixel_bytes(key.raster(), frames))
+                .unwrap_or(policy::BUDGET)
         } else {
-            policy::pixel_bytes(key.size, 1)
+            policy::pixel_bytes(key.raster(), 1)
         };
         let entries = self
             .images
             .iter()
             .map(|(key, image)| (*key, image.bytes, image.used))
             .collect::<Vec<_>>();
-        let Some(evicted) = policy::eviction_plan(&entries, incoming, decode::BUDGET) else {
+        let Some(evicted) = policy::eviction_plan(&entries, incoming, policy::BUDGET) else {
             return Some(Err(anyhow::anyhow!(
                 "image exceeds the 512 MiB decoded budget"
             )
@@ -418,25 +480,33 @@ impl Cache {
                 }
             }
         }
-        self.pending = Some(key);
         let fetch = match bytes {
             Some(bytes) => Task::ready(Ok(bytes)),
             None => self.fetch_encoded(input, cx),
         };
-        self.decode_task = Some(cx.spawn(async move |cache, cx| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = cancelled.clone();
+        let task = cx.spawn(async move |cache, cx| {
+            let flag = job.clone();
             let result = async {
                 let bytes = fetch.await?;
                 cx.background_executor()
-                    .spawn(async move { decode::decode(bytes.as_ref(), key.size, key.turns) })
+                    .spawn(async move {
+                        decode::decode(bytes.as_ref(), key.size, key.turns, key.region, &flag)
+                    })
                     .await
             }
             .await;
             let _ = cache.update(cx, |cache, cx| {
-                if cache.pending != Some(key) {
+                // A superseded job, even one for the same key, owns nothing.
+                if !cache
+                    .decoding
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &job))
+                {
                     return;
                 }
-                cache.pending = None;
-                cache.decode_task = None;
+                cache.decoding = None;
                 if !cache.sources.contains_key(&key.source) {
                     return;
                 }
@@ -445,14 +515,14 @@ impl Cache {
                         if let Some(source) = cache.sources.get_mut(&key.source) {
                             source.frame_count = Some(image.frame_count());
                         }
-                        let bytes = policy::pixel_bytes(key.size, image.frame_count());
+                        let bytes = policy::pixel_bytes(key.raster(), image.frame_count());
                         let entries = cache
                             .images
                             .iter()
                             .map(|(key, image)| (*key, image.bytes, image.used))
                             .collect::<Vec<_>>();
                         if let Some(evicted) =
-                            policy::eviction_plan(&entries, bytes, decode::BUDGET)
+                            policy::eviction_plan(&entries, bytes, policy::BUDGET)
                         {
                             for key in evicted {
                                 if let Some(image) = cache.images.remove(&key) {
@@ -466,8 +536,8 @@ impl Cache {
                             }
                             tracing::debug!(
                                 source = key.source,
-                                width = key.size.0,
-                                height = key.size.1,
+                                width = key.raster().0,
+                                height = key.raster().1,
                                 frames = image.frame_count(),
                                 bytes,
                                 "decoded user image"
@@ -494,13 +564,20 @@ impl Cache {
                     }
                 }
             });
-        }));
+        });
+        self.decoding = Some(Decoding {
+            key,
+            cancelled,
+            _task: task,
+        });
         None
     }
 }
 
 /// Drop-in styled image element for encoded user content.
 type ImageResult = Option<Result<Arc<RenderImage>, ImageCacheError>>;
+/// A variant to paint, with the key that says which part of the box it fills.
+type Shown = Option<Result<(Key, Arc<RenderImage>), ImageCacheError>>;
 pub struct UserImage {
     inner: Img,
     source: UserSource,
@@ -643,10 +720,10 @@ impl Element for UserImage {
                             cx.on_release(|lease: &mut Lease, cx| {
                                 let owner = lease.owner.clone();
                                 let source = lease.source;
-                                let key = lease.key;
+                                let keys = [lease.key, lease.shown];
                                 // Defer until the current window has returned to App.windows.
                                 cx.defer(move |cx| {
-                                    owner.update(cx, |cache, cx| cache.release(source, key, cx))
+                                    owner.update(cx, |cache, cx| cache.release(source, keys, cx))
                                 });
                             })
                             .detach();
@@ -654,6 +731,7 @@ impl Element for UserImage {
                                 owner: cache.clone(),
                                 source: id,
                                 key: None,
+                                shown: None,
                                 presented: false,
                             }
                         })
@@ -675,6 +753,7 @@ impl Element for UserImage {
         *self.data.borrow_mut() = lease
             .read(cx)
             .key
+            .filter(|key| key.region.is_none())
             .and_then(|key| {
                 cache
                     .read(cx)
@@ -726,17 +805,31 @@ impl Element for UserImage {
         cx: &mut App,
     ) -> Self::PrepaintState {
         if let Some(meta) = state.metadata {
-            let size = decode::target(
+            let lease = state.lease.read(cx);
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            let current = lease
+                .key
+                .filter(|key| key.turns == self.turns)
+                .and_then(|key| Some((key.size, key.region?)));
+            let (size, region) = decode::target(
                 meta,
                 (bounds.size.width.into(), bounds.size.height.into()),
                 window.scale_factor(),
                 self.cover,
                 self.turns,
+                (
+                    (visible.origin.x - bounds.origin.x).into(),
+                    (visible.origin.y - bounds.origin.y).into(),
+                    visible.size.width.into(),
+                    visible.size.height.into(),
+                ),
+                current,
             );
             state.key = Some(Key {
-                source: state.lease.read(cx).source,
+                source: lease.source,
                 size,
                 turns: self.turns,
+                region,
             });
         }
         self.inner
@@ -753,14 +846,13 @@ impl Element for UserImage {
         cx: &mut App,
     ) {
         let visible = bounds.intersects(&window.content_mask().bounds);
-        let result = if visible {
+        let result: Shown = if visible {
             if let Some(key) = state.key {
-                let (cache, previous) = state
-                    .lease
-                    .update(cx, |lease, _| (lease.owner.clone(), lease.key.replace(key)));
-                cache.update(cx, |cache, cx| {
-                    cache.change_variant(previous, Some(key), cx);
-                    cache.request(key, window, cx)
+                state.lease.update(cx, |lease, cx| {
+                    lease
+                        .owner
+                        .clone()
+                        .update(cx, |cache, cx| cache.present(lease, key, window, cx))
                 })
             } else {
                 let lease = state.lease.read(cx);
@@ -780,19 +872,18 @@ impl Element for UserImage {
             state.lease.update(cx, |lease, _| lease.presented = true);
         }
         let result = result.or_else(|| {
-            state.fallback.as_ref().and_then(|lease| {
-                let lease = lease.read(cx);
-                lease.key.and_then(|key| {
-                    lease
-                        .owner
-                        .read(cx)
-                        .images
-                        .get(&key)
-                        .map(|cached| Ok(cached.image.clone()))
-                })
-            })
+            let lease = state.fallback.as_ref()?.read(cx);
+            lease.owner.read(cx).variant(lease.key?)
         });
-        *self.data.borrow_mut() = result;
+        // A part of a zoomed vector fills only its own place in the box.
+        let part = match &result {
+            Some(Ok((key, image))) => key.region.map(|region| (key.size, region, image.clone())),
+            _ => None,
+        };
+        *self.data.borrow_mut() = match result {
+            _ if part.is_some() => None,
+            result => result.map(|result| result.map(|(_, image)| image)),
+        };
         self.inner.paint(
             global,
             inspector,
@@ -803,6 +894,23 @@ impl Element for UserImage {
             cx,
         );
         *self.data.borrow_mut() = None;
+        if let Some((size, region, image)) = part {
+            let (origin, extent) = policy::region_bounds(
+                size,
+                region,
+                (bounds.origin.x.into(), bounds.origin.y.into()),
+                (bounds.size.width.into(), bounds.size.height.into()),
+            );
+            let place = Bounds::new(
+                gpui::point(gpui::px(origin.0), gpui::px(origin.1)),
+                gpui::size(gpui::px(extent.0), gpui::px(extent.1)),
+            );
+            if let Err(error) =
+                window.paint_image(place, place, gpui::Corners::default(), image, 0, false)
+            {
+                tracing::warn!(%error, "failed to paint a zoomed image part");
+            }
+        }
     }
 }
 
@@ -1111,6 +1219,104 @@ mod source_tests {
         assert_laid_out(laid_out, 200.0, 100.0);
     }
 
+    /// Paints whatever its lease presents for `key`.
+    struct Presenter {
+        cache: Entity<Cache>,
+        source: UserSource,
+        lease: Option<Lease>,
+        key: Option<Key>,
+        painted: Rc<RefCell<Shown>>,
+    }
+    impl gpui::Render for Presenter {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let view = cx.weak_entity();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let _ = view.update(cx, |presenter, cx| {
+                        let cache = presenter.cache.clone();
+                        let id = source_id(&presenter.source);
+                        let lease = presenter.lease.get_or_insert_with(|| {
+                            let source = presenter.source.clone();
+                            cache.update(cx, |cache, cx| cache.acquire(id, source, window, cx));
+                            Lease {
+                                owner: cache.clone(),
+                                source: id,
+                                key: None,
+                                shown: None,
+                                presented: false,
+                            }
+                        });
+                        if let Some(key) = presenter.key {
+                            *presenter.painted.borrow_mut() =
+                                cache.update(cx, |cache, cx| cache.present(lease, key, window, cx));
+                        }
+                    });
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn a_resized_image_shows_its_last_variant_until_the_new_size_decodes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 140"><rect width="120" height="140" fill="red"/></svg>"#;
+        let source = UserSource::Gpui(ImageSource::Image(Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            svg.to_vec(),
+        ))));
+        let id = source_id(&source);
+        let painted = Rc::new(RefCell::new(None));
+        let cache = cx.update(owner);
+        let (view, cx) = cx.add_window_view(|_, _| Presenter {
+            cache: cache.clone(),
+            source,
+            lease: None,
+            key: None,
+            painted: painted.clone(),
+        });
+        let paint = |key: Key, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |presenter, cx| {
+                presenter.key = Some(key);
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            painted.take()
+        };
+        let key = |size, turns| Key {
+            source: id,
+            size,
+            turns,
+            region: None,
+        };
+        let small = key((120, 140), 0);
+        let large = key((960, 1120), 0);
+        cx.run_until_parked();
+
+        assert!(paint(small, cx).is_none());
+        cx.run_until_parked();
+        let (_, first) = paint(small, cx).unwrap().unwrap();
+        // Zoomed: the small variant stands in, scaled, while the large decodes.
+        let (shown, stand_in) = paint(large, cx).unwrap().unwrap();
+        assert!(shown == small && Arc::ptr_eq(&first, &stand_in));
+        // A rotated stand-in would paint the wrong orientation.
+        assert!(paint(key((140, 120), 1), cx).is_none());
+        let (_, stand_in) = paint(large, cx).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &stand_in));
+
+        cx.run_until_parked();
+        let (shown, sharp) = paint(large, cx).unwrap().unwrap();
+        assert!(shown == large);
+        assert_eq!((sharp.size(0).width.0, sharp.size(0).height.0), (960, 1120));
+        // The stand-in is released once the new variant is shown.
+        cache.read_with(cx, |cache, _| {
+            assert!(cache.images.contains_key(&large));
+            assert!(!cache.images.contains_key(&small));
+        });
+    }
+
     #[test]
     fn large_encoding_can_decode_without_being_retained() {
         let directory = tempfile::tempdir().unwrap();
@@ -1133,7 +1339,14 @@ mod source_tests {
         .unwrap();
         assert_eq!(decode::metadata(bytes.as_ref()).unwrap().dimensions, (2, 3));
         assert!(cache_encoded(bytes.clone()).is_none());
-        let decoded = decode::decode(bytes.as_ref(), (2, 3), 0).unwrap();
+        let decoded = decode::decode(
+            bytes.as_ref(),
+            (2, 3),
+            0,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(decoded.as_bytes(0).unwrap().len(), 24);
     }
 }

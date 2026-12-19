@@ -6,6 +6,26 @@ use std::collections::{HashMap, HashSet};
 
 pub use crate::session_card::SessionCardStatus as SessionState;
 
+/// Which sessions the inbox collects. By default only those waiting on a
+/// decision: a question or approval to answer, or a failed run to retry or
+/// drop. Unread results join only when the user opts in; the session list
+/// marks them either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InboxScope {
+    #[default]
+    Decisions,
+    DecisionsAndResults,
+}
+impl InboxScope {
+    pub fn admits(self, state: SessionState) -> bool {
+        match state {
+            SessionState::Waiting | SessionState::Failed => true,
+            SessionState::Completed => self == Self::DecisionsAndResults,
+            SessionState::Running => false,
+        }
+    }
+}
+
 /// A session card's status: a stopping session still runs.
 pub fn card_state(activity: SessionActivity) -> SessionState {
     match activity {
@@ -95,7 +115,14 @@ pub struct InboxPager {
     pub shown: HashSet<TaskId>,
 }
 impl InboxPager {
-    pub fn sync(&mut self, sessions: &[InboxSession], existing: &HashSet<TaskId>) {
+    /// Sessions already shown stay until the inbox closes, whatever their
+    /// state becomes; the rest must be in `scope`.
+    pub fn sync(
+        &mut self,
+        sessions: &[InboxSession],
+        existing: &HashSet<TaskId>,
+        scope: InboxScope,
+    ) {
         let state = |id: &TaskId| sessions.iter().find(|s| s.id == *id).map(|s| s.state);
         let mut kept = self
             .order
@@ -105,13 +132,13 @@ impl InboxPager {
                 if self.shown.contains(id) {
                     existing.contains(id)
                 } else {
-                    state(id).is_some_and(SessionState::needs_user)
+                    state(id).is_some_and(|state| scope.admits(state))
                 }
             })
             .collect::<Vec<_>>();
         let fresh = sessions
             .iter()
-            .filter(|s| s.state.needs_user() && !kept.contains(&s.id))
+            .filter(|s| scope.admits(s.state) && !kept.contains(&s.id))
             .collect::<Vec<_>>();
         let mut waiting = fresh
             .iter()
@@ -174,10 +201,14 @@ pub struct PagerIndicator {
 }
 
 /// How many sessions the inbox holds for the user: those the open pager
-/// lists, or else every session that needs the user. `None` when empty.
-pub fn unread_count(sessions: &[InboxSession], pager: Option<&InboxPager>) -> Option<usize> {
+/// lists, or else every session in `scope`. `None` when empty.
+pub fn unread_count(
+    sessions: &[InboxSession],
+    pager: Option<&InboxPager>,
+    scope: InboxScope,
+) -> Option<usize> {
     let count = pager.map_or_else(
-        || sessions.iter().filter(|s| s.state.needs_user()).count(),
+        || sessions.iter().filter(|s| scope.admits(s.state)).count(),
         |p| p.order.len(),
     );
     (count > 0).then_some(count)
@@ -339,9 +370,15 @@ mod tests {
             let mut rows = sessions.clone();
             for _ in 0..rows.len() {
                 rows.rotate_left(1);
-                assert_eq!(unread_count(&rows, pager.as_ref()), expected);
+                assert_eq!(
+                    unread_count(&rows, pager.as_ref(), InboxScope::DecisionsAndResults),
+                    expected
+                );
                 rows.reverse();
-                assert_eq!(unread_count(&rows, pager.as_ref()), expected);
+                assert_eq!(
+                    unread_count(&rows, pager.as_ref(), InboxScope::DecisionsAndResults),
+                    expected
+                );
             }
         }
     }
@@ -438,6 +475,7 @@ mod tests {
                 session(2, SessionState::Completed, 1),
             ],
             &[id(1), id(2)].into_iter().collect(),
+            InboxScope::DecisionsAndResults,
         );
         assert_eq!(p.order, vec![id(1), id(2)]);
     }
@@ -531,6 +569,61 @@ mod tests {
         );
     }
     #[test]
+    fn the_default_scope_admits_decisions_only() {
+        let scope = InboxScope::default();
+        assert_eq!(scope, InboxScope::Decisions);
+        assert!(scope.admits(SessionState::Waiting));
+        assert!(scope.admits(SessionState::Failed));
+        assert!(!scope.admits(SessionState::Completed));
+        assert!(!scope.admits(SessionState::Running));
+        let results = InboxScope::DecisionsAndResults;
+        assert!(results.admits(SessionState::Completed));
+        assert!(!results.admits(SessionState::Running));
+    }
+    #[test]
+    fn a_decisions_inbox_leaves_unread_results_out_of_pages_and_count() {
+        let sessions = [
+            session(1, SessionState::Completed, 9),
+            session(2, SessionState::Waiting, 11),
+            session(3, SessionState::Failed, 12),
+            session(4, SessionState::Running, 13),
+        ];
+        let mut p = InboxPager::default();
+        p.sync(&sessions, &(1..=4).map(id).collect(), InboxScope::Decisions);
+        assert_eq!(p.order, vec![id(2), id(3)]);
+        assert_eq!(
+            unread_count(&sessions, None, InboxScope::Decisions),
+            Some(2)
+        );
+        assert_eq!(
+            unread_count(&sessions[..1], None, InboxScope::Decisions),
+            None
+        );
+    }
+    #[test]
+    fn an_answered_question_that_completes_stays_until_close() {
+        let mut p = InboxPager::default();
+        let existing = [id(1)].into_iter().collect();
+        p.sync(
+            &[session(1, SessionState::Waiting, 1)],
+            &existing,
+            InboxScope::Decisions,
+        );
+        p.sync(
+            &[session(1, SessionState::Completed, 2)],
+            &existing,
+            InboxScope::Decisions,
+        );
+        assert_eq!(p.order, vec![id(1)]);
+        let mut reopened = InboxPager::default();
+        reopened.sync(
+            &[session(1, SessionState::Completed, 2)],
+            &existing,
+            InboxScope::Decisions,
+        );
+        assert!(reopened.order.is_empty());
+    }
+    #[test]
     fn waiting_first_then_newest_results_running_excluded() {
         let sessions = [
             session(1, SessionState::Completed, 9),
@@ -540,7 +633,11 @@ mod tests {
             session(5, SessionState::Running, 13),
         ];
         let mut p = InboxPager::default();
-        p.sync(&sessions, &(1..=5).map(id).collect());
+        p.sync(
+            &sessions,
+            &(1..=5).map(id).collect(),
+            InboxScope::DecisionsAndResults,
+        );
         assert_eq!(p.order, vec![id(4), id(2), id(3), id(1)]);
         assert_eq!(p.cursor, Some(id(4)));
     }
@@ -554,13 +651,18 @@ mod tests {
                 session(2, SessionState::Completed, 2),
             ],
             &existing,
+            InboxScope::DecisionsAndResults,
         );
         p.step(1);
-        p.sync(&[session(1, SessionState::Running, 3)], &existing);
+        p.sync(
+            &[session(1, SessionState::Running, 3)],
+            &existing,
+            InboxScope::DecisionsAndResults,
+        );
         assert_eq!(p.order, vec![id(1), id(2)]);
         assert_eq!(p.cursor, Some(id(2)));
         let mut reopened = InboxPager::default();
-        reopened.sync(&[], &existing);
+        reopened.sync(&[], &existing, InboxScope::DecisionsAndResults);
         assert!(reopened.order.is_empty());
     }
     #[test]
@@ -573,6 +675,7 @@ mod tests {
                 session(2, SessionState::Completed, 2),
             ],
             &existing,
+            InboxScope::DecisionsAndResults,
         );
         p.step(1);
         p.sync(
@@ -583,10 +686,15 @@ mod tests {
                 session(4, SessionState::Failed, 3),
             ],
             &existing,
+            InboxScope::DecisionsAndResults,
         );
         assert_eq!(p.order, vec![id(1), id(3), id(2), id(4)]);
         assert_eq!(p.cursor, Some(id(2)));
-        p.sync(&[], &[id(1)].into_iter().collect());
+        p.sync(
+            &[],
+            &[id(1)].into_iter().collect(),
+            InboxScope::DecisionsAndResults,
+        );
         assert_eq!(p.order, vec![id(1)]);
         assert_eq!(p.cursor, Some(id(1)));
     }
@@ -596,6 +704,7 @@ mod tests {
         p.sync(
             &[session(1, SessionState::Completed, 1)],
             &[id(1)].into_iter().collect(),
+            InboxScope::DecisionsAndResults,
         );
         p.step(-1);
         p.step(1);
@@ -613,13 +722,22 @@ mod tests {
             session(2, SessionState::Running, 2),
             session(3, SessionState::Failed, 3),
         ];
-        assert_eq!(unread_count(&sessions, None), Some(2));
-        assert_eq!(unread_count(&sessions[1..2], None), None);
+        assert_eq!(
+            unread_count(&sessions, None, InboxScope::DecisionsAndResults),
+            Some(2)
+        );
+        assert_eq!(
+            unread_count(&sessions[1..2], None, InboxScope::DecisionsAndResults),
+            None
+        );
         let p = InboxPager {
             order: vec![id(1)],
             ..Default::default()
         };
-        assert_eq!(unread_count(&sessions, Some(&p)), Some(1));
+        assert_eq!(
+            unread_count(&sessions, Some(&p), InboxScope::DecisionsAndResults),
+            Some(1)
+        );
     }
     #[test]
     fn keys_preserve_fields_other_surfaces_modifiers_and_ime() {

@@ -156,12 +156,7 @@ pub(crate) fn new_automation_project(
     seeded: Option<ProjectId>,
     projects: &[Project],
 ) -> Option<ProjectId> {
-    seeded.or_else(|| {
-        projects
-            .iter()
-            .find(|project| project.is_general)
-            .map(|project| project.id)
-    })
+    seeded.or_else(|| crate::open_projects::current_general(projects))
 }
 
 /// A fresh draft. `now` seeds the weekday and the one-off date (tomorrow).
@@ -484,7 +479,15 @@ mod tests {
         assert_eq!(fresh.session_id, None);
     }
 
-    fn backend_project(number: u128, is_general: bool) -> backend_protocol::Project {
+    /// A repository, a chats root of an older build, or the current chats root.
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Repo,
+        LegacyChats,
+        Chats,
+    }
+
+    fn backend_project(number: u128, kind: Kind) -> backend_protocol::Project {
         let now = chrono::Utc::now();
         backend_protocol::Project {
             id: ProjectId::from_uuid(uuid::Uuid::from_u128(number)),
@@ -498,22 +501,24 @@ mod tests {
             badge_color: None,
             created_at: now,
             updated_at: now,
-            is_general,
+            is_general: !matches!(kind, Kind::Repo),
+            is_current_general: matches!(kind, Kind::Chats),
         }
     }
 
     #[test]
     fn a_new_automation_runs_in_chats_unless_a_project_is_seeded() {
-        let repo = backend_project(1, false);
-        let chats = backend_project(2, true);
-        let projects = [repo.clone(), chats.clone()];
+        let repo = backend_project(1, Kind::Repo);
+        let legacy = backend_project(2, Kind::LegacyChats);
+        let chats = backend_project(3, Kind::Chats);
+        let projects = [repo.clone(), legacy.clone(), chats.clone()];
 
         assert_eq!(new_automation_project(None, &projects), Some(chats.id));
         assert_eq!(
             new_automation_project(Some(repo.id), &projects),
             Some(repo.id)
         );
-        assert_eq!(new_automation_project(None, &[repo]), None);
+        assert_eq!(new_automation_project(None, &[repo, legacy]), None);
     }
 
     #[test]

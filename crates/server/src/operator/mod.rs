@@ -292,6 +292,17 @@ impl IntoResponse for V1Error {
     }
 }
 
+impl V1Error {
+    fn git(error: &git::GitServiceError, message: String) -> Self {
+        let code = match crate::git_failure::classify(error) {
+            Some(failure) if failure.is_state_conflict() => ErrorCode::GitConflict,
+            _ if matches!(error, git::GitServiceError::UnbornHead) => ErrorCode::InvalidRequest,
+            _ => ErrorCode::Internal,
+        };
+        Self::new(code, message)
+    }
+}
+
 impl From<ApiError> for V1Error {
     fn from(err: ApiError) -> Self {
         use local_runtime::RuntimeError;
@@ -314,21 +325,13 @@ impl From<ApiError> for V1Error {
                 RuntimeError::Sqlx(sqlx::Error::RowNotFound) => {
                     V1Error::new(ErrorCode::NotFound, "not found")
                 }
-                RuntimeError::Git(ref git_err) => {
-                    use git::GitServiceError;
-                    match git_err {
-                        GitServiceError::UnbornHead => V1Error::invalid(err.to_string()),
-                        GitServiceError::NothingToMerge(_)
-                        | GitServiceError::BranchesDiverged(_)
-                        | GitServiceError::WorktreeDirty(_, _)
-                        | GitServiceError::RebaseInProgress => {
-                            V1Error::new(ErrorCode::GitConflict, err.to_string())
-                        }
-                        _ => V1Error::new(ErrorCode::Internal, err.to_string()),
-                    }
+                RuntimeError::Git(ref git_err) => V1Error::git(git_err, err.to_string()),
+                RuntimeError::RebaseWouldDiscardForkAnchor => {
+                    V1Error::new(ErrorCode::GitConflict, err.to_string())
                 }
                 other => V1Error::new(ErrorCode::Internal, other.to_string()),
             },
+            ApiError::Git(err) => V1Error::git(&err, err.to_string()),
             ApiError::Image(err) => match err {
                 chro_image::ImageError::NotFound => {
                     V1Error::new(ErrorCode::NotFound, err.to_string())

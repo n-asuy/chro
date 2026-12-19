@@ -56,6 +56,13 @@ impl ExternalUrl {
         Ok(Self(raw.to_owned()))
     }
 
+    /// Whether this is a web page (HTTP or HTTPS), which a browser shows,
+    /// rather than an email or telephone link only the system can handle.
+    pub fn is_web(&self) -> bool {
+        let scheme = self.0.split_once(':').map_or("", |(scheme, _)| scheme);
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -87,6 +94,16 @@ mod tests {
             ExternalUrl::parse("tel:+81-3-1234-5678").unwrap().as_str(),
             "tel:+81-3-1234-5678"
         );
+    }
+
+    #[test]
+    fn only_http_and_https_links_are_web_pages() {
+        for input in ["http://127.0.0.1:14876/", "HTTPS://example.com/"] {
+            assert!(ExternalUrl::parse(input).unwrap().is_web(), "{input}");
+        }
+        for input in ["mailto:user@example.com", "tel:+81-3-1234-5678"] {
+            assert!(!ExternalUrl::parse(input).unwrap().is_web(), "{input}");
+        }
     }
 
     #[test]

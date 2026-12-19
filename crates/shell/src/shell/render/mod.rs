@@ -7180,6 +7180,8 @@ impl ChroShell {
                     &preferences,
                     crate::session_preferences::nest_delegations(&self.draft_ui_state),
                     crate::session_icons::enabled(&self.draft_ui_state),
+                    crate::session_preferences::inbox_scope(&self.draft_ui_state)
+                        == crate::inbox::InboxScope::DecisionsAndResults,
                     &notifications,
                     self.settings_state.settings_menu_open,
                     crate::settings_view::SettingsCallbacks {
@@ -7297,6 +7299,9 @@ impl ChroShell {
                         shell.draft_ui_state.insert(crate::session_icons::STORAGE_KEY.into(),value.clone());
                         shell.api.set_ui_value(crate::session_icons::STORAGE_KEY.into(),Some(value));cx.notify();
                     })),
+                    on_inbox_results: Box::new(cx.surface_listener(
+                        |shell, _event, _window, cx| shell.toggle_inbox_results(cx),
+                    )),
                     on_system: Box::new(cx.surface_listener(|shell, _event, window, cx| {
                         shell.set_theme(ui_core::ThemeMode::System, window, cx)
                     })),

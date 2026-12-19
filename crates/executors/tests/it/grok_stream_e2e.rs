@@ -1,7 +1,8 @@
 //! End-to-end check of the Grok executor against a scripted fake CLI.
 //!
 //! The fake replays a `--output-format streaming-messages-json` transcript
-//! captured from grok 1.0.5 and records its argv, so the test proves the
+//! captured from grok 1.0.5 (deltas, then `message_stop`, then the complete
+//! `assistant` line, the order grok 1.0.30 still uses) and records its argv, so the test proves the
 //! spawn contract (prompt on argv, headless flags, resume and fork flags) and
 //! that the Claude-compatible stream renders Grok's tool dialect correctly.
 
@@ -20,8 +21,20 @@ use log_types::{
 const FAKE_GROK: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$@" > "$FAKE_ARGV_FILE"
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff","apiKeySource":"oauth","model":"grok-4.6","cwd":"/w","permissionMode":"bypassPermissions","tools":["run_terminal_command","read_file"],"slash_commands":[]}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_0","type":"message","role":"assistant","model":"grok-4.6","content":[]}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"List first."}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-1","name":"run_terminal_command","input":{}}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"msg_0","type":"message","role":"assistant","model":"grok-4.6","content":[{"type":"thinking","thinking":"List first.","signature":"x"},{"type":"tool_use","id":"call-1","name":"run_terminal_command","input":{"command":"ls","description":"List files in current directory"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff","uuid":"u1"}'
 printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"{\"type\":\"Bash\",\"output\":[104,101,108,108,111,46,116,120,116,10],\"output_for_prompt\":\"exit: 0\\nhello.txt\\n\",\"exit_code\":0,\"command\":\"ls\",\"truncated\":false}","is_error":false}]},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff","uuid":"u2"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"grok-4.6","content":[]}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"grok-4.6","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff","uuid":"u3"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":2,"result":"done","stop_reason":"end_turn","session_id":"01a09e2d-f356-7923-87cf-3a496be8ccff","uuid":"u4"}'
 "#;
@@ -150,17 +163,22 @@ async fn prompt_travels_on_argv_and_transcript_normalizes() {
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert!(
-        rendered
-            .iter()
-            .any(|(_, e)| matches!(e.entry_type, NormalizedEntryType::Thinking)),
-        "thinking block must render"
-    );
-    assert!(
-        rendered.iter().any(|(_, e)| {
-            matches!(e.entry_type, NormalizedEntryType::AssistantMessage) && e.content == "done"
-        }),
-        "final answer must render: {rendered:?}"
+    // Streamed blocks and the complete message that follows them are one
+    // entry each, not two.
+    let shown: std::collections::BTreeMap<usize, _> = rendered
+        .iter()
+        .filter(|(_, e)| {
+            matches!(
+                e.entry_type,
+                NormalizedEntryType::Thinking | NormalizedEntryType::AssistantMessage
+            )
+        })
+        .map(|(index, e)| (*index, e.content.as_str()))
+        .collect();
+    assert_eq!(
+        shown.into_values().collect::<Vec<_>>(),
+        ["List first.", "done"],
+        "{rendered:?}"
     );
 
     std::fs::remove_dir_all(&dir).ok();

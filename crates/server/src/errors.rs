@@ -2,12 +2,15 @@ use approvals::ApprovalError;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use chro_image::ImageError;
 use executors::{ExecutorError, McpConfigError};
 use file_search_cache::FileSearchError;
 use filesystem::FilesystemError;
+use git::{GitCliError, GitServiceError};
 use local_runtime::RuntimeError;
+use server_contract::{GitFailure, RpcError, RpcErrorBody};
 use thiserror::Error;
 use tracing::error;
 
@@ -37,6 +40,8 @@ pub(crate) enum ApiError {
     FileSearch(#[from] FileSearchError),
     #[error(transparent)]
     Executor(#[from] ExecutorError),
+    #[error(transparent)]
+    Git(#[from] GitServiceError),
 }
 
 impl IntoResponse for ApiError {
@@ -82,30 +87,12 @@ impl IntoResponse for ApiError {
                 RuntimeError::SessionBusy | RuntimeError::QueueChanged => {
                     (StatusCode::CONFLICT, err.to_string()).into_response()
                 }
-                RuntimeError::Git(git_err) => {
-                    use git::GitServiceError;
-                    match git_err {
-                        GitServiceError::UnbornHead => {
-                            (StatusCode::BAD_REQUEST, err.to_string()).into_response()
-                        }
-                        GitServiceError::NothingToMerge(_) => {
-                            (StatusCode::CONFLICT, err.to_string()).into_response()
-                        }
-                        GitServiceError::BranchesDiverged(_) => {
-                            (StatusCode::CONFLICT, err.to_string()).into_response()
-                        }
-                        GitServiceError::WorktreeDirty(_, _) => {
-                            (StatusCode::CONFLICT, err.to_string()).into_response()
-                        }
-                        GitServiceError::RebaseInProgress => {
-                            (StatusCode::CONFLICT, err.to_string()).into_response()
-                        }
-                        _ => {
-                            error!(?git_err, "git error");
-                            (StatusCode::INTERNAL_SERVER_ERROR, git_err.to_string()).into_response()
-                        }
-                    }
-                }
+                RuntimeError::Git(git_err) => git_refusal(git_err),
+                RuntimeError::RebaseWouldDiscardForkAnchor => refusal(
+                    StatusCode::CONFLICT,
+                    err.to_string(),
+                    Some(GitFailure::ForkHasNoCommits),
+                ),
                 _ => {
                     error!(?err, "runtime error");
                     (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
@@ -152,6 +139,7 @@ impl IntoResponse for ApiError {
                 error!(?err, "file search error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "file search error").into_response()
             }
+            ApiError::Git(err) => git_refusal(err),
             ApiError::Executor(err) => match &err {
                 ExecutorError::ExecutableNotFound { .. } => {
                     (StatusCode::NOT_FOUND, err.to_string()).into_response()
@@ -163,6 +151,39 @@ impl IntoResponse for ApiError {
             },
         }
     }
+}
+
+/// A refused Git operation, with the failure the client words it by.
+fn git_refusal(error: &GitServiceError) -> Response {
+    let failure = crate::git_failure::classify(error);
+    let status = match failure {
+        Some(failure) if failure.is_state_conflict() => StatusCode::CONFLICT,
+        Some(_) => StatusCode::BAD_REQUEST,
+        None => match error {
+            GitServiceError::ReferenceChanged(_) => StatusCode::CONFLICT,
+            GitServiceError::UnbornHead
+            | GitServiceError::NoStagedChanges
+            | GitServiceError::InvalidRepository(_)
+            | GitServiceError::BranchNotFound(_)
+            | GitServiceError::ReferenceNotFound(_)
+            | GitServiceError::GitCLI(GitCliError::CommandFailed(_)) => StatusCode::BAD_REQUEST,
+            _ => {
+                error!(?error, "git error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        },
+    };
+    refusal(status, error.to_string(), failure)
+}
+
+fn refusal(status: StatusCode, message: String, git: Option<GitFailure>) -> Response {
+    (
+        status,
+        Json(RpcErrorBody {
+            error: RpcError { message, git },
+        }),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -183,5 +204,68 @@ mod tests {
     fn a_busy_session_is_a_conflict_not_a_server_error() {
         let response = ApiError::Runtime(RuntimeError::SessionBusy).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    async fn body(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn uncommitted_changes_reach_the_client_as_a_dirty_worktree() {
+        let error = ApiError::Runtime(RuntimeError::Git(GitServiceError::WorktreeDirty(
+            "worktree".into(),
+            "uncommitted changes in tracked file: src/lib.rs".into(),
+        )));
+        assert_eq!(
+            body(error.into_response()).await,
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({"error": {
+                    "message": "worktree has uncommitted changes: \
+                                uncommitted changes in tracked file: src/lib.rs",
+                    "git": "worktree_dirty"
+                }})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_pull_is_classified_from_gits_own_output() {
+        let error = ApiError::Git(GitServiceError::GitCLI(GitCliError::CommandFailed(
+            "error: Your local changes to the following files would be overwritten by merge:\n\tf"
+                .into(),
+        )));
+        let (status, body) = body(error.into_response()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["git"], "worktree_dirty");
+    }
+
+    #[tokio::test]
+    async fn an_unclassified_git_error_keeps_only_its_message() {
+        let error = ApiError::Git(GitServiceError::GitCLI(GitCliError::CommandFailed(
+            "fatal: refusing to merge unrelated histories".into(),
+        )));
+        assert_eq!(
+            body(error.into_response()).await,
+            (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": {
+                    "message": "git command failed: fatal: refusing to merge unrelated histories"
+                }})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_without_commits_refuses_its_rebase_as_a_named_failure() {
+        let (status, body) =
+            body(ApiError::Runtime(RuntimeError::RebaseWouldDiscardForkAnchor).into_response())
+                .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["git"], "fork_has_no_commits");
     }
 }

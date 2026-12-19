@@ -126,6 +126,35 @@ fn debug_asset_dir_from(override_dir: Option<OsString>) -> PathBuf {
     )
 }
 
+/// Folder name of general-purpose chats inside the documents folder.
+pub const CHATS_FOLDER_NAME: &str = "Chro";
+
+/// Where the user's own profile keeps general-purpose chats: `Chro` in the
+/// documents folder, where people look for what an agent made. `None` for an
+/// isolated profile or an explicit data directory, and when the platform has
+/// no documents folder; those servers keep chats beside their database so
+/// they never write into the user's folders.
+pub fn user_chats_dir() -> Option<PathBuf> {
+    user_chats_dir_from(
+        isolated_profile_requested(),
+        std::env::var_os(USER_DATA_DIR_ENV),
+        directories::UserDirs::new().and_then(|dirs| dirs.document_dir().map(PathBuf::from)),
+    )
+}
+
+fn user_chats_dir_from(
+    isolated_profile: bool,
+    user_data_dir: Option<OsString>,
+    documents: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let explicit_data_dir =
+        user_data_dir.is_some_and(|value| !value.to_string_lossy().trim().is_empty());
+    if isolated_profile || explicit_data_dir {
+        return None;
+    }
+    documents.map(|documents| documents.join(CHATS_FOLDER_NAME))
+}
+
 /// Server-owned preferences must follow an explicitly isolated GPUI profile.
 /// Normal launches leave this unset so upgrades continue sharing the original
 /// Chro configuration path selected by the pinned sidecar.
@@ -230,6 +259,25 @@ mod tests {
         }
         std::fs::write(&path, r#"{"chro:beta-features-on":["remote_hosts"]}"#).unwrap();
         assert!(!beta_opted_in_at(&path, "cloud_sessions"));
+    }
+
+    #[test]
+    fn only_the_users_own_profile_keeps_chats_in_documents() {
+        let documents = Some(PathBuf::from("/Users/me/Documents"));
+        assert_eq!(
+            user_chats_dir_from(false, None, documents.clone()),
+            Some(PathBuf::from("/Users/me/Documents/Chro"))
+        );
+        assert_eq!(
+            user_chats_dir_from(false, Some(OsString::from(" ")), documents.clone()),
+            Some(PathBuf::from("/Users/me/Documents/Chro"))
+        );
+        assert_eq!(user_chats_dir_from(true, None, documents.clone()), None);
+        assert_eq!(
+            user_chats_dir_from(false, Some(OsString::from("/tmp/data")), documents),
+            None
+        );
+        assert_eq!(user_chats_dir_from(false, None, None), None);
     }
 
     #[test]

@@ -166,7 +166,7 @@ pub(crate) async fn create(
         required(&body.prompt, "prompt")?,
     );
     let image_ids = (!body.images.is_empty()).then(|| body.images.clone());
-    let project = selectors::project_ensuring(state.pool(), &body.project).await?;
+    let project = selectors::project_ensuring(state.runtime(), &body.project).await?;
     let refs = session_refs(&state, caller, &body.refs).await?;
     let profile = executor_profile(&state, &body.agent).await?;
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));

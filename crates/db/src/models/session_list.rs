@@ -561,6 +561,7 @@ mod tests {
         ProjectRecord::ensure_with_name_hint(pool, path, Some(name))
             .await
             .unwrap()
+            .project
     }
 
     async fn task(
