@@ -385,7 +385,11 @@ pub fn refusal(response: &RawResponse) -> ApiError {
         _ => ErrorCode::Internal,
     };
     ApiError {
-        code: ApiCode::Known(code),
+        code: if status == 413 {
+            ApiCode::parse("reply_too_large")
+        } else {
+            ApiCode::Known(code)
+        },
         message: text,
         git,
     }

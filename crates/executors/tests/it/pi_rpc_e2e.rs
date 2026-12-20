@@ -39,14 +39,12 @@ done
 "#;
 
 #[cfg(unix)]
-use super::support::{shell_quoted, write_script};
+use super::support::bash_command;
 
 #[cfg(unix)]
-fn pi_with_fake(fake_path: &std::path::Path) -> Pi {
+fn pi_with_fake(dir: &std::path::Path, script: &str) -> Pi {
     let mut pi = Pi::default();
-    // The override is split like a shell command line, so a temp path
-    // containing spaces (macOS sidecar `TMPDIR`s do) must be quoted.
-    pi.cmd.base_command_override = Some(shell_quoted(fake_path));
+    pi.cmd.base_command_override = Some(bash_command(dir, "fake-pi.sh", script));
     pi
 }
 
@@ -55,9 +53,7 @@ fn pi_with_fake(fake_path: &std::path::Path) -> Pi {
 async fn run_settles_after_agent_end_without_wedging_stdout() {
     let dir = std::env::temp_dir().join(format!("chro-pi-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let fake = write_script(&dir, "fake-pi.sh", FAKE_PI);
-
-    let pi = pi_with_fake(&fake);
+    let pi = pi_with_fake(&dir, FAKE_PI);
     let env = ExecutionEnv::new(RepoContext::new(dir.clone(), vec![]), false, String::new());
 
     let mut spawned = pi.spawn(&dir, "say hi", &env).await.expect("spawn");
@@ -142,8 +138,7 @@ done
 async fn outcome_of(script: &str) -> Result<RunOutcome, tokio::sync::oneshot::error::RecvError> {
     let dir = std::env::temp_dir().join(format!("chro-pi-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let fake = write_script(&dir, "fake-pi.sh", script);
-    let pi = pi_with_fake(&fake);
+    let pi = pi_with_fake(&dir, script);
     let env = ExecutionEnv::new(RepoContext::new(dir.clone(), vec![]), false, String::new());
     let mut spawned = pi.spawn(&dir, "say hi", &env).await.expect("spawn");
     let TurnReport::Protocol(receiver) =

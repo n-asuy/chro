@@ -1105,7 +1105,7 @@
       "request_body_type": null,
       "response_body_type": null,
       "path_type": "String",
-      "query_type": "TaskRunFileQuery"
+      "query_type": "TaskRunBinaryFileQuery"
     },
     {
       "method": "GET",

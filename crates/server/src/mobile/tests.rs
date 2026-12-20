@@ -343,6 +343,28 @@ async fn the_operator_api_admits_devices_without_bearer_or_contract_headers() {
 }
 
 #[tokio::test]
+async fn localhost_preview_is_only_mounted_for_devices() {
+    let mut device = declared_device().await;
+    let path = "/rpc/localhost-preview";
+    let selection = device.request("GET", path, json!({})).await;
+    assert_eq!(selection["status"], 200);
+    assert!(selection["body"].get("port").is_some());
+    let denied = device
+        .request("GET", path, json!({"query": {"port": "80", "target": "/"}}))
+        .await;
+    assert_eq!(denied["status"], 403);
+
+    // Check the desktop RPC table directly. The merged operator router
+    // authenticates unmatched requests before returning its fallback.
+    let response = routes::protected_routes()
+        .with_state(device.app.state.clone())
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn endpoints_off_the_allowlist_are_forbidden_and_never_run() {
     let mut device = declared_device().await;
     for (method, path) in [
@@ -962,7 +984,8 @@ async fn every_allowlisted_template_is_the_route_the_router_matches() {
         response
     }
     let app = test_support::app().await;
-    let router = routes::api_router(app.state.clone()).route_layer(middleware::from_fn(probe));
+    let router =
+        super::dispatch::device_router(app.state.clone()).route_layer(middleware::from_fn(probe));
 
     let fill = |template: &str| {
         template

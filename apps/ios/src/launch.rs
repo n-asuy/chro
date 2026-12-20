@@ -19,7 +19,7 @@
 //!     -ChroRecognizeOnServer            (dictation always uses Apple's speech service)
 //!     -ChroCamera undetermined|granted|denied|unavailable (the camera permission reads as this;
 //!                                        GPUI app only: the simulator has no camera to ask for)
-//!     -ChroBridgeCheck web|diagram|photos|dictation|notification (a sheet drives that UIKit
+//!     -ChroBridgeCheck web|diagram|artifact|photos|dictation|notification (a sheet drives that UIKit
 //!                                        bridge; GPUI app only, see bridge/check.rs)
 //!     -ChroAutomation run-now|pause|resume (once the list knows the `-ChroFocus` session's
 //!                                        automation, that action as its menu does it, without a

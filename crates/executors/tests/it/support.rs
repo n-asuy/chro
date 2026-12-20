@@ -1,17 +1,15 @@
 #![cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-pub fn write_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
+// Run Bash directly. On Linux, exec of a newly written script can fail with
+// ETXTBSY while another test's forked child still holds the writable fd.
+pub fn bash_command(dir: &Path, name: &str, script: &str) -> String {
     let path = dir.join(name);
     std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    shlex::try_join(["bash", path.to_str().expect("UTF-8 script path")]).unwrap()
 }
-pub fn shell_quoted(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
+
 pub async fn drain(stdout: impl tokio::io::AsyncRead + Unpin) -> Vec<String> {
     let mut reader = BufReader::new(stdout).lines();
     let mut lines = Vec::new();

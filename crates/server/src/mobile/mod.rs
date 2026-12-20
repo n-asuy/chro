@@ -22,6 +22,7 @@ pub(crate) mod disk_link;
 pub(crate) mod dispatch;
 pub(crate) mod link;
 pub(crate) mod listener;
+mod localhost;
 pub(crate) mod mcp_redaction;
 pub(crate) mod network;
 pub(crate) mod routes;

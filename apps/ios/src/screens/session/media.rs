@@ -1,10 +1,11 @@
 //! What a reply's text names, on the session screen: path links that open the
 //! file or the dock, the images a reply shows, its Mermaid diagrams, and the
 //! full-screen viewers of an image and a diagram.
+use super::artifact::{self, Kind};
 use super::colors::alpha;
 use super::markdown::ReplyHost;
 use super::SessionScreen;
-use crate::bridge::diagram::{Diagram, DiagramAppearance, DiagramRenderer, DiagramRequest};
+use crate::bridge::diagram::{DiagramAppearance, DiagramRenderer, DiagramRequest};
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::services::conversation::images::{fitted_size, image_size, ReplyImage, ReplyImages};
 use crate::services::conversation::links::{Answer, ImageSource, PathLinks, PathTarget};
@@ -33,6 +34,7 @@ pub struct SessionMedia {
     panels: Option<Rc<Panels>>,
     screen: WeakEntity<SessionScreen>,
     state: RefCell<MediaState>,
+    artifact_slot: futures::lock::Mutex<()>,
     /// The text column's width, for images drawn at their own size.
     pub column: Cell<f32>,
     /// The screen's pixels per point, for diagrams drawn as images.
@@ -43,20 +45,30 @@ pub struct SessionMedia {
 struct MediaState {
     wanted_paths: Vec<String>,
     wanted_images: Vec<ImageSource>,
-    wanted_diagrams: Vec<DiagramRequest>,
+    wanted_diagrams: Vec<PreviewRequest>,
     /// Asked for and waiting out the settle delay.
     scheduled: HashSet<String>,
-    diagrams: HashMap<DiagramRequest, DiagramShown>,
+    diagrams: HashMap<PreviewRequest, DiagramShown>,
     /// Diagram blocks switched to their source.
     raw: HashSet<String>,
     /// Images decoded for drawing, by source, with the bytes they came from.
     decoded: HashMap<String, (Arc<Vec<u8>>, Arc<Image>)>,
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum PreviewRequest {
+    Mermaid(DiagramRequest),
+    Artifact(Kind, String),
+}
+
 #[derive(Clone)]
 enum DiagramShown {
     Drawing,
-    Drawn { diagram: Diagram, image: Arc<Image> },
+    Drawn {
+        width: f32,
+        height: f32,
+        image: Arc<Image>,
+    },
     Failed,
 }
 
@@ -93,6 +105,7 @@ impl SessionMedia {
             panels,
             screen,
             state: RefCell::default(),
+            artifact_slot: futures::lock::Mutex::new(()),
             column: Cell::new(320.),
             scale: Cell::new(2.),
         })
@@ -157,7 +170,7 @@ impl SessionMedia {
                 .filter(|s| matches!(self.images.image(s), Answer::Unknown))
                 .collect();
             images.retain(|s| state.scheduled.insert(format!("i:{s:?}")));
-            let mut diagrams: Vec<DiagramRequest> = Vec::new();
+            let mut diagrams: Vec<PreviewRequest> = Vec::new();
             for request in std::mem::take(&mut state.wanted_diagrams) {
                 if !state.diagrams.contains_key(&request) {
                     state
@@ -196,18 +209,48 @@ impl SessionMedia {
         let scale = self.scale.get();
         for request in diagrams {
             let media = self.rc();
-            let renderer = DiagramRenderer::shared(cx);
-            let drawing = renderer.update(cx, |renderer, cx| {
-                renderer.diagram(request.clone(), Rc::new(|_| 0.), cx)
-            });
             cx.spawn(async move |this, cx| {
-                let shown = match drawing.await {
-                    Ok(diagram) => match diagram.image(scale) {
-                        Ok(image) => DiagramShown::Drawn { diagram, image },
-                        Err(_) => DiagramShown::Failed,
-                    },
-                    Err(_) => DiagramShown::Failed,
+                let result = match &request {
+                    PreviewRequest::Mermaid(request) => {
+                        let Ok(drawing) = this.update(cx, |_, cx| {
+                            DiagramRenderer::shared(cx).update(cx, |renderer, cx| {
+                                renderer.diagram(request.clone(), Rc::new(|_| 0.), cx)
+                            })
+                        }) else {
+                            return;
+                        };
+                        drawing.await.ok()
+                    }
+                    PreviewRequest::Artifact(kind, source) => {
+                        // Never launch a web process per fence simultaneously.
+                        let _slot = media.artifact_slot.lock().await;
+                        let Ok(drawing) =
+                            this.update(cx, |_, cx| artifact::draw(*kind, source.clone(), cx))
+                        else {
+                            return;
+                        };
+                        let timer = cx.background_executor().timer(Duration::from_secs(10));
+                        match futures::future::select(Box::pin(drawing), Box::pin(timer)).await {
+                            futures::future::Either::Left((diagram, _)) => diagram,
+                            futures::future::Either::Right(_) => None,
+                        }
+                    }
                 };
+                let shown = result
+                    .and_then(|diagram| {
+                        let scale = if matches!(request, PreviewRequest::Artifact(..)) {
+                            // Bound the temporary bitmap even for very tall pages.
+                            scale.min((4_000_000. / (diagram.width * diagram.height)).sqrt() as f32)
+                        } else {
+                            scale
+                        };
+                        diagram.image(scale).ok().map(|image| DiagramShown::Drawn {
+                            width: diagram.width as f32,
+                            height: diagram.height as f32,
+                            image,
+                        })
+                    })
+                    .unwrap_or(DiagramShown::Failed);
                 media.state.borrow_mut().diagrams.insert(request, shown);
                 this.update(cx, |this, cx| this.media_arrived(cx)).ok();
             })
@@ -218,7 +261,11 @@ impl SessionMedia {
     /// Leaving the conversation lets its image bytes go.
     pub fn forget(&self) {
         self.images.forget();
-        self.state.borrow_mut().decoded.clear();
+        let mut state = self.state.borrow_mut();
+        state.decoded.clear();
+        state
+            .diagrams
+            .retain(|key, _| matches!(key, PreviewRequest::Mermaid(_)));
     }
 
     fn appearance(cx: &App) -> DiagramAppearance {
@@ -246,7 +293,9 @@ impl SessionMedia {
     }
 
     fn notify(&self, cx: &mut App) {
-        self.screen.update(cx, |_, cx| cx.notify()).ok();
+        self.screen
+            .update(cx, |screen, cx| screen.media_arrived(cx))
+            .ok();
     }
 
     /// Opens an attached prompt image on the whole screen.
@@ -289,6 +338,33 @@ impl SessionMedia {
             })
             .ok();
     }
+}
+
+/// Keep the originating conversation as the destination even if the user
+/// changes screens while UIKit owns the viewer. Only Attach returns a photo.
+fn review_image(
+    screen: &WeakEntity<SessionScreen>,
+    image: &Image,
+    window: &Window,
+    cx: &mut App,
+) -> bool {
+    let Some(task) = crate::bridge::image_viewer::present(&image.bytes, true, window, cx) else {
+        return false;
+    };
+    let screen = screen.clone();
+    cx.spawn(async move |cx| {
+        if let Some(photo) = task.await {
+            let _ = screen.update(cx, |screen, cx| {
+                screen.viewer = None;
+                screen
+                    .composer
+                    .update(cx, |composer, cx| composer.attach_photos(vec![photo], cx));
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+    true
 }
 
 /// An image's format, from its first bytes.
@@ -345,7 +421,14 @@ impl ReplyHost for SessionMedia {
                         .map(|n| ImageSource::chip_label("", n))
                         .unwrap_or(label);
                     let format = image.format.as_deref().map(str::to_uppercase);
-                    return chip(ChipThumb::Image(decoded), &name, format, cx);
+                    let screen = self.screen.clone();
+                    return div()
+                        .id(SharedString::from(format!("reply-attachment-{id}")))
+                        .child(chip(ChipThumb::Image(decoded.clone()), &name, format, cx))
+                        .on_click(move |_, window, cx| {
+                            review_image(&screen, &decoded, window, cx);
+                        })
+                        .into_any_element();
                 }
                 let Some(size) = image_size(&image.data) else {
                     return chip(ChipThumb::Missing, &label, None, cx);
@@ -360,24 +443,31 @@ impl ReplyHost for SessionMedia {
                     .overflow_hidden()
                     .border_1()
                     .border_color(alpha(p.border, 0.5))
-                    .child(img(decoded).size_full().object_fit(ObjectFit::Contain));
-                match image.target.filter(|_| self.panels.is_some()) {
-                    Some(target) => {
-                        let media = self.rc();
-                        picture
-                            .on_click(move |_, window, cx| media.open(target.clone(), window, cx))
-                            .into_any_element()
-                    }
-                    None => picture.into_any_element(),
-                }
+                    .child(
+                        img(decoded.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    );
+                let media = self.rc();
+                let target = image.target.filter(|_| self.panels.is_some());
+                picture
+                    .on_click(move |_, window, cx| {
+                        if !review_image(&media.screen, &decoded, window, cx) {
+                            if let Some(target) = &target {
+                                media.open(target.clone(), window, cx);
+                            }
+                        }
+                    })
+                    .into_any_element()
             }
         }
     }
 
     /// A diagram in a reply (markdown.tsx `MermaidCodeBlock`): drawn or as its
     /// source, as wide as the text. A tap opens it on the whole screen.
-    fn diagram(
+    fn preview(
         &self,
+        artifact: Option<Kind>,
         id: &str,
         source: &str,
         shows_source: bool,
@@ -385,13 +475,19 @@ impl ReplyHost for SessionMedia {
         cx: &App,
     ) -> AnyElement {
         let p = cx.palette().clone();
-        let request = DiagramRequest {
-            source: source.trim().to_owned(),
-            appearance: Self::appearance(cx),
+        let request = match artifact {
+            Some(kind) => PreviewRequest::Artifact(kind, source.to_owned()),
+            None => PreviewRequest::Mermaid(DiagramRequest {
+                source: source.trim().to_owned(),
+                appearance: Self::appearance(cx),
+            }),
         };
         let shown = {
             let mut state = self.state.borrow_mut();
             match state.diagrams.get(&request).cloned() {
+                _ if artifact.is_some() && source.len() > artifact::MAX_BYTES => {
+                    DiagramShown::Failed
+                }
                 Some(shown) => shown,
                 None => {
                     state.wanted_diagrams.push(request.clone());
@@ -400,15 +496,15 @@ impl ReplyHost for SessionMedia {
             }
         };
         let picked_raw = self.state.borrow().raw.contains(id);
-        let rendered = !(shows_source || picked_raw);
         let failed = matches!(shown, DiagramShown::Failed);
+        let rendered = !(shows_source || picked_raw || (failed && artifact.is_some()));
         let segment = |label: &'static str, on: bool, raw: bool| {
             let media = self.rc();
             let key = id.to_owned();
             div()
                 .id(SharedString::from(format!("diagram-{label}-{id}")))
                 .px(px(8.))
-                .py(px(3.))
+                .py(px(if artifact.is_some() { 8. } else { 3. }))
                 .rounded(px(4.))
                 .when(on, |s| s.bg(p.muted))
                 .text_style(TextStyle::new(11.))
@@ -427,15 +523,21 @@ impl ReplyHost for SessionMedia {
                 })
         };
         let expand = match (&shown, rendered) {
-            (DiagramShown::Drawn { diagram, image }, true) => {
-                let (image, width, height) =
-                    (image.clone(), diagram.width as f32, diagram.height as f32);
+            (
+                DiagramShown::Drawn {
+                    width,
+                    height,
+                    image,
+                },
+                true,
+            ) => {
+                let (image, width, height) = (image.clone(), *width, *height);
                 let screen = self.screen.clone();
                 Some(
                     div()
                         .id(SharedString::from(format!("diagram-expand-{id}")))
                         .mr(px(8.))
-                        .size(px(24.))
+                        .size(px(if artifact.is_some() { 32. } else { 24. }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -451,6 +553,20 @@ impl ReplyHost for SessionMedia {
             }
             _ => None,
         };
+        let copy = artifact.map(|_| {
+            let source = source.to_owned();
+            div()
+                .id(SharedString::from(format!("artifact-copy-{id}")))
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("copy", 15., p.t300))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.clone()));
+                })
+        });
         let header = div()
             .flex()
             .flex_row()
@@ -464,8 +580,9 @@ impl ReplyHost for SessionMedia {
                     .flex_1()
                     .text_style(TextStyle::new(11.).weight(500.))
                     .text_color(p.t300)
-                    .child("MERMAID"),
+                    .child(artifact.map_or("MERMAID", Kind::label)),
             )
+            .children(copy)
             .children(expand)
             .child(
                 div()
@@ -477,19 +594,34 @@ impl ReplyHost for SessionMedia {
                     .bg(alpha(p.bg, 0.8))
                     .border_1()
                     .border_color(alpha(p.border, 0.6))
-                    .child(segment("Rendered", rendered, false))
-                    .child(segment("Raw", !rendered, true)),
+                    .child(segment(
+                        if artifact.is_some() {
+                            "Preview"
+                        } else {
+                            "Rendered"
+                        },
+                        rendered,
+                        false,
+                    ))
+                    .child(segment(
+                        if artifact.is_some() { "Source" } else { "Raw" },
+                        !rendered,
+                        true,
+                    )),
             );
         let body = if !rendered || failed {
             div().p(px(12.)).child(raw).into_any_element()
         } else {
             match &shown {
-                DiagramShown::Drawn { diagram, image } => {
+                DiagramShown::Drawn {
+                    width,
+                    height,
+                    image,
+                } => {
                     let screen = self.screen.clone();
-                    let (image, width, height) =
-                        (image.clone(), diagram.width as f32, diagram.height as f32);
+                    let (image, width, height) = (image.clone(), *width, *height);
                     // `min-w-full h-auto`: as wide as the block, however wide it is itself.
-                    let column = self.column.get() - 24.;
+                    let column = (self.column.get() - 24.).max(1.);
                     div()
                         .p(px(12.))
                         .child(
@@ -519,7 +651,11 @@ impl ReplyHost for SessionMedia {
                         div()
                             .text_style(TextStyle::new(12.))
                             .text_color(p.t300)
-                            .child("Rendering diagram..."),
+                            .child(if artifact.is_some() {
+                                "Rendering preview…"
+                            } else {
+                                "Rendering diagram..."
+                            }),
                     )
                     .into_any_element(),
             }
@@ -536,19 +672,19 @@ impl ReplyHost for SessionMedia {
             .child(header)
             .child(div().h(px(1.)).bg(alpha(p.border, 0.5)))
             .child(body)
-            .when(failed && rendered, |block| {
-                block
-                    .child(div().h(px(1.)).bg(alpha(p.border, 0.5)))
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .text_style(TextStyle::new(12.))
-                            .text_color(p.destructive)
-                            .child(
-                                "Unable to render Mermaid diagram. Switch to Raw to inspect the source.",
-                            ),
-                    )
+            .when(failed && !picked_raw && !shows_source, |block| {
+                block.child(div().h(px(1.)).bg(alpha(p.border, 0.5))).child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .text_style(TextStyle::new(12.))
+                        .text_color(p.destructive)
+                        .child(if artifact.is_some() {
+                            "Preview unavailable. Showing source."
+                        } else {
+                            "Unable to render Mermaid diagram. Switch to Raw to inspect the source."
+                        }),
+                )
             })
             .into_any_element()
     }
@@ -677,6 +813,28 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
                             .text_style(TextStyle::new(15.))
                             .child(name.clone()),
                     )
+                    .children(
+                        image
+                            .as_ref()
+                            .filter(|i| {
+                                cfg!(target_os = "ios")
+                                    && !matches!(image_format(&i.bytes), Some(ImageFormat::Svg))
+                            })
+                            .map(|image| {
+                                let image = image.clone();
+                                let screen = cx.weak_entity();
+                                div()
+                                    .id("image-viewer-markup")
+                                    .min_h(px(44.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .child("Markup")
+                                    .on_click(move |_, window, cx| {
+                                        review_image(&screen, &image, window, cx);
+                                    })
+                            }),
+                    )
                     .child(
                         div()
                             .id("image-viewer-done")
@@ -792,6 +950,15 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
                         .flex()
                         .flex_row()
                         .gap(px(2.))
+                        .when(cfg!(target_os = "ios"), |bar| {
+                            let image = image.clone();
+                            let screen = cx.weak_entity();
+                            bar.child(control("diagram-markup", "pencil", true).on_click(
+                                move |_, window, cx| {
+                                    review_image(&screen, &image, window, cx);
+                                },
+                            ))
+                        })
                         .child(
                             control("diagram-zoom-in", "zoom-in", zoom < max - 1e-6)
                                 .on_click(cx.listener(set_zoom(zoom + step))),

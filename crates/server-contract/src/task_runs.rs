@@ -165,6 +165,15 @@ pub struct TaskRunFileQuery {
     pub relative_path: String,
 }
 
+/// Exactly one path, selected by revision. Existing clients send relative_path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskRunBinaryFileQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_base_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskRunFileEnvelope {
     pub file: TaskRunFileResponse,

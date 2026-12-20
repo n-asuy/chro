@@ -287,6 +287,10 @@ async fn device_gate(request: Request, next: Next) -> Response {
 /// and activity recorded like the desktop's.
 pub(crate) fn device_router(state: AppState) -> Router {
     routes::api_router(state)
+        .route(
+            mobile_link::routes::LOCALHOST_PREVIEW.template,
+            axum::routing::get(super::localhost::preview),
+        )
         .route_layer(middleware::from_fn(device_gate))
         .layer(middleware::from_fn(routes::rpc::dev_events_recorder))
 }

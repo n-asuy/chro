@@ -93,6 +93,17 @@ pub struct LocalContainerService {
     remote_turns: Arc<RwLock<std::collections::HashMap<Uuid, Arc<remote_host::RemoteTurnLink>>>>,
 }
 
+enum LocalDiff {
+    Worktree {
+        workspace: PathBuf,
+        base: diff_stream::BaseSource,
+    },
+    Merged {
+        repo: PathBuf,
+        commit: String,
+    },
+}
+
 pub(crate) struct CloudHold {
     held: Arc<std::sync::RwLock<HashSet<PathBuf>>>,
     checkout: PathBuf,
@@ -687,6 +698,60 @@ impl LocalContainerService {
             }
             _ => {}
         }
+        let (workspace_path, base) = match self.local_diff(&run, scope).await? {
+            LocalDiff::Merged { repo, commit } => {
+                return self
+                    .create_merged_diff_stream(&repo, &commit, stats_only)
+                    .await;
+            }
+            LocalDiff::Worktree { workspace, base } => (workspace, base),
+        };
+        let events = self.worktree_watchers.subscribe(workspace_path.clone());
+        let handle =
+            diff_stream::create(self.git.clone(), workspace_path, base, stats_only, events);
+        let approvals = self.approval_patches(task_run_id).await.map(Ok);
+        Ok(stream::select(approvals, handle.boxed()).boxed())
+    }
+
+    pub(crate) async fn diff_base_blob(
+        &self,
+        run: &TaskRun,
+        path: PathBuf,
+        limit: usize,
+    ) -> Result<git::DiffBlob, ContainerError> {
+        match SessionLocation::get(self.db.pool(), run.task_id).await? {
+            Some(ExecutionLocation::RemoteHost(_)) => return Ok(git::DiffBlob::Missing),
+            Some(ExecutionLocation::Cloud)
+                if matches!(run.status, RunStatus::Pending | RunStatus::Running) =>
+            {
+                return Ok(git::DiffBlob::Missing);
+            }
+            _ => {}
+        }
+        // The phone subscribes to the default (branch) run diff.
+        let diff = self.local_diff(run, log_types::DiffScope::Branch).await?;
+        let git = self.git.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let target = match &diff {
+                LocalDiff::Merged { repo, commit } => DiffTarget::Commit {
+                    repo_path: repo,
+                    commit_sha: commit,
+                },
+                LocalDiff::Worktree { workspace, base } => DiffTarget::Worktree {
+                    worktree_path: workspace,
+                    base_commit: base.resolve(&git)?,
+                },
+            };
+            git.diff_base_blob(target, &path, limit)
+        })
+        .await??)
+    }
+
+    async fn local_diff(
+        &self,
+        run: &TaskRun,
+        scope: log_types::DiffScope,
+    ) -> Result<LocalDiff, ContainerError> {
         let project_repo_path = self.get_project_repo_path(run.task_id).await?;
         let latest_merge = TaskMerge::find_latest_by_task(self.db.pool(), run.task_id).await?;
         let session_base = if scope == log_types::DiffScope::Session {
@@ -734,9 +799,10 @@ impl LocalContainerService {
         if let Some(merge) = latest_merge {
             if let Some(commit) = merge.merge_commit() {
                 if session_base.is_none() && is_clean && !is_ahead {
-                    return self
-                        .create_merged_diff_stream(&project_repo_path, commit, stats_only)
-                        .await;
+                    return Ok(LocalDiff::Merged {
+                        repo: project_repo_path,
+                        commit: commit.to_owned(),
+                    });
                 }
             }
         }
@@ -775,11 +841,10 @@ impl LocalContainerService {
         } else {
             branch_base
         };
-        let events = self.worktree_watchers.subscribe(workspace_path.clone());
-        let handle =
-            diff_stream::create(self.git.clone(), workspace_path, base, stats_only, events);
-        let approvals = self.approval_patches(task_run_id).await.map(Ok);
-        Ok(stream::select(approvals, handle.boxed()).boxed())
+        Ok(LocalDiff::Worktree {
+            workspace: workspace_path,
+            base,
+        })
     }
 
     async fn get_project_repo_path(&self, task_id: Uuid) -> Result<PathBuf, ContainerError> {

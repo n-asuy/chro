@@ -771,6 +771,15 @@ impl LocalRuntime {
             .map_err(RuntimeError::from)
     }
 
+    pub async fn diff_base_blob(
+        &self,
+        run: &db::models::TaskRun,
+        path: std::path::PathBuf,
+        limit: usize,
+    ) -> Result<git::DiffBlob, RuntimeError> {
+        Ok(self.container.diff_base_blob(run, path, limit).await?)
+    }
+
     pub async fn stream_diff(
         &self,
         task_run_id: Uuid,

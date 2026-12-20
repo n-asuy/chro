@@ -1,11 +1,13 @@
 //! Diffs the phone shows from whole old and new contents (the server sends
 //! contents, not patches), and the small lexer that colours code. The line diff
 //! and the change base are the shared `domain_rules::line_diff`.
-use super::checkout::FileChange;
+use super::checkout::{FileChange, PanelCalls};
 use super::editor::extension;
 use domain_rules::line_diff::{
     diff_lines, ChangeBase, ChangedFile, DiffLine, DiffLineKind, MAX_DIFF_BYTES,
 };
+use mobile_link::{client::RawRequest, routes::BINARY_FILE, wire::MAX_BINARY_REPLY_BYTES};
+use server_contract::DiffChangeKind;
 use std::collections::HashSet;
 
 /// Whether `old` and `new` are small enough to diff line by line.
@@ -25,6 +27,75 @@ pub fn is_prose(path: &str) -> bool {
 
 pub fn is_image(path: &str) -> bool {
     IMAGE_EXTENSIONS.contains(&extension(path).as_str())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Before,
+    After,
+}
+
+impl Side {
+    fn request(self, run: &str, path: &str) -> RawRequest {
+        // Older hosts require relative_path. Never send it for the base:
+        // ignoring a new "side" parameter would silently show two After images.
+        let key = match self {
+            Self::Before => "diff_base_path",
+            Self::After => "relative_path",
+        };
+        RawRequest::route(&BINARY_FILE.run, &[run]).query(key, path)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageSource<'a> {
+    Absent,
+    Inline(&'a str, &'a str),
+    Fetch(Side, &'a str),
+}
+
+pub fn image_source(change: &FileChange, side: Side) -> ImageSource<'_> {
+    let diff = &change.diff;
+    let (path, content) = match side {
+        Side::Before if diff.change == DiffChangeKind::Added => return ImageSource::Absent,
+        Side::After if diff.change == DiffChangeKind::Deleted => return ImageSource::Absent,
+        Side::Before => (diff.old_path.as_deref(), change.old_content()),
+        Side::After => (diff.new_path.as_deref(), change.new_content()),
+    };
+    let path = path.unwrap_or(change.path());
+    if extension(path) == "svg" && !diff.content_omitted && !content.is_empty() {
+        ImageSource::Inline(path, content)
+    } else {
+        ImageSource::Fetch(side, path)
+    }
+}
+
+pub fn check_image_size(size: usize) -> Result<(), &'static str> {
+    match size {
+        0 => Err("Empty image"),
+        1..=MAX_BINARY_REPLY_BYTES => Ok(()),
+        _ => Err("Exceeds the 8 MiB preview limit"),
+    }
+}
+
+pub async fn image_bytes(
+    calls: &PanelCalls,
+    run: &str,
+    side: Side,
+    path: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let (bytes, _) = calls
+        .bytes(side.request(run, path))
+        .await
+        .map_err(|error| {
+            if error.code.as_str() == "reply_too_large" {
+                "Exceeds the 8 MiB preview limit"
+            } else {
+                "Image unavailable"
+            }
+        })?;
+    check_image_size(bytes.len())?;
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +400,112 @@ mod tests {
     use super::*;
     use crate::services::checkout::decode_diff;
     use serde_json::json;
+
+    #[test]
+    fn image_revisions_follow_change_kind_and_original_paths() {
+        use ImageSource::*;
+        use Side::*;
+        let mut change = FileChange {
+            diff: decode_diff(json!({"change":"renamed","old_path":"old.png","new_path":"new.svg","is_binary": true})).unwrap(),
+        };
+        assert_eq!(image_source(&change, Before), Fetch(Before, "old.png"));
+        assert_eq!(image_source(&change, After), Fetch(After, "new.svg"));
+        change.diff.change = DiffChangeKind::Deleted;
+        assert_eq!(image_source(&change, After), Absent);
+        assert_eq!(image_source(&change, Before), Fetch(Before, "old.png"));
+        change.diff.change = DiffChangeKind::Added;
+        assert_eq!(image_source(&change, Before), Absent);
+        assert_eq!(image_source(&change, After), Fetch(After, "new.svg"));
+    }
+
+    #[test]
+    fn inline_svg_uses_each_snapshot_and_fetches_omitted_bytes() {
+        use crate::services::checkout::testing::diff_json;
+        let mut change = FileChange {
+            diff: decode_diff(diff_json(
+                "modified",
+                "icon.SVG",
+                Some("<svg/>"),
+                Some("<svg></svg>"),
+            ))
+            .unwrap(),
+        };
+        assert_eq!(
+            image_source(&change, Side::Before),
+            ImageSource::Inline("icon.SVG", "<svg/>")
+        );
+        assert_eq!(
+            image_source(&change, Side::After),
+            ImageSource::Inline("icon.SVG", "<svg></svg>")
+        );
+        change.diff.content_omitted = true;
+        assert_eq!(
+            image_source(&change, Side::Before),
+            ImageSource::Fetch(Side::Before, "icon.SVG")
+        );
+    }
+
+    #[test]
+    fn image_bytes_must_fit_a_mobile_binary_reply() {
+        assert!(check_image_size(0).is_err());
+        assert!(check_image_size(MAX_BINARY_REPLY_BYTES).is_ok());
+        assert!(check_image_size(MAX_BINARY_REPLY_BYTES + 1).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_replies_are_distinct_and_never_fall_back_to_the_worktree() {
+        use crate::services::checkout::testing::client;
+        use mobile_link::client::testing::{binary_reply, default_answer, err, ok, FakeDesk};
+        let desk = FakeDesk::new();
+        desk.answer(|request| {
+            if request.method != "request" {
+                return default_answer(request);
+            }
+            assert_eq!(request.params["path"], "/rpc/task-runs/run/binary-file");
+            let query = &request.params["query"];
+            let id = &request.id;
+            let answer = if query["relative_path"] == "a.png" {
+                binary_reply(id, 200, "image/png", b"current")
+            } else if query["diff_base_path"] == "a.png" {
+                binary_reply(id, 200, "image/png", b"original")
+            } else if query["diff_base_path"] == "huge.png" {
+                err(id, "reply_too_large", "too large")
+            } else if query["diff_base_path"] == "large-blob.png" {
+                binary_reply(id, 413, "application/octet-stream", b"")
+            } else {
+                assert_eq!(query, &json!({"diff_base_path":"legacy.png"}));
+                ok(
+                    id,
+                    json!({"status":400,"body":{"message":"relative_path required"}}),
+                )
+            };
+            vec![answer]
+        });
+        let calls = PanelCalls::new(client(&desk));
+        assert_eq!(
+            image_bytes(&calls, "run", Side::Before, "a.png")
+                .await
+                .unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            image_bytes(&calls, "run", Side::After, "a.png")
+                .await
+                .unwrap(),
+            b"current"
+        );
+        assert_eq!(
+            image_bytes(&calls, "run", Side::Before, "huge.png").await,
+            Err("Exceeds the 8 MiB preview limit")
+        );
+        assert_eq!(
+            image_bytes(&calls, "run", Side::Before, "large-blob.png").await,
+            Err("Exceeds the 8 MiB preview limit")
+        );
+        assert!(image_bytes(&calls, "run", Side::Before, "legacy.png")
+            .await
+            .is_err());
+    }
 
     #[test]
     fn hunks_keep_three_lines_of_context_and_git_headers() {

@@ -6,7 +6,7 @@
 
 #![cfg(unix)]
 
-use super::support::{shell_quoted, write_script};
+use super::support::bash_command;
 use std::time::Duration;
 
 use executors::{
@@ -63,6 +63,7 @@ done
 "#;
 
 struct Fixture {
+    command: String,
     dir: std::path::PathBuf,
     ready: tokio::net::TcpListener,
 }
@@ -71,10 +72,11 @@ impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("chro-hermes-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_script(&dir, "fake-hermes.sh", FAKE_HERMES);
+        let command = bash_command(&dir, "fake-hermes.sh", FAKE_HERMES);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         Self {
+            command,
             dir,
             ready: tokio::net::TcpListener::from_std(listener).unwrap(),
         }
@@ -82,10 +84,7 @@ impl Fixture {
 
     fn hermes(&self) -> Hermes {
         let mut hermes = Hermes::default();
-        hermes.cmd.base_command_override = Some(format!(
-            "bash {}",
-            shell_quoted(&self.dir.join("fake-hermes.sh"))
-        ));
+        hermes.cmd.base_command_override = Some(self.command.clone());
         hermes
     }
 

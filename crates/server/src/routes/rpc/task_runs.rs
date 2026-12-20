@@ -12,8 +12,8 @@ pub(crate) use server_contract::{
     TaskTranscriptResponse, UpdateGitRequest,
 };
 use server_contract::{
-    EditQueuedMessageRequest, ReorderSessionQueueRequest, TaskRunResolveFileQuery, TaskTurnsQuery,
-    TaskTurnsResponse, WriteTaskRunFileRequest,
+    EditQueuedMessageRequest, ReorderSessionQueueRequest, TaskRunBinaryFileQuery,
+    TaskRunResolveFileQuery, TaskTurnsQuery, TaskTurnsResponse, WriteTaskRunFileRequest,
 };
 use std::{path::PathBuf, time::Instant};
 
@@ -1101,23 +1101,55 @@ async fn probe_task_run_paths(
 async fn read_task_run_binary_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Query(query): Query<TaskRunFileQuery>,
+    Query(query): Query<TaskRunBinaryFileQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let id = resolve_task_run_id(state.pool(), &id).await?;
-    if query.relative_path.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "query parameter 'relative_path' is required".into(),
-        ));
-    }
     let run = TaskRun::get(state.pool(), id).await?;
-    let (worktree, candidates) = task_run_path_candidates(&state, &run).await?;
-    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    let service = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree));
-    let binary_file =
-        read_binary_resolving(&service, &query.relative_path, &candidate_refs).await?;
+    match (query.relative_path, query.diff_base_path) {
+        (Some(path), None) if !path.trim().is_empty() => {
+            let (worktree, candidates) = task_run_path_candidates(&state, &run).await?;
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let service = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree));
+            let binary_file = read_binary_resolving(&service, &path, &candidate_refs).await?;
+            stream_binary_response(binary_file, "no-cache", &headers).await
+        }
+        (None, Some(path))
+            if !path.trim().is_empty()
+                && !path.contains(['\\', '\0'])
+                && path.split('/').all(|part| !matches!(part, "" | "." | "..")) =>
+        {
+            use axum::http::header;
+            use git::DiffBlob;
+            use mobile_link::wire::MAX_BINARY_REPLY_BYTES;
 
-    stream_binary_response(binary_file, "no-cache", &headers).await
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            match state
+                .runtime()
+                .diff_base_blob(&run, path.into(), MAX_BINARY_REPLY_BYTES)
+                .await?
+            {
+                DiffBlob::Missing => Err(ApiError::NotFound),
+                DiffBlob::TooLarge => Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response()),
+                DiffBlob::Bytes(bytes) => Ok((
+                    [
+                        (header::CONTENT_TYPE, mime.as_ref()),
+                        (header::CACHE_CONTROL, "no-cache"),
+                        (
+                            header::CONTENT_SECURITY_POLICY,
+                            "sandbox; default-src 'none'",
+                        ),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    bytes,
+                )
+                    .into_response()),
+            }
+        }
+        _ => Err(ApiError::BadRequest(
+            "specify exactly one valid relative_path or diff_base_path".into(),
+        )),
+    }
 }
 
 /// Path-based asset endpoint for HTML preview. See `read_project_asset`.
@@ -1562,6 +1594,68 @@ mod turn_page_tests {
             assert_eq!(status, axum::http::StatusCode::OK);
             assert_eq!(body["project"]["id"], project.id.to_string());
             assert_eq!(body["project"]["is_general"], is_general);
+        }
+    }
+}
+
+#[cfg(test)]
+mod binary_file_tests {
+    use super::*;
+    use crate::{routes::api_router, test_support};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn diff_base_path_reads_the_branch_base_and_never_falls_back() {
+        let app = test_support::app().await;
+        let project = app.project("images").await;
+        let task = app.task(&project, "compare").await;
+        let root = std::path::Path::new(&project.git_repo_path);
+        let file = root.join("example.png");
+        std::fs::write(&file, b"old").unwrap();
+        test_support::git(root, &["add", "example.png"]);
+        test_support::git(root, &["commit", "-m", "base"]);
+        test_support::git(root, &["checkout", "-b", "topic"]);
+        std::fs::write(&file, b"changed").unwrap();
+        test_support::git(root, &["commit", "-am", "changed"]);
+        std::fs::write(root.join("new.png"), b"new").unwrap();
+        let mut run = TaskRun::new_local(task.id, None);
+        run.workspace_path = Some(project.git_repo_path.clone());
+        run.branch_name = Some("topic".into());
+        run.target_branch = Some("main".into());
+        run.insert(app.pool()).await.unwrap();
+        let fetch = |query: &str| {
+            let uri = format!("/rpc/task-runs/{}/binary-file?{query}", run.id);
+            api_router(app.state.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        };
+        for (query, expected) in [
+            ("diff_base_path=example.png", "old"),
+            ("relative_path=example.png", "changed"),
+        ] {
+            let response = fetch(query).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "image/png");
+            assert_eq!(response.headers()["cache-control"], "no-cache");
+            assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), expected);
+        }
+        assert_eq!(
+            fetch("diff_base_path=new.png").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        for query in [
+            "",
+            "diff_base_path=",
+            "diff_base_path=../example.png",
+            "diff_base_path=%2Fexample.png",
+            "relative_path=example.png&diff_base_path=example.png",
+        ] {
+            assert_eq!(
+                fetch(query).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
         }
     }
 }

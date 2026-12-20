@@ -124,6 +124,13 @@ impl CommitId {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffBlob {
+    Missing,
+    TooLarge,
+    Bytes(Vec<u8>),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum DiffTarget<'a> {
     Worktree {
@@ -952,6 +959,55 @@ impl GitService {
         let repo = self.open_repo(repo_path)?;
         let head = repo.head()?.target().ok_or(GitServiceError::HeadMissing)?;
         Ok(CommitId::new(head))
+    }
+
+    /// Look up one regular file in the old tree without reading the working
+    /// copy, interpreting pathspecs, or following links. Check size before loading.
+    pub fn diff_base_blob(
+        &self,
+        target: DiffTarget<'_>,
+        path: &Path,
+        limit: usize,
+    ) -> Result<DiffBlob, GitServiceError> {
+        if path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Ok(DiffBlob::Missing);
+        }
+        let (repo, oid) = match target {
+            DiffTarget::Worktree {
+                worktree_path,
+                base_commit,
+            } => (self.open_repo(worktree_path)?, base_commit.as_oid()),
+            DiffTarget::Commit {
+                repo_path,
+                commit_sha,
+            } => {
+                let repo = self.open_repo(repo_path)?;
+                // diff_commit compares a landed change to its first parent.
+                let parent = repo
+                    .find_commit(git2::Oid::from_str(commit_sha)?)?
+                    .parent_id(0)?;
+                (repo, parent)
+            }
+        };
+        let tree = repo.find_commit(oid)?.tree()?;
+        let entry = match tree.get_path(path) {
+            Ok(entry) if matches!(entry.filemode(), 0o100644 | 0o100755) => entry,
+            Ok(_) => return Ok(DiffBlob::Missing),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(DiffBlob::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        let (size, kind) = repo.odb()?.read_header(entry.id())?;
+        if kind != git2::ObjectType::Blob {
+            return Ok(DiffBlob::Missing);
+        }
+        if size > limit {
+            return Ok(DiffBlob::TooLarge);
+        }
+        let blob = repo.find_blob(entry.id())?;
+        Ok(DiffBlob::Bytes(blob.content().to_vec()))
     }
 
     pub fn get_diffs(
@@ -1813,6 +1869,53 @@ mod tests {
                 .unwrap();
         }
         (tmp, repo)
+    }
+
+    #[test]
+    fn diff_base_blob_reads_original_bytes_and_limits_size_before_copying() {
+        let (tmp, repo) = init_repo();
+        let git = GitService::new();
+        let sig = Signature::now("tester", "tester@example.com").unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        let blob = repo.blob(b"abc\0").unwrap();
+        builder.insert("old.png", blob, 0o100644).unwrap();
+        builder.insert("link.png", blob, 0o120000).unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let initial = repo.head().unwrap().peel_to_commit().unwrap();
+        let before = repo
+            .commit(None, &sig, &sig, "before", &tree, &[&initial])
+            .unwrap();
+        let parent = repo.find_commit(before).unwrap();
+        let landed = repo
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "remove",
+                &initial.tree().unwrap(),
+                &[&parent],
+            )
+            .unwrap()
+            .to_string();
+        fs::write(tmp.path().join("old.png"), b"new").unwrap();
+        for target in [
+            DiffTarget::Worktree {
+                worktree_path: tmp.path(),
+                base_commit: CommitId::new(before),
+            },
+            DiffTarget::Commit {
+                repo_path: tmp.path(),
+                commit_sha: &landed,
+            },
+        ] {
+            let read =
+                |name: &str, limit| git.diff_base_blob(target, Path::new(name), limit).unwrap();
+            assert_eq!(read("old.png", 4), DiffBlob::Bytes(b"abc\0".to_vec()));
+            assert_eq!(read("old.png", 3), DiffBlob::TooLarge);
+            for name in ["missing.png", "../old.png", "/old.png", "link.png"] {
+                assert_eq!(read(name, 4), DiffBlob::Missing);
+            }
+        }
     }
 
     #[test]

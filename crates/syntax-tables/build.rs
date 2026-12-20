@@ -1,7 +1,6 @@
 use std::{env, fs, path::PathBuf};
 
-// compile_tables.py reads this crate's external scanner source from the
-// Cargo registry; the dependency exists so Cargo downloads it.
+// The scanner is needed even in builds without compressed tables.
 use arborium_cmake as _;
 
 fn main() {

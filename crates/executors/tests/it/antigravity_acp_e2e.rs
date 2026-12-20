@@ -23,7 +23,7 @@ use log_types::{LogEntry, NormalizedEntry, NormalizedEntryType};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::write_script;
+use crate::support::bash_command;
 
 const FAKE_AGY: &str = r#"#!/usr/bin/env bash
 printf '%s\n' "$*" > "$FAKE_DIR/args"
@@ -76,6 +76,7 @@ done
 "#;
 
 struct Fixture {
+    command: String,
     dir: std::path::PathBuf,
 }
 
@@ -83,14 +84,13 @@ impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("chro-agy-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_script(&dir, "fake-agy.sh", FAKE_AGY);
-        Self { dir }
+        let command = bash_command(&dir, "fake-agy.sh", FAKE_AGY);
+        Self { command, dir }
     }
 
     fn agent(&self) -> Antigravity {
         let mut agent = Antigravity::default();
-        agent.cmd.base_command_override =
-            Some(self.dir.join("fake-agy.sh").to_string_lossy().into_owned());
+        agent.cmd.base_command_override = Some(self.command.clone());
         agent
     }
 

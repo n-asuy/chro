@@ -1336,6 +1336,8 @@ mod tests {
         area.read_with(cx, |area, _| assert_eq!(area.content(), "Title"));
     }
 
+    // This test drives the menu recorded by edit_menu::non_ios.
+    #[cfg(not(target_os = "ios"))]
     #[gpui::test]
     fn second_tap_on_focused_caret_presents_edit_menu_for_paste_and_select_all(
         cx: &mut TestAppContext,

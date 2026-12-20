@@ -22,6 +22,7 @@ pub mod check;
 pub mod diagram;
 pub mod dictation;
 pub mod edit_menu;
+pub mod image_viewer;
 pub mod media;
 pub mod native;
 pub mod notifications;

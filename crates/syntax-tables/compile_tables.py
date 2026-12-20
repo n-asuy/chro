@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 
 
@@ -79,15 +80,43 @@ const void *{namespace}(void) {{
     return source, namespace
 
 
-def cmake_scanner(registry, output, manifest):
+def snapshot_sources(manifest, directory, scanner_only):
+    """Resolve locked packages with Cargo and stage inputs before running any extractors."""
+    # Cargo exports flags for the outer target, but metadata probes the build host.
+    env = os.environ.copy()
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    metadata = json.loads(subprocess.check_output([
+        os.environ["CARGO"], "metadata", "--format-version=1", "--locked",
+        "--filter-platform", os.environ["HOST"],
+    ], env=env))
+    packages = {(p["name"], p["version"]): Path(p["manifest_path"]).parent
+                for p in metadata["packages"] if (p["source"] or "").startswith("registry+")}
+    for row in manifest:
+        package = row["package"]
+        if not row["compressed"] or (scanner_only and package != "arborium-cmake"):
+            continue
+        root = packages[package, row["version"]]
+        target = directory / package
+        headers = Path(row["parser"]).parent / "tree_sitter"
+        shutil.copytree(root / headers, target / headers)
+        if not scanner_only:
+            shutil.copyfile(root / row["parser"], target / row["parser"])
+        if package == "arborium-cmake":
+            shutil.copyfile(root / row["scanner"], target / row["scanner"])
+
+
+def verified_source(path, expected):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError(f"SHA-256 mismatch for {path}")
+    return data.decode("utf-8").replace("\r\n", "\n")
+
+
+def cmake_scanner(sources, output, manifest):
     """Initialize the pinned scanner's full state, including empty resets."""
     row = next(row for row in manifest if row["package"] == "arborium-cmake")
-    matches = list(registry.glob(f"*/{row['package']}-{row['version']}/{row['scanner']}"))
-    matches = [p for p in matches if hashlib.sha256(p.read_bytes()).hexdigest() == row["scanner_sha256"]]
-    if len(matches) != 1:
-        raise RuntimeError("Expected the checksum-verified CMake scanner source")
-    original = matches[0]
-    source = original.read_text()
+    original = sources / row["package"] / row["scanner"]
+    source = verified_source(original, row["scanner_sha256"])
     replacements = [
         ("  LINE_COMMENT,\n", "  LINE_COMMENT,\n  TOKEN_NONE,\n"),
         ("  return ts_malloc(sizeof(struct TreeSitterCMakeState));",
@@ -118,22 +147,23 @@ def main():
     parser.add_argument("--target-endian", choices=["little", "big"], required=True)
     args = parser.parse_args()
     manifest = json.loads(Path(__file__).with_name("grammars.json").read_text())
+    with tempfile.TemporaryDirectory(dir=args.output) as directory:
+        sources = Path(directory)
+        snapshot_sources(manifest, sources, args.scanner_only)
+        compile_tables(args, manifest, sources)
+
+
+def compile_tables(args, manifest, sources):
     compiler = json.loads(args.compiler)
-    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    registry = cargo_home / "registry/src"
-    report, files, wrappers = [], [str(cmake_scanner(registry, args.output, manifest))], []
+    report, files, wrappers = [], [str(cmake_scanner(sources, args.output, manifest))], []
     if args.scanner_only:
         (args.output / "files.json").write_text(json.dumps(files))
         return
     for row in manifest:
         if not row["compressed"]:
             continue
-        matches = list(registry.glob(f"*/{row['package']}-{row['version']}/{row['parser']}"))
-        matches = [p for p in matches if hashlib.sha256(p.read_bytes()).hexdigest() == row["sha256"]]
-        if len(matches) != 1:
-            raise RuntimeError("Expected the checksum-verified locked parser source: " + row["package"])
-        original = matches[0]
-        source = original.read_text()
+        original = sources / row["package"] / row["parser"]
+        source = verified_source(original, row["sha256"])
         spans = []
         for match in re.finditer(r"^static const (uint16_t|uint32_t|TSLexMode|TSLexerMode) (ts_\w+)((?:\[[^]\n]*\])+)\s*=\s*\{", source, re.M):
             end = source.index("\n};", match.end()) + 3

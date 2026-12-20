@@ -30,18 +30,18 @@ printf '%s\n' '{"type":"result","timestamp":"t","status":"success","stats":{"tot
 "#;
 
 #[cfg(unix)]
-use super::support::{drain, shell_quoted, write_script};
+use super::support::{bash_command, drain};
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn prompt_travels_over_stdin_and_transcript_normalizes() {
     let dir = std::env::temp_dir().join(format!("chro-gemini-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let fake = write_script(&dir, "fake-gemini.sh", FAKE_GEMINI);
+    let fake = bash_command(&dir, "fake-gemini.sh", FAKE_GEMINI);
     let argv_file = dir.join("argv.txt");
 
     let mut gemini = Gemini::default();
-    gemini.cmd.base_command_override = Some(shell_quoted(&fake));
+    gemini.cmd.base_command_override = Some(fake);
     let mut env = ExecutionEnv::new(RepoContext::new(dir.clone(), vec![]), false, String::new());
     env.insert("FAKE_ARGV_FILE", argv_file.to_string_lossy().into_owned());
 

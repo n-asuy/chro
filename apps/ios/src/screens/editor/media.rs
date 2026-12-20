@@ -98,6 +98,7 @@ pub struct ImageScreen {
     location: FileLocation,
     image: Load<LoadedImage>,
     zoom: f32,
+    viewer_failed: bool,
     _load: Task<()>,
 }
 
@@ -123,8 +124,22 @@ impl ImageScreen {
             location,
             image: Load::Loading,
             zoom: 1.,
+            viewer_failed: false,
             _load: load,
         }
+    }
+
+    fn fullscreen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Load::Loaded((image, _)) = &self.image else {
+            return;
+        };
+        if let Some(task) = crate::bridge::image_viewer::present(&image.bytes, false, window, cx) {
+            task.detach();
+            self.viewer_failed = false;
+        } else {
+            self.viewer_failed = true;
+        }
+        cx.notify();
     }
 }
 
@@ -231,7 +246,15 @@ impl Render for ImageScreen {
                                         cx.notify();
                                     }),
                                 ),
-                            ));
+                            ))
+                            .when(cfg!(target_os = "ios"), |header| {
+                                header.child(icon_button(
+                                    "image-fullscreen",
+                                    "maximize-2",
+                                    cx,
+                                    cx.listener(|this, _, window, cx| this.fullscreen(window, cx)),
+                                ))
+                            });
                     let fitted = img(image.clone())
                         .object_fit(ObjectFit::Contain)
                         .w(gpui::relative(zoom))
@@ -242,9 +265,17 @@ impl Render for ImageScreen {
                         .flex()
                         .flex_col()
                         .child(header)
+                        .when(self.viewer_failed, |body| {
+                            body.child(editor_status("Full-screen preview unavailable", true, cx))
+                        })
                         .child(
                             div()
                                 .id("image-viewport")
+                                .when(cfg!(target_os = "ios"), |view| {
+                                    view.on_click(cx.listener(|this, _, window, cx| {
+                                        this.fullscreen(window, cx)
+                                    }))
+                                })
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_scroll()

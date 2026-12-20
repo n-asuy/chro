@@ -40,17 +40,14 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_m
 "#;
 
 #[cfg(unix)]
-use super::support::{drain, shell_quoted, write_script};
+use super::support::{bash_command, drain};
 
 #[cfg(unix)]
 fn fake_grok(dir: &Path) -> (Grok, ExecutionEnv, PathBuf) {
-    let fake = write_script(dir, "fake-grok.sh", FAKE_GROK);
+    let fake = bash_command(dir, "fake-grok.sh", FAKE_GROK);
     let argv_file = dir.join(format!("argv-{}.txt", uuid::Uuid::new_v4()));
     let mut grok = Grok::default();
-    // The stand-in is a Bash transcript, not a binary under test. Invoke its
-    // interpreter explicitly so immediate execution on Linux overlayfs does
-    // not race a recently closed writable script inode (ETXTBSY).
-    grok.cmd.base_command_override = Some(format!("bash {}", shell_quoted(&fake)));
+    grok.cmd.base_command_override = Some(fake);
     let mut env = ExecutionEnv::new(
         RepoContext::new(dir.to_path_buf(), vec![]),
         false,

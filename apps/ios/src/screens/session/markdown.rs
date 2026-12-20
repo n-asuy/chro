@@ -3,6 +3,7 @@
 //! (desktop: components/markdown.tsx). Paths in code spans and links open once
 //! the desktop confirms they exist; a reply's images and Mermaid blocks are
 //! drawn by the screen that hosts the text (`ReplyHost`).
+use super::artifact::Kind;
 use super::colors::{alpha, ConversationColors};
 use super::find::{self, FindHighlight};
 use crate::services::conversation::links::{
@@ -108,16 +109,39 @@ pub struct ListItem {
 
 /// Parses `markdown` into blocks.
 pub fn parse(markdown: &str) -> Vec<Block> {
+    parse_with_artifacts(markdown).0
+}
+
+/// The second vector follows code blocks in reading order (including nested blocks).
+pub fn parse_with_artifacts(markdown: &str) -> (Vec<Block>, Vec<Option<Kind>>) {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut builder = Builder {
         frames: vec![Frame::Root(Vec::new())],
         ..Builder::default()
     };
-    for event in Parser::new_ext(markdown, options) {
+    let mut artifacts = Vec::new();
+    let mut content_end = 0;
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        match &event {
+            Event::Start(Tag::CodeBlock(_)) => content_end = range.start,
+            Event::Text(_) if builder.code.is_some() => content_end = range.end,
+            Event::End(TagEnd::CodeBlock) => {
+                // CommonMark also emits End at EOF or when a containing quote/list
+                // ends. Only a real closing fence extends past the final code text.
+                let kind = builder.code.as_ref().and_then(|(language, code)| {
+                    if code.trim().is_empty() || content_end >= range.end {
+                        return None;
+                    }
+                    Kind::language(language.as_deref()?)
+                });
+                artifacts.push(kind);
+            }
+            _ => {}
+        }
         builder.event(event);
     }
-    builder.finish()
+    (builder.finish(), artifacts)
 }
 
 /// What is being built: the blocks of the document or of an open container.
@@ -518,9 +542,10 @@ pub trait ReplyHost {
     fn open_path(&self, target: PathTarget, window: &mut Window, cx: &mut App);
     /// `![alt](source)`, on a line of its own.
     fn image(&self, id: &str, alt: &str, source: &str, cx: &App) -> AnyElement;
-    /// A Mermaid block; `raw` is its source as a code block shows it.
-    fn diagram(
+    /// A diagram (None for Mermaid) or an isolated static artifact.
+    fn preview(
         &self,
+        artifact: Option<Kind>,
         id: &str,
         source: &str,
         shows_source: bool,
@@ -557,7 +582,7 @@ pub fn rich_markdown(
     cx: &App,
 ) -> AnyElement {
     let id: SharedString = id.into();
-    let parsed = parse(markdown);
+    let (parsed, artifacts) = parse_with_artifacts(markdown);
     let unfinished_code = (extras.streaming && ends_in_open_fence(markdown))
         .then(|| code_block_count(&parsed).checked_sub(1))
         .flatten();
@@ -566,6 +591,7 @@ pub fn rich_markdown(
         ordinal: Cell::new(0),
         code_index: Cell::new(0),
         unfinished_code,
+        artifacts: &artifacts,
     };
     render.blocks(&id, &parsed, style, 12., cx)
 }
@@ -740,6 +766,7 @@ struct Render<'a> {
     ordinal: Cell<usize>,
     code_index: Cell<usize>,
     unfinished_code: Option<usize>,
+    artifacts: &'a [Option<Kind>],
 }
 
 impl Render<'_> {
@@ -847,12 +874,12 @@ impl Render<'_> {
                     find.active
                         .is_some_and(|active| (first..self.ordinal.get()).contains(&active))
                 });
+                let artifact = self.artifacts.get(index).copied().flatten();
+                let mermaid =
+                    is_diagram(language.as_deref()) && self.unfinished_code != Some(index);
                 match &self.extras.host {
-                    Some(host)
-                        if is_diagram(language.as_deref())
-                            && self.unfinished_code != Some(index) =>
-                    {
-                        host.diagram(id, text, shows_source, raw, cx)
+                    Some(host) if artifact.is_some() || mermaid => {
+                        host.preview(artifact, id, text, shows_source, raw, cx)
                     }
                     _ => div()
                         .w_full()
@@ -1342,6 +1369,26 @@ mod tests {
             [Piece::Image(_), Piece::Text(_)]
         ));
         assert_eq!(text_nodes(&blocks).len(), 2, "the image is no text node");
+    }
+
+    #[test]
+    fn artifacts_require_a_real_close_even_when_streaming_stops() {
+        let source =
+            "~~~HTML title\r\n<p>Hello</p>\r\n~~~\r\n\n> ```svg\n> <svg/>\n\n````svg\n<svg/>\n```";
+        let (_, kinds) = parse_with_artifacts(source);
+        assert_eq!(kinds, [Some(Kind::Html), None, None]);
+        let (_, kinds) = parse_with_artifacts(&format!("{source}`"));
+        assert_eq!(kinds, [Some(Kind::Html), None, Some(Kind::Svg)]);
+    }
+
+    #[test]
+    fn artifact_markup_never_becomes_a_workspace_path_or_markdown_image() {
+        let (blocks, kinds) = parse_with_artifacts(
+            "- ```sVg\n  <svg><image href='file:///private/a'/></svg>\n  ```\n\n```htmlx\na\n```\n\n![cat](cat.png)",
+        );
+        assert_eq!(kinds, [Some(Kind::Svg), None]);
+        assert_eq!(image_sources(&blocks), ["cat.png"]);
+        assert!(path_candidates(&blocks).is_empty());
     }
 
     #[test]

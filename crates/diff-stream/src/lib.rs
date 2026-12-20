@@ -97,7 +97,7 @@ pub enum BaseSource {
 }
 
 impl BaseSource {
-    fn resolve(&self, git_service: &GitService) -> Result<CommitId, GitServiceError> {
+    pub fn resolve(&self, git_service: &GitService) -> Result<CommitId, GitServiceError> {
         match self {
             BaseSource::Fixed(commit) => Ok(*commit),
             BaseSource::Session {

@@ -3,6 +3,7 @@
 //! prompts pinned while their replies scroll, and under it the notices, the
 //! pending approval and the composer row.
 mod approvals;
+pub mod artifact;
 mod colors;
 mod composer;
 pub mod find;

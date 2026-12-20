@@ -536,7 +536,7 @@ pub(in crate::shell) fn conversation_links(
             let Some(value) = content.get(span.range.clone()) else {
                 continue;
             };
-            links.extend(bare_external_links(value, span.range.start));
+            links.extend(bare_prose_links(value, span.range.start));
         }
     }
     links
@@ -557,6 +557,163 @@ pub(super) fn span_carries_prose(kind: parser::SpanKind) -> bool {
             | SpanKind::HighlightText
             | SpanKind::TemplateText
     )
+}
+
+/// Keep external addresses intact even when their paths look like local files.
+/// File tokens also allow Windows separators and Japanese range punctuation
+/// separates adjacent filenames.
+pub(super) fn bare_prose_links(text: &str, base: usize) -> Vec<ConversationLink> {
+    let mut links = bare_external_links(text, base);
+    let external_count = links.len();
+    let mut start = 0;
+    for (end, separator) in text
+        .match_indices(|ch| ch != '\\' && ends_bare_address(ch))
+        .chain(std::iter::once((text.len(), "")))
+    {
+        let token = text[start..end].trim_start_matches(['(', '[', '\'']);
+        start = end + separator.len();
+        let begin = base + end - token.len();
+        if token.len() > 2048 || !token.contains(['.', '/', '\\', ':', '#']) {
+            continue;
+        }
+        let candidate = trim_bare_address_tail(token);
+        let hit_range = begin..begin + candidate.len();
+        let external = &links[..external_count];
+        let next = external.partition_point(|link| link.hit_range.end <= begin);
+        if external
+            .get(next)
+            .is_some_and(|link| ranges_overlap(&link.hit_range, &hit_range))
+        {
+            continue;
+        }
+        if let Some(path) = bare_file_target(candidate) {
+            links.push(ConversationLink {
+                hit_range,
+                action: ConversationLinkAction::File(path),
+            });
+        }
+    }
+    if external_count > 0 && links.len() > external_count {
+        links.sort_unstable_by_key(|link| link.hit_range.start);
+    }
+    links
+}
+
+fn decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The probe understands :line[:column]. Keep the entire range clickable
+/// while opening its start, including for GitHub-style fragments.
+fn bare_file_position(value: &str) -> Option<(&str, &str, Option<&str>)> {
+    fn position(value: &str, separator: char) -> Option<(&str, Option<&str>)> {
+        let (line, column) = match value.split_once(separator) {
+            Some((line, column)) if decimal(column) => (line, Some(column)),
+            _ => (value, None),
+        };
+        decimal(line).then_some((line, column))
+    }
+
+    if let Some((path, fragment)) = value.rsplit_once("#L") {
+        let start = match fragment.split_once("-L") {
+            Some((start, end)) => {
+                position(end, 'C')?;
+                start
+            }
+            None => fragment,
+        };
+        let (line, column) = position(start, 'C')?;
+        return Some((path, line, column));
+    }
+    let start = match value.rsplit_once('-') {
+        Some((start, end))
+            if start.rsplit_once(':').is_some_and(|(_, n)| decimal(n))
+                && position(end, ':').is_some() =>
+        {
+            start
+        }
+        _ => value,
+    };
+    let (head, last) = start.rsplit_once(':')?;
+    if !decimal(last) {
+        return None;
+    }
+    match head.rsplit_once(':') {
+        Some((path, line)) if decimal(line) => Some((path, line, Some(last))),
+        _ => Some((head, last, None)),
+    }
+}
+
+fn bare_file_target(value: &str) -> Option<String> {
+    if value.len() > 512
+        || [
+            "www.",
+            "tel:",
+            "mailto:",
+            "data:audio/",
+            "data:image/",
+            "data:video/",
+        ]
+        .iter()
+        .any(|prefix| {
+            value
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
+    {
+        return None;
+    }
+    // A timestamp's date and hour can look like a filename with a position.
+    if value.as_bytes().get(10) == Some(&b'T')
+        && (chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+            || chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    {
+        return None;
+    }
+    if let Some((path, line, column)) = bare_file_position(value) {
+        if !safe_conversation_file_path(path) {
+            return None;
+        }
+        let mut target = normalize_conversation_file_path_href(path);
+        target.push(':');
+        target.push_str(line);
+        if let Some(column) = column {
+            target.push(':');
+            target.push_str(column);
+        }
+        return Some(target);
+    }
+    if value.contains(['/', '\\']) {
+        return looks_like_conversation_file_path(value)
+            .then(|| normalize_conversation_file_path_href(value));
+    }
+    let (stem, ext) = value.rsplit_once('.')?;
+    // Calls (including foo.bar(...) and foo.bar()) cannot have a plain
+    // extension. Numeric suffixes and mixed-case member names are prose.
+    if stem.is_empty()
+        || ext.is_empty()
+        || decimal(ext)
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || (ext.bytes().any(|b| b.is_ascii_lowercase())
+            && ext.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
+        || !safe_conversation_file_path(value)
+    {
+        return None;
+    }
+    const KNOWN: &str = "
+        7zipx accdb asarpack asciidoc backup backupdb bundle ccproj cdrdao code-workspace
+        config debugin deploy design docbook dockerfile dockerignore editorconfig eslintignore
+        gitattributes gitignore gitkeep gradle graphqls ignore ipynb keychain keynote licensee
+        lockfile markdown markup matlab mkdocs models module msstyle notebook npmignore output
+        packageinfo parquet pickle plistx policy postcssrc prettierignore projectfile python
+        readme review robots schema search series settingsjson shader sqlite sqlite3 storyboard
+        styles system target terraform update vertex webapp webdoc webpackrc widget workspace
+        xcodeproj yarnlock";
+    (ext.len() <= 4
+        || KNOWN
+            .split_ascii_whitespace()
+            .any(|s| ext.eq_ignore_ascii_case(s)))
+    .then(|| normalize_conversation_file_path_href(value))
 }
 
 /// Addresses written out in prose — `https://…`, `www.…`, `user@host.tld` —
@@ -644,6 +801,8 @@ fn ends_bare_address(character: char) -> bool {
                 | '；'
                 | '…'
                 | '・'
+                | '〜'
+                | '～'
         )
 }
 
@@ -809,9 +968,8 @@ pub(in crate::shell) fn looks_like_line_column_autolink(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '.' | '-'))
 }
 
-pub(in crate::shell) fn looks_like_conversation_file_path(value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty()
+fn safe_conversation_file_path(value: &str) -> bool {
+    !(value.is_empty()
         || value.len() > 512
         || value
             .chars()
@@ -820,8 +978,12 @@ pub(in crate::shell) fn looks_like_conversation_file_path(value: &str) -> bool {
         || value.contains("://")
         || value.starts_with('#')
         || matches!(value, "/" | "//")
-        || has_unsupported_conversation_link_scheme(value)
-    {
+        || has_unsupported_conversation_link_scheme(value))
+}
+
+pub(in crate::shell) fn looks_like_conversation_file_path(value: &str) -> bool {
+    let value = value.trim();
+    if !safe_conversation_file_path(value) {
         return false;
     }
     if value.contains('/') || value.contains('\\') {
@@ -1128,6 +1290,79 @@ mod transcript_regressions {
             })
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    #[test]
+    fn bare_files_keep_prose_ranges_and_probe_the_start_position() {
+        let source = concat!(
+            "資料：20261219_SMB向け提案資料_ワイヤー_v4.html（20261219_表紙_清書.html）",
+            "：report.md、a.webp〜b.webp～「見本_01.webp」・src/main.rs:42:5。",
+            "foo/bar.ts#L10C2 (notes.markdown), app.config! data.sqlite3 ",
+            "README:12-15:4 test.rs#L4C2-L7C3 src/Makefile dir\\file a.code-workspace",
+        );
+        let found = bare_prose_links(source, 3)
+            .into_iter()
+            .map(|link| {
+                let ConversationLinkAction::File(target) = link.action else {
+                    panic!("expected a file")
+                };
+                let label = &source[link.hit_range.start - 3..link.hit_range.end - 3];
+                (label, target)
+            })
+            .collect::<Vec<_>>();
+        let expected = [
+            "20261219_SMB向け提案資料_ワイヤー_v4.html",
+            "20261219_表紙_清書.html",
+            "report.md",
+            "a.webp",
+            "b.webp",
+            "見本_01.webp",
+            "src/main.rs:42:5",
+            "foo/bar.ts#L10C2",
+            "notes.markdown",
+            "app.config",
+            "data.sqlite3",
+            "README:12-15:4",
+            "test.rs#L4C2-L7C3",
+            "src/Makefile",
+            "dir\\file",
+            "a.code-workspace",
+        ];
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for ((label, path), expected) in found.into_iter().zip(expected) {
+            assert_eq!(label, expected);
+            let target = match label {
+                "foo/bar.ts#L10C2" => "foo/bar.ts:10:2",
+                "README:12-15:4" => "README:12",
+                "test.rs#L4C2-L7C3" => "test.rs:4:2",
+                _ => label,
+            };
+            assert_eq!(path, target);
+        }
+    }
+
+    #[test]
+    fn bare_files_skip_addresses_and_non_paths() {
+        let source = concat!(
+            "v1.2 1.5 foo.1 foo.bar() foo.x(...) obj.getValue obj.aB foo.something ",
+            "data:image/png;base64,... DATA:VIDEO/mp4 data:audio/wav TEL:123 ",
+            "ftp://example.com/a.html 2026-12-20T00:24:50 2026-12-20T00:24:50+09:00 ",
+            "https://example.com/a.html www.example.com user@example.com mailto:a@b.com",
+        );
+        let links = bare_prose_links(source, 0);
+        assert_eq!(links.len(), 4, "{links:?}");
+        assert!(links
+            .iter()
+            .all(|link| matches!(link.action, ConversationLinkAction::External(_))));
+    }
+
+    #[test]
+    fn bare_files_share_prose_rules_with_vault_spans() {
+        let source = "資料：report.md。\n\n```\nignore.html\n```";
+        let document = parser::parse_vault_document(source);
+        let links = conversation_links(&document, source);
+        assert_eq!(links.len(), 1);
+        assert_eq!(&source[links[0].hit_range.clone()], "report.md");
     }
 
     #[test]

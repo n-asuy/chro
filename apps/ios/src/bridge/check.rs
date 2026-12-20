@@ -5,6 +5,7 @@
 //!
 //!     web           an app-served page in a web view; its title and message are shown above it
 //!     diagram       a Mermaid diagram drawn off screen, shown as an image
+//!     artifact      a static HTML preview with embedded SVG, tap to mark up
 //!     photos        the photo picker; what was picked is listed
 //!     dictation     dictates (`-ChroAudioInput`) into a draft with the composer's controls
 //!     notification  asks to notify, then posts a notification
@@ -28,6 +29,7 @@ use std::time::Duration;
 pub enum BridgeCheck {
     Web,
     Diagram,
+    Artifact,
     Photos,
     Dictation,
     Notification,
@@ -38,6 +40,7 @@ impl BridgeCheck {
         Some(match name {
             "web" => Self::Web,
             "diagram" => Self::Diagram,
+            "artifact" => Self::Artifact,
             "photos" => Self::Photos,
             "dictation" => Self::Dictation,
             "notification" => Self::Notification,
@@ -54,6 +57,9 @@ pub fn run(check: BridgeCheck, shell: &Shell, window: &mut Window, cx: &mut App)
             .new(|cx| WebCheck::new(sheets.clone(), window, cx))
             .into(),
         BridgeCheck::Diagram => cx.new(|cx| DiagramCheck::new(sheets.clone(), cx)).into(),
+        BridgeCheck::Artifact => cx
+            .new(|cx| DiagramCheck::artifact(sheets.clone(), cx))
+            .into(),
         BridgeCheck::Photos => cx
             .new(|cx| PhotosCheck::new(sheets.clone(), window, cx))
             .into(),
@@ -208,6 +214,34 @@ struct DiagramCheck {
 }
 
 impl DiagramCheck {
+    fn artifact(sheets: Entity<crate::shell::Sheets>, cx: &mut Context<Self>) -> Self {
+        use crate::screens::session::artifact::{draw, Kind};
+        let sample = r##"<style>body{margin:0;padding:24px;background:#142e34;color:white;font:18px -apple-system}</style>
+            <strong>Chro · HTML + SVG</strong>
+            <svg viewBox="0 0 340 112"><path d="M0 96 L70 54 L145 73 L230 21 L332 44" fill="none" stroke="#85f0c8" stroke-width="5"/></svg>
+            <script>document.body.remove()</script>"##;
+        let drawn = draw(Kind::Html, sample.into(), cx);
+        let drawing = cx.spawn(async move |this, cx| {
+            let state = drawn
+                .await
+                .ok_or_else(|| "Preview failed".to_owned())
+                .and_then(|diagram| {
+                    diagram
+                        .image(3.)
+                        .map(|image| Some((image, diagram.width, diagram.height)))
+                });
+            let _ = this.update(cx, |this, cx| {
+                this.state = state;
+                cx.notify();
+            });
+        });
+        Self {
+            sheets,
+            state: Ok(None),
+            _drawing: drawing,
+        }
+    }
+
     fn new(sheets: Entity<crate::shell::Sheets>, cx: &mut Context<Self>) -> Self {
         let renderer = DiagramRenderer::shared(cx);
         let request = DiagramRequest {
@@ -245,12 +279,25 @@ impl Render for DiagramCheck {
                 .flex_col()
                 .child(line(format!("{width:.0} × {height:.0} pt"), cx))
                 .child(
-                    div().px(px(16.)).child(
-                        img(image.clone())
-                            .w_full()
-                            .h(px(220.))
-                            .object_fit(ObjectFit::Contain),
-                    ),
+                    div()
+                        .id("review-preview")
+                        .on_click({
+                            let image = image.clone();
+                            move |_, window, cx| {
+                                if let Some(task) =
+                                    super::image_viewer::present(&image.bytes, false, window, cx)
+                                {
+                                    task.detach();
+                                }
+                            }
+                        })
+                        .px(px(16.))
+                        .child(
+                            img(image.clone())
+                                .w_full()
+                                .h(px(220.))
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
                 .into_any_element(),
         };

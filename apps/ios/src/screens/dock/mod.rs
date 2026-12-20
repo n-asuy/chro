@@ -4,6 +4,7 @@
 //! active desktop, the shell's sheets and toasts, the navigator, the device's
 //! settings and the dock's memory. The app builds one per connected desktop;
 //! other screens open the dock with `present`.
+mod localhost;
 mod memory;
 
 pub use memory::{DockMemory, PendingDelete, SearchState, TreeView};
@@ -150,10 +151,16 @@ pub enum DockPanel {
     Files,
     Search,
     SourceControl,
+    Localhost,
 }
 
 impl DockPanel {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Search, Self::SourceControl];
+    pub const ALL: [Self; 4] = [
+        Self::Files,
+        Self::Search,
+        Self::SourceControl,
+        Self::Localhost,
+    ];
     /// The last panel shown, like the desktop's right-dock store.
     pub const STORAGE_KEY: &'static str = "chro.dock.panel";
 
@@ -162,6 +169,7 @@ impl DockPanel {
             Self::Files => "filetree",
             Self::Search => "search",
             Self::SourceControl => "source-control",
+            Self::Localhost => "localhost",
         }
     }
 
@@ -174,12 +182,14 @@ impl DockPanel {
             Self::Files => "Files",
             Self::Search => "Search files",
             Self::SourceControl => "Source Control",
+            Self::Localhost => "Localhost preview",
         }
     }
 
     /// The selected glyph is drawn at stroke 2, the others at 1.5.
     fn icon(self, selected: bool) -> &'static str {
         match (self, selected) {
+            (Self::Localhost, _) => "globe",
             (Self::Files, true) => "folder-tree",
             (Self::Files, false) => "folder-tree-sw1_5",
             (Self::Search, true) => "search",
@@ -257,6 +267,7 @@ pub struct DockSheet {
     files: Option<AnyView>,
     search: Option<AnyView>,
     source_control: Option<AnyView>,
+    localhost: Option<AnyView>,
 }
 
 impl DockSheet {
@@ -278,6 +289,7 @@ impl DockSheet {
             files: None,
             search: None,
             source_control: None,
+            localhost: None,
         }
     }
 
@@ -286,6 +298,9 @@ impl DockSheet {
     }
 
     fn select(&mut self, panel: DockPanel, cx: &mut Context<Self>) {
+        if panel != DockPanel::Localhost {
+            self.localhost = None;
+        }
         self.selection = panel;
         self.panels
             .defaults
@@ -296,11 +311,15 @@ impl DockSheet {
     fn panel_view(&mut self, cx: &mut Context<Self>) -> AnyView {
         let (panels, context) = (self.panels.clone(), self.context.clone());
         let slot = match self.selection {
+            DockPanel::Localhost => &mut self.localhost,
             DockPanel::Files => &mut self.files,
             DockPanel::Search => &mut self.search,
             DockPanel::SourceControl => &mut self.source_control,
         };
         slot.get_or_insert_with(|| match self.selection {
+            DockPanel::Localhost => cx
+                .new(|cx| localhost::Preview::new(panels.calls.client().clone(), cx))
+                .into(),
             DockPanel::Files => cx
                 .new(|cx| crate::screens::files::FilesPanel::new(panels, context, cx))
                 .into(),

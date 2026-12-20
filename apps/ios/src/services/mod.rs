@@ -11,6 +11,7 @@ pub mod editor;
 pub mod files;
 pub mod flags;
 pub mod gallery;
+pub mod localhost;
 pub mod model;
 pub mod onboarding;
 pub mod pairing;

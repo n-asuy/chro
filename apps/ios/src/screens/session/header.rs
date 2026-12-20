@@ -123,6 +123,10 @@ impl SessionScreen {
             )
             .child(title_area)
             .child(
+                header_button("session-artifacts", "file-text", 19., cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_artifacts(cx))),
+            )
+            .child(
                 header_button("find-in-conversation", "search", 19., cx)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx))),
             )

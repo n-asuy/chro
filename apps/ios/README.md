@@ -25,6 +25,31 @@ retired SwiftUI app until this app has shipped.
 - `scripts`: packaging, the simulator runner, TestFlight and the asset
   generators.
 
+## Review a session on iPhone
+
+Open the artifacts list in the conversation header to find edited files,
+images and markup in loaded messages. Load older messages to extend the list.
+Completed `html`, `htm` and `svg` fences have a static preview. Scripts and
+external resources are blocked. Use Source for the original code.
+
+Expand a preview and tap the pencil, or tap a chat photo to mark it up.
+Attach adds a PNG to the current draft without sending it. The editor's
+image viewer offers sharing and saving without attaching to a conversation.
+In a run diff, use Before and After or Split to compare image revisions.
+
+### Preview a desktop development server
+
+Start a trusted HTTP development server on 127.0.0.1 and launch the desktop
+process with `CHRO_MOBILE_PREVIEW_PORT=5173` (substitute its port, 1024–65535).
+This gives **all paired phones** GET access to that port, including paths
+outside the current project. Only select a server whose contents you intend
+to share. Restart Chro without the variable to disable sharing.
+
+Open the globe tab in the iPhone dock and tap Open preview. Serve HTML at
+`/` with local assets up to 8 MiB each. The preview blocks redirects and
+external assets and restricts top-level navigation to the root page. Use
+Reload after edits. WebSocket hot reload is unavailable.
+
 ## Build inputs
 
 - `apps/desktop/Cargo.toml`: `build.rs` reads its explicit `[package]`

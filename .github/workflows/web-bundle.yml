@@ -14,6 +14,10 @@ name: Web Bundle
 on:
   workflow_call:
     inputs:
+      runner_labels:
+        description: JSON runner labels for Check (releases use WEB_BUNDLE_RUNNER)
+        type: string
+        default: ""
       version:
         description: Release version stamped into build.json (the release tag)
         required: true
@@ -34,11 +38,11 @@ env:
 
 jobs:
   build:
-    # WEB_BUNDLE_RUNNER (labels as JSON) moves the build to a self-hosted
-    # runner; unset, it runs on a hosted one. The hosted runner's 16 GB cannot
+    # Check passes its private Spark labels. Releases keep their own pool.
+    # The hosted runner's 16 GB cannot
     # hold the grammar C build: the Lean parser alone takes about 19 GB to
     # compile, and the whole build peaks near 44 GB.
-    runs-on: ${{ vars.WEB_BUNDLE_RUNNER && fromJSON(vars.WEB_BUNDLE_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ fromJSON(inputs.runner_labels || vars.WEB_BUNDLE_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 90
     steps:
       - name: Require a release version
@@ -99,7 +103,13 @@ jobs:
 
       - name: Build host-web (release wasm)
         working-directory: apps/web
-        run: cargo build --locked --release --target wasm32-unknown-unknown -p host-web
+        env:
+          # Check's 40 GiB Spark containers have less headroom than the
+          # 56 GiB release pool. Limit concurrent grammar compilations.
+          CHECK_RUNNER: ${{ inputs.runner_labels != '' }}
+        run: |
+          if [ "$CHECK_RUNNER" = true ]; then export CARGO_BUILD_JOBS=2; fi
+          cargo build --locked --release --target wasm32-unknown-unknown -p host-web
 
       - name: Install the wasm-bindgen CLI matching apps/web/Cargo.lock
         working-directory: ${{ runner.temp }}

@@ -1181,6 +1181,8 @@ mod tests {
         assert_eq!(submitted.borrow().as_deref(), Some("自由記述の回答"));
     }
 
+    // This test drives the menu recorded by edit_menu::non_ios.
+    #[cfg(not(target_os = "ios"))]
     #[gpui::test]
     fn second_tap_on_focused_caret_opens_edit_menu_and_pastes(cx: &mut TestAppContext) {
         cx.update(crate::theme::Theme::install_for_tests);

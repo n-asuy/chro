@@ -227,6 +227,7 @@ routes! {
     AUTOMATION_RUN = Post "/rpc/automations/:id/run";
     AUTOMATION_READ = Post "/rpc/automations/:id/read";
     // System.
+    LOCALHOST_PREVIEW = Get "/rpc/localhost-preview";
     CLI_STATUS = Get "/rpc/cli-status";
     FLAGS_REGISTRY = Get "/rpc/flags/registry";
 }

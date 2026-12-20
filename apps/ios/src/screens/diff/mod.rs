@@ -2,6 +2,7 @@
 //! totals, Unified / Split, Collapse All, and a card per file. Cards start
 //! collapsed; the file the dock asked for opens and scrolls into view.
 mod bodies;
+mod images;
 
 pub use bodies::{code_diff, prose_diff, DiffLayout};
 
@@ -13,9 +14,10 @@ use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::code_palette::CodePalette;
 use crate::ui::{icon, icon_button, nav_bar};
 use gpui::{
-    div, img, prelude::*, px, App, Context, Image, ImageFormat, IntoElement, ScrollHandle,
-    SharedString, Task, Window,
+    div, prelude::*, px, App, Context, Image, ImageFormat, IntoElement, ScrollHandle, SharedString,
+    Task, Window,
 };
+use images::Preview;
 use server_contract::DiffChangeKind;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -24,20 +26,13 @@ use std::sync::Arc;
 /// Opening more than this many cards at once is left to the user (DIFF_EXPAND_BATCH_SIZE).
 const EXPAND_BATCH: usize = 20;
 
-/// What an image card shows.
-#[derive(Clone)]
-enum Preview {
-    Loading,
-    Image(Arc<Image>),
-    Failed,
-}
-
 pub struct DiffScreen {
     panels: Rc<Panels>,
     session_id: String,
     focus_path: Option<String>,
     project_id: Option<String>,
-    changes: Option<Vec<FileChange>>,
+    changes: Option<Rc<Vec<FileChange>>>,
+    run_id: String,
     expanded: HashSet<String>,
     layout: DiffLayout,
     failure: Option<String>,
@@ -60,6 +55,7 @@ impl DiffScreen {
             focus_path,
             project_id: None,
             changes: None,
+            run_id: String::new(),
             expanded: HashSet::new(),
             layout: DiffLayout::Unified,
             failure: None,
@@ -78,10 +74,20 @@ impl DiffScreen {
             let project = project_of(&panels, &session_id).await;
             this.update(cx, |this, _| this.project_id = project).ok();
             while updates.recv().await.is_some() {
-                let loaded = panels.source_control.run_diff(&session_id).await;
+                // Pin both image requests to the run that produced this snapshot.
+                let loaded = async {
+                    let run = panels.calls.run(&session_id).await?;
+                    let changes = panels.calls.diff_snapshot(&run.id, false).await?;
+                    Ok::<_, crate::api::ApiError>((run.id, changes))
+                }
+                .await;
                 let alive = this.update(cx, |this, cx| {
                     match loaded {
-                        Ok(loaded) => {
+                        Ok((run_id, loaded)) => {
+                            this.failure = None;
+                            this.run_id = run_id;
+                            // The base can move even when the new file signature is unchanged.
+                            this.previews.clear();
                             // Files that disappeared lose their open state; nothing else reopens.
                             let paths: HashSet<String> =
                                 loaded.iter().map(|c| c.path().to_owned()).collect();
@@ -97,7 +103,7 @@ impl DiffScreen {
                                     this.scroll.scroll_to_top_of_item(index);
                                 }
                             }
-                            this.changes = Some(loaded);
+                            this.changes = Some(Rc::new(loaded));
                         }
                         Err(error) => this.failure = Some(error.message),
                     }
@@ -113,46 +119,10 @@ impl DiffScreen {
     fn toggle(&mut self, path: &str, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_owned());
-            self.load_preview(path, cx);
+        } else {
+            self.previews.remove(path);
         }
         cx.notify();
-    }
-
-    fn load_preview(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(change) = self
-            .changes
-            .as_ref()
-            .and_then(|c| c.iter().find(|c| c.path() == path))
-        else {
-            return;
-        };
-        if !diff::is_image(path)
-            || change.diff.change == DiffChangeKind::Deleted
-            || self.previews.contains_key(path)
-        {
-            return;
-        }
-        self.previews.insert(path.to_owned(), Preview::Loading);
-        let (panels, scope, path) = (
-            self.panels.clone(),
-            CheckoutScope::Run(self.session_id.clone()),
-            path.to_owned(),
-        );
-        cx.spawn(async move |this, cx| {
-            let loaded = panels.source_control.file_data(&scope, &path).await;
-            this.update(cx, |this, cx| {
-                let preview = match loaded {
-                    Ok((bytes, _)) => {
-                        image_of(&path, bytes).map_or(Preview::Failed, Preview::Image)
-                    }
-                    Err(_) => Preview::Failed,
-                };
-                this.previews.insert(path, preview);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn open(&self, path: &str, window: &mut Window, cx: &mut App) {
@@ -255,11 +225,9 @@ impl DiffScreen {
                         cx.listener(move |this, _, _, cx| {
                             if this.expanded.is_empty() {
                                 this.expanded = first.iter().cloned().collect();
-                                for path in first.clone() {
-                                    this.load_preview(&path, cx);
-                                }
                             } else {
                                 this.expanded.clear();
+                                this.previews.clear();
                             }
                             cx.notify();
                         }),
@@ -323,7 +291,13 @@ impl DiffScreen {
                             .child(path.clone())
                             .map(|row| {
                                 if image {
-                                    row.child("Binary")
+                                    row.child(match change.diff.change {
+                                        DiffChangeKind::Added => "Added",
+                                        DiffChangeKind::Deleted => "Deleted",
+                                        DiffChangeKind::Renamed => "Renamed",
+                                        DiffChangeKind::Copied => "Copied",
+                                        _ => "Image",
+                                    })
                                 } else {
                                     row.child(
                                         div()
@@ -349,7 +323,11 @@ impl DiffScreen {
             });
         let body = expanded.then(|| {
             let content = if image {
-                self.image_body(change, cx).into_any_element()
+                let preview = self
+                    .previews
+                    .entry(path.clone())
+                    .or_insert_with(|| Preview::load(&self.panels.calls, &self.run_id, change, cx));
+                preview.body(&path, self.layout, cx)
             } else if builds && diff::is_prose(&path) && !change.diff.is_binary {
                 prose_diff(old, new, self.layout, cx).into_any_element()
             } else if builds {
@@ -367,42 +345,6 @@ impl DiffScreen {
             .border_color(p.border)
             .child(header)
             .children(body)
-    }
-
-    /// ImageDiffPreview: the new image, letterboxed on the tonal background.
-    fn image_body(&self, change: &FileChange, cx: &App) -> impl IntoElement {
-        let p = cx.palette().clone();
-        if change.diff.change == DiffChangeKind::Deleted {
-            return note("Binary file deleted.", true, cx).into_any_element();
-        }
-        let content = match self
-            .previews
-            .get(change.path())
-            .cloned()
-            .unwrap_or(Preview::Loading)
-        {
-            Preview::Loading => fluid_ui::spinner::spinner(p.t300, 16.).into_any_element(),
-            Preview::Failed => div()
-                .text_style(TextStyle::new(12.))
-                .text_color(p.t300)
-                .child("Failed to load image preview.")
-                .into_any_element(),
-            Preview::Image(image) => img(image)
-                .max_w_full()
-                .max_h(px(400.))
-                .border_1()
-                .border_color(p.border)
-                .rounded(px(4.))
-                .into_any_element(),
-        };
-        div()
-            .w_full()
-            .p(px(24.))
-            .bg(p.bg90)
-            .flex()
-            .justify_center()
-            .child(content)
-            .into_any_element()
     }
 }
 

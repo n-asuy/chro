@@ -1,5 +1,7 @@
 //! The session screen's sheets: References, the branch chip's facts, and the
 //! message navigator.
+mod artifacts;
+
 use super::colors::alpha;
 use super::SessionScreen;
 use crate::services::conversation::{Reference, ReferencesState};

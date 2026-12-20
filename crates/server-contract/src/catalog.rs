@@ -738,7 +738,7 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     TypedRouteBinding {
         method: HttpMethod::Get,
         path: "/rpc/task-runs/:id/binary-file",
-        request_type: "TaskRunFileQuery",
+        request_type: "TaskRunBinaryFileQuery",
         response_type: "TaskRunBinaryFileResponse",
     },
     TypedRouteBinding {

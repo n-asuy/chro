@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.71
+
+- File paths written in plain conversation text, such as `src/main.rs:12`, open the file at that line when clicked. Web addresses, timestamps and code calls are left as they are
+- The iPhone conversation header lists the session's artifacts: edited files, images and markup. HTML and SVG blocks have a static preview with scripts and external resources blocked, and Source shows the original code
+- Mark up an image or a chat photo in the iPhone app and attach it to the current draft as a PNG. The editor's image viewer can share and save images
+- Compare image revisions in an iPhone run diff with Before and After or Split
+- Preview a development server running on the desktop from the iPhone dock's globe tab. Start the desktop with `CHRO_MOBILE_PREVIEW_PORT` set to the server's port to share it with paired phones
+
 ## 0.1.70
 
 - The inbox now holds only sessions waiting for your input and failed runs. Completed sessions stay marked in the session list; turn on Settings › Workspace › Show completed sessions in inbox to keep them in the inbox. The edge toolbar follows the same setting

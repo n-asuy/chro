@@ -110,6 +110,10 @@ const LOCKED_READS: &[(&str, &str)] = &[
 
 /// Reads not locked here, and why.
 const UNLOCKED_READS: &[(&str, &str)] = &[
+    (
+        "/rpc/localhost-preview",
+        "optional desktop port or raw preview resource",
+    ),
     ("/rpc/projects/:project_id/binary-file", "raw bytes"),
     (
         "/rpc/projects/:project_id/asset/*relative_path",

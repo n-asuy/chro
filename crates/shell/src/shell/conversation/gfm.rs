@@ -36,25 +36,25 @@ fn push_text(
     action: Option<ConversationLinkAction>,
 ) {
     let start = inline.text.len();
+    let links = action.map(|action| ConversationLink {
+        hit_range: start..start + text.len(),
+        action,
+    });
+    push_linked_text(inline, text, style, links);
+}
+
+fn push_linked_text(
+    inline: &mut ConversationInlineText,
+    text: &str,
+    style: ConversationInlineStyle,
+    links: impl IntoIterator<Item = ConversationLink>,
+) {
+    let start = inline.text.len();
     inline.text.push_str(text);
     let end = inline.text.len();
     if start == end {
         return;
     }
-    let links = action
-        .map(|action| {
-            vec![ConversationLink {
-                hit_range: start..end,
-                action,
-            }]
-        })
-        .unwrap_or_else(|| {
-            if style == ConversationInlineStyle::Body {
-                bare_external_links(text, start)
-            } else {
-                Vec::new()
-            }
-        });
     let mut cursor = start;
     for link in links {
         if cursor < link.hit_range.start {
@@ -110,7 +110,8 @@ pub(super) fn inline_pieces(source: &str) -> Vec<ConversationInlinePiece> {
     let mut links = Vec::new();
     let mut image: Option<(String, String)> = None;
     let mut skip_definition = 0usize;
-    for event in Parser::new_ext(source, options()) {
+    let mut in_code_block = false;
+    for event in pulldown_cmark::TextMergeStream::new(Parser::new_ext(source, options())) {
         match event {
             Event::Start(Tag::FootnoteDefinition(_)) => {
                 skip_definition += 1;
@@ -121,6 +122,8 @@ pub(super) fn inline_pieces(source: &str) -> Vec<ConversationInlinePiece> {
                 continue;
             }
             _ if skip_definition > 0 => continue,
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
             Event::Start(Tag::Strong) => styles.push(ConversationInlineStyle::Bold),
             Event::Start(Tag::Emphasis) => styles.push(ConversationInlineStyle::Emphasis),
             Event::Start(Tag::Strikethrough) => styles.push(ConversationInlineStyle::Strike),
@@ -159,16 +162,25 @@ pub(super) fn inline_pieces(source: &str) -> Vec<ConversationInlinePiece> {
             Event::Text(value) => {
                 if let Some((alt, _)) = &mut image {
                     alt.push_str(&value);
+                } else if in_code_block {
+                    push_text(&mut inline, &value, ConversationInlineStyle::Code, None);
                 } else {
-                    push_text(
-                        &mut inline,
-                        &value,
-                        styles
-                            .last()
-                            .copied()
-                            .unwrap_or(ConversationInlineStyle::Body),
-                        links.last().cloned().flatten(),
-                    );
+                    let style = styles
+                        .last()
+                        .copied()
+                        .unwrap_or(ConversationInlineStyle::Body);
+                    let action = links.last().cloned().flatten();
+                    if style == ConversationInlineStyle::Body && action.is_none() {
+                        // An unsupported explicit destination still owns its label.
+                        let detected = if links.is_empty() {
+                            bare_prose_links(&value, inline.text.len())
+                        } else {
+                            bare_external_links(&value, inline.text.len())
+                        };
+                        push_linked_text(&mut inline, &value, style, detected);
+                    } else {
+                        push_text(&mut inline, &value, style, action);
+                    }
                 }
             }
             Event::Code(value) => {
@@ -590,6 +602,48 @@ pub(super) fn list_items(source: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod regressions {
+    #[test]
+    fn bare_file_runs_preserve_links_code_and_session_mentions() {
+        use super::*;
+
+        let source = concat!(
+            "資料：20261219_SMB向け提案資料_ワイヤー_v4.html 20CFfEXi ",
+            "https://example.com/a.html 20CFfEXi.md user@example.com ",
+            "`見本_01.webp` [label.html](other.md) [[note.md]] [ignored.html](javascript:void)\n\n",
+            "```\nignore.html\n```",
+        );
+        let pieces = inline_pieces(source);
+        let ConversationInlinePiece::Text(text) = &pieces[0] else {
+            panic!("expected prose")
+        };
+        assert_eq!(text.slug_candidates.len(), 1);
+        assert_eq!(text.slug_candidates[0].slug, "20CFfEXi");
+        assert_eq!(text.links.len(), 7, "{:?}", text.links);
+        let mut end = 0;
+        for link in &text.links {
+            assert!(end <= link.hit_range.start);
+            end = link.hit_range.end;
+            let label = &text.text[link.hit_range.clone()];
+            let style = if label == "見本_01.webp" {
+                ConversationInlineStyle::CodeLink
+            } else {
+                ConversationInlineStyle::Link
+            };
+            assert!(text
+                .runs
+                .iter()
+                .any(|run| run.range == link.hit_range && run.style == style));
+        }
+        assert_eq!(
+            text.links[0].action,
+            ConversationLinkAction::File("20261219_SMB向け提案資料_ワイヤー_v4.html".into())
+        );
+        assert_eq!(
+            text.links[5].action,
+            ConversationLinkAction::File("other.md".into())
+        );
+    }
+
     #[test]
     fn smoke_bold_transcript_runs_survive_selection_and_find_overlays() {
         let pieces = super::inline_pieces("Nested **child** and **bold explanation**.");

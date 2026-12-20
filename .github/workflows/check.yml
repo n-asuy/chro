@@ -112,6 +112,7 @@ jobs:
     uses: ./.github/workflows/web-bundle.yml
     with:
       version: ci-${{ github.sha }}
+      runner_labels: ${{ vars.SELF_HOSTED_RUNNER }}
     secrets: inherit
   api-wasm:
     runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
