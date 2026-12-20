@@ -6,8 +6,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-crypto_box = { version = "0.9", features = ["salsa20"] }
-xsalsa20poly1305 = "0.9"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+salsa20 = { version = "0.10", optional = true }
+xsalsa20poly1305 = { version = "0.9", optional = true }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
 sha2 = "0.10"
@@ -24,6 +25,8 @@ futures = { version = "0.3", optional = true }
 tracing = { version = "0.1", optional = true }
 
 [features]
+default = ["legacy"]
+legacy = ["dep:salsa20", "dep:xsalsa20poly1305"]
 client = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures", "dep:tracing"]
 # The fake desktop (`client::testing`) for tests of the phone.
 testing = ["client"]

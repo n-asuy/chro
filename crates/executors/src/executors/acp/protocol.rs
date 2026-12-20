@@ -9,8 +9,10 @@
 //! Only the subset chro consumes is modelled. Unknown update and content kinds
 //! degrade to `Other`, so protocol additions never break decoding.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 /// The ACP protocol version chro speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -321,6 +323,258 @@ pub fn permission_cancelled() -> Value {
     serde_json::json!({ "outcome": { "outcome": "cancelled" } })
 }
 
+/// `elicitation/create` params (form mode).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationRequest {
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub requested_schema: Option<Value>,
+}
+
+/// One choice offered by a form elicitation field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElicitationChoice {
+    pub value: String,
+    pub label: String,
+}
+
+/// One question parsed from an `elicitation/create` JSON schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElicitationField {
+    pub key: String,
+    pub other_key: Option<String>,
+    pub question: String,
+    pub multi_select: bool,
+    pub choices: Vec<ElicitationChoice>,
+}
+
+impl ElicitationRequest {
+    /// Whether this request asks for a form (as opposed to a URL redirect).
+    pub fn is_form(&self) -> bool {
+        matches!(self.mode.as_deref(), None | Some("form"))
+    }
+
+    /// Ordered questions from `requestedSchema.properties`. Pairs `<key>` with
+    /// `<key>_other` when present so free-text answers map back cleanly.
+    pub fn fields(&self) -> Vec<ElicitationField> {
+        let Some(props) = self
+            .requested_schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+        else {
+            return Vec::new();
+        };
+        let mut keys: Vec<&String> = props
+            .keys()
+            .filter(|k| {
+                k.strip_suffix("_other")
+                    .is_none_or(|base| !props.contains_key(base))
+            })
+            .collect();
+        keys.sort_by_key(|k| property_sort_key(k));
+
+        keys.into_iter()
+            .filter_map(|key| {
+                let schema = props.get(key)?;
+                let schema_obj = schema.as_object()?;
+                let other_key = format!("{key}_other");
+                let other_key = props.contains_key(&other_key).then_some(other_key);
+                let field_type = schema_obj.get("type").and_then(Value::as_str);
+                let (multi_select, choices) = match field_type {
+                    Some("array") => {
+                        let items = schema_obj.get("items");
+                        (true, parse_choices(items))
+                    }
+                    _ => (false, parse_choices(Some(schema))),
+                };
+                let question = schema_obj
+                    .get("title")
+                    .or_else(|| schema_obj.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.message.clone())
+                    .unwrap_or_else(|| key.clone());
+                Some(ElicitationField {
+                    key: key.clone(),
+                    other_key,
+                    question,
+                    multi_select,
+                    choices,
+                })
+            })
+            .collect()
+    }
+
+    /// The request projected into chro's `AskUserQuestion` input shape
+    /// (`{ questions: [...] }`). Returns `None` when the schema has no fields.
+    pub fn question_input(&self, header: &str) -> Option<Value> {
+        let fields = self.fields();
+        if fields.is_empty() {
+            return None;
+        }
+        let questions: Vec<Value> = fields
+            .into_iter()
+            .map(|field| {
+                let options: Vec<Value> = field
+                    .choices
+                    .into_iter()
+                    .map(|choice| json!({ "label": choice.label, "description": "" }))
+                    .collect();
+                json!({
+                    "question": field.question,
+                    "header": header,
+                    "options": options,
+                    "multiSelect": field.multi_select,
+                })
+            })
+            .collect();
+        Some(json!({ "questions": questions }))
+    }
+
+    /// The `elicitation/create` result for chro's `answers` map
+    /// (`question text -> chosen label(s) or free text`). Returns `decline`
+    /// when every question was skipped or unanswered.
+    pub fn response_for_answers(&self, answers: &HashMap<String, String>) -> Value {
+        let mut content = Map::new();
+        for field in self.fields() {
+            let Some(raw_answer) = answers.get(&field.question).map(|s| s.trim()) else {
+                continue;
+            };
+            if raw_answer.is_empty() {
+                continue;
+            }
+            if field.choices.is_empty() {
+                content.insert(field.key, Value::String(raw_answer.to_string()));
+                continue;
+            }
+            if !field.multi_select {
+                if let Some(choice) = field.choices.iter().find(|c| c.label == raw_answer) {
+                    content.insert(field.key, Value::String(choice.value.clone()));
+                } else if let Some(other_key) = field.other_key {
+                    content.insert(other_key, Value::String(raw_answer.to_string()));
+                } else {
+                    content.insert(field.key, Value::String(raw_answer.to_string()));
+                }
+            } else {
+                let (selected, other) = split_multi_answer(raw_answer, &field.choices);
+                if !selected.is_empty() {
+                    content.insert(
+                        field.key,
+                        Value::Array(selected.into_iter().map(Value::String).collect()),
+                    );
+                }
+                if !other.is_empty()
+                    && let Some(other_key) = field.other_key
+                {
+                    content.insert(other_key, Value::String(other));
+                }
+            }
+        }
+        if content.is_empty() {
+            elicitation_declined()
+        } else {
+            json!({ "action": "accept", "content": content })
+        }
+    }
+}
+
+/// The `result` of an elicitation request the person declined or skipped.
+pub fn elicitation_declined() -> Value {
+    json!({ "action": "decline" })
+}
+
+/// The `result` of an elicitation request chro withdrew (the turn stopped).
+pub fn elicitation_cancelled() -> Value {
+    json!({ "action": "cancel" })
+}
+
+fn property_sort_key(key: &str) -> (&str, u64, &str) {
+    let split = key
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    let prefix = &key[..split];
+    let num = key[split..].parse::<u64>().unwrap_or(u64::MAX);
+    (prefix, num, key)
+}
+
+fn parse_choices(schema: Option<&Value>) -> Vec<ElicitationChoice> {
+    let Some(obj) = schema.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    if let Some(items) = obj
+        .get("oneOf")
+        .or_else(|| obj.get("anyOf"))
+        .and_then(Value::as_array)
+    {
+        return items
+            .iter()
+            .filter_map(|item| {
+                let value = item.get("const")?.as_str()?.to_string();
+                let label = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.clone());
+                Some(ElicitationChoice { value, label })
+            })
+            .collect();
+    }
+    if let Some(values) = obj.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|v| ElicitationChoice {
+                value: v.to_string(),
+                label: v.to_string(),
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Partition a comma-joined multi-select answer into matched choice `const`
+/// values and any unmatched free-text remainder. Matches longest label first
+/// so option labels containing commas survive intact.
+fn split_multi_answer(answer: &str, choices: &[ElicitationChoice]) -> (Vec<String>, String) {
+    let mut by_len: Vec<&ElicitationChoice> = choices.iter().collect();
+    by_len.sort_by_key(|a| std::cmp::Reverse(a.label.len()));
+
+    let mut selected = Vec::new();
+    let mut other_parts = Vec::new();
+    let mut rest = answer.trim();
+    while !rest.is_empty() {
+        let matched = by_len.iter().find_map(|choice| {
+            if rest == choice.label {
+                Some((*choice, ""))
+            } else {
+                rest.strip_prefix(choice.label.as_str())
+                    .and_then(|tail| tail.strip_prefix(", "))
+                    .map(|tail| (*choice, tail))
+            }
+        });
+        if let Some((choice, tail)) = matched {
+            selected.push(choice.value.clone());
+            rest = tail.trim_start();
+        } else if let Some((part, tail)) = rest.split_once(", ") {
+            if !part.trim().is_empty() {
+                other_parts.push(part.trim());
+            }
+            rest = tail.trim_start();
+        } else {
+            other_parts.push(rest);
+            break;
+        }
+    }
+    (selected, other_parts.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +681,113 @@ mod tests {
         .unwrap();
         assert_eq!(request.allow_option().unwrap().option_id, "allow_once");
         assert_eq!(request.reject_option().unwrap().option_id, "deny");
+    }
+
+    #[test]
+    fn form_elicitation_maps_single_multi_and_other_answers() {
+        let request: ElicitationRequest = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "toolCallId": "call_1",
+            "mode": "form",
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q10": {
+                        "type": "array",
+                        "title": "Toppings?",
+                        "items": {
+                            "anyOf": [
+                                {"const": "1", "title": "Cheese, extra"},
+                                {"const": "2", "title": "Olives"},
+                                {"const": "3", "title": "Mushrooms"}
+                            ]
+                        }
+                    },
+                    "q10_other": {"type": "string", "title": "Other"},
+                    "q2": {
+                        "type": "string",
+                        "title": "Color?",
+                        "oneOf": [
+                            {"const": "1", "title": "(Recommended) Red"},
+                            {"const": "2", "title": "Blue"}
+                        ]
+                    },
+                    "q2_other": {"type": "string", "title": "Other"}
+                }
+            }
+        }))
+        .unwrap();
+        assert!(request.is_form());
+        let input = request.question_input("Antigravity").unwrap();
+        let questions = input["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        // Numeric sort places q2 before q10.
+        assert_eq!(questions[0]["question"], "Color?");
+        assert_eq!(questions[0]["header"], "Antigravity");
+        assert_eq!(questions[0]["multiSelect"], false);
+        assert_eq!(questions[1]["question"], "Toppings?");
+        assert_eq!(questions[1]["multiSelect"], true);
+
+        let answers = HashMap::from([
+            ("Color?".to_string(), "Green".to_string()),
+            (
+                "Toppings?".to_string(),
+                "Cheese, extra, Olives, Basil".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            request.response_for_answers(&answers),
+            json!({
+                "action": "accept",
+                "content": {
+                    "q2_other": "Green",
+                    "q10": ["1", "2"],
+                    "q10_other": "Basil",
+                }
+            })
+        );
+
+        let single_choice = HashMap::from([("Color?".to_string(), "Blue".to_string())]);
+        assert_eq!(
+            request.response_for_answers(&single_choice),
+            json!({ "action": "accept", "content": { "q2": "2" } })
+        );
+
+        assert_eq!(
+            request.response_for_answers(&HashMap::new()),
+            json!({ "action": "decline" })
+        );
+    }
+
+    #[test]
+    fn form_elicitation_supports_enum_free_text_and_rejects_url_mode() {
+        let enum_req: ElicitationRequest = serde_json::from_value(json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "choice": { "type": "string", "title": "Env?", "enum": ["dev", "prod"] },
+                    "note": { "type": "string", "title": "Note?" }
+                }
+            }
+        }))
+        .unwrap();
+        let answers = HashMap::from([
+            ("Env?".to_string(), "prod".to_string()),
+            ("Note?".to_string(), "ship it".to_string()),
+        ]);
+        assert_eq!(
+            enum_req.response_for_answers(&answers),
+            json!({ "action": "accept", "content": { "choice": "prod", "note": "ship it" } })
+        );
+
+        let url_req: ElicitationRequest = serde_json::from_value(json!({
+            "mode": "url",
+            "url": "https://example.com"
+        }))
+        .unwrap();
+        assert!(!url_req.is_form());
+        assert_eq!(url_req.question_input("Antigravity"), None);
     }
 }

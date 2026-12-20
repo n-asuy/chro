@@ -1,58 +1,86 @@
 use crate::*;
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    ChaCha20Poly1305, KeyInit,
+};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use xsalsa20poly1305::{aead::Aead, KeyInit, XSalsa20Poly1305};
-pub const PROTOCOL: &str = "chro-mobile-e2ee";
-pub const FRAME_OVERHEAD: usize = 82;
+#[cfg(feature = "legacy")]
+use xsalsa20poly1305::XSalsa20Poly1305;
 
-/// The handshake versions. v2 keys a session from the desktop's static key
-/// and the phone's ephemeral key alone, so a leaked desktop key opens every
-/// recorded v2 session. v3 adds a desktop ephemeral key per connection and
-/// keys the session from both Diffie-Hellman results (the static one
-/// authenticates the desktop, the ephemeral one keeps recorded sessions
-/// sealed). The desktop answers either. v2 exists only for the retired SwiftUI
-/// iPhone app, whose TestFlight builds speak nothing newer; remove it once the
-/// Rust phone app (which speaks only v3) has shipped to TestFlight.
+pub const PROTOCOL: &str = "chro-mobile-e2ee";
+/// The phone sends only v4, with an implicit nonce and a 16-byte tag.
+pub const FRAME_OVERHEAD: usize = 16;
+
+/// The phone initiates v4. Only the desktop needs the older wire formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Version {
-    V2,
-    V3,
+    #[cfg(feature = "legacy")]
+    V2 = 2,
+    #[cfg(feature = "legacy")]
+    V3 = 3,
+    V4 = 4,
 }
 
 impl Version {
     pub const fn number(self) -> u8 {
-        match self {
-            Version::V2 => 2,
-            Version::V3 => 3,
-        }
+        self as u8
     }
 
     pub fn parse(number: u64) -> Option<Self> {
         match number {
-            2 => Some(Version::V2),
-            3 => Some(Version::V3),
+            #[cfg(feature = "legacy")]
+            2 => Some(Self::V2),
+            #[cfg(feature = "legacy")]
+            3 => Some(Self::V3),
+            4 => Some(Self::V4),
             _ => None,
+        }
+    }
+
+    pub const fn has_ephemeral(self) -> bool {
+        self.number() >= 3
+    }
+
+    pub(crate) fn shared_input(self, raw: [u8; 32]) -> [u8; 32] {
+        match self {
+            Self::V4 => raw,
+            #[cfg(feature = "legacy")]
+            Self::V2 | Self::V3 => {
+                use salsa20::cipher::consts::U10;
+                salsa20::hsalsa::<U10>((&raw).into(), &Default::default()).into()
+            }
         }
     }
 
     pub const fn transcript_domain(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy")]
             Version::V2 => "chro-mobile-e2ee/v2/transcript",
+            #[cfg(feature = "legacy")]
             Version::V3 => "chro-mobile-e2ee/v3/transcript",
+            Version::V4 => "chro-mobile-e2ee/v4/transcript",
         }
     }
 
     pub const fn salt_label(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy")]
             Version::V2 => "chro-mobile-e2ee/v2/salt\0",
+            #[cfg(feature = "legacy")]
             Version::V3 => "chro-mobile-e2ee/v3/salt\0",
+            Version::V4 => "chro-mobile-e2ee/v4/salt\0",
         }
     }
 
     pub const fn session_label(self) -> &'static str {
         match self {
+            #[cfg(feature = "legacy")]
             Version::V2 => "chro-mobile-e2ee/v2/session\0",
+            #[cfg(feature = "legacy")]
             Version::V3 => "chro-mobile-e2ee/v3/session\0",
+            Version::V4 => "chro-mobile-e2ee/v4/session\0",
         }
     }
 }
@@ -82,7 +110,7 @@ pub struct SessionKeys {
 }
 impl SessionKeys {
     /// The keys of a session whose Diffie-Hellman input is `shared`: v2's
-    /// single shared key, or v3's static then ephemeral shared keys.
+    /// single shared key, or v3/v4's static then ephemeral shared keys.
     pub fn derive(
         version: Version,
         shared: &[u8],
@@ -117,27 +145,69 @@ impl SessionKeys {
         }
     }
     pub fn seal_at(&self, d: u8, k: Kind, c: u64, p: &[u8]) -> Result<Vec<u8>> {
-        let n = nonce(self.version, &self.session_id, d, k, c);
-        let plain = [header(&self.session_id, d, k, c), p.to_vec()].concat();
-        let cipher = XSalsa20Poly1305::new(self.key(d)?.into())
-            .encrypt((&n).into(), plain.as_slice())
-            .map_err(|_| Error::Invalid("encryption"))?;
-        Ok([n.to_vec(), cipher].concat())
+        let key = self.key(d)?;
+        let binding = header(&self.session_id, d, k, c);
+        match self.version {
+            Version::V4 => ChaCha20Poly1305::new(key.into())
+                .encrypt(
+                    &frame_nonce(d, k, c).into(),
+                    Payload {
+                        msg: p,
+                        aad: &binding,
+                    },
+                )
+                .map_err(|_| Error::Invalid("encryption")),
+            #[cfg(feature = "legacy")]
+            Version::V2 | Version::V3 => {
+                let n = nonce(self.version, &self.session_id, d, k, c);
+                let plain = [binding.as_slice(), p].concat();
+                let cipher = XSalsa20Poly1305::new(key.into())
+                    .encrypt((&n).into(), plain.as_slice())
+                    .map_err(|_| Error::Invalid("encryption"))?;
+                Ok([n.to_vec(), cipher].concat())
+            }
+        }
     }
+
     pub fn open_at(&self, d: u8, k: Kind, c: u64, f: &[u8]) -> Result<Vec<u8>> {
-        let n = nonce(self.version, &self.session_id, d, k, c);
-        if f.len() < FRAME_OVERHEAD || !eq(&n, &f[..24]) {
-            return Err(Error::Invalid("nonce"));
+        let key = self.key(d)?;
+        let binding = header(&self.session_id, d, k, c);
+        match self.version {
+            Version::V4 => ChaCha20Poly1305::new(key.into())
+                .decrypt(
+                    &frame_nonce(d, k, c).into(),
+                    Payload {
+                        msg: f,
+                        aad: &binding,
+                    },
+                )
+                .map_err(|_| Error::Invalid("ciphertext")),
+            #[cfg(feature = "legacy")]
+            Version::V2 | Version::V3 => {
+                let n = nonce(self.version, &self.session_id, d, k, c);
+                let cipher = f
+                    .strip_prefix(n.as_slice())
+                    .ok_or(Error::Invalid("nonce"))?;
+                let p = XSalsa20Poly1305::new(key.into())
+                    .decrypt((&n).into(), cipher)
+                    .map_err(|_| Error::Invalid("ciphertext"))?;
+                p.strip_prefix(binding.as_slice())
+                    .map(Vec::from)
+                    .ok_or(Error::Invalid("header"))
+            }
         }
-        let p = XSalsa20Poly1305::new(self.key(d)?.into())
-            .decrypt((&n).into(), &f[24..])
-            .map_err(|_| Error::Invalid("ciphertext"))?;
-        if !eq(&header(&self.session_id, d, k, c), &p[..42]) {
-            return Err(Error::Invalid("header"));
-        }
-        Ok(p[42..].to_vec())
     }
 }
+
+fn frame_nonce(d: u8, k: Kind, c: u64) -> [u8; 12] {
+    let mut n = [0; 12];
+    n[..4].copy_from_slice(&[Version::V4.number(), d, k as u8, 0]);
+    n[4..].copy_from_slice(&c.to_be_bytes());
+    n
+}
+
+/// Explicit nonce of the legacy frame format.
+#[cfg(feature = "legacy")]
 pub fn nonce(version: Version, s: &[u8; 32], d: u8, k: Kind, c: u64) -> [u8; 24] {
     let mut n = [0; 24];
     n[..12].copy_from_slice(&s[..12]);
@@ -217,7 +287,7 @@ impl Framer {
 }
 /// The bytes both sides hash into the session keys: every value of the hello
 /// and the ready, length-prefixed. `de` is the desktop's ephemeral key, which
-/// only v3 has.
+/// v3 and v4 require.
 pub fn transcript(
     version: Version,
     ctx: &Context,
@@ -229,8 +299,8 @@ pub fn transcript(
 ) -> Vec<u8> {
     assert_eq!(
         de.is_some(),
-        version == Version::V3,
-        "only v3 has a desktop ephemeral key"
+        version.has_ephemeral(),
+        "unexpected desktop ephemeral key presence"
     );
     fn field(out: &mut Vec<u8>, name: &str, v: &[u8]) {
         out.extend((name.len() as u32).to_be_bytes());
@@ -279,45 +349,6 @@ pub fn transcript(
         ] {
             add(&format!("context.{key}"), v.as_bytes());
         }
-    }
-    out
-}
-/// HSalsa20 with the zero 16-byte input used by crypto_box_beforenm.
-/// Fixed 20 rounds; additions wrap modulo 2^32, and no feed-forward is applied.
-pub(crate) fn before_nm(raw: [u8; 32]) -> [u8; 32] {
-    let mut x = [0u32; 16];
-    for (i, w) in [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
-        .into_iter()
-        .enumerate()
-    {
-        x[i * 5] = w;
-    }
-    for (i, pos) in [1, 2, 3, 4, 11, 12, 13, 14].into_iter().enumerate() {
-        x[pos] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
-    }
-    fn quarter(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-        x[b] ^= x[a].wrapping_add(x[d]).rotate_left(7);
-        x[c] ^= x[b].wrapping_add(x[a]).rotate_left(9);
-        x[d] ^= x[c].wrapping_add(x[b]).rotate_left(13);
-        x[a] ^= x[d].wrapping_add(x[c]).rotate_left(18);
-    }
-    for _ in 0..10 {
-        for (a, b, c, d) in [
-            (0, 4, 8, 12),
-            (5, 9, 13, 1),
-            (10, 14, 2, 6),
-            (15, 3, 7, 11),
-            (0, 1, 2, 3),
-            (5, 6, 7, 4),
-            (10, 11, 8, 9),
-            (15, 12, 13, 14),
-        ] {
-            quarter(&mut x, a, b, c, d)
-        }
-    }
-    let mut out = [0; 32];
-    for (i, p) in [0, 5, 10, 15, 6, 7, 8, 9].into_iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&x[p].to_le_bytes());
     }
     out
 }

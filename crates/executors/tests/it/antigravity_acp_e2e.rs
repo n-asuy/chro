@@ -35,6 +35,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
+      printf '%s\n' "$line" > "$FAKE_DIR/init"
       reply "$id" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{}}}}' ;;
     *'"method":"session/new"'*)
       reply "$id" "{\"sessionId\":\"agy-sess\",\"models\":$models}" ;;
@@ -60,6 +61,10 @@ while IFS= read -r line; do
         command)
           update '{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"run_command","args":{"CommandLine":"ls"},"status":"in_progress","kind":"execute","title":"ls","rawInput":{"CommandLine":"ls"}}'
           printf '%s\n' '{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"agy-sess","toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"run_command","status":"pending","kind":"execute","title":"ls","rawInput":{"CommandLine":"ls"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"1"}' ;;
+        question)
+          update '{"sessionUpdate":"tool_call","toolCallId":"call_q","name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red","Blue"],"question":"Color?"}]},"status":"in_progress","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red","Blue"],"question":"Color?"}]}}'
+          update '{"sessionUpdate":"tool_call_update","toolCallId":"call_q","name":"ask_question","status":"pending","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red","Blue"],"question":"Color?"}]}}'
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"sessionId":"agy-sess","toolCallId":"call_q","mode":"form","message":"The agent has a question.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Color?","oneOf":[{"const":"1","title":"(Recommended) Red"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Color?"}}}}}' ;;
         signed-out)
           printf '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Authentication required"},"id":%s}\n' "$prompt_id" ;;
         hang) ;;
@@ -67,6 +72,11 @@ while IFS= read -r line; do
     *'"method":"session/cancel"'*)
       touch "$FAKE_DIR/cancelled"
       reply "$prompt_id" '{"stopReason":"cancelled"}' ;;
+    *'"result":{"action"'*)
+      printf '%s\n' "$line" > "$FAKE_DIR/elicitation"
+      update '{"sessionUpdate":"tool_call_update","toolCallId":"call_q","name":"ask_question","status":"completed","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) Red","Blue"],"question":"Color?"}]}}'
+      update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Got Blue"}}'
+      reply "$prompt_id" '{"stopReason":"end_turn"}' ;;
     *'"result":{"outcome"'*)
       printf '%s\n' "$line" > "$FAKE_DIR/permission"
       update '{"sessionUpdate":"tool_call_update","toolCallId":"call_1","name":"run_command","status":"completed","kind":"execute","title":"ls","rawInput":{"CommandLine":"ls"},"rawOutput":{"output":"Command exited with code 0.\n\nCommand output:\nREADME.md\r\n","exit_code":0}}'
@@ -152,6 +162,49 @@ impl ExecutorApprovalService for ScriptedApprovals {
         _cancel: CancellationToken,
     ) -> Result<QuestionStatus, ExecutorApprovalError> {
         unreachable!()
+    }
+}
+
+struct ScriptedQuestions {
+    asked: Mutex<Vec<(String, serde_json::Value)>>,
+    answer: QuestionStatus,
+}
+
+#[async_trait]
+impl ExecutorApprovalService for ScriptedQuestions {
+    async fn create_tool_approval(
+        &self,
+        _tool_name: &str,
+    ) -> Result<String, ExecutorApprovalError> {
+        panic!("unexpected tool approval");
+    }
+
+    async fn create_question_approval(
+        &self,
+        tool_name: &str,
+        tool_input: serde_json::Value,
+    ) -> Result<String, ExecutorApprovalError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((tool_name.to_string(), tool_input));
+        Ok("q-approval-1".to_string())
+    }
+
+    async fn wait_tool_approval(
+        &self,
+        _approval_id: &str,
+        _cancel: CancellationToken,
+    ) -> Result<ApprovalStatus, ExecutorApprovalError> {
+        unreachable!()
+    }
+
+    async fn wait_question_answer(
+        &self,
+        _approval_id: &str,
+        _cancel: CancellationToken,
+    ) -> Result<QuestionStatus, ExecutorApprovalError> {
+        Ok(self.answer.clone())
     }
 }
 
@@ -523,6 +576,66 @@ async fn a_real_agy_asks_for_a_command_answers_and_resumes() {
         "{entries:#?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_elicitation_asks_the_person_even_when_unattended_and_replays_answers() {
+    let fixture = Fixture::new();
+    let approvals = Arc::new(ScriptedQuestions {
+        asked: Mutex::new(Vec::new()),
+        answer: QuestionStatus::Answered {
+            answers: std::collections::HashMap::from([("Color?".to_string(), "Blue".to_string())]),
+        },
+    });
+    let mut agent = fixture.agent();
+    assert!(agent.approvals.is_none(), "default run is unattended");
+    agent.use_approvals(approvals.clone());
+
+    let spawned = agent
+        .spawn(&fixture.dir, "ask me", &fixture.env("question"))
+        .await
+        .expect("spawn");
+    let (exit, lines) = run(spawned).await;
+    assert!(matches!(exit, RunOutcome::Succeeded), "{lines:#?}");
+
+    let init: serde_json::Value = serde_json::from_str(&fixture.read("init").unwrap()).unwrap();
+    assert_eq!(
+        init["params"]["clientCapabilities"]["elicitation"],
+        serde_json::json!({ "form": {} })
+    );
+
+    let asked = approvals.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "AskUserQuestion");
+    assert_eq!(asked[0].1["questions"][0]["header"], "Antigravity");
+    assert_eq!(asked[0].1["questions"][0]["question"], "Color?");
+    drop(asked);
+
+    let elicitation: serde_json::Value =
+        serde_json::from_str(&fixture.read("elicitation").unwrap()).unwrap();
+    assert_eq!(
+        elicitation["result"],
+        serde_json::json!({ "action": "accept", "content": { "q1": "2" } })
+    );
+
+    let (entries, _) = conversation(&lines);
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.entry_type,
+            NormalizedEntryType::ToolUse {
+                tool_name,
+                action_type,
+                status: log_types::ToolStatus::Success,
+            } if tool_name == "AskUserQuestion"
+                && matches!(
+                    action_type.as_ref(),
+                    log_types::ActionType::Tool { result: Some(res), .. }
+                        if res.value == serde_json::json!({ "answers": { "Color?": "Blue" } })
+                )
+        )),
+        "{entries:#?}"
+    );
+    assert!(replies(&entries).contains(&"Got Blue"), "{entries:#?}");
 }
 
 /// The channel an ACP run reports its turn's outcome on.

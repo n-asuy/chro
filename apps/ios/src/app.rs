@@ -1069,7 +1069,29 @@ impl Render for PairingScreen {
             .flex_col()
             .child(nav_bar("", back, None, cx))
             .child(content)
+            .child(privacy_policy_link(cx))
     }
+}
+
+/// The privacy policy under every pairing step: before a desktop is paired,
+/// this screen is all the app shows.
+fn privacy_policy_link(cx: &App) -> impl IntoElement {
+    use crate::screens::system::{open_privacy_policy, PRIVACY_POLICY};
+    let p = cx.palette();
+    div().flex().justify_center().child(
+        div()
+            .id("privacy-policy")
+            .debug_selector(|| "privacy-policy".into())
+            .h(px(44.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .text_style(TextStyle::new(13.))
+            .text_color(p.t300)
+            .active(|s| s.opacity(0.6))
+            .child(PRIVACY_POLICY)
+            .on_click(|_, _, cx| open_privacy_policy(cx)),
+    )
 }
 
 impl PairingScreen {
@@ -2074,6 +2096,74 @@ mod tests {
         screen.read_with(cx, |screen, _| {
             assert_eq!(screen.phase(), &PairingPhase::Pasting)
         });
+    }
+
+    /// The app with no desktop paired yet.
+    fn unpaired_app(
+        camera: CameraPermission,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppRoot>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, false, cx);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let defaults = Arc::new(MemoryDefaults::default());
+        let links = HostLinks::new(
+            Arc::new(crate::store::HostStore::new(defaults.clone())),
+            Arc::new(MemoryTokenStore::default()),
+            defaults,
+            Arc::new(WebSocketConnector),
+            LinkTiming::default(),
+            runtime.handle().clone(),
+        );
+        std::mem::forget(runtime);
+        let options = LaunchOptions {
+            camera: Some(camera),
+            ..LaunchOptions::default()
+        };
+        let (root, cx) = cx.add_window_view(|window, cx| AppRoot::new(links, options, window, cx));
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn before_pairing_the_privacy_policy_is_on_screen_and_opens(cx: &mut TestAppContext) {
+        use crate::screens::system::PRIVACY_POLICY_URL;
+        assert_eq!(PRIVACY_POLICY_URL, "https://chro-ai.com/privacy");
+        for camera in [
+            CameraPermission::Undetermined,
+            CameraPermission::Denied,
+            CameraPermission::Unavailable,
+        ] {
+            let (root, cx) = unpaired_app(camera, cx);
+            root.read_with(cx, |root, _| assert_eq!(root.phase(), Phase::Pairing));
+            let link = cx
+                .debug_bounds("privacy-policy")
+                .unwrap_or_else(|| panic!("no privacy policy link with the camera {camera:?}"));
+            cx.simulate_click(link.center(), gpui::Modifiers::none());
+            assert_eq!(cx.opened_url().as_deref(), Some(PRIVACY_POLICY_URL));
+        }
+    }
+
+    #[gpui::test]
+    fn the_privacy_policy_stays_while_a_pasted_code_fails(cx: &mut TestAppContext) {
+        let (screen, cx) = screen(Rc::new(FixedCamera(CameraPermission::Denied)), cx);
+        screen.update_in(cx, |screen, window, cx| {
+            screen.paste(window, cx);
+            screen
+                .input
+                .update(cx, |input, cx| input.set_content("not a code", cx));
+            screen.pair_field(window, cx);
+        });
+        cx.run_until_parked();
+        screen.read_with(cx, |screen, _| {
+            assert!(matches!(screen.phase(), PairingPhase::Failed(..)))
+        });
+        assert!(cx.debug_bounds("privacy-policy").is_some());
     }
 
     #[gpui::test]

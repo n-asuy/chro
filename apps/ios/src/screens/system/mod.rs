@@ -78,6 +78,16 @@ pub(crate) fn open_settings_with(
     context.present(view, true, cx);
 }
 
+/// The privacy policy on the website. App Review asks for it inside the app,
+/// before pairing too: the pairing screen and Settings link to it.
+pub const PRIVACY_POLICY_URL: &str = "https://chro-ai.com/privacy";
+pub const PRIVACY_POLICY: &str = "Privacy Policy";
+
+/// Opens the privacy policy in the browser, as the app's other web links do.
+pub fn open_privacy_policy(cx: &mut App) {
+    cx.open_url(PRIVACY_POLICY_URL);
+}
+
 /// The terminal glyph: Agent status as a fitted sheet.
 pub fn open_agent_status(context: &SystemContext, cx: &mut App) {
     let view: AnyView = cx

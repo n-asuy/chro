@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "chro-server"
-version = "0.1.71"
+version = "0.1.72"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -58,7 +58,7 @@ analytics = { path = "../analytics" }
 domain-rules = { path = "../domain-rules" }
 skills = { path = "../skills" }
 cbase = { path = "../cbase" }
-mobile-link = { path = "../mobile-link" }
+mobile-link = { path = "../mobile-link", features = ["legacy"] }
 mime_guess = "2"
 open = "5"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }

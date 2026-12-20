@@ -194,7 +194,7 @@ impl Hello {
         })
     }
     /// The plaintext `e2ee_ready` answering this hello in its version: the
-    /// desktop's static key `pk`, and for v3 its `ephemeral` key.
+    /// desktop's static key `pk`, and for v3/v4 its `ephemeral` key.
     pub fn ready(&self, pk: [u8; 32], ephemeral: Option<[u8; 32]>, nonce: [u8; 32]) -> Value {
         let mut ready = json!({"type":"e2ee_ready","v":self.version.number(),"desktopPublicKeyB64":STANDARD.encode(pk),"clientNonceB64":STANDARD.encode(self.client_nonce),"desktopNonceB64":STANDARD.encode(nonce),"selection":{"framing":2,"payloadKinds":["text","binary"]},"context":self.context});
         if let Some(ephemeral) = ephemeral {
@@ -213,10 +213,10 @@ pub(crate) const READY_KEYS: [&str; 7] = [
     "selection",
     "context",
 ];
-/// A ready message's keys, with v3's ephemeral key.
+/// A ready message's keys, with the optional ephemeral key.
 pub(crate) fn ready_keys(version: Version) -> Vec<&'static str> {
     let mut keys = READY_KEYS.to_vec();
-    if version == Version::V3 {
+    if version.has_ephemeral() {
         keys.push("desktopEphemeralKeyB64");
     }
     keys
@@ -226,7 +226,7 @@ pub(crate) fn ready_keys(version: Version) -> Vec<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
     pub desktop_nonce: [u8; 32],
-    /// The desktop's key for this connection only (v3).
+    /// The desktop's key for this connection only (v3/v4).
     pub desktop_ephemeral: Option<[u8; 32]>,
 }
 pub fn validate_ready(s: &str, hello: &Hello, pinned: &[u8; 32]) -> Result<Ready> {
@@ -244,10 +244,11 @@ pub fn validate_ready(s: &str, hello: &Hello, pinned: &[u8; 32]) -> Result<Ready
     }
     Ok(Ready {
         desktop_nonce: b32(text(&v, "desktopNonceB64")?)?,
-        desktop_ephemeral: match hello.version {
-            Version::V2 => None,
-            Version::V3 => Some(b32(text(&v, "desktopEphemeralKeyB64")?)?),
-        },
+        desktop_ephemeral: hello
+            .version
+            .has_ephemeral()
+            .then(|| b32(text(&v, "desktopEphemeralKeyB64")?))
+            .transpose()?,
     })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,7 +357,7 @@ enum Phase {
     Closed,
 }
 /// The responder's answer to a plaintext hello: the plaintext ready message
-/// and the framer of the session it opens, in the hello's version. A v3
+/// and the framer of the session it opens, in the hello's version. A v3/v4
 /// session's keys also depend on a key pair made for this connection and
 /// dropped (zeroed) here, so the desktop's static key alone never opens it.
 /// For listeners that run their own socket loop; `Responder` uses the same step.
@@ -365,19 +366,14 @@ pub fn answer_hello(host: &HostKey, context: &Context, hello: &str) -> Result<(S
     let mut dn = [0; 32];
     OsRng.fill_bytes(&mut dn);
     let pk = host.public_key();
-    let static_shared = host.shared(hello.client_public_key)?;
-    let (shared, ephemeral) = match hello.version {
-        // The retired SwiftUI iPhone app's handshake; remove with
-        // `Version::V2` once the Rust phone app has shipped to TestFlight.
-        Version::V2 => (static_shared.to_vec(), None),
-        Version::V3 => {
-            let ephemeral = HostKey::generate();
-            let ephemeral_shared = ephemeral.shared(hello.client_public_key)?;
-            (
-                [static_shared, ephemeral_shared].concat(),
-                Some(ephemeral.public_key()),
-            )
-        }
+    let version = hello.version;
+    let mut shared = host.shared(version, hello.client_public_key)?.to_vec();
+    let ephemeral = if version.has_ephemeral() {
+        let key = HostKey::generate();
+        shared.extend(key.shared(version, hello.client_public_key)?);
+        Some(key.public_key())
+    } else {
+        None
     };
     let tr = transcript(
         hello.version,

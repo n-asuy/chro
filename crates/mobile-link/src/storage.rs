@@ -104,17 +104,15 @@ impl HostKey {
         Self::from_secret(random())
     }
     pub fn public_key(&self) -> [u8; 32] {
-        crypto_box::SecretKey::from(self.secret)
-            .public_key()
-            .to_bytes()
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(self.secret)).to_bytes()
     }
-    pub fn shared(&self, peer: [u8; 32]) -> Result<[u8; 32]> {
+    pub fn shared(&self, version: Version, peer: [u8; 32]) -> Result<[u8; 32]> {
         let raw = x25519_dalek::StaticSecret::from(self.secret)
             .diffie_hellman(&x25519_dalek::PublicKey::from(peer));
         if !raw.was_contributory() {
             return Err(Error::Invalid("non-contributory public key"));
         }
-        Ok(crate::crypto::before_nm(raw.to_bytes()))
+        Ok(version.shared_input(raw.to_bytes()))
     }
     pub fn persist(&self, p: impl AsRef<Path>) -> Result<()> {
         write_private(

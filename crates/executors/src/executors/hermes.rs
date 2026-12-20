@@ -71,6 +71,7 @@ pub static PROFILE: AcpProfile = AcpProfile {
     launch_hint: "Check that `hermes acp --check` passes.",
     update_hint: "Update it with `hermes update`.",
     asks_person,
+    form_elicitation: false,
     render_tool: tools::render,
     stderr_error: |_| None,
     classify_error,

@@ -1,5 +1,5 @@
 //! The phone's side of the E2EE handshake as a pure state machine, in
-//! version 3: the caller sends `hello()`, feeds the host's plaintext
+//! version 4: the caller sends `hello()`, feeds the host's plaintext
 //! `e2ee_ready` to `receive_ready` and sends the sealed `e2ee_auth` it
 //! returns, then feeds the host's sealed answer to `receive_authenticated`,
 //! which yields the session's `Framer`. The QR's host key is the only trust
@@ -27,7 +27,7 @@ pub enum HandshakeError {
 }
 
 /// The handshake version the phone speaks.
-const VERSION: Version = Version::V3;
+const VERSION: Version = Version::V4;
 
 pub struct Initiator {
     context: Context,
@@ -104,11 +104,11 @@ impl Initiator {
         }
         let static_shared = self
             .client
-            .shared(desktop_key)
+            .shared(VERSION, desktop_key)
             .map_err(|_| InvalidReady("desktop key"))?;
         let ephemeral_shared = self
             .client
-            .shared(desktop_ephemeral)
+            .shared(VERSION, desktop_ephemeral)
             .map_err(|_| InvalidReady("desktop ephemeral key"))?;
         let client_key = self.client.public_key();
         let tr = transcript(

@@ -3595,15 +3595,17 @@ impl ChroShell {
                 .expanded_long_messages
                 .contains(&entry.key),
         );
-        let measures = !expanded && surface.measures();
+        let measurements = self.request_measurements(&entry.key);
+        let measures_text = !expanded && surface.measures(measurements.text_height.is_some());
+        let measures_chips = !expanded
+            && surface
+                .measures(measurements.chips_width.is_some() && measurements.chips_room.is_some());
         let has_notes = parsed
             .context_entries
             .iter()
             .any(|entry| matches!(entry, ContextEntry::Annotations(_)));
-        let foldable = surface.has_fold_toggle()
-            && self
-                .request_measurements(&entry.key)
-                .foldable(collapsed_height, has_notes);
+        let foldable =
+            surface.has_fold_toggle() && measurements.foldable(collapsed_height, has_notes);
         let copy_text = if parsed.text.trim().is_empty() {
             text.clone()
         } else {
@@ -3695,7 +3697,7 @@ impl ChroShell {
                 .gap(px(6.0))
                 .when(expanded, |strip| strip.flex_1().flex_wrap())
                 .when(!expanded, |strip| strip.flex_none())
-                .when(measures, |strip| {
+                .when(measures_chips, |strip| {
                     strip.child(self.request_measurement(
                         &entry.key,
                         request_fold::RequestMeasure::ChipsWidth,
@@ -3711,23 +3713,19 @@ impl ChroShell {
                 .items_start()
                 .overflow_hidden()
                 .child(strip)
-                .when(measures, |viewport| {
+                .when(measures_chips, |viewport| {
                     viewport.child(self.request_measurement(
                         &entry.key,
                         request_fold::RequestMeasure::ChipsRoom,
                         cx,
                     ))
                 });
-            bubble = bubble.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_end()
-                    .child(viewport)
-                    .when(foldable && !has_text, |row| {
-                        row.child(self.request_fold_toggle(tab_id, &entry.key, expanded, cx))
-                    }),
-            );
+            bubble = bubble.child(div().w_full().flex().items_end().child(viewport).when(
+                foldable && !has_text,
+                |row| {
+                    row.child(self.request_fold_toggle(tab_id, &entry.key, surface, expanded, cx))
+                },
+            ));
         }
         bubble = bubble.children(notes);
         if has_text {
@@ -3739,18 +3737,20 @@ impl ChroShell {
                 .whitespace_normal()
                 .cursor(CursorStyle::IBeam)
                 .child(self.selectable_styled_text(tab_id, &parsed.text))
-                .when(measures, |body| {
+                .when(measures_text, |body| {
                     body.child(self.request_measurement(
                         &entry.key,
                         request_fold::RequestMeasure::TextHeight,
                         cx,
                     ))
                 });
+            let pin_toggle_top = expanded && surface == RequestSurface::PinnedHeader;
             bubble = bubble.child(
                 div()
                     .w_full()
                     .flex()
-                    .items_end()
+                    .when(pin_toggle_top, |row| row.items_start())
+                    .when(!pin_toggle_top, |row| row.items_end())
                     .child(
                         div()
                             .min_w_0()
@@ -3760,7 +3760,9 @@ impl ChroShell {
                             .child(text),
                     )
                     .when(foldable, |row| {
-                        row.child(self.request_fold_toggle(tab_id, &entry.key, expanded, cx))
+                        row.child(
+                            self.request_fold_toggle(tab_id, &entry.key, surface, expanded, cx),
+                        )
                     }),
             );
         } else if expanded && !has_pills && foldable {
@@ -3769,7 +3771,7 @@ impl ChroShell {
                 div()
                     .flex()
                     .justify_end()
-                    .child(self.request_fold_toggle(tab_id, &entry.key, expanded, cx)),
+                    .child(self.request_fold_toggle(tab_id, &entry.key, surface, expanded, cx)),
             );
         }
         if edge_preview {

@@ -19,7 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 gpui.workspace = true
 gpui_platform.workspace = true
-mobile-link = { path = "../../crates/mobile-link", features = ["client"] }
+mobile-link = { path = "../../crates/mobile-link", default-features = false, features = ["client"] }
 backend-protocol.workspace = true
 server-contract.workspace = true
 serde.workspace = true
@@ -44,7 +44,7 @@ document = { path = "../../crates/document" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-mobile-link = { path = "../../crates/mobile-link", features = ["client", "testing"] }
+mobile-link = { path = "../../crates/mobile-link", default-features = false, features = ["client", "testing"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]

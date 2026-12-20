@@ -1,4 +1,4 @@
-//! The phone's connection to one paired desktop: E2EE v2 over a WebSocket,
+//! The phone's connection to one paired desktop: E2EE v4 over a WebSocket,
 //! RPC with ids and timeouts, subscriptions that survive reconnects, the
 //! reconnect schedule and the liveness watchdog. The connection loop keeps
 //! the link alive until `stop()` or a terminal state.

@@ -5,8 +5,8 @@ Chro for iPhone is a Rust/GPUI app: Cargo package `ios`, executable
 is used only for the camera, web views, photos, speech, notifications and
 the tab bar (`src/bridge`). The phone talks to the desktop's embedded server over the
 end-to-end encrypted mobile link (`mobile-link`, feature `client`, handshake
-v3). The desktop still accepts handshake v2 for TestFlight builds of the
-retired SwiftUI app until this app has shipped.
+v4). The desktop accepts v2 and v3 from earlier phones. This phone
+requires a desktop with v4 support and never retries an older version.
 
 ## Layout
 
@@ -108,5 +108,40 @@ ASC_KEY_ID=… ASC_ISSUER_ID=… ASC_KEY_PATH=/path/outside/repo/AuthKey_….p8 
 checks Chro.app with `bundle-app.sh --device --build-number <n>`, lays it out
 as `apps/ios/build/testflight-<n>/Chro.xcarchive`, then exports the archive
 with automatic signing: Xcode signs it with the team's cloud-managed
-distribution certificate and uploads it for internal testing. With
+distribution certificate and uploads the build and symbols. External testing
+requires separate review and distribution steps. With
 `--no-upload` it stops before the export and needs no key.
+
+### Archive checks
+
+Run `opdev apps/ios/scripts/testflight.sh --no-upload` to build an archive
+without signing credentials. Choose a fresh build number if the output
+directory already exists. The device release keeps line tables and an
+unstripped debug map on the build host. The packaging step fetches just
+the objects in that map from the same worktree and toolchain cache,
+links `dSYMs/Chro.app.dSYM`, strips the app copy and signs it. It requires
+source lines and matching arm64 UUIDs. A change to the driver's mount
+paths or checkout naming also needs a review of `scripts/archive-symbols.sh`.
+
+### Privacy and notices
+
+- Pairing connects directly to the supplied host and port. The camera
+  scans its QR code. Photo attachments use the system picker. Dictation
+  uses the microphone and speech recognition, which may run remotely.
+  The image viewer offers Save Image in the share sheet. Its add-only
+  photo library description covers saving the image with any markup.
+- The app uses standard defaults and accesses file metadata inside its
+  container. Recheck the release imports and selectors after dependency
+  changes, including disk capacity, uptime and active keyboards.
+- Sending feedback posts the category, text, platform and app version
+  to `https://api.chro-ai.com/feedback`. The service stores them with
+  the request user agent when present and can notify a configured webhook.
+  The app supplies no account or device ID. The manifest covers support
+  requests, other feedback and technical context for app functionality.
+- The bundle carries the diagram notices and `bundle/*-notices.txt`.
+  Refresh the asset notices when changing fonts or glyphs. For device
+  dependencies, compare the package names and versions in the index with
+  the external sources in the device release compiler dependency files
+  (`.d`) from a fresh build. Include licence and copyright texts from the
+  corresponding packages or their upstream repositories. Refresh the
+  runtime notices from the pinned toolchain's `COPYRIGHT-library.html`.

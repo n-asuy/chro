@@ -5,7 +5,9 @@
 //! sidebar must keep its sessions out of the cross-project inbox. A session
 //! that starts in a project afterwards (or in one this desktop never opened:
 //! from the CLI, a delegation, an automation or the phone) brings the project
-//! back, so new work is never invisible.
+//! back, so new work is never invisible. A project registered after the
+//! window last looked (`chro project add`, the phone) joins the sidebar too:
+//! registering one is asking to work in it.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +18,9 @@ use serde_json::{Map, Value};
 pub const STORAGE_KEY: &str = "chro.openProjectTabs";
 /// When each project was last removed from the sidebar, by project id.
 pub const REMOVALS_KEY: &str = "chro.removedProjectTabs";
+/// The creation time of the newest project the sidebar has considered.
+/// Projects created after it are new and join the sidebar.
+pub const ADMITTED_THROUGH_KEY: &str = "chro.projectsAdmittedThrough";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +210,46 @@ pub fn admit_sessions(
         }
     }
     next
+}
+
+pub fn read_admitted_through(ui_state: &Map<String, Value>) -> Option<DateTime<Utc>> {
+    ui_state
+        .get(ADMITTED_THROUGH_KEY)
+        .and_then(Value::as_str)
+        .and_then(|at| at.parse().ok())
+}
+
+/// Adds the repositories created after `through` that are not open here,
+/// unless the user removed one since it was created, and returns the list
+/// with the newest creation time seen (never earlier than `through`), which
+/// the caller stores so a project is admitted once.
+pub fn admit_new_projects(
+    entries: &[OpenProjectTab],
+    removals: &Removals,
+    projects: &[backend_protocol::Project],
+    through: DateTime<Utc>,
+) -> (Vec<OpenProjectTab>, DateTime<Utc>) {
+    let mut next = entries.to_vec();
+    let mut newest = through;
+    for project in projects {
+        newest = newest.max(project.created_at);
+        if project.is_general || project.created_at <= through {
+            continue;
+        }
+        let id = project.id.to_string();
+        if next.iter().any(|entry| entry.id == id) {
+            continue;
+        }
+        if removals
+            .0
+            .get(&id)
+            .is_some_and(|removed| project.created_at <= *removed)
+        {
+            continue;
+        }
+        next.push(from_project(project));
+    }
+    (next, newest)
 }
 
 pub fn from_project(project: &backend_protocol::Project) -> OpenProjectTab {
@@ -479,6 +524,48 @@ mod tests {
             )),
             [project.id.to_string()]
         );
+    }
+
+    fn created_at(project: backend_protocol::Project, at: &str) -> backend_protocol::Project {
+        backend_protocol::Project {
+            created_at: at.parse().unwrap(),
+            ..project
+        }
+    }
+
+    #[test]
+    fn a_project_registered_after_the_window_looked_joins_the_sidebar_once() {
+        let through: DateTime<Utc> = "2026-12-05T00:00:00Z".parse().unwrap();
+        let old = created_at(backend_project(1, "Old", false), "2026-12-01T00:00:00Z");
+        let added = created_at(backend_project(2, "Added", false), "2026-12-06T00:00:00Z");
+        let general = created_at(backend_project(3, "General", true), "2026-12-07T00:00:00Z");
+        let projects = [old, added.clone(), general.clone()];
+
+        let (next, newest) = admit_new_projects(&[], &Removals::default(), &projects, through);
+        assert_eq!(ids(&next), [added.id.to_string()]);
+        assert_eq!(newest, general.created_at);
+
+        // Removing it afterwards sticks: it is no longer newer than the mark.
+        let (again, _) = admit_new_projects(&[], &Removals::default(), &projects, newest);
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn a_new_project_removed_since_its_creation_stays_out() {
+        let project = created_at(backend_project(1, "Added", false), "2026-12-06T00:00:00Z");
+        let mut state = Map::new();
+        let removals = record_removal(
+            &mut state,
+            &project.id.to_string(),
+            "2026-12-06T00:00:01Z".parse().unwrap(),
+        );
+        let (next, _) = admit_new_projects(
+            &[],
+            &removals,
+            std::slice::from_ref(&project),
+            "2026-12-05T00:00:00Z".parse().unwrap(),
+        );
+        assert!(next.is_empty());
     }
 
     #[test]

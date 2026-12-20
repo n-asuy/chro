@@ -4,12 +4,12 @@
 # bundle through this script, so the app they install, upload and check is the
 # same.
 #
-#   apps/ios/scripts/bundle-app.sh [--device] [--build-number <n>] <executable> <Chro.app>
+#   apps/ios/scripts/bundle-app.sh [--device] [--dsym <path>] [--build-number <n>] <executable> <Chro.app>
 #
 # The bundle holds the executable, bundle/Info.plist with the toolchain keys
 # Xcode records (App Store Connect rejects a build without them), the app icon
 # compiled from bundle/AppIcon.xcassets, the privacy manifest and the licence
-# texts of the bundled diagram library.
+# texts of the embedded assets and dependencies.
 #
 # Without --device the app is for the simulator, whose entitlements build.rs
 # links into the executable. A --device app carries bundle/device.entitlements
@@ -18,8 +18,10 @@ set -euo pipefail
 
 platform=iphonesimulator
 build_number=
+symbols=
 while [ $# -gt 0 ]; do
   case $1 in
+    --dsym) symbols=${2:?--dsym needs a path}; shift 2 ;;
     --device) platform=iphoneos; shift ;;
     --build-number) build_number=${2:?--build-number needs a value}; shift 2 ;;
     --) shift; break ;;
@@ -27,7 +29,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-[ $# -eq 2 ] || { echo "usage: bundle-app.sh [--device] [--build-number <n>] <executable> <Chro.app>" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: bundle-app.sh [--device] [--dsym <path>] [--build-number <n>] <executable> <Chro.app>" >&2; exit 2; }
 executable=$1
 app=$2
 
@@ -51,6 +53,11 @@ minimum=$(plutil -extract MinimumOSVersion raw -o - "$plist")
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+if [ -n "$symbols" ]; then
+  bash "$ios/scripts/archive-symbols.sh" "$binary" "$symbols" "$work"
+  strip -S -x "$binary"
+fi
 
 # The app icon: Assets.car, the home screen PNGs and CFBundleIcons.
 xcrun actool "$bundle/AppIcon.xcassets" --compile "$app" \
@@ -87,7 +94,9 @@ for pair in \
 done
 
 cp "$bundle/PrivacyInfo.xcprivacy" "$app/PrivacyInfo.xcprivacy"
-cp "$ios/assets/diagram/mermaid-licenses.txt" "$app/mermaid-licenses.txt"
+notices=("$ios/assets/diagram/mermaid-licenses.txt" "$bundle/asset-notices.txt"
+  "$bundle/dependency-notices.txt" "$bundle/runtime-notices.txt")
+cp "${notices[@]}" "$app/"
 
 if [ "$platform" = iphoneos ]; then
   codesign --force --sign - --entitlements "$bundle/device.entitlements" --generate-entitlement-der "$app" 2>/dev/null
@@ -97,8 +106,17 @@ fi
 
 # The checks: what an install or an upload would otherwise reject later.
 plutil -lint -s "$plist" || fail "Info.plist is malformed"
+python3 "$ios/scripts/check-disclosures.py" "$app"
+for notice in "${notices[@]}"; do
+  [ -s "$notice" ] && cmp -s "$notice" "$app/${notice##*/}" || fail "missing or altered notice: $notice"
+done
 codesign --verify --strict --deep "$app" || fail "the signature does not verify"
 [ "$(lipo -archs "$binary")" = arm64 ] || fail "the executable is not arm64 only"
+if [ -n "$symbols" ]; then
+  uuid() { dwarfdump --uuid "$1" | awk '$1 == "UUID:" && $3 == "(arm64)" {print $2}'; }
+  actual=$(uuid "$binary")
+  [ -n "$actual" ] && [ "$actual" = "$(uuid "$symbols")" ] || fail "device debug UUID mismatch"
+fi
 # App Store Connect rejects an arm64 binary whose bundle does not require
 # arm64 (ITMS-90502); Xcode adds this key to its own builds.
 plutil -extract UIRequiredDeviceCapabilities json -o - "$plist" | grep -q '"arm64"' ||

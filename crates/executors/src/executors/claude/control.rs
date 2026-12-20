@@ -40,9 +40,9 @@ const NO_QUESTION_CHANNEL: &str =
     "Questions cannot be shown in this run. Ask the user in plain text instead.";
 /// Worded exactly as the desktop's `QUESTIONS_SKIPPED_MESSAGE`, which the
 /// history card matches to show "Skipped".
-const QUESTIONS_SKIPPED: &str = "User skipped questions - proceed with defaults";
+pub(crate) const QUESTIONS_SKIPPED: &str = "User skipped questions - proceed with defaults";
 /// Worded exactly as the desktop's `QUESTIONS_TIMED_OUT_MESSAGE`.
-const QUESTIONS_TIMED_OUT: &str = "Timed out";
+pub(crate) const QUESTIONS_TIMED_OUT: &str = "Timed out";
 const QUESTIONS_CANCELLED: &str = "The questions were cancelled before an answer arrived.";
 
 /// The stream-json user message that carries the turn's prompt.

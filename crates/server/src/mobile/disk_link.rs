@@ -436,6 +436,10 @@ impl Responder for Handshake {
                     close_reason: close.reason.to_string(),
                 }
             })?;
+        tracing::info!(
+            version = framer.version().number(),
+            "mobile handshake authenticated"
+        );
         let credential = accepted.credential;
         if let Err(err) = store
             .registry

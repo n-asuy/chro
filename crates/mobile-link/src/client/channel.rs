@@ -1,4 +1,4 @@
-//! One authenticated E2EE v2 socket. Requests wait in a bounded outbox as
+//! One authenticated E2EE v4 socket. Requests wait in a bounded outbox as
 //! plaintext and are sealed only when the writer takes them for the socket,
 //! so a request that expires or is dropped before it is sent leaves no gap in
 //! the frame counters. Replies (text, or binary frames reassembled) are routed

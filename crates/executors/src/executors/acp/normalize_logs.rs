@@ -17,10 +17,13 @@ use log_types::{
 };
 use serde_json::Value;
 
-use crate::normalization::{self, Emit, Normalizer};
+use crate::{
+    executors::claude::control::QUESTIONS_SKIPPED,
+    normalization::{self, Emit, Normalizer},
+};
 
 use super::{
-    AcpError, AcpProfile,
+    AcpError, AcpProfile, QUESTION_ANSWER_KEY,
     protocol::{Inbound, PlanEntry, SessionUpdate, ToolCallContent, ToolCallFields},
 };
 
@@ -36,6 +39,8 @@ struct ToolState {
     fields: ToolCallFields,
     /// Diffs survive an update that replaces the content without them.
     diffs: Vec<FileChange>,
+    /// Form elicitation outcome recorded by chro for this tool call.
+    question_result: Option<Value>,
 }
 
 struct LogState {
@@ -43,6 +48,7 @@ struct LogState {
     reply: StreamedText,
     thought: StreamedText,
     tools: HashMap<String, ToolState>,
+    question_results: HashMap<String, Value>,
     plan_idx: Option<usize>,
 }
 
@@ -53,6 +59,7 @@ impl LogState {
             reply: StreamedText::default(),
             thought: StreamedText::default(),
             tools: HashMap::new(),
+            question_results: HashMap::new(),
             plan_idx: None,
         }
     }
@@ -160,6 +167,27 @@ fn process_line(line: &str, state: &mut LogState, idx: &EntryIndexProvider) -> V
             .map(|error| vec![add(idx, error_entry(&error))])
             .unwrap_or_default();
     }
+    if let Some(body) = value.get(QUESTION_ANSWER_KEY) {
+        let Some(tool_call_id) = body.get("tool_call_id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let Some(result) = body.get("result").cloned() else {
+            return Vec::new();
+        };
+        state
+            .question_results
+            .insert(tool_call_id.to_string(), result.clone());
+        return match state.tools.get_mut(tool_call_id) {
+            Some(tool) => {
+                tool.question_result = Some(result);
+                vec![Emit::Patch(ConversationPatch::replace(
+                    tool.idx,
+                    tool.entry(state.profile),
+                ))]
+            }
+            None => Vec::new(),
+        };
+    }
     let Some(Inbound::Notification { method, params }) = Inbound::parse(line) else {
         return Vec::new();
     };
@@ -192,10 +220,12 @@ fn process_update(
         ),
         SessionUpdate::ToolCall(fields) => {
             state.break_stream();
+            let question_result = state.question_results.get(&fields.tool_call_id).cloned();
             let mut tool = ToolState {
                 idx: idx.next(),
                 fields: ToolCallFields::default(),
                 diffs: Vec::new(),
+                question_result,
             };
             tool.absorb(fields);
             let emit = Emit::Patch(ConversationPatch::add_normalized_entry(
@@ -309,17 +339,33 @@ impl ToolState {
     }
 
     fn entry(&self, profile: &AcpProfile) -> NormalizedEntry {
-        let render = (profile.render_tool)(&self.fields, &self.diffs);
+        let mut status = match self.fields.status.as_deref() {
+            Some("completed") => ToolStatus::Success,
+            Some("failed") => ToolStatus::Failed,
+            _ => ToolStatus::Created,
+        };
+        let render = if let Some(result) = self.question_result.as_ref() {
+            let mut fields = self.fields.clone();
+            fields.raw_output = Some(result.clone());
+            if result.get("skipped").and_then(Value::as_bool) == Some(true) {
+                status = ToolStatus::Denied {
+                    reason: Some(QUESTIONS_SKIPPED.to_string()),
+                };
+            } else if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+                status = ToolStatus::TimedOut;
+            } else if result.get("answers").is_some() {
+                status = ToolStatus::Success;
+            }
+            (profile.render_tool)(&fields, &self.diffs)
+        } else {
+            (profile.render_tool)(&self.fields, &self.diffs)
+        };
         NormalizedEntry {
             timestamp: None,
             entry_type: NormalizedEntryType::ToolUse {
                 tool_name: render.name,
                 action_type: Box::new(render.action),
-                status: match self.fields.status.as_deref() {
-                    Some("completed") => ToolStatus::Success,
-                    Some("failed") => ToolStatus::Failed,
-                    _ => ToolStatus::Created,
-                },
+                status,
             },
             content: render.summary,
             metadata: self.fields.raw_input.clone(),
@@ -385,6 +431,7 @@ pub(crate) mod tests {
         launch_hint: "Check it.",
         update_hint: "Update it.",
         asks_person: |_| false,
+        form_elicitation: false,
         render_tool: render,
         stderr_error: |line| line.strip_prefix("fatal: ").map(AcpError::other),
         classify_error: |_, _| None,

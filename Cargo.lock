@@ -375,7 +375,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3036,6 +3036,17 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+dependencies = [
+ "cfg-if",
+ "cipher",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "chacha20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
@@ -3043,6 +3054,19 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+dependencies = [
+ "aead",
+ "chacha20 0.9.1",
+ "cipher",
+ "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -3082,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "chro-server"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "analytics",
  "anyhow",
@@ -3262,7 +3286,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "anyhow",
  "axum",
@@ -8673,11 +8697,12 @@ name = "mobile-link"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "crypto_box",
+ "chacha20poly1305",
  "futures",
  "hkdf",
  "qrcode",
  "rand 0.8.6",
+ "salsa20",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -10740,7 +10765,7 @@ dependencies = [
  "bit-set 0.11.1",
  "bit-vec 0.10.2",
  "bitflags 2.13.0",
- "chacha20",
+ "chacha20 0.10.2",
  "core_detect",
  "num-traits",
  "proptest-macro",

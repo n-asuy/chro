@@ -9,7 +9,9 @@ mod mcp;
 mod panes;
 
 use crate::bridge::dictation::Dictation;
-use crate::screens::system::{open_settings_with, SystemContext};
+use crate::screens::system::{
+    open_privacy_policy, open_settings_with, SystemContext, PRIVACY_POLICY,
+};
 use crate::services::model::notify_on_change;
 use crate::services::settings::{DeviceSettings, SettingsModel, SettingsPane, ThemeChoice};
 use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
@@ -230,39 +232,62 @@ impl SettingsSheet {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .children(SettingsPane::ALL.into_iter().enumerate().map(
-                                |(i, pane)| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-pane-{}",
-                                            pane.id()
-                                        )))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .h(px(48.))
-                                        .pl(px(18.))
-                                        .pr(px(12.))
-                                        .when(i > 0, |row| {
-                                            row.border_t_1().border_color(Self::list_separator(&p))
-                                        })
-                                        .active(|s| s.bg(p.pressed))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_style(TextStyle::new(15.))
-                                                .text_color(p.fg)
-                                                .child(pane.title()),
-                                        )
-                                        .child(icon("chevron-right", 17., p.t400))
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| this.open(pane, cx)),
-                                        )
-                                },
-                            )),
+                            .children(SettingsPane::ALL.into_iter().enumerate().map(|(i, pane)| {
+                                Self::list_row(
+                                    format!("settings-pane-{}", pane.id()),
+                                    pane.title(),
+                                    "chevron-right",
+                                    i > 0,
+                                    &p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| this.open(pane, cx)))
+                            }))
+                            .child(
+                                Self::list_row(
+                                    "privacy-policy".into(),
+                                    PRIVACY_POLICY,
+                                    "external-link",
+                                    true,
+                                    &p,
+                                )
+                                .on_click(|_, _, cx| open_privacy_policy(cx)),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    /// One row of the pane list: its title and a trailing glyph, a separator
+    /// above every row but the first.
+    fn list_row(
+        id: String,
+        title: &'static str,
+        trailing: &'static str,
+        separated: bool,
+        p: &crate::theme::Palette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selector = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(48.))
+            .pl(px(18.))
+            .pr(px(12.))
+            .when(separated, |row| {
+                row.border_t_1().border_color(Self::list_separator(p))
+            })
+            .active(|s| s.bg(p.pressed))
+            .child(
+                div()
+                    .flex_1()
+                    .text_style(TextStyle::new(15.))
+                    .text_color(p.fg)
+                    .child(title),
+            )
+            .child(icon(trailing, 17., p.t400))
     }
 
     fn list_separator(p: &crate::theme::Palette) -> gpui::Hsla {
@@ -491,5 +516,57 @@ impl Render for OptionSheet {
                             .children(rows),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::system::PRIVACY_POLICY_URL;
+    use crate::services::Client;
+    use crate::shell::{Sheets, Shell, Toasts};
+    use gpui::TestAppContext;
+    use mobile_link::client::testing::FakeDesk;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn the_pane_list_ends_with_the_privacy_policy(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, false, cx);
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let _entered = runtime.enter();
+        let desk = FakeDesk::new();
+        let link = desk.link(&desk.offer().device_token);
+        link.start();
+        let client = Client::new(link, runtime.handle().clone());
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let shell = Shell {
+                sheets: cx.new(|_| Sheets::new(None)),
+                toasts: cx.new(|_| Toasts::default()),
+            };
+            let defaults = Arc::new(crate::store::MemoryDefaults::default());
+            let (context, _) = crate::screens::system::SystemContext::new(client, shell, defaults);
+            let session = SettingsSession::new(context, cx);
+            SettingsSheet::new(session, None, window, cx)
+        });
+        cx.run_until_parked();
+        let link = cx
+            .debug_bounds("privacy-policy")
+            .expect("the privacy policy row is drawn");
+        let last_pane = cx
+            .debug_bounds("settings-pane-agents")
+            .expect("the last pane row is drawn");
+        assert!(
+            link.top() >= last_pane.bottom(),
+            "the link follows the panes"
+        );
+        cx.simulate_click(link.center(), gpui::Modifiers::none());
+        assert_eq!(cx.opened_url().as_deref(), Some(PRIVACY_POLICY_URL));
     }
 }

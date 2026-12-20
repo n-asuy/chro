@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the phone app for devices, archives it and uploads it to TestFlight
-# (internal testing) for the Curino LLC team.
+# for the Curino LLC team.
 #
 #   apps/ios/scripts/testflight.sh [--no-upload] [build number]   (default: UTC timestamp)
 #
@@ -43,14 +43,17 @@ out="$ios/build/testflight-$build_number"
 
 release=$(python3 "$root/scripts/release.py" check)
 
-executable=$(cd "$root" && "$build" ios -p ios --bin chro-ios --locked --target aarch64-apple-ios | tail -1)
+executable=$(cd "$root" && "$build" ios -p ios --bin chro-ios --locked --target aarch64-apple-ios \
+  --config 'profile.release.debug="line-tables-only"' --config 'profile.release.strip="none"' \
+  --config 'profile.release.split-debuginfo="unpacked"' | tail -1)
 [ -x "$executable" ] || { echo "the build brought back no executable" >&2; exit 1; }
 
-rm -rf "$out"
+mkdir -p "$ios/build"
+mkdir "$out"
 archive="$out/Chro.xcarchive"
 app="$archive/Products/Applications/Chro.app"
 mkdir -p "$(dirname "$app")"
-"$ios/scripts/bundle-app.sh" --device --build-number "$build_number" "$executable" "$app" >/dev/null
+"$ios/scripts/bundle-app.sh" --device --dsym "$archive/dSYMs/Chro.app.dSYM" --build-number "$build_number" "$executable" "$app" >/dev/null
 
 info="$app/Info.plist"
 field() { plutil -extract "$1" raw -o - "$info"; }
@@ -92,7 +95,8 @@ cat >"$out/ExportOptions.plist" <<PLIST
   <key>destination</key><string>upload</string>
   <key>teamID</key><string>BG439TZ56H</string>
   <key>signingStyle</key><string>automatic</string>
-  <key>testFlightInternalTestingOnly</key><true/>
+  <key>uploadSymbols</key><true/>
+  <key>testFlightInternalTestingOnly</key><false/>
   <key>manageAppVersionAndBuildNumber</key><false/>
 </dict>
 </plist>

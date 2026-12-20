@@ -64,9 +64,12 @@ fn every_vector() {
     let host = HostKey::from_secret(arr(x, "desktopSecretKeyHex"));
     assert_eq!(client.public_key(), arr(x, "clientPublicKeyHex"));
     assert_eq!(host.public_key(), arr(x, "desktopPublicKeyHex"));
-    let shared = host.shared(client.public_key()).unwrap();
+    let shared = host.shared(Version::V2, client.public_key()).unwrap();
     assert_eq!(shared, arr(x, "sharedHex"));
-    assert_eq!(client.shared(host.public_key()).unwrap(), shared);
+    assert_eq!(
+        client.shared(Version::V2, host.public_key()).unwrap(),
+        shared
+    );
     let k = check(x, shared);
     for f in x["frames"].as_array().unwrap() {
         let d = f["direction"].as_u64().unwrap() as u8;
@@ -147,12 +150,12 @@ fn every_v3_vector() {
         ephemeral.public_key(),
         arr(x, "desktopEphemeralPublicKeyHex")
     );
-    let es = desktop.shared(client.public_key()).unwrap();
-    let ee = ephemeral.shared(client.public_key()).unwrap();
+    let es = desktop.shared(version, client.public_key()).unwrap();
+    let ee = ephemeral.shared(version, client.public_key()).unwrap();
     assert_eq!(es, arr(x, "staticSharedHex"));
     assert_eq!(ee, arr(x, "ephemeralSharedHex"));
-    assert_eq!(client.shared(desktop.public_key()).unwrap(), es);
-    assert_eq!(client.shared(ephemeral.public_key()).unwrap(), ee);
+    assert_eq!(client.shared(version, desktop.public_key()).unwrap(), es);
+    assert_eq!(client.shared(version, ephemeral.public_key()).unwrap(), ee);
 
     // The desktop's ready, as the phone validates it.
     let ctx = Context::direct();

@@ -19,6 +19,9 @@
 //! are `{deviceToken: new_device_token}`. New-token authentication commits rotation.
 //! `SessionKeys` / `Framer` are low-level interop APIs; applications use `Responder`.
 //! The phone side is `Initiator` (pure) and, with feature `client`, `client::Link`.
+#[cfg(all(target_os = "ios", feature = "legacy"))]
+compile_error!("The phone must be built without legacy mobile handshakes");
+
 #[cfg(feature = "client")]
 pub mod client;
 mod crypto;

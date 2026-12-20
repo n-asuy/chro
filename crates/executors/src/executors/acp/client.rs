@@ -36,10 +36,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AcpError, AcpProfile, Approvals,
     protocol::{
-        Inbound, PermissionOption, PermissionRequest, RpcError, SessionUpdate,
-        permission_cancelled, permission_selected,
+        ElicitationRequest, Inbound, PermissionOption, PermissionRequest, RpcError, SessionUpdate,
+        elicitation_cancelled, elicitation_declined, permission_cancelled, permission_selected,
     },
-    session_id_line,
+    question_answer_line, session_id_line,
 };
 use crate::{
     approvals::{ExecutorApprovalService, QuestionStatus},
@@ -221,7 +221,27 @@ impl AcpClient {
                 };
                 json!({ "jsonrpc": "2.0", "id": id, "result": result })
             }
-            // chro advertises no file system, terminal or elicitation support.
+            "elicitation/create" if self.profile.form_elicitation => {
+                match serde_json::from_value::<ElicitationRequest>(params) {
+                    Ok(request) if request.is_form() => {
+                        let result = self.elicit_person(&request).await;
+                        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    }
+                    Ok(_) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": METHOD_NOT_FOUND, "message": format!("{method} mode is not supported") },
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            "unreadable {} elicitation request: {err}",
+                            self.profile.name
+                        );
+                        json!({ "jsonrpc": "2.0", "id": id, "result": elicitation_cancelled() })
+                    }
+                }
+            }
+            // chro advertises no file system or terminal support.
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -277,6 +297,53 @@ impl AcpClient {
             // Withdrawn (the run stopped): tell the agent nothing was chosen.
             Err(_) => None,
         }
+    }
+
+    async fn elicit_person(&self, request: &ElicitationRequest) -> Value {
+        let Some(service) = self.approvals.as_ref() else {
+            return elicitation_declined();
+        };
+        let Some(question_input) = request.question_input(self.profile.name) else {
+            return elicitation_declined();
+        };
+        let approval_id = match service
+            .create_question_approval(QUESTION_TOOL, question_input)
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::error!("{} elicitation approval failed: {err}", self.profile.name);
+                return elicitation_declined();
+            }
+        };
+        let (response, marker) = match service
+            .wait_question_answer(&approval_id, self.requests.clone())
+            .await
+        {
+            Ok(QuestionStatus::Answered { answers }) => {
+                let response = request.response_for_answers(&answers);
+                let marker = if response.get("action").and_then(Value::as_str) == Some("accept") {
+                    json!({ "answers": answers })
+                } else {
+                    json!({ "skipped": true })
+                };
+                (response, Some(marker))
+            }
+            Ok(QuestionStatus::Resolved { approved: true }) => (elicitation_declined(), None),
+            Ok(QuestionStatus::Resolved { approved: false }) => {
+                (elicitation_declined(), Some(json!({ "skipped": true })))
+            }
+            Ok(QuestionStatus::TimedOut) => {
+                (elicitation_declined(), Some(json!({ "timed_out": true })))
+            }
+            // Withdrawn (the run stopped): tell the agent the prompt was cancelled.
+            Err(_) => (elicitation_cancelled(), None),
+        };
+        if let (Some(tool_call_id), Some(marker)) = (request.tool_call_id.as_deref(), marker) {
+            self.log_raw(&question_answer_line(tool_call_id, marker))
+                .await;
+        }
+        response
     }
 
     async fn ask_tool_approval<'r>(

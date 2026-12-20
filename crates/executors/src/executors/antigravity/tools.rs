@@ -8,11 +8,14 @@
 use log_types::{
     ActionType, CommandExitStatus, CommandRunResult, FileChange, TodoItem, ToolResult,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::executors::acp::{
-    ToolRender,
-    protocol::{ToolCallContent, ToolCallFields},
+use crate::executors::{
+    acp::{ToolRender, protocol::ToolCallContent, protocol::ToolCallFields},
+    claude::{
+        QUESTION_TOOL,
+        control::{QUESTIONS_SKIPPED, QUESTIONS_TIMED_OUT},
+    },
 };
 
 /// One tool call, whichever log format it came from.
@@ -33,12 +36,16 @@ pub fn render(fields: &ToolCallFields, diffs: &[FileChange]) -> ToolRender {
         .as_deref()
         .or(fields.kind.as_deref())
         .unwrap_or("tool");
+    let params = fields.raw_input.as_ref().unwrap_or(&Value::Null);
+    if name == "ask_question" {
+        return render_ask_question(params, fields.raw_output.as_ref());
+    }
     let finished = matches!(fields.status.as_deref(), Some("completed" | "failed"));
     let report = finished.then(|| acp_report(fields)).flatten();
     let failed = fields.status.as_deref() == Some("failed");
     let call = ToolCall {
         name,
-        params: fields.raw_input.as_ref().unwrap_or(&Value::Null),
+        params,
         output: report.as_deref().filter(|_| !failed),
         error: report.as_deref().filter(|_| failed),
         changes: diffs,
@@ -48,6 +55,84 @@ pub fn render(fields: &ToolCallFields, diffs: &[FileChange]) -> ToolRender {
         name: name.to_string(),
         summary: summary(name, &action),
         action,
+    }
+}
+
+/// Convert `ask_question` params (`{ questions: [{ question, options: [str],
+/// is_multi_select }] }`) into chro's `AskUserQuestion` shape.
+fn ask_question_input(params: &Value) -> Option<Value> {
+    let questions = params.get("questions")?.as_array()?;
+    let mapped: Vec<Value> = questions
+        .iter()
+        .filter_map(|q| {
+            let question = q.get("question")?.as_str()?;
+            let multi_select = q
+                .get("is_multi_select")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let options: Vec<Value> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|label| json!({ "label": label, "description": "" }))
+                .collect();
+            Some(json!({
+                "question": question,
+                "header": crate::BaseCodingAgent::Antigravity.label(),
+                "options": options,
+                "multiSelect": multi_select,
+            }))
+        })
+        .collect();
+    (!mapped.is_empty()).then(|| json!({ "questions": mapped }))
+}
+
+fn first_question_text(params: &Value) -> Option<String> {
+    params
+        .get("questions")?
+        .as_array()?
+        .first()?
+        .get("question")?
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn render_ask_question(params: &Value, raw_output: Option<&Value>) -> ToolRender {
+    let first = first_question_text(params);
+    let result = raw_output.and_then(|raw| {
+        if let Some(answers) = raw.get("answers").filter(|v| v.is_object()) {
+            Some(ToolResult::json(json!({ "answers": answers })))
+        } else if raw.get("skipped").and_then(Value::as_bool) == Some(true) {
+            Some(ToolResult::markdown(QUESTIONS_SKIPPED))
+        } else if raw.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            Some(ToolResult::markdown(QUESTIONS_TIMED_OUT))
+        } else {
+            None
+        }
+    });
+    if let Some(result) = result {
+        return ToolRender {
+            name: QUESTION_TOOL.to_string(),
+            summary: first.unwrap_or_else(|| "Question".to_string()),
+            action: ActionType::Tool {
+                tool_name: QUESTION_TOOL.to_string(),
+                arguments: ask_question_input(params),
+                result: Some(result),
+            },
+        };
+    }
+    ToolRender {
+        name: "ask_question".to_string(),
+        summary: first.unwrap_or_else(|| "ask_question".to_string()),
+        action: ActionType::Tool {
+            tool_name: "ask_question".to_string(),
+            arguments: (!params.is_null()).then(|| params.clone()),
+            result: None,
+        },
     }
 }
 
@@ -390,5 +475,76 @@ mod tests {
             }
             other => panic!("unexpected entry: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ask_question_renders_answers_skipped_and_legacy_summary() {
+        let params = json!({
+            "questions": [{
+                "question": "Which color?",
+                "is_multi_select": false,
+                "options": ["(Recommended) Red", "Blue"]
+            }]
+        });
+        let legacy = call(
+            "ask_question",
+            "other",
+            params.clone(),
+            json!({"status": "pending"}),
+        );
+        let entries = run(&legacy);
+        let entry = last(&entries);
+        assert_eq!(entry.content, "Which color?");
+        assert!(matches!(
+            &unboxed(&entry.entry_type),
+            UnboxedTool { tool_name, .. } if tool_name == "ask_question"
+        ));
+
+        let mut with_answer = legacy.clone();
+        with_answer.push(crate::executors::acp::question_answer_line(
+            "c1",
+            json!({"answers": {"Which color?": "Blue"}}),
+        ));
+        let entries = run(&with_answer);
+        let entry = last(&entries);
+        assert_eq!(entry.content, "Which color?");
+        match &unboxed(&entry.entry_type) {
+            UnboxedTool {
+                tool_name,
+                action_type:
+                    ActionType::Tool {
+                        arguments: Some(arguments),
+                        result: Some(result),
+                        ..
+                    },
+                status,
+            } => {
+                assert_eq!(tool_name, QUESTION_TOOL);
+                assert_eq!(arguments["questions"][0]["header"], "Antigravity");
+                assert_eq!(
+                    arguments["questions"][0]["options"][0]["label"],
+                    "(Recommended) Red"
+                );
+                assert_eq!(arguments["questions"][0]["multiSelect"], false);
+                assert_eq!(result.value, json!({"answers": {"Which color?": "Blue"}}));
+                assert_eq!(status, &ToolStatus::Success);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+
+        let mut skipped = legacy;
+        skipped.push(crate::executors::acp::question_answer_line(
+            "c1",
+            json!({"skipped": true}),
+        ));
+        let entries = run(&skipped);
+        assert!(matches!(
+            &unboxed(&last(&entries).entry_type),
+            UnboxedTool {
+                tool_name,
+                status: ToolStatus::Denied { reason: Some(reason) },
+                ..
+            } if tool_name == QUESTION_TOOL && reason == QUESTIONS_SKIPPED
+        ));
     }
 }

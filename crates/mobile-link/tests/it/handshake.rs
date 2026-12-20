@@ -161,7 +161,7 @@ fn responder_lifecycle() {
     let client = HostKey::from_secret([7; 32]);
     let keys = SessionKeys::derive(
         Version::V2,
-        &client.shared(dp).unwrap(),
+        &client.shared(Version::V2, dp).unwrap(),
         &[2; 32],
         &dn,
         &transcript(
@@ -241,7 +241,7 @@ fn connected(registry: &mut Registry, host: HostKey) -> (Responder, SessionKeys)
     let client = HostKey::from_secret([7; 32]);
     let keys = SessionKeys::derive(
         Version::V2,
-        &client.shared(dp).unwrap(),
+        &client.shared(Version::V2, dp).unwrap(),
         &[2; 32],
         &dn,
         &transcript(
@@ -454,7 +454,7 @@ fn listener_steps_answer_hello_and_accept_auth() {
         let dp = host.public_key();
         let keys = SessionKeys::derive(
             Version::V2,
-            &client.shared(dp).unwrap(),
+            &client.shared(Version::V2, dp).unwrap(),
             &[2; 32],
             &dn,
             &transcript(
@@ -518,9 +518,7 @@ fn listener_steps_answer_hello_and_accept_auth() {
     assert_eq!(refusal.error, AuthError::BadAuth);
     std::fs::remove_file(p).unwrap();
 }
-/// The desktop answers each hello in its own version: v2 for phones that
-/// predate v3, v3 with a desktop key for this connection only. A session
-/// takes only its own version's auth message.
+/// The desktop authenticates only the version offered in the hello.
 #[test]
 fn the_desktop_answers_each_hello_in_its_version() {
     let p = std::env::temp_dir().join(format!("chro-versions-{}.json", rand::random::<u64>()));
@@ -547,16 +545,16 @@ fn the_desktop_answers_each_hello_in_its_version() {
         assert_eq!(ready["v"], version.number());
         assert_eq!(
             ready.get("desktopEphemeralKeyB64").is_some(),
-            version == Version::V3
+            version != Version::V2
         );
         assert_eq!(framer.version(), version);
         let h = Hello::parse(&hello_json.to_string(), &Context::direct()).unwrap();
         let parsed = validate_ready(&ready.to_string(), &h, &host.public_key()).unwrap();
         let client = HostKey::from_secret([7; 32]);
         let dp = host.public_key();
-        let mut shared = client.shared(dp).unwrap().to_vec();
+        let mut shared = client.shared(version, dp).unwrap().to_vec();
         if let Some(de) = parsed.desktop_ephemeral {
-            shared.extend(client.shared(de).unwrap());
+            shared.extend(client.shared(version, de).unwrap());
         }
         let keys = SessionKeys::derive(
             version,
@@ -587,7 +585,7 @@ fn the_desktop_answers_each_hello_in_its_version() {
             reply["v"].clone()
         })
     };
-    for (version, other) in [(Version::V2, 3), (Version::V3, 2)] {
+    for (version, other) in [(Version::V2, 3), (Version::V3, 4), (Version::V4, 3)] {
         assert_eq!(
             attempt(version, other, &mut registry).unwrap_err().error,
             AuthError::BadAuth

@@ -60,9 +60,7 @@ fn public_key(offer: &PairingOffer) -> [u8; 32] {
         .unwrap()
 }
 
-/// The phone's half of the handshake, independent of the transport, in
-/// version 2 as the shipped phone app speaks it. (The phone client in
-/// `mobile_link::client` speaks v3; see the test that pairs it.)
+/// A legacy phone independent of the current initiator.
 struct PhoneHandshake {
     key: HostKey,
     hello_json: String,
@@ -71,10 +69,14 @@ struct PhoneHandshake {
 
 impl PhoneHandshake {
     fn new() -> Self {
+        Self::for_version(Version::V2)
+    }
+
+    fn for_version(version: Version) -> Self {
         let key = HostKey::generate();
         let hello_json = json!({
             "type": "e2ee_hello",
-            "v": 2,
+            "v": version.number(),
             "clientPublicKeyB64": STANDARD.encode(key.public_key()),
             "clientNonceB64": STANDARD.encode(random32()),
             "capabilities": {"framing": [2], "payloadKinds": ["text", "binary"]},
@@ -93,23 +95,24 @@ impl PhoneHandshake {
     /// session keys.
     fn keys(&self, ready: &str, pinned: &[u8; 32]) -> SessionKeys {
         let ready = validate_ready(ready, &self.hello, pinned).expect("a valid ready");
-        assert_eq!(
-            ready.desktop_ephemeral, None,
-            "a v2 ready has no ephemeral key"
-        );
+        let version = self.hello.version;
         let client_nonce = self.hello.client_nonce;
+        let mut shared = self.key.shared(version, *pinned).unwrap().to_vec();
+        if let Some(de) = ready.desktop_ephemeral {
+            shared.extend(self.key.shared(version, de).unwrap());
+        }
         SessionKeys::derive(
-            Version::V2,
-            &self.key.shared(*pinned).unwrap(),
+            version,
+            &shared,
             &client_nonce,
             &ready.desktop_nonce,
             &transcript(
-                Version::V2,
+                version,
                 &Context::direct(),
                 &self.key.public_key(),
                 &client_nonce,
                 pinned,
-                None,
+                ready.desktop_ephemeral.as_ref(),
                 &ready.desktop_nonce,
             ),
         )
@@ -119,7 +122,7 @@ impl PhoneHandshake {
 fn sealed_auth(keys: &SessionKeys, token: &str) -> Vec<u8> {
     let auth = json!({
         "type": "e2ee_auth",
-        "v": 2,
+        "v": keys.version.number(),
         "transcriptHashB64": STANDARD.encode(keys.transcript_hash),
         "deviceToken": token,
     });
@@ -148,8 +151,17 @@ impl Phone {
     /// Open a socket to `port` and run the handshake as `token`, pinning
     /// `host_key` as the offer says.
     async fn connect(port: u16, host_key: &[u8; 32], token: &str) -> Result<Self, Refused> {
+        Self::connect_legacy(port, host_key, token, Version::V2).await
+    }
+
+    async fn connect_legacy(
+        port: u16,
+        host_key: &[u8; 32],
+        token: &str,
+        version: Version,
+    ) -> Result<Self, Refused> {
         let mut socket = ws_connect(port, "/").await;
-        let handshake = PhoneHandshake::new();
+        let handshake = PhoneHandshake::for_version(version);
         socket
             .send(Message::Text(handshake.hello_json.clone()))
             .await
@@ -169,7 +181,7 @@ impl Phone {
         };
         assert_eq!(
             sealed[..24],
-            nonce(Version::V2, &keys.session_id, HOST_TO_PHONE, Kind::Text, 0),
+            nonce(version, &keys.session_id, HOST_TO_PHONE, Kind::Text, 0),
             "the first host frame carries counter 0 in its nonce"
         );
         let reply: Value = serde_json::from_slice(
@@ -323,6 +335,22 @@ impl Server {
         assert_eq!(status, StatusCode::OK, "{body}");
         body["devices"].as_array().unwrap().clone()
     }
+}
+
+#[tokio::test]
+async fn shipped_v3_phone_authenticates_and_calls_the_desktop() {
+    let server = server().await;
+    let (_, offer) = server.offer(false).await;
+    let mut phone = Phone::connect_legacy(
+        server.port,
+        &public_key(&offer),
+        &offer.device_token,
+        Version::V3,
+    )
+    .await
+    .expect("v3 ticket authenticates");
+    let status = phone.call("status.get", json!({})).await;
+    assert_eq!(status["deviceId"], offer.paired_device_id);
 }
 
 #[tokio::test]

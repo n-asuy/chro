@@ -60,7 +60,7 @@ fn hello_is_the_exact_contract() {
     let desk = desk();
     let phone = initiator(&desk);
     let expected = format!(
-        r#"{{"type":"e2ee_hello","v":3,"clientPublicKeyB64":"{}","clientNonceB64":"{}","capabilities":{{"framing":[2],"payloadKinds":["text","binary"]}},"context":{{"protocol":"chro-mobile-e2ee","initiator":"mobile","responder":"desktop","transport":"direct"}}}}"#,
+        r#"{{"type":"e2ee_hello","v":4,"clientPublicKeyB64":"{}","clientNonceB64":"{}","capabilities":{{"framing":[2],"payloadKinds":["text","binary"]}},"context":{{"protocol":"chro-mobile-e2ee","initiator":"mobile","responder":"desktop","transport":"direct"}}}}"#,
         STANDARD.encode(HostKey::from_secret([7; 32]).public_key()),
         STANDARD.encode([2; 32]),
     );
@@ -76,6 +76,7 @@ fn full_handshake_with_the_responder_opens_a_session_both_ways() {
     let auth = phone.receive_ready(&ready).unwrap();
     let authenticated = text(&server.receive(WireMessage::Text(auth), 2, &mut desk.registry));
     let mut framer = phone.receive_authenticated(&authenticated).unwrap();
+    assert_eq!(framer.version(), Version::V4);
     assert!(server.credential().is_some());
 
     let sealed = framer.seal(Kind::Text, b"{\"id\":\"rpc-1\"}").unwrap();
@@ -109,7 +110,7 @@ fn each_connection_is_keyed_by_a_fresh_desktop_key() {
         let mut server = Responder::new(desk.host.clone(), Context::direct(), 0);
         let ready = text(&server.receive(WireMessage::Text(phone.hello()), at, &mut desk.registry));
         let ready: Value = serde_json::from_str(&ready).unwrap();
-        assert_eq!(ready["v"], 3);
+        assert_eq!(ready["v"], 4);
         assert_eq!(
             ready["desktopPublicKeyB64"],
             STANDARD.encode(desk.host.public_key())
@@ -167,7 +168,8 @@ fn ready_rejections() {
         (vec!["type"], json!("e2ee_hello")),
         (vec!["v"], json!(1)),
         (vec!["v"], json!(2)),
-        (vec!["v"], json!(3.0)),
+        (vec!["v"], json!(3)),
+        (vec!["v"], json!(4.0)),
         (
             vec!["desktopEphemeralKeyB64"],
             json!(STANDARD.encode([0; 32])),
@@ -262,12 +264,16 @@ fn authenticated_must_bind_our_transcript_and_be_counter_zero() {
         .unwrap();
     let client = HostKey::from_secret([7; 32]);
     let keys = SessionKeys::derive(
-        Version::V3,
-        &[client.shared(dp).unwrap(), client.shared(de).unwrap()].concat(),
+        Version::V4,
+        &[
+            client.shared(Version::V4, dp).unwrap(),
+            client.shared(Version::V4, de).unwrap(),
+        ]
+        .concat(),
         &[2; 32],
         &dn,
         &transcript(
-            Version::V3,
+            Version::V4,
             &Context::direct(),
             &client.public_key(),
             &[2; 32],
@@ -282,11 +288,11 @@ fn authenticated_must_bind_our_transcript_and_be_counter_zero() {
                 .unwrap(),
         )
     };
-    let good = json!({"type":"e2ee_authenticated","v":3,"transcriptHashB64":STANDARD.encode(keys.transcript_hash)});
+    let good = json!({"type":"e2ee_authenticated","v":4,"transcriptHashB64":STANDARD.encode(keys.transcript_hash)});
     for bad in [
         sealed(
             0,
-            json!({"type":"e2ee_authenticated","v":3,"transcriptHashB64":STANDARD.encode([9; 32])}),
+            json!({"type":"e2ee_authenticated","v":4,"transcriptHashB64":STANDARD.encode([9; 32])}),
         ),
         sealed(
             0,
@@ -294,7 +300,7 @@ fn authenticated_must_bind_our_transcript_and_be_counter_zero() {
         ),
         sealed(
             0,
-            json!({"type":"e2ee_authenticated","v":3,"transcriptHashB64":STANDARD.encode(keys.transcript_hash),"extra":1}),
+            json!({"type":"e2ee_authenticated","v":4,"transcriptHashB64":STANDARD.encode(keys.transcript_hash),"extra":1}),
         ),
         sealed(1, good.clone()),
         "not base64".to_owned(),

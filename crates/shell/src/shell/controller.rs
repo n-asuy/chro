@@ -4446,17 +4446,39 @@ impl ChroShell {
     }
 
     /// Projects that sessions started in without being open here join the
-    /// sidebar, unless the user removed them before the session began.
+    /// sidebar, unless the user removed them before the session began. So do
+    /// projects registered since the window last looked (`chro project add`);
+    /// on the first look, every project already listed counts as seen.
     pub(super) fn admit_session_projects(&mut self, cx: &App) {
         if !self.drafts_hydrated {
             return;
         }
+        let removals = crate::open_projects::read_removals(&self.draft_ui_state);
+        let projects = self.sessions.read(cx).backend_projects();
         let next = crate::open_projects::admit_sessions(
             &self.session_ui.open_project_tabs,
-            &crate::open_projects::read_removals(&self.draft_ui_state),
-            self.sessions.read(cx).backend_projects(),
+            &removals,
+            projects,
             self.sessions.read(cx).backend_tasks(),
         );
+        let stored_through = crate::open_projects::read_admitted_through(&self.draft_ui_state);
+        let (next, through) = crate::open_projects::admit_new_projects(
+            &next,
+            &removals,
+            projects,
+            stored_through.unwrap_or_else(|| self.utc_now()),
+        );
+        if stored_through != Some(through) {
+            let value = serde_json::Value::String(through.to_rfc3339());
+            self.draft_ui_state.insert(
+                crate::open_projects::ADMITTED_THROUGH_KEY.into(),
+                value.clone(),
+            );
+            self.api.set_ui_value(
+                crate::open_projects::ADMITTED_THROUGH_KEY.into(),
+                Some(value),
+            );
+        }
         if next != self.session_ui.open_project_tabs {
             self.session_ui.open_project_tabs = next;
             self.store_open_projects();

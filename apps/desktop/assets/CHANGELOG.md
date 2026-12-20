@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.72
+
+- The connection between the desktop and the iPhone app now uses IETF standard encryption (X25519 key agreement, HKDF-SHA256 and ChaCha20-Poly1305). The next iPhone app release needs this desktop version or later. iPhone apps from earlier releases still connect
+- The iPhone app links to the privacy policy from the pairing screen and from Settings
+- The iPhone app explains why it asks for photo library access when you save an image from the image viewer to Photos
+- Questions from Antigravity agents appear in the question panel, and your answers are shown on the question in the conversation
+- A project added with `chro project add` or from the iPhone while chro was closed joins the sidebar when a window next opens. A project you removed from the sidebar stays removed
+- The pinned prompt above the conversation expands and collapses together with the same prompt in the transcript
+
 ## 0.1.71
 
 - File paths written in plain conversation text, such as `src/main.rs:12`, open the file at that line when clicked. Web addresses, timestamps and code calls are left as they are

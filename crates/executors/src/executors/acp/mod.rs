@@ -60,6 +60,9 @@ pub struct AcpProfile {
     /// Whether only a person may answer a permission request (a question the
     /// model asked), rather than chro's tool approval.
     pub asks_person: fn(&PermissionRequest) -> bool,
+    /// Whether the client advertises ACP form elicitation (`elicitation.form`)
+    /// and routes `elicitation/create` requests through chro's question panel.
+    pub form_elicitation: bool,
     /// How a tool call renders, given its merged fields and the file changes
     /// its updates carried.
     pub render_tool: fn(&ToolCallFields, &[FileChange]) -> ToolRender,
@@ -136,6 +139,23 @@ impl AcpError {
 /// The marker line with the session a run opened.
 pub fn session_id_line(profile: &AcpProfile, session_id: &str) -> String {
     json!({ profile.session_id_key: session_id }).to_string()
+}
+
+/// The marker key of the line chro writes with the person's answer to an ACP
+/// form elicitation (`elicitation/create`), so live UI and replay show it on
+/// the corresponding tool call even when the agent omits `rawOutput`.
+pub const QUESTION_ANSWER_KEY: &str = "chro_acp_question_answer";
+
+/// The marker line recording the outcome of a form elicitation for
+/// `tool_call_id`.
+pub fn question_answer_line(tool_call_id: &str, result: Value) -> String {
+    json!({
+        QUESTION_ANSWER_KEY: {
+            "tool_call_id": tool_call_id,
+            "result": result,
+        }
+    })
+    .to_string()
 }
 
 /// Which session a run's prompt goes to.
@@ -323,15 +343,19 @@ impl Turn {
     /// run's settings. Returns the session id.
     async fn open(self, client: &AcpClient) -> Result<String, AcpError> {
         let profile = client.profile();
+        let mut client_capabilities = json!({
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        });
+        if profile.form_elicitation {
+            client_capabilities["elicitation"] = json!({ "form": {} });
+        }
         let initialized = client
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "clientCapabilities": {
-                        "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false,
-                    },
+                    "clientCapabilities": client_capabilities,
                     "clientInfo": { "name": "chro", "version": env!("CARGO_PKG_VERSION") },
                 }),
             )

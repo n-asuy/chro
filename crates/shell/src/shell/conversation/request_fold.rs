@@ -20,15 +20,16 @@ impl RequestMeasure {
     }
 }
 
-/// Where a request bubble is drawn. The transcript row owns the request's fold
-/// state and measurements; the other surfaces only show it.
+/// Where a request bubble is drawn. The transcript row and its pinned copy
+/// share fold state and measurements; the pinned copy only measures when no
+/// measurement exists yet so it cannot fight the row at a different width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RequestSurface {
     /// The request's own row in the conversation.
     Transcript,
-    /// The copy pinned above the transcript while its turn scrolls by. It is a
-    /// landmark, so it stays two lines tall whatever the row's fold state; the
-    /// toggle lives on the row, where it can never be pushed off screen.
+    /// The copy pinned above the transcript while its turn scrolls by. It
+    /// defaults to two lines like the row, and shares its expand/collapse
+    /// toggle and state.
     PinnedHeader,
     /// The request shown in the sidebar's session preview.
     SidebarPreview,
@@ -36,17 +37,28 @@ pub(super) enum RequestSurface {
 
 impl RequestSurface {
     pub fn shows_expanded(self, row_expanded: bool) -> bool {
-        row_expanded && self != Self::PinnedHeader
+        row_expanded
     }
 
     pub fn has_fold_toggle(self) -> bool {
-        self != Self::PinnedHeader
+        true
     }
 
-    /// The pinned copy may be laid out at a different width than its row, so
-    /// letting it write the row's measurements would make the two fight.
-    pub fn measures(self) -> bool {
-        self != Self::PinnedHeader
+    /// The pinned copy may be laid out independently from its row, so it only
+    /// measures when the request has no measurement yet.
+    pub fn measures(self, has_measurement: bool) -> bool {
+        match self {
+            Self::PinnedHeader => !has_measurement,
+            Self::Transcript | Self::SidebarPreview => true,
+        }
+    }
+
+    pub fn fold_toggle_id(self, message_key: &str) -> String {
+        match self {
+            Self::Transcript => format!("request-fold-{message_key}"),
+            Self::PinnedHeader => format!("pinned-request-fold-{message_key}"),
+            Self::SidebarPreview => format!("preview-request-fold-{message_key}"),
+        }
     }
 }
 
@@ -126,14 +138,16 @@ impl ChroShell {
         &self,
         tab_id: TabId,
         message_key: &str,
+        surface: RequestSurface,
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = message_key.to_owned();
+        let id = surface.fold_toggle_id(message_key);
         let shell = cx.weak_entity();
         div()
-            .id(SharedString::from(format!("request-fold-{message_key}")))
-            .track_focus(&self.transcript_control_focus(&format!("request-fold-{message_key}"), cx))
+            .id(SharedString::from(id.clone()))
+            .track_focus(&self.transcript_control_focus(&id, cx))
             .size(px(20.0))
             .flex_none()
             .flex()
@@ -142,6 +156,9 @@ impl ChroShell {
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(|style| style.bg(p::hover()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_click(move |event: &ClickEvent, _, cx| {
                 if !transcript_control_click(event) {
                     return;
@@ -169,22 +186,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pinned_header_stays_folded_even_when_its_row_is_expanded() {
-        assert!(!RequestSurface::PinnedHeader.shows_expanded(true));
-        assert!(!RequestSurface::PinnedHeader.shows_expanded(false));
-        assert!(RequestSurface::Transcript.shows_expanded(true));
-        assert!(RequestSurface::SidebarPreview.shows_expanded(true));
-        assert!(!RequestSurface::Transcript.shows_expanded(false));
+    fn the_pinned_header_follows_its_row_fold_state() {
+        for surface in [
+            RequestSurface::Transcript,
+            RequestSurface::PinnedHeader,
+            RequestSurface::SidebarPreview,
+        ] {
+            assert!(surface.shows_expanded(true));
+            assert!(!surface.shows_expanded(false));
+        }
     }
 
     #[test]
-    fn only_the_pinned_header_lacks_a_toggle_and_measurements() {
-        for surface in [RequestSurface::Transcript, RequestSurface::SidebarPreview] {
+    fn every_surface_has_a_fold_toggle_with_a_distinct_id() {
+        let mut ids = std::collections::HashSet::new();
+        for surface in [
+            RequestSurface::Transcript,
+            RequestSurface::PinnedHeader,
+            RequestSurface::SidebarPreview,
+        ] {
             assert!(surface.has_fold_toggle());
-            assert!(surface.measures());
+            assert!(ids.insert(surface.fold_toggle_id("m1")));
         }
-        assert!(!RequestSurface::PinnedHeader.has_fold_toggle());
-        assert!(!RequestSurface::PinnedHeader.measures());
+    }
+
+    #[test]
+    fn the_pinned_header_only_measures_when_a_measurement_is_missing() {
+        for surface in [RequestSurface::Transcript, RequestSurface::SidebarPreview] {
+            assert!(surface.measures(false));
+            assert!(surface.measures(true));
+        }
+        assert!(RequestSurface::PinnedHeader.measures(false));
+        assert!(!RequestSurface::PinnedHeader.measures(true));
     }
 
     #[test]

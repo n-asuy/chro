@@ -52,8 +52,8 @@ impl Element for UserHeader {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // The row paints even while pinned: the pinned copy is only two lines,
-        // so the rest of an expanded request must stay visible beneath it.
+        // The row paints even while pinned so scrolling and selection hand-off
+        // stay continuous when the pinned copy is collapsed or expanded.
         self.frame.headers.borrow_mut().insert(self.row, bounds);
         self.element.prepaint(window, cx);
     }

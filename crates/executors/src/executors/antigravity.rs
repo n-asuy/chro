@@ -67,8 +67,10 @@ pub static PROFILE: AcpProfile = AcpProfile {
         .expect("ACP error marker"),
     launch_hint: "Check that `agy acp` starts in a terminal.",
     update_hint: "Update it with `agy update`.",
-    // The server has no question tool: every request is a tool's.
+    // Questions (`ask_question`) arrive as ACP form elicitations
+    // (`elicitation/create`), not `session/request_permission`.
     asks_person: |_| false,
+    form_elicitation: true,
     render_tool: tools::render,
     stderr_error,
     classify_error,

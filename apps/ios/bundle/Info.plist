@@ -32,7 +32,7 @@
 		</dict>
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -42,15 +42,15 @@
 		<string>arm64</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Allow Chro to use the camera for QR code scanning.</string>
+	<string>Scan the pairing QR code on your computer to connect Chro to your desktop.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Chro connects to chro on your computer over your local network or tailnet.</string>
+	<string>Connect to Chro on your computer to view sessions and send prompts over your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Chro listens while you dictate a prompt.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Attach photos from your library to a prompt.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save an image and any markings you add in Chro to your photo library when you choose Save Image.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Chro turns what you dictate into text.</string>
+	<string>Turn dictated prompts into text. Audio may be sent to Apple for recognition when on-device recognition is unavailable.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
