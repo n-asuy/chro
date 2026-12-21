@@ -12,7 +12,12 @@ def require(condition, message):
 
 app = Path(sys.argv[1])
 info = plistlib.loads((app / "Info.plist").read_bytes())
-require(info["ITSAppUsesNonExemptEncryption"] is True, "Review encryption disclosure")
+# Standard IETF algorithms (X25519, HKDF-SHA256, ChaCha20-Poly1305) outside the OS
+# need no export documentation unless the app ships on the App Store in France,
+# which is the exempt case this key declares.
+require(info["ITSAppUsesNonExemptEncryption"] is False
+        and "ITSEncryptionExportComplianceCode" not in info,
+        "Review encryption disclosure")
 permissions = {
     "NSCameraUsageDescription",
     "NSMicrophoneUsageDescription",

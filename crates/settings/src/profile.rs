@@ -28,6 +28,11 @@ fn app_data_dir_with_override(override_dir: Option<OsString>) -> PathBuf {
     if let Some(path) = override_dir.filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
+    default_app_data_dir()
+}
+
+/// The person's own profile directory, used when nothing selects another.
+fn default_app_data_dir() -> PathBuf {
     directories::ProjectDirs::from("ai", "Chro", "chro-gpui")
         .map(|d| d.data_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".chro-gpui"))
@@ -162,20 +167,25 @@ pub fn isolated_server_config_path() -> Option<PathBuf> {
     isolated_profile_requested().then(|| app_data_dir().join("backend/config.json"))
 }
 
-/// Explicit profile selection, also forwarded to the embedded server. Even an
-/// override pointing at the normal directory must use isolated credentials.
+/// Explicit selection of a profile other than the person's own, also
+/// forwarded to the embedded server and the updater's relaunch. An override
+/// naming the default directory selects the person's own profile, so it keeps
+/// the shared database, credentials and chats folder.
 pub fn isolated_app_data_dir() -> Option<PathBuf> {
-    isolated_app_data_dir_with_override(
+    isolated_profile_dir_from(
         APP_DATA_DIR_OVERRIDE.get().cloned(),
         std::env::var_os("CHRO_GPUI_DATA_DIR"),
+        &default_app_data_dir(),
     )
 }
 
-fn isolated_app_data_dir_with_override(
+fn isolated_profile_dir_from(
     cli: Option<PathBuf>,
     env: Option<OsString>,
+    default: &std::path::Path,
 ) -> Option<PathBuf> {
     cli.or_else(|| env.filter(|value| !value.is_empty()).map(PathBuf::from))
+        .filter(|selected| selected != default)
 }
 
 /// Cloud's opt-in survives a restart, but a fresh profile never checks the
@@ -204,8 +214,7 @@ fn beta_opted_in_at(path: &std::path::Path, key: &str) -> bool {
 }
 
 fn isolated_profile_requested() -> bool {
-    APP_DATA_DIR_OVERRIDE.get().is_some()
-        || std::env::var_os("CHRO_GPUI_DATA_DIR").is_some_and(|value| !value.is_empty())
+    isolated_app_data_dir().is_some()
 }
 
 fn platform_app_data_base() -> Option<PathBuf> {
@@ -219,20 +228,49 @@ mod tests {
 
     #[test]
     fn credential_profile_selection_matches_cli_and_environment_precedence() {
-        assert_eq!(isolated_app_data_dir_with_override(None, None), None);
+        let default = PathBuf::from("/data/ai.Chro.chro-gpui");
+        assert_eq!(isolated_profile_dir_from(None, None, &default), None);
         assert_eq!(
-            isolated_app_data_dir_with_override(None, Some(OsString::new())),
+            isolated_profile_dir_from(None, Some(OsString::new()), &default),
             None
         );
         let cli = PathBuf::from("/tmp/cli-profile");
         let env = OsString::from("/tmp/env-profile");
         assert_eq!(
-            isolated_app_data_dir_with_override(None, Some(env.clone())),
+            isolated_profile_dir_from(None, Some(env.clone()), &default),
             Some(PathBuf::from(&env))
         );
         assert_eq!(
-            isolated_app_data_dir_with_override(Some(cli.clone()), Some(env)),
+            isolated_profile_dir_from(Some(cli.clone()), Some(env), &default),
             Some(cli)
+        );
+    }
+
+    /// Releases up to 0.1.72 relaunched after an update with `--data-dir`
+    /// naming the default directory. That launch is the person's own profile:
+    /// treating it as isolated hid every project behind a new empty database.
+    #[test]
+    fn a_profile_naming_the_default_directory_is_the_users_own_profile() {
+        let default = PathBuf::from("/data/ai.Chro.chro-gpui");
+        assert_eq!(
+            isolated_profile_dir_from(Some(default.clone()), None, &default),
+            None
+        );
+        assert_eq!(
+            isolated_profile_dir_from(
+                None,
+                Some(OsString::from("/data/ai.Chro.chro-gpui/")),
+                &default
+            ),
+            None
+        );
+        assert_eq!(
+            isolated_profile_dir_from(
+                Some(PathBuf::from("/data/ai.Chro.chro-gpui/./")),
+                None,
+                &default
+            ),
+            None
         );
     }
 

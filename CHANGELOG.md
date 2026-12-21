@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.73
+
+- Chro restarts after an update with your projects and chats in place. Updating to 0.1.72 could restart it on a new, empty profile; this update brings your sidebar back without any action from you
+
 ## 0.1.72
 
 - The connection between the desktop and the iPhone app now uses IETF standard encryption (X25519 key agreement, HKDF-SHA256 and ChaCha20-Poly1305). The next iPhone app release needs this desktop version or later. iPhone apps from earlier releases still connect

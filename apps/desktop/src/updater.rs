@@ -398,6 +398,17 @@ pub async fn prepare_install(
     install()
 }
 
+/// Arguments the relaunched app receives. The person's own profile relaunches
+/// with none, exactly as the Dock or Start menu opens it: naming its directory
+/// with `--data-dir` would select an isolated profile in releases up to 0.1.72
+/// and show an empty database. Only an isolated profile is carried over.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn relaunch_arguments(isolated_profile: Option<&Path>) -> Vec<std::ffi::OsString> {
+    isolated_profile
+        .map(|directory| vec!["--data-dir".into(), directory.into()])
+        .unwrap_or_default()
+}
+
 pub fn install_and_restart(package_path: &Path, expected_version: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -501,13 +512,18 @@ fn install_macos_and_restart(package_path: &Path, expected_version: &str) -> Res
     if let Err(error) = std::fs::remove_file(package_path) {
         tracing::warn!(path = %package_path.display(), %error, "failed to remove staged update package");
     }
+    let relaunch = relaunch_arguments(settings::isolated_app_data_dir().as_deref());
     let status = process::std_command("/bin/sh")
         .arg("-c")
-        .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n \"$2\" --args --data-dir \"$3\"")
+        .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; app=\"$2\"; shift 2; exec /usr/bin/open -n \"$app\" \"$@\"")
         .arg("chro-restart")
         .arg(std::process::id().to_string())
         .arg(&app_path)
-        .arg(settings::app_data_dir())
+        .args(if relaunch.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once("--args".into()).chain(relaunch).collect()
+        })
         .spawn()
         .map_err(|error| format!("The update installed but Chro could not restart: {error}"))?;
     drop(status);
@@ -662,7 +678,7 @@ fn install_windows_and_restart(package_path: &Path, expected_version: &str) -> R
         .arg(expected_version)
         .arg(std::process::id().to_string())
         .arg(executable)
-        .arg(settings::app_data_dir())
+        .args(settings::isolated_app_data_dir())
         .spawn()
         .map_err(|error| format!("Could not start the update helper: {error}"))?;
     Ok(())
@@ -810,9 +826,7 @@ pub fn run_windows_installer_helper_from_args() -> Result<bool, String> {
     }
     if let Some(executable) = args.get(5) {
         let mut restart = process::std_command(executable);
-        if let Some(directory) = args.get(6) {
-            restart.arg("--data-dir").arg(directory);
-        }
+        restart.args(relaunch_arguments(args.get(6).map(Path::new)));
         restart
             .spawn()
             .map_err(|error| format!("The update installed but Chro could not restart: {error}"))?;
@@ -839,6 +853,16 @@ fn format_network_error(error: reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_keeps_the_users_own_profile_and_forwards_only_an_isolated_one() {
+        assert!(relaunch_arguments(None).is_empty());
+        let isolated = Path::new("/tmp/chro-parity");
+        assert_eq!(
+            relaunch_arguments(Some(isolated)),
+            [std::ffi::OsString::from("--data-dir"), isolated.into()]
+        );
+    }
 
     #[test]
     fn native_packs_trust_this_release_with_the_compiled_updater_key() {
