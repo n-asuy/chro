@@ -83,6 +83,17 @@ pub enum SessionCommand {
         #[arg(long)]
         location: Option<String>,
     },
+    /// Move an idle session under a new delegator for future reports
+    Reparent {
+        /// Session whose parent changes
+        session: String,
+        /// Expected current parent, or none for an independent session
+        #[arg(long)]
+        from: String,
+        /// New parent in the same project
+        #[arg(long)]
+        to: String,
+    },
     /// Branch a session from its latest finished turn into a new session
     Fork {
         session: String,
@@ -453,6 +464,15 @@ pub(crate) fn run(
                     )
                 }),
         ),
+        SessionCommand::Reparent { session, from, to } => finish(
+            mode,
+            c.call(
+                &routes::SESSION_REPARENT,
+                &[&session],
+                &[],
+                Some(&Reparent { from, to }),
+            ),
+        ),
         SessionCommand::Fork { session, prompt } => finish(
             mode,
             prompt
@@ -661,6 +681,24 @@ mod tests {
 
     use super::*;
     use crate::args::{Commands, TerminalCli};
+
+    #[test]
+    fn reparent_requires_the_expected_parent_and_a_destination() {
+        let parse = |args: &[&str]| {
+            TerminalCli::try_parse_from(
+                ["chro", "session", "reparent", "child"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--to", "new"]).is_err());
+        assert!(parse(&["--from", "none"]).is_err());
+        assert!(matches!(
+            parse(&["--from", "none", "--to", "self"]).unwrap().command,
+            Some(Commands::Session { command: SessionCommand::Reparent {session, from, to} })
+                if session == "child" && from == "none" && to == "self"
+        ));
+    }
 
     fn sent_when_busy(flags: &[&str]) -> Result<WhenBusy, clap::Error> {
         let args = ["chro", "session", "send", "ab12", "--prompt", "go"]

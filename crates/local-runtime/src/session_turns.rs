@@ -48,9 +48,21 @@ pub enum SendOutcome {
     Queued { position: u32 },
 }
 
+type SessionLocks = OnceLock<Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>>;
+
 fn turn_lock(task_id: Uuid) -> Arc<AsyncMutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-    LOCKS
+    static LOCKS: SessionLocks = OnceLock::new();
+    session_lock(&LOCKS, task_id)
+}
+
+// A wake starts a turn, so the wake lock must be distinct from the turn lock.
+pub(crate) fn wake_lock(task_id: Uuid) -> Arc<AsyncMutex<()>> {
+    static LOCKS: SessionLocks = OnceLock::new();
+    session_lock(&LOCKS, task_id)
+}
+
+fn session_lock(locks: &SessionLocks, task_id: Uuid) -> Arc<AsyncMutex<()>> {
+    locks
         .get_or_init(Default::default)
         .lock()
         .expect("turn lock table")

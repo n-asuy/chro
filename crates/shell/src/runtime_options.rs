@@ -566,8 +566,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "gpt-6.3-astra",
-                "gpt-6.2-sol",
                 "gpt-6.2-astra",
+                "gpt-6.2-sol",
                 "gpt-6.1-terra",
                 "gpt-6.1-sol",
                 "gpt-6-astra",
@@ -600,10 +600,31 @@ mod tests {
         assert_eq!(
             claude
                 .iter()
+                .filter(|model| !model.value.starts_with("claude-"))
                 .map(|model| model.label.as_str())
                 .collect::<Vec<_>>(),
             ["Fable", "Opus", "Sonnet", "Haiku"]
         );
+    }
+
+    #[test]
+    fn versioned_picks_are_searchable_and_keep_their_exact_cli_ids() {
+        let models = static_models();
+        for (query, id) in [
+            ("Fable 5.2", "claude-fable-5-2"),
+            ("Opus 5.6", "claude-opus-5-6"),
+            ("Sonnet 5.6", "claude-sonnet-5-6"),
+            ("Haiku 5.5", "claude-haiku-5-5"),
+        ] {
+            let rows = picker_rows(&models, BaseCodingAgent::ClaudeCode, query);
+            assert!(matches!(rows.as_slice(), [ModelPickerRow::Model(m)] if m.value == id));
+            let selected = profile(BaseCodingAgent::ClaudeCode, Some(id));
+            assert_eq!(model_label(&selected, &models), query);
+            assert_eq!(reasoning_options(&selected, &models), MAX_EFFORT_LEVELS);
+        }
+        let auto = profile(BaseCodingAgent::Gemini, Some("auto"));
+        assert_eq!(model_label(&auto, &models), "Gemini Auto");
+        assert!(reasoning_options(&auto, &models).is_empty());
     }
 
     #[test]

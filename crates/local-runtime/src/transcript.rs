@@ -104,7 +104,10 @@ impl LocalRuntime {
     }
 
     /// The agent's last reply in a run, read off the blocking pool.
-    async fn final_reply(&self, run: &db::models::TaskRun) -> Result<Option<String>, RuntimeError> {
+    pub(crate) async fn final_reply(
+        &self,
+        run: &db::models::TaskRun,
+    ) -> Result<Option<String>, RuntimeError> {
         let entries = self.container.fetch_logs(run.id).await?;
         let run = run.clone();
         tokio::task::spawn_blocking(move || crate::run_replay::final_reply(Some(&run), &entries))

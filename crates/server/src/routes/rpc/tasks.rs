@@ -106,6 +106,7 @@ async fn list_task_context_refs(
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
     let mut refs = TaskContextRef::list_by_task_id(state.pool(), task_id).await?;
     if per_counterpart {
+        omit_boot_digests(&state, task_id, &mut refs).await?;
         refs = one_edge_per_counterpart(refs, |edge| edge.target_task_id);
     }
     Ok(Json(TaskContextRefsEnvelope {
@@ -122,11 +123,47 @@ async fn list_task_referenced_by(
     let task_id = resolve_task_id(state.pool(), &identifier).await?;
     let mut refs = TaskContextRef::list_referencing_task_id(state.pool(), task_id).await?;
     if per_counterpart {
+        omit_boot_digests(&state, task_id, &mut refs).await?;
         refs = one_edge_per_counterpart(refs, |edge| Some(edge.task_id));
     }
     Ok(Json(TaskContextRefsEnvelope {
         refs: super::wire::response(refs)?,
     }))
+}
+
+/// A spawned child received exactly one automatic session reference on
+/// its first run. It remains in history, but the sidebar already gets the
+/// relationship from the live delegate. Exclude the boot digest *before*
+/// collapsing rows so a later explicit reference to that parent survives.
+/// This also works for sessions created before transfers were supported.
+async fn omit_boot_digests(
+    state: &AppState,
+    task_id: Uuid,
+    refs: &mut Vec<TaskContextRef>,
+) -> Result<(), ApiError> {
+    if !refs
+        .iter()
+        .any(|r| r.kind == "session" && r.task_run_id.is_some())
+    {
+        return Ok(());
+    }
+    let boot: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM task_context_refs r
+         JOIN task_context_refs d ON d.task_id = r.task_id AND d.kind = 'delegate'
+             AND d.mode = 'digest' AND d.rowid < r.rowid
+             AND COALESCE(json_extract(d.metadata_json, '$.boot_parent'), hex(d.target_task_id))
+                 = hex(r.target_task_id)
+         WHERE (r.task_id = ?1 OR r.target_task_id = ?1)
+             AND r.kind = 'session' AND r.mode = 'transcript' AND r.sort_order = 0
+             AND r.task_run_id = (SELECT id FROM task_runs WHERE task_id = r.task_id ORDER BY rowid LIMIT 1)",
+    )
+    .bind(task_id)
+    .fetch_all(state.pool())
+    .await?
+    .into_iter()
+    .collect();
+    refs.retain(|r| !boot.contains(&r.id));
+    Ok(())
 }
 
 /// Keeps the first edge of each kind to each counterpart (a session, or a
@@ -460,6 +497,120 @@ mod context_ref_tests {
                 )
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn reparent_preserves_explicit_first_reference_after_a_failed_spawn() {
+        use db::{models::TaskRun, types::RunStatus};
+        let app = test_support::app().await;
+        let project = app.project("failed-digest").await;
+        let old = app.task(&project, "Old").await.id;
+        let new = app.task(&project, "New").await.id;
+        let child = app.task(&project, "Child").await.id;
+        TaskContextRef::insert_for_task(
+            app.pool(),
+            child,
+            None,
+            None,
+            &TaskContextRefInput::delegate(old, None),
+            0,
+        )
+        .await
+        .unwrap();
+        // The delegated launch failed before creating a run. The user
+        // referenced an unrelated session on the first successful attempt.
+        let mut run = TaskRun::new_local(child, None);
+        run.status = RunStatus::Completed;
+        run.insert(app.pool()).await.unwrap();
+        let explicit = TaskContextRef::insert_for_task(
+            app.pool(),
+            child,
+            None,
+            Some(run.id),
+            &TaskContextRefInput::session(new, None),
+            0,
+        )
+        .await
+        .unwrap();
+        let path = format!("/rpc/tasks/{child}/context-refs?per=counterpart");
+        let service = local_runtime::TaskService::new(app.state.runtime());
+        for transfer in [None, Some((old, new)), Some((new, old))] {
+            if let Some((from, to)) = transfer {
+                assert!(service.reparent(child, Some(from), to).await.unwrap());
+            }
+            let (_, body) = get(&app, path.clone()).await;
+            assert!(body["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == explicit.id.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn reparent_skips_only_the_spawn_digest_in_both_sidebar_directions() {
+        use db::{models::TaskRun, types::RunStatus};
+        let app = test_support::app().await;
+        let project = app.project("digest").await;
+        let old = app.task(&project, "Old").await.id;
+        let new = app.task(&project, "New").await.id;
+        let child = app.task(&project, "Child").await.id;
+        TaskContextRef::insert_for_task(
+            app.pool(),
+            child,
+            None,
+            None,
+            &TaskContextRefInput::delegate(old, None),
+            0,
+        )
+        .await
+        .unwrap();
+        let add_ref = || async {
+            let mut run = TaskRun::new_local(child, None);
+            run.status = RunStatus::Completed;
+            run.insert(app.pool()).await.unwrap();
+            TaskContextRef::insert_for_task(
+                app.pool(),
+                child,
+                None,
+                Some(run.id),
+                &TaskContextRefInput::session(old, None),
+                0,
+            )
+            .await
+            .unwrap()
+        };
+        let boot = add_ref().await;
+        let out = format!("/rpc/tasks/{child}/context-refs");
+        let inbound = format!("/rpc/tasks/{old}/referenced-by");
+        let test_app = &app;
+        let sidebar = |path: String| async move {
+            let (status, body) = get(test_app, format!("{path}?per=counterpart")).await;
+            assert_eq!(status, StatusCode::OK);
+            body["refs"].as_array().unwrap().clone()
+        };
+        for path in [&out, &inbound] {
+            let refs = sidebar(path.clone()).await;
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0]["kind"], "delegate");
+        }
+        assert!(local_runtime::TaskService::new(app.state.runtime())
+            .reparent(child, Some(old), new)
+            .await
+            .unwrap());
+        assert!(sidebar(inbound.clone()).await.is_empty());
+        let explicit = add_ref().await;
+        for path in [out, inbound] {
+            let refs = sidebar(path.clone()).await;
+            let link = refs.iter().find(|r| r["kind"] == "session").unwrap();
+            assert_eq!(link["id"], explicit.id.to_string());
+            let (_, all) = get(&app, path).await;
+            assert!(all["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == boot.id.to_string()));
+        }
     }
 
     /// A delegating session gains a handoff edge per delivery; the

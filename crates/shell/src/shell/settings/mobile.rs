@@ -15,6 +15,25 @@ fn mobile_window_visible(window: &Window) -> bool {
     window.is_visible()
 }
 
+// This public destination never includes the local address or a pairing secret.
+// Builds without an invitation can only offer Apple's TestFlight installer.
+fn install_destination(invite: Option<&'static str>) -> (&'static str, T, T) {
+    if let Some(url) = invite.filter(|url| {
+        url.strip_prefix("https://testflight.apple.com/join/")
+            .is_some_and(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }) {
+        (url, T::MobileInstallChro, T::MobileOpenInvite)
+    } else {
+        (
+            "https://apps.apple.com/app/testflight/id899247664",
+            T::MobileInstallTestFlight,
+            T::MobileOpenAppStore,
+        )
+    }
+}
+
+const TESTFLIGHT_INVITE: Option<&str> = option_env!("CHRO_TESTFLIGHT_URL");
+
 fn mobile_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -944,6 +963,41 @@ impl ChroShell {
                     )),
             )
             .child(settings_card().overflow_hidden().child(devices));
+        let (url, description, action) = install_destination(TESTFLIGHT_INVITE);
+        let show_install_qr =
+            self.mobile_visible() && (state.offer.is_none() || state.expired(now));
+        let install = settings_card()
+            .p(px(SETTINGS_ROW_PADDING_X))
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(settings_section(
+                        self.text(T::MobileInstallTitle),
+                        Some(self.text(if show_install_qr {
+                            description
+                        } else {
+                            T::MobileInstallWhilePairing
+                        })),
+                    ))
+                    .child(div().flex().child(mobile_button(
+                        "mobile-install",
+                        self.text(action),
+                        false,
+                        cx.surface_listener(move |_, _, _, cx| cx.open_url(url)),
+                    ))),
+            )
+            .when(show_install_qr, |card| {
+                card.when_some(mobile_qr(url), |card, qr| {
+                    card.child(div().w(px(132.0)).flex_none().child(qr))
+                })
+            });
         let root = div()
             .w_full()
             .flex()
@@ -953,6 +1007,7 @@ impl ChroShell {
                 self.text(T::MobileSettingsTitle),
                 Some(self.text(T::MobileSettingsDescription).into()),
             ))
+            .child(install)
             .child(
                 settings_section(
                     self.text(T::MobilePairTitle),
@@ -1032,6 +1087,8 @@ impl ChroShell {
             y += 34.0;
         };
         let busy = state.address_saving || state.interfaces_loading;
+        let (_, _, action) = install_destination(TESTFLIGHT_INVITE);
+        button("install".into(), self.text(action).into(), false);
         button(
             "address-refresh".into(),
             self.text(T::MobileAddressRefresh).into(),
@@ -1173,6 +1230,7 @@ impl ChroShell {
         let busy = self.settings_state.mobile_panel.address_saving
             || self.settings_state.mobile_panel.interfaces_loading;
         match control {
+            "install" if click => cx.open_url(install_destination(TESTFLIGHT_INVITE).0),
             "address-input" => {
                 if !busy && event.action == Action::SetValue {
                     if let Some(value) = &event.value {
@@ -1274,5 +1332,36 @@ impl ChroShell {
             _ => {}
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_install_uses_the_public_invitation_for_both_qr_and_button() {
+        let link = "https://testflight.apple.com/join/AbCd1234";
+        let (url, hint, button) = install_destination(Some(link));
+        assert_eq!(url, link);
+        assert_eq!(hint, T::MobileInstallChro);
+        assert_eq!(button, T::MobileOpenInvite);
+        assert!(mobile_qr(url).is_some());
+    }
+
+    #[test]
+    fn mobile_install_never_presents_a_pairing_or_non_apple_url_as_an_invite() {
+        for link in [
+            None,
+            Some("chro://pair/example"),
+            Some("https://testflight.apple.com/join/"),
+            Some("https://testflight.apple.com/join/abc?address=local"),
+            Some("https://testflight.apple.com.example.org/join/abc"),
+        ] {
+            let (url, hint, button) = install_destination(link);
+            assert_eq!(url, "https://apps.apple.com/app/testflight/id899247664");
+            assert_eq!(hint, T::MobileInstallTestFlight);
+            assert_eq!(button, T::MobileOpenAppStore);
+        }
     }
 }

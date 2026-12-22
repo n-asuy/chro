@@ -19,9 +19,9 @@ use serde::Deserialize;
 use server_contract::operator::{
     api::{
         AgentChoice, Delegate, DeletePlan, DiffFile, DiffView, Fork, Forked, Merge, Merged,
-        MessageAccepted, NewSession, Rebase, Rebased, RefDirection, RefView, Refs, SendMessage,
-        SessionDeleted, SessionList, SessionListQuery, SessionStarted, SessionState, SessionView,
-        Transcript, UpdateSession, DEFAULT_SESSION_LIMIT,
+        MessageAccepted, NewSession, Rebase, Rebased, RefDirection, RefView, Refs, Reparent,
+        SendMessage, SessionDeleted, SessionList, SessionListQuery, SessionStarted, SessionState,
+        SessionView, Transcript, UpdateSession, DEFAULT_SESSION_LIMIT,
     },
     ErrorCode,
 };
@@ -283,6 +283,33 @@ pub(crate) async fn delegate(
         session: session_view(&state, &child).await?,
         turn: turn.as_ref().map(turn_view),
     }))
+}
+
+pub(crate) async fn reparent(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(selector): Path<String>,
+    Json(body): Json<Reparent>,
+) -> V1Result<SessionView> {
+    let pool = state.pool();
+    let child = selectors::session(pool, caller, &selector).await?;
+    let expected = match body.from.as_str() {
+        "none" => None,
+        from => Some(selectors::session(pool, caller, from).await?.id),
+    };
+    let parent = selectors::session(pool, caller, &body.to).await?;
+    let runtime = state.runtime().clone();
+    let matched = detached(async move {
+        TaskService::new(&runtime)
+            .reparent(child.id, expected, parent.id)
+            .await
+    })
+    .await?;
+    if !matched {
+        return Err(V1Error::new(ErrorCode::ParentChanged, "delegation changed")
+            .with_next(format!("chro session show {}", child.id)));
+    }
+    Ok(V1(fresh_session_view(&state, child.id).await?))
 }
 
 pub(crate) async fn fork(
@@ -658,6 +685,347 @@ pub(crate) async fn transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reparent_updates_both_views_the_parent_selector_and_the_live_row() {
+        let app = crate::test_support::app().await;
+        let project = app.project("move").await;
+        let a = app.task(&project, "First").await;
+        let b = app.task(&project, "Second").await;
+        let child = app.task(&project, "Child").await;
+        let change = |from: &str, to: &TaskRecord| {
+            reparent(
+                State(app.state.clone()),
+                Extension(Caller::User),
+                Path(child.id.to_string()),
+                Json(Reparent {
+                    from: from.into(),
+                    to: to.id.to_string(),
+                }),
+            )
+        };
+        let V1(created) = change("none", &a).await.unwrap();
+        assert_eq!(created.parent.unwrap().id, a.id);
+        let mut updates = app.state.runtime().events().subscribe_tasks();
+        let V1(moved) = change(&a.id.to_string(), &b).await.unwrap();
+        assert_eq!(moved.parent.unwrap().id, b.id);
+        assert!(fresh_session_view(&app.state, a.id)
+            .await
+            .unwrap()
+            .children
+            .is_empty());
+        let children = fresh_session_view(&app.state, b.id).await.unwrap().children;
+        assert_eq!(children, [session_ref(&child)]);
+        let events::TaskEvent::Upserted { task, created } = updates.try_recv().unwrap() else {
+            panic!("expected child update");
+        };
+        assert!(!created);
+        assert_eq!(task.id, child.id);
+        assert_eq!(task.delegated_from_id, Some(b.id));
+        assert_eq!(task.delegated_from_title.as_deref(), Some("Second"));
+        let caller = Caller::Agent {
+            task_id: child.id,
+            run_id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            selectors::session(app.pool(), caller, "parent")
+                .await
+                .unwrap()
+                .id,
+            b.id
+        );
+        let stale = change(&a.id.to_string(), &a).await.err().unwrap();
+        assert_eq!(stale.0.code, ErrorCode::ParentChanged);
+        assert_eq!(
+            change("none", &a).await.err().unwrap().0.code,
+            ErrorCode::ParentChanged
+        );
+        change(&b.id.to_string(), &b).await.unwrap();
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reparent_three_of_eleven_preserves_grandchildren_and_idle_turns() {
+        let app = crate::test_support::app().await;
+        let project = app.project("three-moves").await;
+        let old = app.task(&project, "Outgoing").await;
+        let new = app.task(&project, "Incoming").await;
+        let service = TaskService::new(app.state.runtime());
+        let mut before = Vec::new();
+        let mut children = Vec::new();
+        for i in 0..13 {
+            let child = app.task(&project, &format!("Child {i}")).await;
+            let parent = if i < 11 { old.id } else { children[2] };
+            assert!(service.reparent(child.id, None, parent).await.unwrap());
+            let mut run = TaskRun::new_local(child.id, None);
+            run.status = db::types::RunStatus::Completed;
+            // The session view only lists turns with a provisioned workspace.
+            run.container_ref = Some(project.git_repo_path.clone());
+            run.workspace_path = run.container_ref.clone();
+            run.insert(app.pool()).await.unwrap();
+            service
+                .update_task_status(child.id, TaskStatus::Completed)
+                .await
+                .unwrap();
+            children.push(child.id);
+        }
+        for &id in &children {
+            let view = fresh_session_view(&app.state, id).await.unwrap();
+            assert_eq!(view.state, SessionState::Idle);
+            assert!(view.turn.is_some());
+            before.push(view);
+        }
+        assert_eq!(before[2].children.len(), 2);
+        for moved in 0..=3 {
+            let outgoing = fresh_session_view(&app.state, old.id).await.unwrap();
+            let incoming = fresh_session_view(&app.state, new.id).await.unwrap();
+            assert_eq!(outgoing.children.len(), 11 - moved);
+            assert_eq!(incoming.children.len(), moved);
+            assert!(outgoing.turn.is_none() && incoming.turn.is_none());
+            if moved < 3 {
+                let V1(view) = reparent(
+                    State(app.state.clone()),
+                    Extension(Caller::User),
+                    Path(children[moved].to_string()),
+                    Json(Reparent {
+                        from: old.id.to_string(),
+                        to: new.id.to_string(),
+                    }),
+                )
+                .await
+                .unwrap();
+                before[moved].parent = Some(session_ref(&new));
+                assert_eq!(view, before[moved]);
+            }
+        }
+        // Compare every field, including queue, last turn, parent and children.
+        for expected in before {
+            assert_eq!(
+                fresh_session_view(&app.state, expected.id).await.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reparent_serializes_racing_moves_and_rejects_cycles_and_busy_children() {
+        let app = crate::test_support::app().await;
+        let project = app.project("race").await;
+        let a = app.task(&project, "A").await.id;
+        let b = app.task(&project, "B").await.id;
+        let c = app.task(&project, "C").await.id;
+        let service = TaskService::new(app.state.runtime());
+        let (first, second) =
+            tokio::join!(service.reparent(a, None, b), service.reparent(a, None, c));
+        let (winner, other) = match (first.unwrap(), second.unwrap()) {
+            (true, false) => (b, c),
+            (false, true) => (c, b),
+            _ => panic!("exactly one move should win"),
+        };
+        assert!(service.reparent(winner, None, other).await.unwrap());
+        assert!(service.reparent(other, None, a).await.is_err());
+        assert!(service.reparent(other, None, other).await.is_err());
+        let outside = app.project("outside").await;
+        let outsider = app.task(&outside, "Other project").await;
+        assert!(service.reparent(other, None, outsider.id).await.is_err());
+        SessionQueueItem::enqueue(app.pool(), a, "waiting", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.reparent(a, Some(winner), other).await,
+            Err(RuntimeError::SessionBusy)
+        ));
+        TaskRun::new_local(other, None)
+            .insert(app.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.reparent(other, None, outsider.id).await,
+            Err(RuntimeError::BadRequest(_))
+        ));
+        let idle = app.task(&project, "idle").await;
+        assert!(matches!(
+            service.reparent(other, None, idle.id).await,
+            Err(RuntimeError::SessionBusy)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reparent_keeps_past_reports_and_records_the_next_run_once_for_the_new_parent() {
+        use db::types::RunStatus;
+        let app = crate::test_support::app().await;
+        let pool = app.pool();
+        let project = app.project("reports").await;
+        let old = app.task(&project, "Old").await.id;
+        let new = app.task(&project, "New").await.id;
+        let child = app.task(&project, "Child").await.id;
+        // Parents in flight defer the wake so we can inspect the actual pending packets.
+        for parent in [old, new] {
+            TaskRun::new_local(parent, None).insert(pool).await.unwrap();
+        }
+        let done = || {
+            let mut run = TaskRun::new_local(child, None);
+            run.status = RunStatus::Completed;
+            run
+        };
+        let service = TaskService::new(app.state.runtime());
+        let independent = done();
+        independent.insert(pool).await.unwrap();
+        assert!(service.reparent(child, None, old).await.unwrap());
+        service
+            .settle_delegation_handoff(independent.id)
+            .await
+            .unwrap();
+        assert!(TaskContextRef::list_by_task_id(pool, old)
+            .await
+            .unwrap()
+            .is_empty());
+        let prior = done();
+        prior.insert(pool).await.unwrap();
+        service.settle_delegation_handoff(prior.id).await.unwrap();
+        let before = TaskContextRef::list_by_task_id(pool, old).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(service.reparent(child, Some(old), new).await.unwrap());
+        service.settle_delegation_handoff(prior.id).await.unwrap();
+        let next = done();
+        next.insert(pool).await.unwrap();
+        let (left, right) = tokio::join!(
+            service.settle_delegation_handoff(next.id),
+            service.settle_delegation_handoff(next.id),
+        );
+        left.unwrap();
+        right.unwrap();
+        let past = TaskContextRef::list_by_task_id(pool, old).await.unwrap();
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].id, before[0].id);
+        assert_eq!(past[0].metadata_json, before[0].metadata_json);
+        let reports = TaskContextRef::list_by_task_id(pool, new).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].kind, "handoff");
+        let report: db::models::HandoffInfo =
+            serde_json::from_str(reports[0].metadata_json.as_deref().unwrap()).unwrap();
+        assert_eq!(report.run_id, next.id);
+        assert!(!report.delivered);
+    }
+
+    #[tokio::test]
+    async fn reparent_waits_for_finalization_and_does_not_replay_failures() {
+        use db::types::RunStatus;
+        let app = crate::test_support::app().await;
+        let pool = app.pool();
+        let runtime = app.state.runtime();
+        let service = TaskService::new(runtime);
+        let project = app.project("finalizing").await;
+        let old = app.task(&project, "Original").await.id;
+        let new = app.task(&project, "Successor").await.id;
+        let child = app.task(&project, "Child").await.id;
+        for parent in [old, new] {
+            TaskRun::new_local(parent, None).insert(pool).await.unwrap();
+        }
+        assert!(service.reparent(child, None, old).await.unwrap());
+        for status in [RunStatus::Completed, RunStatus::Failed] {
+            let turn = TaskRun::new_local(child, None);
+            runtime.register_run(&turn).await.unwrap();
+            // The supervisor has published the terminal row but its
+            // auto-commit and report have not finished.
+            sqlx::query("UPDATE task_runs SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(turn.id)
+                .execute(pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                service.reparent(child, Some(old), new).await,
+                Err(RuntimeError::SessionBusy)
+            ));
+            service.settle_delegation_handoff(turn.id).await.unwrap();
+            runtime.release_task_run(turn.id).await;
+            if status == RunStatus::Failed {
+                assert!(service.reparent(child, Some(old), new).await.unwrap());
+                service.settle_delegation_handoff(turn.id).await.unwrap();
+            }
+        }
+        assert_eq!(
+            TaskContextRef::list_by_task_id(pool, old)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(TaskContextRef::list_by_task_id(pool, new)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reparent_preserves_reports_for_failed_starts_and_orphans() {
+        let app = crate::test_support::app().await;
+        let pool = app.pool();
+        let runtime = app.state.runtime();
+        let service = TaskService::new(runtime);
+        let project = app.project("failed-start").await;
+        let parent = app.task(&project, "Original").await.id;
+        let new = app.task(&project, "New").await.id;
+        let child = app.task(&project, "Child").await.id;
+        let sibling = app.task(&project, "Sibling").await.id;
+        // Keep the receiver idle but ineligible for a wake: the startup
+        // sweep would consider a synthetic pending parent an orphan too.
+        SessionQueueItem::enqueue(pool, parent, "held", None)
+            .await
+            .unwrap();
+        assert!(service.reparent(child, None, parent).await.unwrap());
+        assert!(service.reparent(sibling, None, parent).await.unwrap());
+        let first = TaskRun::new_local(child, None);
+        runtime.register_run(&first).await.unwrap();
+        let lost = TaskRun::new_local(sibling, None);
+        lost.insert(pool).await.unwrap();
+        runtime.fail_unlaunched_run(first.id, "fixture").await;
+        assert!(service.reparent(child, Some(parent), new).await.unwrap());
+        // Simulate interruption at the receipt write. The terminal state
+        // must roll back too, leaving the orphan recoverable on retry.
+        sqlx::query(
+            "CREATE TRIGGER block_report BEFORE INSERT ON task_context_refs
+            WHEN NEW.kind = 'handoff' AND NEW.label = 'Sibling'
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(runtime.cleanup_orphan_executions().await.is_err());
+        assert_eq!(
+            TaskRun::get(pool, lost.id).await.unwrap().status,
+            db::types::RunStatus::Pending
+        );
+        assert!(matches!(
+            service.reparent(sibling, Some(parent), new).await,
+            Err(RuntimeError::SessionBusy)
+        ));
+        service
+            .update_task_title(sibling, "Recovered".into())
+            .await
+            .unwrap();
+        runtime.cleanup_orphan_executions().await.unwrap();
+        runtime.cleanup_orphan_executions().await.unwrap();
+        let reports = TaskContextRef::list_by_task_id(pool, parent).await.unwrap();
+        assert_eq!(reports.len(), 2);
+        for run in [first, lost] {
+            assert!(reports.iter().any(|edge| edge
+                .metadata_json
+                .as_deref()
+                .unwrap()
+                .contains(&run.id.to_string())));
+        }
+        assert!(TaskContextRef::list_by_task_id(pool, new)
+            .await
+            .unwrap()
+            .is_empty());
+        service
+            .update_task_status(new, TaskStatus::Cancelled)
+            .await
+            .unwrap();
+        assert!(service.reparent(sibling, Some(parent), new).await.is_err());
+    }
 
     #[test]
     fn blank_text_is_refused() {

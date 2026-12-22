@@ -28,7 +28,7 @@ Read the one that matches the situation, and only that one:
 
 | Situation | Read |
 |---|---|
-| You are asked to delegate, or the work splits into parts that other sessions can do | [references/delegating.md](references/delegating.md) |
+| You are asked to delegate, change the coordinating session (PMO), or split work across sessions | [references/delegating.md](references/delegating.md) |
 | Another session delegated this task to you | [references/delegated-session.md](references/delegated-session.md) |
 | You are asked to discuss, debate, or cross-check something with other models | [references/model-debate.md](references/model-debate.md) |
 | A session has drifted across several topics, or its title no longer fits | [references/session-split.md](references/session-split.md) |

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use approvals::{ApprovalResolvedData, ApprovalWaiter, Approvals, CreateApprovalRequest};
 use db::{models::TaskRecord, DBService};
@@ -16,6 +19,7 @@ pub struct ExecutorApprovalBridge {
     db: DBService,
     events: EventService,
     waiters: Mutex<HashMap<String, ApprovalWaiter>>,
+    open_questions: Mutex<HashSet<String>>,
 }
 
 impl ExecutorApprovalBridge {
@@ -33,6 +37,7 @@ impl ExecutorApprovalBridge {
             db,
             events,
             waiters: Mutex::new(HashMap::new()),
+            open_questions: Mutex::new(HashSet::new()),
         })
     }
 
@@ -109,9 +114,12 @@ impl ExecutorApprovalService for ExecutorApprovalBridge {
         tool_input: serde_json::Value,
     ) -> Result<String, ExecutorApprovalError> {
         let approval_id = self.create_internal(tool_name, tool_input).await?;
-        // The agent is now blocked until the user answers; surface that as a
-        // "waiting" state instead of the running spinner.
-        self.set_awaiting_input(true).await;
+        // Codex may continue working and ask again before the first answer.
+        let mut open = self.open_questions.lock().await;
+        open.insert(approval_id.clone());
+        if open.len() == 1 {
+            self.set_awaiting_input(true).await;
+        }
         Ok(approval_id)
     }
 
@@ -129,10 +137,15 @@ impl ExecutorApprovalService for ExecutorApprovalBridge {
         approval_id: &str,
         cancel: CancellationToken,
     ) -> Result<QuestionStatus, ExecutorApprovalError> {
-        // The wait is over regardless of outcome (answered, timed out, or
-        // cancelled), so the task is no longer waiting on the user.
         let result = self.wait_internal(approval_id, cancel).await;
-        self.set_awaiting_input(false).await;
+        if matches!(result, Err(ExecutorApprovalError::Cancelled)) {
+            // A server can withdraw a request before its run ends.
+            self.approvals.expire(approval_id).await;
+        }
+        let mut open = self.open_questions.lock().await;
+        if open.remove(approval_id) && open.is_empty() {
+            self.set_awaiting_input(false).await;
+        }
         let resolved = result?;
         if let Some(answers) = resolved.answers {
             return Ok(QuestionStatus::Answered { answers });
@@ -230,6 +243,41 @@ mod tests {
         bridge.create_tool_approval("Bash").await.unwrap();
 
         assert!(!awaiting_input(&db, task_id).await);
+    }
+
+    #[tokio::test]
+    async fn overlapping_questions_keep_waiting_until_the_last_is_withdrawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = DBService::new_with_path(tmp.path().join("overlap.db"))
+            .await
+            .unwrap();
+        let (task_id, run_id) = seed_task(&db).await;
+        let (bridge, approvals) = build_bridge(&db, run_id, task_id);
+        let first = bridge
+            .create_question_approval("AskUserQuestion", serde_json::json!({}))
+            .await
+            .unwrap();
+        let second = bridge
+            .create_question_approval("AskUserQuestion", serde_json::json!({}))
+            .await
+            .unwrap();
+        approvals.expire(&first).await;
+        assert_eq!(
+            bridge
+                .wait_question_answer(&first, CancellationToken::new())
+                .await
+                .unwrap(),
+            QuestionStatus::TimedOut
+        );
+        assert!(awaiting_input(&db, task_id).await);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            bridge.wait_question_answer(&second, cancelled).await,
+            Err(ExecutorApprovalError::Cancelled)
+        ));
+        assert!(!awaiting_input(&db, task_id).await);
+        assert!(approvals.pending().await.unwrap().is_empty());
     }
 
     #[tokio::test]

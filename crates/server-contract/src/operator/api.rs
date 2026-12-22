@@ -234,6 +234,13 @@ pub struct Delegate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reparent {
+    /// Expected delegator selector, or "none" for a session without a parent.
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fork {
     /// First message of the fork; without one the fork waits idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -551,6 +551,7 @@ async fn hold(runtime: &LocalRuntime, run_id: Uuid) -> Result<(), RuntimeError> 
     runtime
         .start_run_with(
             local_runtime::ExecutionStartParams {
+                wake_reports: Vec::new(),
                 task_run_id: run_id,
                 executor_session_id: session_id,
                 prompt: String::new(),

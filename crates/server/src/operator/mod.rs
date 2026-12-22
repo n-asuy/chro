@@ -191,6 +191,7 @@ pub(crate) fn router(state: AppState) -> Router<AppState> {
         .route(SESSION_CREATE.template, post(sessions::create))
         .route(SESSION_UPDATE.template, patch(sessions::update))
         .route(SESSION_DELEGATE.template, post(sessions::delegate))
+        .route(SESSION_REPARENT.template, post(sessions::reparent))
         .route(SESSION_FORK.template, post(sessions::fork))
         .route(SESSION_SEND.template, post(sessions::send))
         .route(SESSION_CANCEL.template, post(sessions::cancel))

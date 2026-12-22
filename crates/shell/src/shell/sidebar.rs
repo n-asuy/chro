@@ -962,18 +962,18 @@ impl ChroShell {
         cx: &App,
     ) -> HashSet<TaskId> {
         let group = |task_id: Option<TaskId>| {
-            task_id.and_then(|task_id| {
-                let refs = self
-                    .sessions
-                    .read(cx)
+            task_id.map(|task_id| {
+                let sessions = self.sessions.read(cx);
+                let refs = sessions
                     .task_references()
-                    .get(&task_id)?
-                    .current()?;
-                Some(crate::session_relations::related_session_group(
+                    .get(&task_id)
+                    .and_then(|r| r.current());
+                crate::session_relations::related_session_group(
                     task_id,
-                    &refs.outgoing,
-                    &refs.incoming,
-                ))
+                    refs.map_or(&[], |r| r.outgoing.as_slice()),
+                    refs.map_or(&[], |r| r.incoming.as_slice()),
+                    sessions.backend_tasks(),
+                )
             })
         };
         let focused = group(self.session_ui.active_task).unwrap_or_default();

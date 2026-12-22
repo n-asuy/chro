@@ -664,6 +664,19 @@ mod tests {
     }
 
     #[test]
+    fn astra_effort_reaches_the_follow_up_thread_with_history() {
+        let codex: Codex =
+            serde_json::from_str(r#"{"model":"gpt-6.3-astra","model_reasoning_effort":"high"}"#)
+                .unwrap();
+        let params = codex.build_new_conversation_params(Path::new("/tmp"));
+        let fork = fork_params_from("prior-thread".into(), params);
+        let wire = serde_json::to_value(fork).unwrap();
+        assert_eq!(wire["threadId"], "prior-thread");
+        assert_eq!(wire["config"]["model_reasoning_effort"], "high");
+        assert_eq!(wire["model"], "gpt-6.3-astra");
+    }
+
+    #[test]
     fn fork_params_preserve_model_override() {
         let params = ThreadStartRequest {
             model: Some("gpt-5.6-terra".to_string()),

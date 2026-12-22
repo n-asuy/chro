@@ -7706,8 +7706,7 @@ impl ChroShell {
                             RuntimeMenuItem::Model(model)
                                 if locks.model_locked
                                     || (locks.runtime_locked && model.executor != profile.executor)
-                        ) || matches!(&item, RuntimeMenuItem::Effort(_) if locks.runtime_locked)
-                            || matches!(&item, RuntimeMenuItem::Speed(_) if locks.model_locked)
+                        ) || matches!(&item, RuntimeMenuItem::Effort(_) | RuntimeMenuItem::Speed(_) if locks.model_locked)
                             || matches!(&item, RuntimeMenuItem::Heading(_));
                         let hover_shell = shell.clone();
                         let click_shell = shell.clone();

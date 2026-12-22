@@ -106,6 +106,7 @@ async fn registered_run_by(runtime: &LocalRuntime, agent: Option<ExecutorProfile
 
 fn params(session: &Session) -> ExecutionStartParams {
     ExecutionStartParams {
+        wake_reports: Vec::new(),
         task_run_id: session.run_id,
         executor_session_id: session.session_id,
         prompt: "go".into(),

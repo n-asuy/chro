@@ -212,7 +212,8 @@ impl Approvals {
         Ok(())
     }
 
-    async fn expire(&self, id: &str) {
+    /// Close an unanswered request, including one withdrawn by the executor.
+    pub async fn expire(&self, id: &str) {
         let expired = ApprovalResponse {
             status: ApprovalStatus::TimedOut,
             answers: None,

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.74
+
+- Choose Claude Opus 5.6, Sonnet 5.6, Haiku 5.5 or Fable 5.2 by version in the model picker or CLI. Family names still follow your Claude Code settings. Gemini Auto lets the Gemini CLI choose the model
+- Change the model or reasoning effort between turns in an existing session. The session keeps its agent and conversation history
+- Answer Codex questions with a choice or free text in the question panel. Browser completion messages no longer show up as control text in replies
+- Open Settings → Mobile to install Chro on your iPhone through TestFlight. The installation QR code is separate from the one for pairing
+- Move delegated sessions to another parent with `chro session reparent`. The sidebar updates immediately, and future completion reports go to the new parent. Reports now count sessions and turns separately
+
 ## 0.1.73
 
 - Chro restarts after an update with your projects and chats in place. Updating to 0.1.72 could restart it on a new, empty profile; this update brings your sidebar back without any action from you

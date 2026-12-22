@@ -197,6 +197,26 @@ impl TaskContextRef {
         input: &TaskContextRefInput,
         sort_order: i32,
     ) -> Result<Self, sqlx::Error> {
+        Self::insert_with(
+            pool,
+            task_id,
+            task_session_id,
+            task_run_id,
+            input,
+            sort_order,
+        )
+        .await
+    }
+
+    /// Allow a broker edge and its owning task or settlement to commit together.
+    pub async fn insert_with<'e>(
+        executor: impl sqlx::Executor<'e, Database = Sqlite>,
+        task_id: Uuid,
+        task_session_id: Option<Uuid>,
+        task_run_id: Option<Uuid>,
+        input: &TaskContextRefInput,
+        sort_order: i32,
+    ) -> Result<Self, sqlx::Error> {
         let id = Uuid::new_v4();
         let mode = input
             .mode
@@ -205,13 +225,13 @@ impl TaskContextRef {
             .unwrap_or(default_mode_for_kind(&input.kind));
         let now = Utc::now();
 
-        sqlx::query(
+        sqlx::query_as::<_, Self>(
             "INSERT INTO task_context_refs (
                 id, task_id, task_session_id, task_run_id, kind, target_task_id,
                 target_session_id, path, branch, mode, label, metadata_json,
                 sort_order, created_at, updated_at
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
         )
         .bind(id)
         .bind(task_id)
@@ -228,10 +248,8 @@ impl TaskContextRef {
         .bind(sort_order)
         .bind(now)
         .bind(now)
-        .execute(pool)
-        .await?;
-
-        Self::get(pool, id).await
+        .fetch_one(executor)
+        .await
     }
 
     /// Replace the composer-authored refs of one scope.

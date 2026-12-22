@@ -1,5 +1,7 @@
 //! Codex app server client implementation.
 
+mod questions;
+
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -44,6 +46,7 @@ pub struct AppServerClient {
     log_writer: LogWriter,
     approvals: Option<Arc<dyn ExecutorApprovalService>>,
     conversation_id: Mutex<Option<String>>,
+    questions: questions::QuestionSession,
     pending_feedback: Mutex<VecDeque<String>>,
     auto_approve: bool,
     cancel: CancellationToken,
@@ -169,6 +172,7 @@ impl AppServerClient {
             approvals,
             auto_approve,
             conversation_id: Mutex::new(None),
+            questions: questions::QuestionSession::new(&cancel),
             pending_feedback: Mutex::new(VecDeque::new()),
             cancel,
         })
@@ -419,6 +423,9 @@ impl AppServerClient {
                     self.enqueue_feedback(message).await;
                 }
                 Ok(())
+            }
+            ServerRequest::ToolRequestUserInput { request_id, params } => {
+                self.handle_input_request(peer, request_id, params).await
             }
             ServerRequest::McpServerElicitationRequest { request_id, params } => {
                 let response = self.resolve_mcp_elicitation(params).await;
@@ -687,6 +694,7 @@ impl AppServerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod questions;
 
     fn turn_completed(turn: Value) -> JSONRPCNotification {
         serde_json::from_value(serde_json::json!({
@@ -915,6 +923,13 @@ mod tests {
 
     impl FakeServer {
         fn start(auto_approve: bool) -> Self {
+            Self::with_approvals(auto_approve, None)
+        }
+
+        fn with_approvals(
+            auto_approve: bool,
+            approvals: Option<Arc<dyn ExecutorApprovalService>>,
+        ) -> Self {
             use tokio::io::AsyncBufReadExt;
 
             let (to_client, client_stdout) = tokio::io::duplex(8 * 1024);
@@ -922,7 +937,7 @@ mod tests {
 
             let client = AppServerClient::new(
                 LogWriter::new(tokio::io::sink()),
-                None,
+                approvals,
                 auto_approve,
                 CancellationToken::new(),
             );
@@ -999,7 +1014,7 @@ mod tests {
 
         server
             .send(serde_json::json!({
-                "method": "item/tool/requestUserInput",
+                "method": "item/tool/futureRequest",
                 "id": 1,
                 "params": {
                     "threadId": "thread-1",
@@ -1215,12 +1230,18 @@ impl JsonRpcCallbacks for AppServerClient {
 
     async fn on_notification(
         &self,
-        _peer: &JsonRpcPeer,
+        peer: &JsonRpcPeer,
         raw: &str,
         notification: JSONRPCNotification,
     ) -> Result<Option<RunOutcome>, ExecutorError> {
         self.log_writer.log_raw(raw).await?;
         let expected_thread_id = self.conversation_id.lock().await.clone();
+        if let Some(thread) = expected_thread_id.as_deref()
+            && notification_thread_id(&notification) == Some(thread)
+        {
+            self.handle_input_notification(peer, &notification, thread)
+                .await;
+        }
 
         if notification.method == "codex/event/turn_aborted" {
             if notification_matches_thread(&notification, expected_thread_id.as_deref()) {
@@ -1229,7 +1250,11 @@ impl JsonRpcCallbacks for AppServerClient {
             }
             return Ok(None);
         }
-        Ok(turn_outcome(&notification, expected_thread_id.as_deref()))
+        let outcome = turn_outcome(&notification, expected_thread_id.as_deref());
+        if outcome.is_some() {
+            self.questions.close();
+        }
+        Ok(outcome)
     }
 
     async fn on_non_json(&self, raw: &str) -> Result<(), ExecutorError> {

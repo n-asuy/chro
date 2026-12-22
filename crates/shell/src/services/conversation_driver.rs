@@ -1,3 +1,5 @@
+mod browser_completion;
+
 use std::collections::{HashMap, HashSet};
 
 use super::backend::Backend;
@@ -707,7 +709,7 @@ fn publish_run_log_document(
     document: backend_protocol::PatchDocument,
 ) {
     let values = document.collection("entries");
-    let entries = backend_protocol::display_entries_from_log_document(run_id, &values);
+    let entries = browser_completion::display_entries(run_id, &values);
     api.publish_run_conversation(task_id, run_id, created_at, entries);
     api.publish_run_approvals(task_id, run_id, document.collection_as("approvals"));
 }
@@ -742,10 +744,7 @@ pub(super) async fn replay_historic_run_logs(
             let entries = latest
                 .as_ref()
                 .map(|document| {
-                    backend_protocol::display_entries_from_log_document(
-                        run_id,
-                        &document.collection("entries"),
-                    )
+                    browser_completion::display_entries(run_id, &document.collection("entries"))
                 })
                 .unwrap_or_default();
             let approvals = latest

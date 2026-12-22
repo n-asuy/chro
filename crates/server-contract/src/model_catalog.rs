@@ -46,10 +46,8 @@ impl AgentModelOption {
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const FAST_SPEEDS: [&str; 2] = ["standard", "fast"];
 
-/// Models of agents whose CLI resolves its own aliases, so nothing is
-/// fetched: Claude Code's family aliases and the Gemini CLI's model tiers.
-/// Family-only labels avoid claiming a version before the CLI reports the
-/// model it actually ran.
+/// Keep CLI aliases independent of explicit model IDs. An alias can resolve
+/// differently depending on the CLI version, provider and account.
 pub fn static_models() -> Vec<AgentModelOption> {
     let claude = |value: &str, label: &str, description: &str, fast: bool| AgentModelOption {
         value: value.into(),
@@ -102,6 +100,37 @@ pub fn static_models() -> Vec<AgentModelOption> {
             "Haiku",
             "Fastest, most cost-efficient model.",
             false,
+        ),
+        claude(
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "Use Fable 5.2 for long-running tasks.",
+            true,
+        ),
+        // Fast mode on the Opus alias may select 5.5. A pinned 5.6
+        // selection must keep its version on standard Claude accounts.
+        claude(
+            "claude-opus-5-6",
+            "Opus 5.6",
+            "Use Opus 5.6 for complex coding tasks.",
+            false,
+        ),
+        claude(
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "Use Sonnet 5.6 for everyday coding.",
+            false,
+        ),
+        claude(
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+            "Use Haiku 5.5 for quick tasks.",
+            false,
+        ),
+        gemini(
+            "auto",
+            "Gemini Auto",
+            "Let the Gemini CLI choose a model for each request.",
         ),
         gemini(
             "pro",
@@ -300,7 +329,8 @@ mod tests {
         assert_eq!(codex[0].value, "gpt-6.3-astra");
         assert!(codex[0].effort_levels.contains(&"persistent".into()));
         assert_eq!(codex[0].default_effort.as_deref(), Some("medium"));
-        assert_eq!(codex[1].value, "gpt-6.2-sol");
+        assert_eq!(codex[1].value, "gpt-6.2-astra");
+        assert_eq!(codex[2].value, "gpt-6.2-sol");
         assert_eq!(codex[1].default_effort.as_deref(), Some("low"));
         assert_eq!(codex[3].value, "gpt-6.1-terra");
         assert!(!codex[1].effort_levels.contains(&"persistent".into()));
@@ -351,7 +381,7 @@ mod tests {
             .filter(|m| !m.speed_modes.is_empty())
             .map(|m| m.value.as_str())
             .collect();
-        assert_eq!(fast, ["fable", "opus"]);
+        assert_eq!(fast, ["fable", "opus", "claude-fable-5-2"]);
         assert!(models
             .iter()
             .filter(|m| m.executor == crate::BaseCodingAgent::Gemini)

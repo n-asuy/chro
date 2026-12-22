@@ -15,6 +15,29 @@ review what comes back, and integrate it. Do not also implement a part you
 handed out. If the user named which agent should implement, pass that agent
 when you delegate and keep design and review for yourself.
 
+## Changing the coordinating session (PMO)
+
+Use the guide section "Transfer a session to another parent". First check
+that the running version offers the command. A note, transcript reference,
+or message to a session leaves its reporting relationship unchanged.
+
+1. Identify the successor and record the outgoing PMO's direct children,
+   including their IDs, current parent, work in flight, pending approvals,
+   commits, evidence and remaining decisions. Include independent sessions
+   only when explicitly in scope. Leave grandchildren with their own leads.
+2. Give the successor the brief and evidence. State which actions still need
+   permission. A handover grants no new authority. Keep the outgoing PMO open.
+3. Move each idle child once with its observed parent as the precondition.
+   Skip the successor itself, its ancestors, and sessions already under it.
+   Let busy children settle. On a conflict, inspect all sides again and
+   reconcile the roster before trying another move. Record partial progress.
+4. Inspect the old and new child lists and each child's parent. Check the
+   sidebar with nested delegations enabled. The next completion goes to the
+   successor. Read previous results at their original parent and account for
+   any pending reports there. Verify the next real report when it arrives.
+5. Report transferred and outstanding sessions separately. Archive the old
+   PMO only on explicit instruction after verifying the handover.
+
 ## Before you delegate
 
 1. Commit what the other sessions need. A delegated session gets a new

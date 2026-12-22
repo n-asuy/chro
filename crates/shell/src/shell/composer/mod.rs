@@ -785,8 +785,7 @@ impl ChroShell {
                 icon: "sparkles",
             });
         }
-        if !locks.runtime_locked && !runtime_options::reasoning_options(profile, &models).is_empty()
-        {
+        if !locks.model_locked && !runtime_options::reasoning_options(profile, &models).is_empty() {
             items.push(ComposerPopoverItem::SettingCategory {
                 view: ComposerPopoverView::Reasoning,
                 label: self.text(T::ReasoningLabel),
@@ -1105,10 +1104,8 @@ impl ChroShell {
             }
             ComposerPopoverItem::ReasoningOption(effort) => {
                 setting_selection = true;
-                if !self.executor_locks(tab_id, cx).runtime_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
-                        profile.reasoning_effort = Some(effort);
-                    }
+                if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
+                    profile.reasoning_effort = Some(effort);
                 }
             }
             ComposerPopoverItem::Category(_) | ComposerPopoverItem::SettingCategory { .. } => {

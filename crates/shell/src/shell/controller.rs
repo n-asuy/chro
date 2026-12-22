@@ -8825,6 +8825,10 @@ impl ChroShell {
         tab_id: TabId,
         cx: &App,
     ) -> Option<&mut ExecutorProfileId> {
+        // Recheck at activation, including when a turn started with a menu open.
+        if self.executor_locks(tab_id, cx).model_locked {
+            return None;
+        }
         let resolved = self.profile_for_tab(tab_id, cx)?.clone();
         Some(
             self.session_profile_overrides
@@ -9156,10 +9160,8 @@ impl ChroShell {
                 }
             }
             RuntimeMenuItem::Effort(effort) => {
-                if !self.executor_locks(tab_id, cx).runtime_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
-                        profile.reasoning_effort = Some(effort);
-                    }
+                if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
+                    profile.reasoning_effort = Some(effort);
                     self.runtime_menu = None;
                     if let Some(composer) = self.composers.get(&tab_id) {
                         composer.read(cx).focus_handle().focus(window, cx);
@@ -9167,10 +9169,8 @@ impl ChroShell {
                 }
             }
             RuntimeMenuItem::Speed(speed) => {
-                if !self.executor_locks(tab_id, cx).model_locked {
-                    if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
-                        profile.speed = Some(speed);
-                    }
+                if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
+                    profile.speed = Some(speed);
                     self.runtime_menu = None;
                     if let Some(composer) = self.composers.get(&tab_id) {
                         composer.read(cx).focus_handle().focus(window, cx);

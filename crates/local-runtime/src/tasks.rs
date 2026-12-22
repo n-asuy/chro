@@ -220,6 +220,8 @@ pub struct TaskMessageStart {
 }
 
 pub struct TaskService<'a> {
+    // Nonempty only on the service scoped to one delegation wake.
+    wake_reports: Vec<Uuid>,
     runtime: &'a LocalRuntime,
     pool: &'a Pool<Sqlite>,
 }
@@ -229,6 +231,7 @@ impl<'a> TaskService<'a> {
         Self {
             runtime,
             pool: runtime.db().pool(),
+            wake_reports: Vec::new(),
         }
     }
 
@@ -760,11 +763,10 @@ impl<'a> TaskService<'a> {
             description,
             Some(prompt.clone()),
         );
-        task.insert(self.pool()).await?;
-        self.runtime().events().task_created(task.id).await;
-
-        TaskContextRef::insert_for_task(
-            self.pool(),
+        let mut tx = db::begin_write(self.pool()).await?;
+        task.insert(&mut *tx).await?;
+        TaskContextRef::insert_with(
+            &mut *tx,
             task.id,
             None,
             None,
@@ -772,6 +774,8 @@ impl<'a> TaskService<'a> {
             0,
         )
         .await?;
+        tx.commit().await?;
+        self.runtime().events().task_created(task.id).await;
 
         // The child branches from wherever the delegating task currently
         // works: its digest describes that state, so a worktree cut from the
@@ -825,70 +829,28 @@ impl<'a> TaskService<'a> {
     ///
     /// The broker calls this after every run completion (post auto-commit, so
     /// the packet can carry the commit). Runs of tasks that were never
-    /// delegated settle nothing. Runs that did not complete successfully write
-    /// no handoff — but they still count toward the barrier, so a failed
-    /// sibling never blocks the wake forever.
+    /// delegated settle nothing. Failures also own a report, so a later
+    /// sibling cannot replay an old failure after a transfer.
     pub async fn settle_delegation_handoff(&self, run_id: Uuid) -> Result<(), RuntimeError> {
+        if let Some(parent) = self.record_finished_run(run_id).await? {
+            self.try_delegation_barrier_wake(&parent).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_finished_run(&self, run_id: Uuid) -> Result<Option<TaskRecord>, RuntimeError> {
         let run = TaskRun::get(self.pool(), run_id).await?;
         let child = TaskRecord::get(self.pool(), run.task_id).await?;
-        let Some(edge) = TaskContextRef::list_by_task_id(self.pool(), child.id)
-            .await?
-            .into_iter()
-            .find(|r| r.kind == "delegate")
-        else {
-            return Ok(());
+        let Some(mut parent_id) = child.delegated_from_id else {
+            return Ok(None);
         };
-        let Some(parent_task_id) = edge.target_task_id else {
-            return Ok(());
-        };
-        let parent = match TaskRecord::get(self.pool(), parent_task_id).await {
-            Ok(parent) => parent,
-            Err(err) => {
-                warn!(
-                    child_task_id = %child.id,
-                    parent_task_id = %parent_task_id,
-                    error = %err,
-                    "delegating task is gone; dropping the handoff"
-                );
-                return Ok(());
-            }
-        };
-
-        if run.status == RunStatus::Completed {
-            // Completion can be retried (crash between edge and wake, repeated
-            // finalizers); one child run must never hand off twice.
-            let already_settled = TaskContextRef::list_by_task_id(self.pool(), parent.id)
-                .await?
-                .into_iter()
-                .filter(|r| r.kind == "handoff")
-                .filter_map(|r| r.metadata_json)
-                .filter_map(|json| serde_json::from_str::<HandoffInfo>(&json).ok())
-                .any(|info| info.run_id == run.id);
-            if !already_settled {
-                // The commit the child's work landed on. Read from the run
-                // ledger (recorded at completion), which survives worktree
-                // deletion; the workspace HEAD does not. None for non-git
-                // workspaces (General chats).
-                let commit = run.after_head_commit.clone();
-                let info = HandoffInfo {
-                    run_id: run.id,
-                    commit,
-                    branch: run.branch_name.clone(),
-                    delivered: false,
-                };
-                TaskContextRef::insert_for_task(
-                    self.pool(),
-                    parent.id,
-                    None,
-                    None,
-                    &TaskContextRefInput::handoff(child.id, info, Some(child.title.clone())),
-                    0,
-                )
-                .await?;
-            }
+        if matches!(run.status, RunStatus::Completed | RunStatus::Failed) {
+            let Some(destination) = self.record_handoff(&run, child.title).await? else {
+                return Ok(None);
+            };
+            parent_id = destination;
         }
-
-        self.try_delegation_barrier_wake(&parent).await
+        Ok(TaskRecord::find_by_id(self.pool(), parent_id).await?)
     }
 
     /// Wake the delegating session once — when every task it delegated has
@@ -903,26 +865,19 @@ impl<'a> TaskService<'a> {
         &self,
         parent: &TaskRecord,
     ) -> Result<(), RuntimeError> {
-        // The barrier: every delegate edge pointing at this parent belongs to
-        // a child that is no longer running.
-        let child_task_ids: Vec<Uuid> =
-            TaskContextRef::list_referencing_task_id(self.pool(), parent.id)
-                .await?
-                .into_iter()
-                .filter(|r| r.kind == "delegate")
-                .map(|r| r.task_id)
-                .collect();
-        for child_task_id in &child_task_ids {
-            if self.turn_in_flight(*child_task_id).await? {
-                info!(
-                    parent_task_id = %parent.id,
-                    waiting_on = %child_task_id,
-                    "delegation barrier not met; handoff recorded without a wake"
-                );
-                return Ok(());
-            }
+        if parent.status == TaskStatus::Cancelled {
+            return Ok(());
         }
-
+        // Keep the packet read, turn admission and delivered marks together
+        // even if a short wake finishes before another finalizer gets here.
+        let lock = crate::session_turns::wake_lock(parent.id);
+        let _guard = lock.lock().await;
+        // A sibling can have a terminal row but still be auto-committing.
+        // Snapshot unreported runs before reading packets. If a finalizer
+        // races this check it takes this same lock and rechecks after us.
+        if self.delegation_pending(parent.id).await? {
+            return Ok(());
+        }
         let undelivered: Vec<(TaskContextRef, HandoffInfo)> =
             TaskContextRef::list_by_task_id(self.pool(), parent.id)
                 .await?
@@ -951,51 +906,50 @@ impl<'a> TaskService<'a> {
 
         let mut packets = Vec::with_capacity(undelivered.len());
         for (edge, info) in &undelivered {
+            // If the child is gone, keep its report separate from other
+            // missing children rather than grouping by a reused title.
+            let child = edge.target_task_id.unwrap_or(info.run_id);
             let child_title = edge.label.clone().unwrap_or_else(|| {
                 edge.target_task_id
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "delegated task".to_string())
             });
-            let summary = match edge.target_task_id {
-                Some(child_task_id) => self
-                    .runtime()
-                    .task_last_exchange(child_task_id)
-                    .await
-                    .ok()
-                    .and_then(|exchange| exchange.assistant)
-                    .filter(|text| !text.trim().is_empty()),
-                None => None,
+            // A later turn might have already reported to a different parent.
+            let run = TaskRun::find_by_id(self.pool(), info.run_id).await?;
+            if run
+                .as_ref()
+                .is_some_and(|run| run.status == RunStatus::Failed)
+            {
+                packets.push((child, info.run_id, format!(
+                    "Task \"{child_title}\" failed and produced no result. Inspect its session if its work is still needed.",
+                )));
+                continue;
+            }
+            let summary = match run.as_ref() {
+                Some(run) if Some(run.task_id) == edge.target_task_id => {
+                    self.runtime().final_reply(run).await.ok().flatten()
+                }
+                _ => None,
             };
-            let workspace_path: Option<String> =
-                sqlx::query_scalar("SELECT workspace_path FROM task_runs WHERE id = ?")
-                    .bind(info.run_id)
-                    .fetch_optional(self.pool())
-                    .await?
-                    .flatten();
-            packets.push(build_handoff_packet(
-                &child_title,
-                info.branch.as_deref(),
-                workspace_path.as_deref(),
-                info.commit.as_deref(),
-                summary.as_deref(),
+            let workspace_path = run.and_then(|run| run.workspace_path);
+            packets.push((
+                child,
+                info.run_id,
+                build_handoff_packet(
+                    &child_title,
+                    info.branch.as_deref(),
+                    workspace_path.as_deref(),
+                    info.commit.as_deref(),
+                    summary.as_deref(),
+                ),
             ));
         }
-        // Failed children produced no handoff; the delegating session must
-        // still learn they are done, or it would reason as if work were
-        // pending.
-        for child_task_id in &child_task_ids {
-            if let Ok(child) = TaskRecord::get(self.pool(), *child_task_id).await {
-                if child.status == db::types::TaskStatus::Failed {
-                    packets.push(format!(
-                        "Task \"{}\" failed and produced no result. Inspect its session if its work is still needed.",
-                        child.title
-                    ));
-                }
-            }
-        }
-
-        let wake_prompt = build_barrier_wake_prompt(&packets);
-        match self.follow_up_by_task(parent.id, wake_prompt).await {
+        let wake_prompt = build_barrier_wake_prompt(packets);
+        let wake = TaskService {
+            wake_reports: undelivered.iter().map(|(edge, _)| edge.id).collect(),
+            ..TaskService::new(self.runtime())
+        };
+        match wake.follow_up_by_task(parent.id, wake_prompt).await {
             Ok(_) => {}
             // Something else started a turn first; the parent's next settled
             // turn delivers these handoffs.
@@ -1014,18 +968,6 @@ impl<'a> TaskService<'a> {
                 );
                 return Ok(());
             }
-        }
-        for (edge, info) in undelivered {
-            let delivered = HandoffInfo {
-                delivered: true,
-                ..info
-            };
-            TaskContextRef::update_metadata(
-                self.pool(),
-                edge.id,
-                serde_json::to_string(&delivered).ok(),
-            )
-            .await?;
         }
         info!(
             parent_task_id = %parent.id,
@@ -1813,6 +1755,7 @@ impl<'a> TaskService<'a> {
 
         self.runtime()
             .start_execution(ExecutionStartParams {
+                wake_reports: self.wake_reports.clone(),
                 task_run_id: run.id,
                 executor_session_id: session.id,
                 prompt: executor_prompt,
@@ -2133,6 +2076,7 @@ impl<'a> TaskService<'a> {
 
         self.runtime()
             .start_execution(ExecutionStartParams {
+                wake_reports: self.wake_reports.clone(),
                 task_run_id: new_run.id,
                 executor_session_id: session.id,
                 prompt: executor_prompt,
@@ -3043,15 +2987,47 @@ If this is outside what you were asked to oversee, leave it for the user instead
     )
 }
 
-fn build_barrier_wake_prompt(packets: &[String]) -> String {
-    let header = if packets.len() == 1 {
-        "A task you delegated has finished.".to_string()
-    } else {
-        format!("All {} tasks you delegated have finished.", packets.len())
+/// A busy parent may accumulate several turns of the same child. Keep
+/// each run's own result, compact adjacent identical results from that
+/// child, and count children by identity, never by title or packet count.
+fn build_barrier_wake_prompt(packets: Vec<(Uuid, Uuid, String)>) -> String {
+    let mut children = HashSet::new();
+    let mut runs = HashSet::new();
+    let mut groups: Vec<(Uuid, String, usize)> = Vec::new();
+    for (child, run, text) in packets {
+        if !runs.insert(run) {
+            continue;
+        }
+        children.insert(child);
+        if let Some((previous, body, count)) = groups.last_mut() {
+            if *previous == child && *body == text {
+                *count += 1;
+                continue;
+            }
+        }
+        groups.push((child, text, 1));
+    }
+    let header = match (children.len(), runs.len()) {
+        (1, 1) => "A task you delegated has finished.".to_string(),
+        (1, turns) => format!("{turns} turns of one delegated task have finished."),
+        (tasks, turns) if tasks == turns => {
+            format!("All {tasks} tasks you delegated have finished.")
+        }
+        (tasks, turns) => format!("{turns} turns of {tasks} delegated tasks have finished."),
     };
+    let bodies = groups
+        .into_iter()
+        .map(|(_, text, count)| {
+            if count == 1 {
+                text
+            } else {
+                format!("Same result for {count} consecutive turns.\n{text}")
+            }
+        })
+        .collect::<Vec<_>>();
     format!(
         "{header}\n\n{}\n\nIntegrate these results into your ongoing work: review them, and merge or build on the branches if appropriate.",
-        packets.join("\n\n---\n\n"),
+        bodies.join("\n\n---\n\n"),
     )
 }
 
@@ -3228,6 +3204,23 @@ mod tests {
         assert!(!run_forks_natively(&run));
     }
 
+    #[test]
+    fn astra_effort_changes_only_the_next_turn() {
+        use server_contract::ReasoningEffort;
+        let mut prior = ExecutorProfileId::new(BaseCodingAgent::Codex);
+        prior.model = Some("gpt-6.3-astra".into());
+        prior.reasoning_effort = Some(ReasoningEffort::Medium);
+        let mut pick = ExecutorProfileId::new(BaseCodingAgent::Codex);
+        pick.reasoning_effort = Some(ReasoningEffort::High);
+        let next = follow_up_profile(Some(&prior), Some(&pick)).unwrap();
+        assert_eq!(prior.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(next.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(next.model, prior.model);
+        assert_eq!(follow_up_profile(Some(&next), None).unwrap(), next);
+        pick.executor = BaseCodingAgent::ClaudeCode;
+        assert_eq!(follow_up_profile(Some(&prior), Some(&pick)).unwrap(), prior);
+    }
+
     /// A follow-up keeps the session's agent, takes the model the person
     /// picked for it, and refuses a run that records no agent instead of
     /// running the default one.
@@ -3277,13 +3270,40 @@ mod tests {
         assert!(!bare.contains("Workspace:"));
         assert!(bare.contains("(the task produced no summary)"));
 
-        let single = build_barrier_wake_prompt(std::slice::from_ref(&full));
+        let packet = (Uuid::new_v4(), Uuid::new_v4(), full);
+        let single = build_barrier_wake_prompt(vec![packet.clone()]);
         assert!(single.starts_with("A task you delegated has finished."));
         assert!(single.contains("Integrate these results"));
 
-        let multi = build_barrier_wake_prompt(&[full, bare]);
+        let multi = build_barrier_wake_prompt(vec![packet, (Uuid::new_v4(), Uuid::new_v4(), bare)]);
         assert!(multi.starts_with("All 2 tasks you delegated have finished."));
         assert!(multi.contains("\n\n---\n\n"));
+    }
+
+    #[test]
+    fn barrier_wake_distinguishes_nine_reviews_of_one_child_from_nine_children() {
+        let child = Uuid::new_v4();
+        let mut packets: Vec<_> = (0..9)
+            .map(|_| (child, Uuid::new_v4(), "review".to_owned()))
+            .collect();
+        packets.push(packets[0].clone());
+        let prompt = build_barrier_wake_prompt(packets);
+        assert!(prompt.starts_with("9 turns of one delegated task"));
+        assert!(prompt.contains("Same result for 9 consecutive turns."));
+        assert_eq!(prompt.matches("\nreview\n").count(), 1);
+    }
+
+    #[test]
+    fn barrier_wake_preserves_changed_results_and_distinct_children_with_the_same_text() {
+        let child = Uuid::new_v4();
+        let prompt = build_barrier_wake_prompt(vec![
+            (child, Uuid::new_v4(), "first result".into()),
+            (child, Uuid::new_v4(), "revised result".into()),
+            (Uuid::new_v4(), Uuid::new_v4(), "revised result".into()),
+        ]);
+        assert!(prompt.starts_with("3 turns of 2 delegated tasks"));
+        assert!(prompt.contains("first result\n\n---\n\nrevised result"));
+        assert_eq!(prompt.matches("revised result").count(), 2);
     }
 
     #[test]

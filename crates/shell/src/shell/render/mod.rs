@@ -5615,7 +5615,7 @@ impl ChroShell {
 
     /// A delegating session's controls, as on the left panel and in the edge
     /// list: how many of its delegated sessions run out of view, and its
-    /// nested-session count, which folds and unfolds them.
+    /// direct child count, which folds and unfolds the whole subtree.
     pub(super) fn session_delegation_controls(
         &self,
         task_id: TaskId,
@@ -5626,7 +5626,7 @@ impl ChroShell {
     ) -> Option<AnyElement> {
         let running_out_of_view =
             running_delegations.saturating_sub(nesting.shown_running_children);
-        if running_out_of_view == 0 && nesting.descendant_count == 0 {
+        if running_out_of_view == 0 && nesting.direct_child_count == 0 {
             return None;
         }
         let nested_toggle_label = if nesting.expanded {
@@ -5634,7 +5634,7 @@ impl ChroShell {
         } else {
             self.text_with(
                 T::ExpandDelegations,
-                &[("count", &nesting.descendant_count.to_string())],
+                &[("count", &nesting.direct_child_count.to_string())],
             )
         };
         Some(
@@ -5665,7 +5665,7 @@ impl ChroShell {
                             .document_child(running_out_of_view.to_string()),
                     )
                 })
-                .when(nesting.descendant_count > 0, |line| {
+                .when(nesting.direct_child_count > 0, |line| {
                     line.document_child(
                         div()
                             .id((
@@ -5699,7 +5699,7 @@ impl ChroShell {
                                     }
                                 },
                             ))
-                            .document_child(nesting.descendant_count.to_string())
+                            .document_child(nesting.direct_child_count.to_string())
                             .document_child(icon(
                                 if nesting.expanded {
                                     "chevron-down"

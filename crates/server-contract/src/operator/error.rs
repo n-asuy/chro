@@ -21,6 +21,8 @@ pub enum ErrorCode {
     Ambiguous,
     /// The session already has a turn in flight and queueing was refused.
     SessionBusy,
+    /// The delegation changed since the caller inspected the child.
+    ParentChanged,
     /// Git refused the operation (diverged branches, dirty worktree, ...).
     GitConflict,
     /// An agent tried to answer an approval raised by its own session.
@@ -45,13 +47,14 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 17] = [
+    pub const ALL: [ErrorCode; 18] = [
         ErrorCode::Usage,
         ErrorCode::InvalidRequest,
         ErrorCode::InvalidSelector,
         ErrorCode::NotFound,
         ErrorCode::Ambiguous,
         ErrorCode::SessionBusy,
+        ErrorCode::ParentChanged,
         ErrorCode::GitConflict,
         ErrorCode::SelfResponseForbidden,
         ErrorCode::ApprovalClosed,
@@ -72,6 +75,7 @@ impl ErrorCode {
             ErrorCode::Usage | ErrorCode::InvalidRequest | ErrorCode::InvalidSelector => 2,
             ErrorCode::NotFound | ErrorCode::Ambiguous => 3,
             ErrorCode::SessionBusy
+            | ErrorCode::ParentChanged
             | ErrorCode::GitConflict
             | ErrorCode::SelfResponseForbidden
             | ErrorCode::ApprovalClosed
@@ -93,6 +97,7 @@ impl ErrorCode {
             ErrorCode::Timeout => 408,
             ErrorCode::Ambiguous
             | ErrorCode::SessionBusy
+            | ErrorCode::ParentChanged
             | ErrorCode::GitConflict
             | ErrorCode::ApprovalClosed
             | ErrorCode::RequestInProgress
@@ -110,6 +115,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::Ambiguous => "ambiguous",
             ErrorCode::SessionBusy => "session_busy",
+            ErrorCode::ParentChanged => "parent_changed",
             ErrorCode::GitConflict => "git_conflict",
             ErrorCode::SelfResponseForbidden => "self_response_forbidden",
             ErrorCode::ApprovalClosed => "approval_closed",
@@ -197,6 +203,7 @@ mod tests {
             (ErrorCode::NotFound, 3),
             (ErrorCode::Ambiguous, 3),
             (ErrorCode::SessionBusy, 4),
+            (ErrorCode::ParentChanged, 4),
             (ErrorCode::GitConflict, 4),
             (ErrorCode::SelfResponseForbidden, 4),
             (ErrorCode::ApprovalClosed, 4),

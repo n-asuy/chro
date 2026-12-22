@@ -5,6 +5,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct ExecutionStartParams {
     pub task_run_id: Uuid,
+    /// Handoff rows carried by this turn. Acknowledge only on launch.
+    pub wake_reports: Vec<Uuid>,
     pub executor_session_id: Uuid,
     pub prompt: String,
     pub workspace_path: PathBuf,

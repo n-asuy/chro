@@ -17,10 +17,10 @@
     "priority": null
   },
   {
-    "value": "gpt-6.2-sol",
-    "label": "GPT-6.2-Sol",
+    "value": "gpt-6.2-astra",
+    "label": "GPT-6.2-Astra",
     "executor": "CODEX",
-    "description": "Fast, go-to model for coding and everyday work.",
+    "description": "Previous generation model for complex coding and professional work.",
     "effort_levels": [
       "low",
       "medium",
@@ -33,10 +33,10 @@
     "priority": null
   },
   {
-    "value": "gpt-6.2-astra",
-    "label": "GPT-6.2-Astra",
+    "value": "gpt-6.2-sol",
+    "label": "GPT-6.2-Sol",
     "executor": "CODEX",
-    "description": "Previous generation model for complex coding and professional work.",
+    "description": "Fast, go-to model for coding and everyday work.",
     "effort_levels": [
       "low",
       "medium",

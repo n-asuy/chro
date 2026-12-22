@@ -979,6 +979,55 @@ mod tests {
         (task.id, run_id)
     }
 
+    #[tokio::test]
+    async fn delegation_launch_acknowledges_the_entire_packet_exactly_once() {
+        use db::models::{HandoffInfo, TaskContextRef, TaskContextRefInput};
+
+        let (service, _temp) = build_service().await;
+        let pool = service.db.pool();
+        let (parent, run) = seed_running_task(&service, RunStatus::Pending).await;
+        let (child, past) = seed_running_task(&service, RunStatus::Completed).await;
+        let info = HandoffInfo {
+            run_id: past,
+            commit: None,
+            branch: None,
+            delivered: false,
+        };
+        let edge = TaskContextRef::insert_for_task(
+            pool,
+            parent,
+            None,
+            None,
+            &TaskContextRefInput::handoff(child, info, None),
+            0,
+        )
+        .await
+        .unwrap();
+        let supervisor = service.supervisor();
+        // A stale second receipt must roll back the first and the launch.
+        let stale = RunInput::Launched(vec![edge.id, Uuid::new_v4()]);
+        assert!(supervisor.apply(run, &stale, None, None).await.is_err());
+        assert_eq!(
+            TaskRun::get(pool, run).await.unwrap().status,
+            RunStatus::Pending
+        );
+        let valid = RunInput::Launched(vec![edge.id]);
+        assert_eq!(
+            supervisor.apply(run, &valid, None, None).await.unwrap(),
+            RunPhase::Running
+        );
+        let retry = seed_run(&service, parent, RunStatus::Pending).await;
+        assert!(supervisor.apply(retry, &valid, None, None).await.is_err());
+        assert_eq!(
+            TaskRun::get(pool, retry).await.unwrap().status,
+            RunStatus::Pending
+        );
+        let reports = TaskContextRef::list_by_task_id(pool, parent).await.unwrap();
+        let report: HandoffInfo =
+            serde_json::from_str(reports[0].metadata_json.as_deref().unwrap()).unwrap();
+        assert!(report.delivered);
+    }
+
     /// A run of `task_id` in `run_status` whose session becomes the task's
     /// active one.
     async fn seed_run(

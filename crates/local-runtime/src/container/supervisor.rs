@@ -46,7 +46,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunInput {
     /// The driver started the turn.
-    Launched,
+    Launched(Vec<Uuid>),
     /// Someone asked the run to stop.
     StopRequested,
     /// The turn ended this way.
@@ -65,8 +65,8 @@ pub(crate) fn transition(from: RunPhase, input: &RunInput) -> Option<RunPhase> {
         return None;
     }
     match (from, input) {
-        (Pending, RunInput::Launched) => Some(Running),
-        (_, RunInput::Launched) => None,
+        (Pending, RunInput::Launched(_)) => Some(Running),
+        (_, RunInput::Launched(_)) => None,
         // Nothing was started, so nothing is left to stop.
         (Pending, RunInput::StopRequested) => Some(Cancelled),
         (Running, RunInput::StopRequested) => Some(Stopping),
@@ -287,6 +287,16 @@ impl RunSupervisor {
             .and_then(|live| live.log.clone())
     }
 
+    /// A terminal DB row can still be auto-committing or reporting to its
+    /// parent. The end signal is retired only after that work finishes.
+    pub(crate) async fn unsettled(&self, runs: &[Uuid]) -> Vec<Uuid> {
+        let pending = self.ended.lock().await;
+        runs.iter()
+            .copied()
+            .filter(|id| pending.contains_key(id))
+            .collect()
+    }
+
     /// Resolves when the registered or live run `run_id` has ended; `None`
     /// when it is neither registered nor running on this server.
     pub(crate) async fn ended(&self, run_id: Uuid) -> Option<BoxFuture<'static, ()>> {
@@ -356,7 +366,7 @@ impl RunSupervisor {
             let launched = self
                 .apply(
                     run_id,
-                    &RunInput::Launched,
+                    &RunInput::Launched(params.wake_reports.clone()),
                     Some(params.executor_session_id),
                     None,
                 )
@@ -537,6 +547,27 @@ impl RunSupervisor {
                 .bind(run_id)
                 .execute(&mut *tx)
                 .await?;
+                // Commit the wake and its receipts together. A failed
+                // launch leaves them pending. A restart cannot deliver an
+                // already launched packet twice, even after a transfer.
+                if let RunInput::Launched(reports) = input {
+                    for report in reports {
+                        let result = sqlx::query(
+                            "UPDATE task_context_refs SET metadata_json =
+                                json_set(metadata_json, '$.delivered', json('true')),
+                                updated_at = datetime('now', 'subsec')
+                             WHERE id = ? AND task_id = ? AND kind = 'handoff'
+                               AND COALESCE(json_extract(metadata_json, '$.delivered'), 0) = 0",
+                        )
+                        .bind(report)
+                        .bind(run.task_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        if result.rows_affected() != 1 {
+                            return Err(ContainerError::BadRequest("handoff is no longer pending"));
+                        }
+                    }
+                }
                 // A turn on an archived session brings it back.
                 sqlx::query(
                     "UPDATE task_records SET status = ?, archived_at = NULL, archive_reason = NULL,
@@ -568,6 +599,12 @@ impl RunSupervisor {
                 .bind(run_id)
                 .execute(&mut *tx)
                 .await?;
+                // Neither path has a driver to settle it after a restart.
+                // Commit the terminal row and the original parent's receipt
+                // together, before a transfer can observe an idle child.
+                if matches!(input, RunInput::LaunchFailed | RunInput::Orphaned) {
+                    crate::delegation::record_failed_start(&mut tx, &run).await?;
+                }
                 // The task settles only if this run owns its state: its
                 // active session is this run's, or it has none and no other
                 // run of the task is in flight. A late end of an older run
@@ -858,7 +895,10 @@ mod tests {
     #[test]
     fn a_launched_run_runs_and_its_end_decides_its_phase() {
         use RunPhase::*;
-        assert_eq!(transition(Pending, &RunInput::Launched), Some(Running));
+        assert_eq!(
+            transition(Pending, &RunInput::Launched(Vec::new())),
+            Some(Running)
+        );
         assert_eq!(
             transition(Running, &RunInput::Ended(RunOutcome::Succeeded)),
             Some(Completed)
@@ -912,7 +952,7 @@ mod tests {
         use RunPhase::*;
         for phase in [Completed, Failed, Cancelled] {
             for input in [
-                RunInput::Launched,
+                RunInput::Launched(Vec::new()),
                 RunInput::StopRequested,
                 RunInput::Ended(RunOutcome::Succeeded),
                 RunInput::LaunchFailed,

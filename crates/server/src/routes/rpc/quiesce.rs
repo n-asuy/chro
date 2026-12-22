@@ -55,6 +55,7 @@ mod tests {
             .runtime()
             .start_run_with(
                 local_runtime::ExecutionStartParams {
+                    wake_reports: Vec::new(),
                     task_run_id: run.id,
                     executor_session_id: session.id,
                     prompt: "turn".into(),

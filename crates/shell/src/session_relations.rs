@@ -119,6 +119,25 @@ fn add_edge(edges: &mut Vec<Edge>, session: TaskId, edge: Edge) {
     existing.handed_off |= edge.handed_off;
 }
 
+// Task updates are streamed. Reference lists can still be cached from
+// before a transfer, and a historical handoff may outlive its delegate.
+fn live_delegation(session: TaskId, child: &Task) -> Option<Edge> {
+    let parent = child.delegated_from_id?;
+    let (relation, task_id) = if child.id == session {
+        (SessionRelationKind::DelegatedFrom, parent)
+    } else if parent == session {
+        (SessionRelationKind::DelegatedTo, child.id)
+    } else {
+        return None;
+    };
+    Some(Edge {
+        relation,
+        task_id,
+        snapshot: None,
+        handed_off: false,
+    })
+}
+
 /// Collapses a session's context-ref edges into one row per counterpart.
 ///
 /// Delegation writes two edges for one relationship (the delegated session's
@@ -136,13 +155,32 @@ pub fn session_relations(
     let mut edges = Vec::new();
     let mut paths = Vec::<SessionRelation>::new();
 
+    // Reports stay with the parent that received them. A report alone
+    // must not present that parent as a second current delegator.
+    let current_parent = |child: TaskId| {
+        tasks_by_id
+            .get(&child)
+            .and_then(|task| task.delegated_from_id)
+    };
+    let moved = |child, parent| current_parent(child).is_some_and(|current| current != parent);
     for reference in outgoing {
         if let Some(target) = reference.target_task_id {
+            if (reference.kind == "handoff" && moved(target, task_id))
+                || (reference.kind == "delegate" && moved(task_id, target))
+            {
+                continue;
+            }
             add_edge(
                 &mut edges,
                 task_id,
                 Edge {
-                    relation: outgoing_relation(&reference.kind),
+                    // Without a live parent or a matching delegate edge,
+                    // retain the historical reference under its snapshot title.
+                    relation: if reference.kind == "handoff" && current_parent(target).is_none() {
+                        SessionRelationKind::Uses
+                    } else {
+                        outgoing_relation(&reference.kind)
+                    },
                     task_id: target,
                     snapshot: trimmed(reference.label.as_deref()).map(str::to_string),
                     handed_off: reference.kind == "handoff",
@@ -171,16 +209,31 @@ pub fn session_relations(
     }
 
     for reference in incoming {
+        if (reference.kind == "handoff" && moved(task_id, reference.task_id))
+            || (reference.kind == "delegate" && moved(reference.task_id, task_id))
+        {
+            continue;
+        }
         add_edge(
             &mut edges,
             task_id,
             Edge {
-                relation: incoming_relation(&reference.kind),
+                relation: if reference.kind == "handoff" && current_parent(task_id).is_none() {
+                    SessionRelationKind::ReferencedBy
+                } else {
+                    incoming_relation(&reference.kind)
+                },
                 task_id: reference.task_id,
                 snapshot: None,
                 handed_off: false,
             },
         );
+    }
+
+    for task in tasks_by_id.values() {
+        if let Some(edge) = live_delegation(task_id, task) {
+            add_edge(&mut edges, task_id, edge);
+        }
     }
 
     let mut rows = edges
@@ -216,11 +269,24 @@ pub fn related_session_group(
     task_id: TaskId,
     outgoing: &[TaskContextRef],
     incoming: &[TaskContextRef],
+    tasks: &[Task],
 ) -> HashSet<TaskId> {
+    let non_delegation = |r: &&TaskContextRef| !matches!(r.kind.as_str(), "delegate" | "handoff");
     let mut group = outgoing
         .iter()
+        .filter(non_delegation)
         .filter_map(|reference| reference.target_task_id)
-        .chain(incoming.iter().map(|reference| reference.task_id))
+        .chain(
+            incoming
+                .iter()
+                .filter(non_delegation)
+                .map(|reference| reference.task_id),
+        )
+        .chain(
+            tasks
+                .iter()
+                .filter_map(|task| live_delegation(task_id, task).map(|edge| edge.task_id)),
+        )
         .collect::<HashSet<_>>();
     group.remove(&task_id);
     if !group.is_empty() {
@@ -392,6 +458,35 @@ mod tests {
     }
 
     #[test]
+    fn reparent_does_not_display_historical_reports_as_current_delegations() {
+        let tasks = [Task {
+            delegated_from_id: Some(id("new")),
+            ..task("me")
+        }];
+        let rows = session_relations(
+            me(),
+            &[outgoing_to("delegate", "new")],
+            &[incoming_from("handoff", "old")],
+            &by_id(&tasks),
+            task_activity,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, RelationTarget::Task(id("new")));
+        let tasks = [Task {
+            delegated_from_id: Some(id("new")),
+            ..task("child")
+        }];
+        assert!(session_relations(
+            me(),
+            &[outgoing_to("handoff", "child")],
+            &[incoming_from("delegate", "child")],
+            &by_id(&tasks),
+            task_activity
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn shows_the_delegating_task_once_on_the_delegated_side() {
         let outgoing = [labeled(outgoing_to("delegate", "lead"), "Billing revamp")];
         let incoming = [incoming_from("handoff", "lead")];
@@ -480,10 +575,15 @@ mod tests {
     }
 
     #[test]
-    fn treats_a_handed_off_child_as_done_even_after_it_was_deleted() {
+    fn historical_reports_alone_do_not_establish_a_current_parent() {
         let outgoing = [labeled(outgoing_to("handoff", "gone"), "x")];
         let rows = session_relations(me(), &outgoing, &[], &HashMap::new(), task_activity);
-        assert_eq!(rows[0].state, Some(DelegationState::Done));
+        assert_eq!(rows[0].title, "x");
+        assert_eq!(rows[0].relation, SessionRelationKind::Uses);
+        let incoming = [incoming_from("handoff", "old")];
+        let tasks = [task("me")];
+        let rows = session_relations(me(), &[], &incoming, &by_id(&tasks), task_activity);
+        assert_eq!(rows[0].relation, SessionRelationKind::ReferencedBy);
     }
 
     #[test]
@@ -606,9 +706,42 @@ mod tests {
             ..reference("session")
         }];
         assert_eq!(
-            related_session_group(me(), &outgoing, &incoming),
+            related_session_group(
+                me(),
+                &outgoing,
+                &incoming,
+                &[Task {
+                    delegated_from_id: Some(me()),
+                    ..task("child")
+                }]
+            ),
             HashSet::from([me(), id("child"), id("used"), id("reader")])
         );
+    }
+
+    #[test]
+    fn reparent_switches_the_connector_even_with_cached_delegate_and_handoff() {
+        let tasks = [Task {
+            delegated_from_id: Some(id("new")),
+            ..task("me")
+        }];
+        let outgoing = [outgoing_to("delegate", "old")];
+        let incoming = [incoming_from("handoff", "old")];
+        assert_eq!(
+            related_session_group(me(), &outgoing, &incoming, &tasks),
+            HashSet::from([me(), id("new")])
+        );
+        assert_eq!(
+            related_session_group(id("new"), &[], &[], &tasks),
+            HashSet::from([me(), id("new")])
+        );
+        assert!(
+            related_session_group(id("old"), &[outgoing_to("handoff", "me")], &[], &tasks)
+                .is_empty()
+        );
+        let rows = session_relations(me(), &outgoing, &incoming, &by_id(&tasks), task_activity);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, RelationTarget::Task(id("new")));
     }
 
     #[test]
@@ -617,7 +750,7 @@ mod tests {
             outgoing_path("file", "README.md"),
             outgoing_to("session", "me"),
         ];
-        assert!(related_session_group(me(), &outgoing, &[]).is_empty());
+        assert!(related_session_group(me(), &outgoing, &[], &[]).is_empty());
     }
 
     #[test]

@@ -13,6 +13,9 @@ use crate::session_run_state::SessionActivity;
 pub struct SessionNesting {
     /// Nesting level, 0 at the top of the section.
     pub depth: usize,
+    /// Immediate children in this section, matching the delegation list.
+    /// Each grandchild counts only on its own parent's row.
+    pub direct_child_count: usize,
     /// Sessions nested under this row at any depth, shown or not.
     pub descendant_count: usize,
     /// Whether the nested sessions are shown. False for a leaf.
@@ -156,6 +159,7 @@ pub fn build_session_rows(tasks: &[Task], options: &SessionRowsOptions<'_>) -> V
             task: task.clone(),
             nesting: SessionNesting {
                 depth,
+                direct_child_count: kids.len(),
                 descendant_count: hidden.len(),
                 expanded,
                 shown_running_children: if expanded {
@@ -515,6 +519,44 @@ mod tests {
     }
 
     #[test]
+    fn reparent_three_children_counts_grandchildren_only_under_their_own_parent() {
+        let mut tasks = vec![
+            task("old"),
+            task("new"),
+            child("text", "old"),
+            child("graph", "old"),
+            child("tables", "old"),
+            child("query", "tables"),
+            child("index", "tables"),
+        ];
+        tasks.extend((0..8).map(|i| child(&format!("done{i}"), "old")));
+        for moved in 0..=3 {
+            let rows = nested(&tasks, &HashSet::new(), SessionTreeRank::Root);
+            let nesting = |name| {
+                rows.iter()
+                    .find(|row| row.task.id == id(name))
+                    .unwrap()
+                    .nesting
+            };
+            assert_eq!(rows.len(), 15);
+            assert_eq!(nesting("old").direct_child_count, 11 - moved);
+            assert_eq!(nesting("new").direct_child_count, moved);
+            assert_eq!(nesting("tables").direct_child_count, 2);
+            assert_eq!(nesting("tables").depth, 1);
+            assert_eq!(nesting("query").depth, 2);
+            assert_eq!(nesting("index").depth, 2);
+            if moved < 3 {
+                tasks[2 + moved].delegated_from_id = Some(id("new"));
+            }
+        }
+        let folded = nested(&tasks, &collapsed(&["new"]), SessionTreeRank::Root);
+        let new = folded.iter().find(|row| row.task.id == id("new")).unwrap();
+        assert_eq!(new.nesting.direct_child_count, 3);
+        assert_eq!(new.nesting.descendant_count, 5);
+        assert_eq!(folded.len(), 10);
+    }
+
+    #[test]
     fn keeps_a_session_at_the_top_level_when_its_delegator_is_not_listed() {
         let rows = nested(
             &[child("b", "archived-parent"), task("a")],
@@ -579,6 +621,7 @@ mod tests {
             rows[0].nesting,
             SessionNesting {
                 depth: 0,
+                direct_child_count: 1,
                 descendant_count: 2,
                 expanded: false,
                 shown_running_children: 0,

@@ -49,6 +49,33 @@ chro approval respond <approval> --deny --reason "use the existing helper instea
 chro approval respond <approval> --answer "Which database?=sqlite"
 ```
 
+## Transfer a session to another parent
+
+Inspect the child first. Move it with the parent you observed as `--from`,
+or use `--from none` when its parent is null. The destination must be an
+unarchived session in the same project. The child must be idle with an empty
+queue. A session cannot become its own parent or move under its descendant.
+
+```bash
+chro session show <child>
+chro session reparent <child> --from <old-parent> --to <new-parent>
+chro session reparent <independent-session> --from none --to <new-parent>
+chro session show <old-parent>
+chro session show <new-parent>
+chro session show <child>
+```
+
+A successful move returns the child's updated view. Check its parent and
+both child lists. Future approvals and completion reports follow the new
+parent. Earlier reports stay with the old one, including pending reports.
+The move starts no turn and preserves the transcript, worktree and agent.
+With nested delegations enabled, the sidebar follows the new parent.
+
+On `parent_changed`, re-read the child and reconcile the change before
+retrying. On `session_busy`, wait for idle and allow the last report to finish before retrying. For a PMO handover, move
+the direct children individually, skipping the successor itself. Leave the
+outgoing PMO open unless explicitly asked to archive it.
+
 ## Watch another session
 
 ```bash

@@ -35,6 +35,7 @@ pub use container::{
     RunEnd, RunLog,
 };
 pub mod credentials;
+mod delegation;
 pub mod execution;
 mod housekeeping;
 pub(crate) mod log_writer;
@@ -598,6 +599,9 @@ impl LocalRuntime {
             .supervisor()
             .fail_unlaunched(task_run_id, reason)
             .await;
+        if let Err(error) = self.wake_failed_starts(Some(task_run_id)).await {
+            tracing::warn!(%error, "could not schedule failed start report");
+        }
     }
 
     /// Register a run about to execute: its live log store first (clients
@@ -764,11 +768,8 @@ impl LocalRuntime {
     /// their sessions and close the approvals they waited on. The server
     /// calls this once, before it starts automations.
     pub async fn cleanup_orphan_executions(&self) -> Result<(), RuntimeError> {
-        self.container
-            .supervisor()
-            .sweep_orphans()
-            .await
-            .map_err(RuntimeError::from)
+        self.container.supervisor().sweep_orphans().await?;
+        self.wake_failed_starts(None).await
     }
 
     pub async fn diff_base_blob(

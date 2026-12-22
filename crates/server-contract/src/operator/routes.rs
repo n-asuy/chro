@@ -99,6 +99,7 @@ pub fn all() -> Vec<(Method, &'static str)> {
         (SESSION.method, SESSION.template),
         (SESSION_UPDATE.method, SESSION_UPDATE.template),
         (SESSION_DELEGATE.method, SESSION_DELEGATE.template),
+        (SESSION_REPARENT.method, SESSION_REPARENT.template),
         (SESSION_FORK.method, SESSION_FORK.template),
         (SESSION_SEND.method, SESSION_SEND.template),
         (SESSION_WAIT.method, SESSION_WAIT.template),
@@ -170,6 +171,8 @@ pub const SESSION_UPDATE: Route<UpdateSession, SessionView> =
     Route::new(Method::Patch, "/v1/sessions/:session");
 pub const SESSION_DELEGATE: Route<Delegate, SessionStarted> =
     Route::new(Method::Post, "/v1/sessions/:session/delegations");
+pub const SESSION_REPARENT: Route<Reparent, SessionView> =
+    Route::new(Method::Post, "/v1/sessions/:session/reparent");
 pub const SESSION_FORK: Route<Fork, Forked> =
     Route::new(Method::Post, "/v1/sessions/:session/forks");
 pub const SESSION_SEND: Route<SendMessage, MessageAccepted> =
