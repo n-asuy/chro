@@ -38,6 +38,11 @@ pub enum PanelRoute {
     Skills {
         project_id: String,
     },
+    /// A registered skill's `SKILL.md`, read only.
+    Skill {
+        project_id: String,
+        id: String,
+    },
     ReleaseNotes,
 }
 
@@ -70,7 +75,9 @@ impl Route {
             Route::Home { .. }
             | Route::NewSession { .. }
             | Route::FolderPicker(_)
-            | Route::Panel(PanelRoute::Skills { .. } | PanelRoute::ReleaseNotes) => None,
+            | Route::Panel(
+                PanelRoute::Skills { .. } | PanelRoute::Skill { .. } | PanelRoute::ReleaseNotes,
+            ) => None,
         }
     }
 }

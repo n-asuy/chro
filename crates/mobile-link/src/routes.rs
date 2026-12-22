@@ -198,6 +198,8 @@ routes! {
     CLOUD_WAITING_RESULT_RESOLUTION = Post "/rpc/cloud/sessions/:task_id/waiting-result/resolution";
     // Agents.
     SKILLS = Get "/rpc/skills";
+    SKILL_DOCUMENT = Get "/rpc/projects/:project_id/skill";
+    SKILLS_READABLE = Get "/rpc/projects/:project_id/skills/readable";
     EXECUTOR_PROFILE = Get "/rpc/executor/profile";
     EXECUTOR_PROFILE_UPDATE = Put "/rpc/executor/profile";
     EXECUTOR_MODELS = Get "/rpc/executor/models";

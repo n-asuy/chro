@@ -255,6 +255,13 @@ pub fn screen(route: &PanelRoute, panels: &Rc<Panels>, cx: &mut App) -> Option<A
         PanelRoute::Skills { project_id } => cx
             .new(|cx| crate::screens::skills::SkillsScreen::new(panels, project_id, cx))
             .into(),
+        PanelRoute::Skill { project_id, id } => cx
+            .new(|cx| {
+                crate::screens::skills::document::SkillDocumentScreen::new(
+                    panels, project_id, id, cx,
+                )
+            })
+            .into(),
         PanelRoute::ReleaseNotes => return None,
     })
 }

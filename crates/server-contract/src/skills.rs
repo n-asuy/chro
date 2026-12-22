@@ -32,3 +32,25 @@ pub struct SkillSummary {
 pub struct SkillsEnvelope {
     pub skills: Vec<SkillSummary>,
 }
+
+/// `GET /rpc/projects/:project_id/skill?id=`: which registered skill to read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillDocumentQuery {
+    pub id: String,
+}
+
+/// A registered skill's `SKILL.md`, for reading.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillDocument {
+    pub summary: SkillSummary,
+    /// The instructions below the frontmatter.
+    pub body: String,
+    /// The file is longer than the body shown.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillDocumentEnvelope {
+    pub skill: SkillDocument,
+}

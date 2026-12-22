@@ -989,6 +989,34 @@
     },
     {
       "method": "GET",
+      "path": "/rpc/projects/:project_id/skill",
+      "transport": "http",
+      "handler": "read_skill",
+      "source": "crates/server/src/routes/rpc/skills.rs",
+      "parent_ids": [
+        "CT-14"
+      ],
+      "request_body_type": null,
+      "response_body_type": "SkillDocumentEnvelope",
+      "path_type": "String",
+      "query_type": "SkillDocumentQuery"
+    },
+    {
+      "method": "GET",
+      "path": "/rpc/projects/:project_id/skills/readable",
+      "transport": "http",
+      "handler": "readable_skills",
+      "source": "crates/server/src/routes/rpc/skills.rs",
+      "parent_ids": [
+        "CT-14"
+      ],
+      "request_body_type": null,
+      "response_body_type": "SkillsEnvelope",
+      "path_type": "String",
+      "query_type": null
+    },
+    {
+      "method": "GET",
       "path": "/rpc/projects/:project_id/tree",
       "transport": "http",
       "handler": "project_tree",

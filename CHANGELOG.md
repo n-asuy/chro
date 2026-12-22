@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.75
+
+- The desktop app now supports read-only previews of `SKILL.md` files from a paired iPhone. Opening a skill from a conversation requires an iPhone app update that supports previews
+
 ## 0.1.74
 
 - Choose Claude Opus 5.6, Sonnet 5.6, Haiku 5.5 or Fable 5.2 by version in the model picker or CLI. Family names still follow your Claude Code settings. Gemini Auto lets the Gemini CLI choose the model

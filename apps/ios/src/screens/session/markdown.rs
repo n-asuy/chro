@@ -11,8 +11,8 @@ use crate::services::conversation::links::{
 };
 use crate::theme::{TextStyle, TextStyled, ThemeExt, MONO_FAMILY};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveText, SharedString, StrikethroughStyle, StyledText, Window,
+    div, prelude::*, px, AnyElement, App, ClickEvent, ElementId, FontStyle, FontWeight,
+    HighlightStyle, Hsla, SharedString, StrikethroughStyle, StyledText, Window,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::cell::Cell;
@@ -1088,16 +1088,19 @@ impl Render<'_> {
             styled.into_any_element()
         } else {
             let ranges: Vec<Range<usize>> = opens.iter().map(|(r, _)| r.clone()).collect();
-            InteractiveText::new(ElementId::Name(format!("md-{id}").into()), styled)
-                .on_click(ranges, move |index, window, cx| match &opens[index].1 {
+            tappable_text(
+                ElementId::Name(format!("md-{id}").into()),
+                styled,
+                ranges,
+                move |index, window, cx| match &opens[index].1 {
                     Opens::Web(url) => cx.open_url(url),
                     Opens::Path(target) => {
                         if let Some(host) = &host {
                             host.open_path(target.clone(), window, cx);
                         }
                     }
-                })
-                .into_any_element()
+                },
+            )
         };
         div()
             .w_full()
@@ -1217,9 +1220,39 @@ impl Inline {
     }
 }
 
+/// `text` whose `ranges` open something when tapped, by the range's index.
+/// The text's own box takes the click and looks up the character under it, so
+/// a tap whose press and release land in one frame counts (`InteractiveText`
+/// arms its release listener only after the press is drawn and misses those).
+/// A tap outside the ranges is left to what holds the text.
+pub(super) fn tappable_text(
+    id: ElementId,
+    text: StyledText,
+    ranges: Vec<Range<usize>>,
+    on_tap: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let layout = text.layout().clone();
+    div()
+        .id(id)
+        .child(text)
+        .on_click(move |event, window, cx| {
+            if matches!(event, ClickEvent::Keyboard(_)) {
+                return;
+            }
+            let Ok(index) = layout.index_for_position(event.position()) else {
+                return;
+            };
+            if let Some(n) = ranges.iter().position(|range| range.contains(&index)) {
+                cx.stop_propagation();
+                on_tap(n, window, cx);
+            }
+        })
+        .into_any_element()
+}
+
 /// Layers of highlights as sorted, disjoint runs: where layers overlap, the
 /// later layer's set fields win and the earlier's others stay.
-fn flatten(
+pub(super) fn flatten(
     layers: &[(Range<usize>, HighlightStyle)],
     len: usize,
 ) -> Vec<(Range<usize>, HighlightStyle)> {

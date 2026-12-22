@@ -545,6 +545,12 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         Operator(routes::SESSIONS.template),
     ),
     ("routes/rpc/skills.rs", "/skills", Leaf),
+    ("routes/rpc/skills.rs", "/projects/:project_id/skill", Leaf),
+    (
+        "routes/rpc/skills.rs",
+        "/projects/:project_id/skills/readable",
+        Leaf,
+    ),
     ("routes/rpc/task_runs.rs", "/executions/claude", Internal),
     ("routes/rpc/task_runs.rs", "/task-runs/:id/git", Leaf),
     (

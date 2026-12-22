@@ -9,7 +9,8 @@ use crate::bridge::diagram::{DiagramAppearance, DiagramRenderer, DiagramRequest}
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::services::conversation::images::{fitted_size, image_size, ReplyImage, ReplyImages};
 use crate::services::conversation::links::{Answer, ImageSource, PathLinks, PathTarget};
-use crate::shell::FileLocation;
+use crate::services::skills::{self, SkillCatalog, SkillsService};
+use crate::shell::{FileLocation, PanelRoute};
 use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
 use crate::ui::icon;
 use gpui::{
@@ -30,6 +31,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 pub struct SessionMedia {
     me: Weak<SessionMedia>,
     pub links: PathLinks,
+    /// The skills the prompts name, listed only once a prompt names one.
+    pub skills: SkillCatalog,
     pub images: ReplyImages,
     panels: Option<Rc<Panels>>,
     screen: WeakEntity<SessionScreen>,
@@ -44,6 +47,10 @@ pub struct SessionMedia {
 #[derive(Default)]
 struct MediaState {
     wanted_paths: Vec<String>,
+    /// Attachments' paths, asked about whatever their shape.
+    wanted_attached: Vec<String>,
+    /// A prompt names a skill: the skills are listed.
+    wants_skills: bool,
     wanted_images: Vec<ImageSource>,
     wanted_diagrams: Vec<PreviewRequest>,
     /// Asked for and waiting out the settle delay.
@@ -89,6 +96,15 @@ pub enum Viewer {
     },
 }
 
+/// What a prompt's mention or pill opens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptLink {
+    /// A file on its screen, a folder in the dock's Files.
+    Path(PathTarget),
+    /// A registered skill's instructions, read only.
+    Skill(server_contract::SkillSummary),
+}
+
 /// The diagram viewer's zoom steps (ViewerZoom.diagram).
 const DIAGRAM_ZOOM: (f32, f32, f32) = (0.25, 5., 0.25);
 
@@ -98,9 +114,14 @@ impl SessionMedia {
         panels: Option<Rc<Panels>>,
         screen: WeakEntity<SessionScreen>,
     ) -> Rc<Self> {
+        let skills = SkillCatalog::new(
+            SkillsService::new(links.calls().clone()),
+            links.scope().project_id.clone(),
+        );
         Rc::new_cyclic(|me| Self {
             me: me.clone(),
             images: ReplyImages::new(links.clone()),
+            skills,
             links,
             panels,
             screen,
@@ -126,6 +147,63 @@ impl SessionMedia {
     /// Asks for what the text of a row names: its path candidates.
     pub fn want_paths(&self, paths: Vec<String>) {
         self.state.borrow_mut().wanted_paths.extend(paths);
+    }
+
+    /// Asks for what a prompt names: the spellings of its text's mentions,
+    /// its attached files and folders, and the skills when it names one.
+    /// Nothing is read beyond whether each exists.
+    pub fn want_prompt(&self, spellings: Vec<String>, attached: Vec<String>, names_skills: bool) {
+        let mut state = self.state.borrow_mut();
+        state.wanted_paths.extend(spellings);
+        state.wanted_attached.extend(attached);
+        state.wants_skills |= names_skills;
+    }
+
+    /// What a mention spelled `spelling` opens, once known: a file or folder
+    /// of the checkouts, else a registered skill's `SKILL.md`.
+    pub fn mention_link(&self, spelling: &str) -> Option<PromptLink> {
+        if let Some(target) = self.path_target_of(spelling) {
+            return Some(PromptLink::Path(target));
+        }
+        self.panels.as_ref()?;
+        let skills = self.skills.skills()?;
+        skills::skill_for_path(spelling, &skills).map(|s| PromptLink::Skill(s.clone()))
+    }
+
+    /// What an attached file or folder opens, once known.
+    pub fn attached_link(&self, path: &str) -> Option<PromptLink> {
+        self.panels.as_ref()?;
+        self.links
+            .attached(path)
+            .found()
+            .cloned()
+            .map(PromptLink::Path)
+    }
+
+    /// What a skill pill opens, once the skills are listed.
+    pub fn skill_link(&self, id: &str, name: &str) -> Option<PromptLink> {
+        self.panels.as_ref()?;
+        let skills = self.skills.skills()?;
+        skills::skill_for_pill(id, name, &skills).map(|s| PromptLink::Skill(s.clone()))
+    }
+
+    /// Opens a prompt's link; Back returns to the conversation where it was.
+    pub fn open_link(&self, link: PromptLink, window: &mut Window, cx: &mut App) {
+        match link {
+            PromptLink::Path(target) => self.open(target, window, cx),
+            PromptLink::Skill(skill) => {
+                if let Some(panels) = &self.panels {
+                    panels.open(
+                        PanelRoute::Skill {
+                            project_id: self.skills.project_id().to_owned(),
+                            id: skill.id,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
     }
 
     /// Opens what a path link names: a file on its screen, a folder in the dock's Files.
@@ -158,13 +236,21 @@ impl SessionMedia {
     /// Starts what the rows drawn since the last call asked for: path probes
     /// and image loads after the settle delay, diagrams at once.
     pub fn flush(&self, cx: &mut Context<SessionScreen>) {
-        let (paths, images, diagrams) = {
+        let (paths, attached, wants_skills, images, diagrams) = {
             let mut state = self.state.borrow_mut();
             let mut paths: Vec<String> = std::mem::take(&mut state.wanted_paths)
                 .into_iter()
                 .filter(|p| matches!(self.links.resolution(p), Answer::Unknown))
                 .collect();
             paths.retain(|p| state.scheduled.insert(format!("p:{p}")));
+            let mut attached: Vec<String> = std::mem::take(&mut state.wanted_attached)
+                .into_iter()
+                .filter(|p| matches!(self.links.attached(p), Answer::Unknown))
+                .collect();
+            attached.retain(|p| state.scheduled.insert(format!("a:{p}")));
+            let wants_skills = std::mem::take(&mut state.wants_skills)
+                && self.skills.skills().is_none()
+                && state.scheduled.insert("s".to_owned());
             let mut images: Vec<ImageSource> = std::mem::take(&mut state.wanted_images)
                 .into_iter()
                 .filter(|s| matches!(self.images.image(s), Answer::Unknown))
@@ -179,9 +265,9 @@ impl SessionMedia {
                     diagrams.push(request);
                 }
             }
-            (paths, images, diagrams)
+            (paths, attached, wants_skills, images, diagrams)
         };
-        if !paths.is_empty() || !images.is_empty() {
+        if !paths.is_empty() || !attached.is_empty() || wants_skills || !images.is_empty() {
             let media = self.rc();
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SETTLE).await;
@@ -190,14 +276,33 @@ impl SessionMedia {
                     for path in &paths {
                         state.scheduled.remove(&format!("p:{path}"));
                     }
+                    for path in &attached {
+                        state.scheduled.remove(&format!("a:{path}"));
+                    }
+                    if wants_skills {
+                        state.scheduled.remove("s");
+                    }
                     for image in &images {
                         state.scheduled.remove(&format!("i:{image:?}"));
                     }
                 }
                 let located = media.links.resolve(paths);
+                let found = media.links.resolve_attached(attached);
+                let listed = wants_skills.then(|| media.skills.load()).flatten();
                 let loaded = media.images.resolve(images);
+                // A pending request or a retry delay can leave no work. Do
+                // not remeasure and schedule the same empty pass forever.
+                if located.is_none() && found.is_none() && listed.is_none() && loaded.is_none() {
+                    return;
+                }
                 if let Some(located) = located {
                     located.await;
+                }
+                if let Some(found) = found {
+                    found.await;
+                }
+                if let Some(listed) = listed {
+                    listed.await;
                 }
                 if let Some(loaded) = loaded {
                     loaded.await;

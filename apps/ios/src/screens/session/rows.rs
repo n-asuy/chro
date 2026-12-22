@@ -7,16 +7,17 @@ use super::layout::{
     SectionBody, StatusNote, Steps, StructuredValue, ToolRow,
 };
 use super::markdown::{markdown, rich_markdown, MarkdownStyle, ReplyHost};
+use super::media::PromptLink;
 use super::motion::{braille_spinner, TextShimmer};
-use super::prompt_content::{Attachment, PromptContent};
+use super::prompt_content::{self, Attachment, DisplayText, PromptContent, Shown};
 use super::{is_loading, MessageActions, SessionScreen};
 use crate::services::conversation::{Entry, EntryKind, ToolUse};
 use crate::theme::{TextStyle, TextStyled, ThemeExt, FAMILY};
 use crate::ui::icon;
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, FontWeight, Hsla, IntoElement,
-    SharedString, TextRun, Window,
+    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, FontWeight, Hsla,
+    IntoElement, SharedString, TextRun, Window,
 };
 use log_types::{FileChange, TodoItem};
 use std::time::Duration;
@@ -83,8 +84,9 @@ pub fn estimated_prompt_card_height(
     window: &mut Window,
 ) -> gpui::Pixels {
     let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
+    let shown = prompt_text(screen, &content, false);
     let width = window.viewport_size().width - px(2. * GUTTER + 28.);
-    let lines = line_count(&content.text, width, window);
+    let lines = line_count(&shown.display.text, width, window);
     let overflows = lines > COLLAPSED_LINES || content.annotation_cards().next().is_some();
     let open = screen.memory.prompts_open.contains(&entry.id);
     let text_h = if content.text.is_empty() {
@@ -145,8 +147,9 @@ pub fn prompt_card(
     let p = cx.palette().clone();
     let colors = ConversationColors::of(cx);
     let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
+    let shown = prompt_text(screen, &content, true);
     let width = window.viewport_size().width - px(2. * GUTTER + 28.);
-    let overflows = line_count(&content.text, width, window) > COLLAPSED_LINES
+    let overflows = line_count(&shown.display.text, width, window) > COLLAPSED_LINES
         || content.annotation_cards().next().is_some();
     let open = screen.memory.prompts_open.contains(&entry.id);
     let collapsed = overflows && !open;
@@ -204,9 +207,12 @@ pub fn prompt_card(
                             + 6.))
                             .overflow_hidden()
                     })
-                    .child(highlighted(
-                        &content.text,
+                    .child(prompt_body(
+                        screen,
+                        SharedString::from(format!("prompt-text-{}-{pinned}", entry.id)),
+                        &shown,
                         screen.find_highlight(&entry.id, cx).as_ref(),
+                        &colors,
                         cx,
                     ))
                     .when(collapsed, |text| {
@@ -275,31 +281,140 @@ pub fn prompt_card(
         .into_any_element()
 }
 
-/// A prompt's text with its find matches tinted.
-fn highlighted(text: &str, find: Option<&super::find::FindHighlight>, cx: &App) -> AnyElement {
-    let Some(find) = find else {
-        return text.to_owned().into_any_element();
-    };
-    let primary = cx.palette().primary;
-    let highlights = super::find::ranges(&find.query, text)
-        .into_iter()
-        .enumerate()
-        .map(|(n, range)| {
-            let shade = if find.active == Some(n) { 0.5 } else { 0.25 };
+/// A prompt's text as shown: each mention known to exist in its short name,
+/// with what it opens.
+struct PromptText {
+    original: String,
+    display: DisplayText,
+    opens: Vec<PromptLink>,
+}
+
+/// What `content`'s text shows. With `ask`, what it names is asked for (only
+/// whether each exists: a skill's instructions are read when it is opened).
+fn prompt_text(screen: &SessionScreen, content: &PromptContent, ask: bool) -> PromptText {
+    let text = &content.text;
+    let mentions = prompt_content::mentions(text);
+    let mut resolved: Vec<(std::ops::Range<usize>, PromptLink)> = Vec::new();
+    if let Some(media) = &screen.media {
+        if ask {
+            let spellings: Vec<String> = mentions
+                .iter()
+                .flat_map(|m| m.spellings.iter().map(|r| text[r.clone()].to_owned()))
+                .collect();
+            let names_skills = spellings
+                .iter()
+                .any(|s| crate::services::skills::names_skill_file(s))
+                || content
+                    .attachments
+                    .iter()
+                    .any(|a| matches!(a, Attachment::Skill { .. }));
+            let attached = content
+                .attachments
+                .iter()
+                .filter_map(|a| match a {
+                    Attachment::File { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            media.want_prompt(spellings, attached, names_skills);
+        }
+        resolved = mentions
+            .iter()
+            .filter_map(|m| {
+                m.spellings.iter().find_map(|r| {
+                    media
+                        .mention_link(&text[r.clone()])
+                        .map(|link| (r.clone(), link))
+                })
+            })
+            .collect();
+    }
+    let labels = prompt_content::short_labels(
+        &resolved
+            .iter()
+            .map(|(range, _)| &text[range.clone()])
+            .collect::<Vec<_>>(),
+    );
+    let shown: Vec<Shown> = resolved
+        .iter()
+        .zip(labels)
+        .map(|((range, _), label)| Shown {
+            range: range.clone(),
+            label,
+        })
+        .collect();
+    PromptText {
+        original: text.clone(),
+        display: DisplayText::new(text, &shown),
+        opens: resolved.into_iter().map(|(_, link)| link).collect(),
+    }
+}
+
+/// A prompt's text: its mentions tinted like the pills and tappable, its find
+/// matches (counted in the prompt as written) over what shows them.
+fn prompt_body(
+    screen: &SessionScreen,
+    id: SharedString,
+    shown: &PromptText,
+    find: Option<&super::find::FindHighlight>,
+    colors: &ConversationColors,
+    cx: &App,
+) -> AnyElement {
+    let display = &shown.display;
+    let mut layers: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = display
+        .links
+        .iter()
+        .map(|range| {
             (
-                range,
+                range.clone(),
                 gpui::HighlightStyle {
-                    background_color: Some(alpha(primary, shade)),
+                    color: Some(colors.text_link),
+                    background_color: Some(colors.pill_fill),
                     ..Default::default()
                 },
             )
-        });
-    gpui::StyledText::new(text.to_owned())
-        .with_highlights(highlights)
-        .into_any_element()
+        })
+        .collect();
+    if let Some(find) = find {
+        let primary = cx.palette().primary;
+        layers.extend(
+            super::find::ranges(&find.query, &shown.original)
+                .into_iter()
+                .enumerate()
+                .map(|(n, range)| {
+                    let shade = if find.active == Some(n) { 0.5 } else { 0.25 };
+                    (
+                        display.display_range(range),
+                        gpui::HighlightStyle {
+                            background_color: Some(alpha(primary, shade)),
+                            ..Default::default()
+                        },
+                    )
+                }),
+        );
+    }
+    let styled = gpui::StyledText::new(display.text.clone())
+        .with_highlights(super::markdown::flatten(&layers, display.text.len()));
+    let Some(media) = screen.media.clone().filter(|_| !display.links.is_empty()) else {
+        return styled.into_any_element();
+    };
+    let opens = shown.opens.clone();
+    // A tap elsewhere on a pinned prompt still jumps to its turn.
+    super::markdown::tappable_text(
+        ElementId::Name(id),
+        styled,
+        display.links.clone(),
+        move |index, window, cx| {
+            if let Some(link) = opens.get(index) {
+                media.open_link(link.clone(), window, cx);
+            }
+        },
+    )
 }
 
-/// A prompt's attachment; an image opens on the whole screen.
+/// A prompt's attachment: an image opens on the whole screen, a file on its
+/// screen, a folder in the dock's Files and a registered skill read only.
+/// A file, folder or skill the desktop does not know is not tappable.
 fn pill_button(
     screen: &SessionScreen,
     entry_id: &str,
@@ -308,22 +423,39 @@ fn pill_button(
     colors: &ConversationColors,
 ) -> AnyElement {
     let label = pill_label(pill, colors);
-    match (pill, &screen.media) {
-        (Attachment::Image { name, path }, Some(media)) => {
-            let (name, path, media) = (name.clone(), path.clone(), media.clone());
-            div()
-                .id(SharedString::from(format!("pill-{entry_id}-{n}")))
-                .min_h(px(30.))
-                .flex()
-                .items_center()
-                .child(label)
+    let Some(media) = screen.media.clone() else {
+        return label;
+    };
+    let tappable = || {
+        div()
+            .id(SharedString::from(format!("pill-{entry_id}-{n}")))
+            .min_h(px(30.))
+            .flex()
+            .items_center()
+            .child(label)
+    };
+    let link = match pill {
+        Attachment::Image { name, path } => {
+            let (name, path) = (name.clone(), path.clone());
+            return tappable()
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     media.view_prompt_image(name.clone(), path.clone(), cx);
                 })
-                .into_any_element()
+                .into_any_element();
         }
-        _ => label,
+        Attachment::File { path, .. } => media.attached_link(path),
+        Attachment::Skill { id, name } => media.skill_link(id, name),
+        Attachment::Session { .. } | Attachment::Annotations { .. } => None,
+    };
+    match link {
+        Some(link) => tappable()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                media.open_link(link.clone(), window, cx);
+            })
+            .into_any_element(),
+        None => pill_label(pill, colors),
     }
 }
 

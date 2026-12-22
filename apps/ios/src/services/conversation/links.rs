@@ -267,11 +267,23 @@ pub fn target_of(probe: &PathProbe, roots: &[Root], project_id: &str) -> Option<
         if base.is_empty() {
             return None;
         }
-        let relative = absolute.strip_prefix(&format!("{base}/"))?;
-        (!relative.is_empty()).then(|| PathTarget {
+        let relative = absolute
+            .strip_prefix(&format!("{base}/"))?
+            .trim_end_matches('/');
+        // Probes preserve the spelling in the prompt. Drop harmless current
+        // directory components, but never try to resolve a parent traversal.
+        let mut steps = Vec::new();
+        for step in relative.split('/') {
+            match step {
+                "" | ".." => return None,
+                "." => continue,
+                name => steps.push(name),
+            }
+        }
+        (!steps.is_empty()).then(|| PathTarget {
             project_id: project_id.to_owned(),
             session_id: root.session_id.clone(),
-            path: relative.to_owned(),
+            path: steps.join("/"),
             line: probe.line,
             is_directory: probe.kind.as_deref() == Some("directory"),
         })
@@ -457,17 +469,49 @@ impl PathLinks {
         self.resolution(text).found().cloned()
     }
 
+    /// What an attachment's path names. It is a path by construction, so it
+    /// is asked about whatever its shape (`docs`, `Makefile`).
+    pub fn attached(&self, path: &str) -> Answer<PathTarget> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Answer::Missing;
+        }
+        self.answers.lock().unwrap().get(&trimmed.to_owned())
+    }
+
     /// Asks about the texts not known yet; resolves when the answers are in.
     /// Returns whether anything was asked.
     pub fn resolve(
         &self,
         texts: impl IntoIterator<Item = String>,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-        let candidates: Vec<String> = texts
-            .into_iter()
-            .map(|t| t.trim().to_owned())
-            .filter(|t| looks_like_file_path(t))
-            .collect();
+        self.ask(
+            texts
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| looks_like_file_path(t))
+                .collect(),
+        )
+    }
+
+    /// `resolve` for attachments' paths, which are asked about whatever their shape.
+    pub fn resolve_attached(
+        &self,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        self.ask(
+            paths
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect(),
+        )
+    }
+
+    fn ask(
+        &self,
+        candidates: Vec<String>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         let due = self
             .answers
             .lock()
@@ -719,6 +763,24 @@ mod tests {
             None
         );
         assert_eq!(target_of(&probe("/repo", "directory"), &roots, "p"), None);
+        let folder = target_of(&probe("/repo/docs/", "directory"), &roots, "p").unwrap();
+        assert_eq!(folder.path, "docs");
+        let relative = target_of(&probe("/repo/./src/./a.rs", "file"), &roots, "p").unwrap();
+        assert_eq!(relative.path, "src/a.rs");
+        assert_eq!(relative.line, Some(4));
+        for escaping in [
+            "/repo/src/../../etc/passwd",
+            "/repo/../other/a.rs",
+            "/repo/./../other/a.rs",
+            "/repo/.",
+            "/repo//a.rs",
+        ] {
+            assert_eq!(
+                target_of(&probe(escaping, "file"), &roots, "p"),
+                None,
+                "{escaping}"
+            );
+        }
     }
 
     #[test]

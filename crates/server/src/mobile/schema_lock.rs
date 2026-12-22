@@ -125,6 +125,14 @@ const UNLOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/tasks/:id/reply-image", "raw bytes"),
     ("/rpc/images/metadata", "reads a host path's image metadata"),
     (
+        "/rpc/projects/:project_id/skill",
+        "depends on the host's skill folders",
+    ),
+    (
+        "/rpc/projects/:project_id/skills/readable",
+        "depends on the host's skill folders",
+    ),
+    (
         "/rpc/cli-status",
         "depends on the agent CLIs installed on the host",
     ),

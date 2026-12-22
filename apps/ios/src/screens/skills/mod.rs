@@ -3,6 +3,8 @@
 //! workspace skill the file tree can show opens the dock's Files there; the
 //! desktop's "open the folder on disk" has no phone counterpart, so other cards
 //! are not tappable.
+pub mod document;
+
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::services::skills::{self, Counts, SkillFilter, SkillProvider, SkillScope};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};

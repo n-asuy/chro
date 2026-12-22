@@ -196,6 +196,18 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     // session's own run logs name are served (`routes::rpc::reply_images`).
     allow(GET, "/rpc/tasks/:id/reply-image", Conversation),
     allow(GET, "/rpc/skills", Composer),
+    // The `SKILL.md` of a skill registered for the project's checkout or the
+    // user, by its id: the conversation opens a skill its prompts name. The
+    // checkout is the project's own and no other file is read
+    // (`skills::SkillRegistry::document`).
+    allow(GET, "/rpc/projects/:project_id/skill", Conversation),
+    // Which skills the conversation may open: summaries of the readable set,
+    // apart from what the composer lists (`skills::SkillRegistry::readable`).
+    allow(
+        GET,
+        "/rpc/projects/:project_id/skills/readable",
+        Conversation,
+    ),
     allow(GET, "/rpc/executor/profile", Composer),
     allow(GET, "/rpc/executor/models", Composer),
     allow(GET, "/rpc/executor/pi/models", Composer),

@@ -412,6 +412,18 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
         response_type: "SkillsEnvelope",
     },
     TypedRouteBinding {
+        method: HttpMethod::Get,
+        path: "/rpc/projects/:project_id/skill",
+        request_type: "SkillDocumentQuery",
+        response_type: "SkillDocumentEnvelope",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Get,
+        path: "/rpc/projects/:project_id/skills/readable",
+        request_type: "()",
+        response_type: "SkillsEnvelope",
+    },
+    TypedRouteBinding {
         method: HttpMethod::Post,
         path: "/rpc/projects/:project_id/cbase/persist",
         request_type: "PersistInput",
@@ -1068,7 +1080,7 @@ mod tests {
             .map(|route| (route.method, &route.path))
             .collect();
         assert_eq!(unique.len(), catalog.routes.len());
-        assert_eq!(catalog.routes.len(), 232);
+        assert_eq!(catalog.routes.len(), 234);
         assert!(catalog
             .route(HttpMethod::Get, "/health")
             .is_some_and(|route| route.response_body_type.as_deref() == Some("HealthResponse")));
