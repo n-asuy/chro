@@ -284,6 +284,7 @@ mod tests {
             agent: None,
             branch: None,
             worktree: None,
+            delegated_workspace: None,
             note: None,
             summary: None,
             turn: None,

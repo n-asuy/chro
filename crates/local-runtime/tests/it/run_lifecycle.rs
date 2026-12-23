@@ -483,3 +483,89 @@ async fn a_run_stopped_before_it_launches_is_cancelled_and_never_launches() {
     assert_eq!(run.status, RunStatus::Cancelled);
     assert_eq!(run.started_at, None);
 }
+
+#[tokio::test]
+async fn shared_edit_waits_for_parent_and_never_auto_commits_the_borrowed_checkout() {
+    let _environment = support::environment().await;
+    let temp = tempfile::tempdir().unwrap();
+    support::configure(&temp);
+    let runtime = support::bootstrap_runtime(&temp).await;
+    let repo = temp.path().join("repo");
+    support::init_repo(&repo);
+    support::git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+    let head = support::git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("dirty"), "parent").unwrap();
+    let parent = registered_run(&runtime).await;
+    let editor = registered_run(&runtime).await;
+    let reviewer = registered_run(&runtime).await;
+    let cancelled = registered_run(&runtime).await;
+    for session in [&editor, &reviewer, &cancelled] {
+        sqlx::query(
+            "INSERT INTO shared_delegations (task_id, path, branch, read_only) VALUES (?, ?, 'main', ?)",
+        )
+        .bind(session.task_id)
+        .bind(repo.to_str().unwrap())
+        .bind(session.task_id == reviewer.task_id)
+        .execute(runtime.db().pool())
+        .await
+        .unwrap();
+    }
+    let start = |session: &Session, driver: Scripted| {
+        let mut request = params(session);
+        request.workspace_path = repo.clone();
+        runtime.start_run_with(request, Box::new(driver))
+    };
+    // Signal entry to the driver only after the supervisor has taken its permit.
+    let entered = Arc::new(Notify::new());
+    let signal = entered.clone();
+    let release = Arc::new(Notify::new());
+    let unblock = release.clone();
+    let mut writer = Scripted::ending(RunOutcome::Cancelled);
+    writer.cue.notify_one();
+    writer.before_end = Some(Box::new(move |_| {
+        signal.notify_one();
+        let unblock = unblock.clone();
+        Box::pin(async move { unblock.notified().await })
+    }));
+    start(&parent, writer).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let ready = || {
+        let driver = Scripted::ending(RunOutcome::Succeeded);
+        driver.cue.notify_one();
+        driver
+    };
+    start(&editor, ready()).await.unwrap();
+    start(&cancelled, ready()).await.unwrap();
+    start(&reviewer, ready()).await.unwrap();
+    let stop = runtime.stop_run(cancelled.run_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        ended(&runtime, cancelled.run_id).await.status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(
+        ended(&runtime, reviewer.run_id).await.status,
+        RunStatus::Completed
+    );
+    assert!(!run_of(&runtime, editor.run_id).await.phase().is_terminal());
+    release.notify_one();
+    assert_eq!(
+        ended(&runtime, editor.run_id).await.status,
+        RunStatus::Completed
+    );
+    // A subsequent ordinary turn must wait until editor settlement lets go.
+    let next = registered_run(&runtime).await;
+    let idle = Scripted::ending(RunOutcome::Cancelled);
+    idle.cue.notify_one();
+    start(&next, idle).await.unwrap();
+    assert_eq!(
+        ended(&runtime, next.run_id).await.status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(support::git(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(support::git(&repo, &["status", "--porcelain"]), "?? dirty");
+}

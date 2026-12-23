@@ -264,7 +264,13 @@ pub(crate) async fn delegate(
 ) -> V1Result<SessionStarted> {
     let prompt = required(&body.prompt, "prompt")?;
     let source = selectors::session(state.pool(), caller, &selector).await?;
-    let profile = executor_profile(&state, &body.agent).await?;
+    let mut agent = body.agent;
+    if body.workspace == Some(server_contract::operator::api::DelegateWorkspace::Same)
+        && agent.agent.is_none()
+    {
+        agent.agent = Some("codex".into());
+    }
+    let profile = executor_profile(&state, &agent).await?;
     let location = body
         .location
         .as_deref()
@@ -274,7 +280,7 @@ pub(crate) async fn delegate(
     let runtime = state.runtime().clone();
     let child = detached(async move {
         TaskService::new(&runtime)
-            .delegate_task(source.id, prompt, profile, location)
+            .delegate_with_workspace(source.id, prompt, profile, location, body.workspace)
             .await
     })
     .await?;
@@ -1153,9 +1159,43 @@ mod tests {
     fn delegate_body(location: Option<&str>) -> Delegate {
         Delegate {
             prompt: "Summarize the ops logs".into(),
+            workspace: None,
             agent: AgentChoice::default(),
             location: location.map(str::to_string),
         }
+    }
+
+    #[tokio::test]
+    async fn shared_delegate_reports_access_and_reparent_keeps_it() {
+        use server_contract::operator::api::DelegateWorkspace;
+
+        let app = crate::test_support::app().await;
+        let project = app.project("shared").await;
+        let parent = app.task(&project, "parent").await;
+        let child = app.task(&project, "reviewer").await;
+        sqlx::query(
+            "INSERT INTO shared_delegations (task_id, path, branch, read_only) VALUES (?, 'checkout', 'main', 1)",
+        )
+        .bind(child.id)
+        .execute(app.state.pool())
+        .await
+        .unwrap();
+        let service = TaskService::new(app.state.runtime());
+        service.reparent(child.id, None, parent.id).await.unwrap();
+        let view = fresh_session_view(&app.state, child.id).await.unwrap();
+        assert_eq!(view.delegated_workspace, Some(DelegateWorkspace::Same));
+        let mut body = delegate_body(None);
+        body.workspace = Some(DelegateWorkspace::Same);
+        let error = delegate(
+            State(app.state.clone()),
+            Extension(Caller::User),
+            Path(parent.id.to_string()),
+            Json(body),
+        )
+        .await
+        .err()
+        .expect("no live parent checkout");
+        assert_eq!(error.0.code, ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]

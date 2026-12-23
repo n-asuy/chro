@@ -150,6 +150,9 @@ impl<'a> SessionViewer<'a> {
             status: snake(task.status),
             agent: task.last_executor.clone(),
             branch: task.branch.clone(),
+            delegated_workspace: TaskService::new(self.state.runtime())
+                .delegated_workspace(task.id)
+                .await?,
             worktree: latest
                 .as_ref()
                 .and_then(|run| run.workspace_path.clone())

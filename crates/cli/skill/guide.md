@@ -34,6 +34,32 @@ Pick the agent that does the work with `--agent`, as for `session new`:
 chro session delegate --prompt "Review the retry logic in crates/local-runtime; read only" --agent codex
 ```
 
+Local Git delegations normally start in a separate worktree at the parent's
+committed branch. To inspect uncommitted files in the parent's live checkout,
+use `--workspace same`. This selects Codex in its read-only sandbox with
+approvals disabled. A different agent is refused for this mode. The child
+can read while you work, so files may change during review.
+
+```bash
+chro session delegate --workspace same --prompt "Review the staged and unstaged changes"
+```
+
+To hand off editing in that checkout, add `--edit`. The child waits for
+active writer turns in this Chro runtime to finish. **End your turn after
+delegating.** Waiting for the child from the current turn would block it.
+External editors and terminal processes are outside this coordination.
+
+```bash
+chro session delegate --workspace same --edit --agent claude --prompt "Finish the sidebar fix and report the changed paths"
+```
+
+Both modes require a local Git checkout on a branch. They preserve the
+checkout across follow-ups and changes of reporting parent. A missing or
+switched checkout is an error. `session show` reports `delegated_workspace`
+as `same` (review) or `same_edit` (edit). Shared children have no separate
+merge target and Chro skips their automatic commit. The parent keeps its
+usual end-of-turn commit behavior. Review the changes in the shared directory.
+
 Run the new session somewhere else with `--location`: `computer` (the default), `cloud`, or a remote host by the name or id it has in Settings. A remote host runs its own Hermes agent with its own tools and files, so the session gets no worktree or diff here; brief it with everything it needs. Remote hosts are a beta the user turns on in Settings.
 
 ```bash

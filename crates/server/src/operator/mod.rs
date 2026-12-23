@@ -154,6 +154,22 @@ async fn admit(State(state): State<AppState>, mut request: Request, next: Next) 
     if let Err(err) = check_contract(request.headers()) {
         return err.into_response();
     }
+    // The reviewer's turn credential may inspect sessions, but must not
+    // delegate a writer or change state through the operator API.
+    if let Caller::Agent { task_id, .. } = caller {
+        if request.method() != axum::http::Method::GET {
+            let access = local_runtime::TaskService::new(state.runtime())
+                .delegated_workspace(task_id)
+                .await;
+            match access {
+                Ok(Some(server_contract::operator::api::DelegateWorkspace::Same)) => {
+                    return V1Error::invalid("shared review sessions are read-only").into_response()
+                }
+                Ok(_) => {}
+                Err(err) => return V1Error::from(err).into_response(),
+            }
+        }
+    }
     request.extensions_mut().insert(caller);
     next.run(request).await
 }

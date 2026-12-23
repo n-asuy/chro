@@ -48,6 +48,7 @@ pub mod session_context;
 mod session_processes;
 pub mod session_tokens;
 pub mod session_turns;
+mod shared_workspace;
 pub mod tasks;
 mod transcript;
 mod turn_admission;

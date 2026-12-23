@@ -109,6 +109,9 @@ pub struct SessionView {
     pub agent: Option<String>,
     pub branch: Option<String>,
     pub worktree: Option<String>,
+    /// Present when this session borrows another session's checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_workspace: Option<DelegateWorkspace>,
     /// Short status line the session's agent (or a person) set.
     pub note: Option<String>,
     /// One-line outcome of the latest completed turn.
@@ -222,9 +225,19 @@ pub struct SessionStarted {
     pub turn: Option<TurnView>,
 }
 
+/// Explicitly borrow a local checkout. Omission keeps isolated delegation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegateWorkspace {
+    Same,
+    SameEdit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delegate {
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<DelegateWorkspace>,
     #[serde(default, flatten)]
     pub agent: AgentChoice,
     /// Where the new session runs: `computer` (the default), `cloud`, or a

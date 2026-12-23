@@ -69,6 +69,112 @@ async fn runs(runtime: &LocalRuntime, automation: &Automation) -> Vec<Automation
         .unwrap()
 }
 
+#[cfg(unix)]
+mod reuse {
+    use super::*;
+    use db::models::{AgentProfile, TaskSession};
+    use server_contract::{BaseCodingAgent, ExecutorProfileId};
+
+    /// A scheduled occurrence after a manual Claude turn with a usable resume id.
+    async fn fire(
+        runtime: &LocalRuntime,
+        dir: &std::path::Path,
+        profile: Option<&str>,
+    ) -> AutomationRun {
+        std::env::set_var("CLAUDE_BIN", "/usr/bin/true");
+        let project = project(runtime, dir).await;
+        let pool = runtime.db().pool();
+        let task = TaskRecord::new(project.id, "deps", None);
+        task.insert(pool).await.unwrap();
+        let mut previous = TaskRun::new_local(task.id, Some("follow-up".into()));
+        previous.status = db::types::RunStatus::Completed;
+        previous.container_ref = Some(project.git_repo_path.clone());
+        previous.executor = Some(ExecutorProfileId {
+            model: Some("fable".into()),
+            ..ExecutorProfileId::new(BaseCodingAgent::ClaudeCode)
+        });
+        previous.insert(pool).await.unwrap();
+        let agent = AgentProfile::ensure_default_desktop_profile(pool)
+            .await
+            .unwrap();
+        let mut session = TaskSession::new(task.id, agent, None);
+        session.task_run_id = Some(previous.id);
+        session.external_session_id = Some("claude-session".into());
+        session.insert(pool).await.unwrap();
+
+        let mut automation = due_automation(runtime, &project, Duration::minutes(1), None).await;
+        automation.executor_profile = profile.map(str::to_owned);
+        automation.save(pool).await.unwrap();
+        Automation::bind_session(pool, automation.id, task.id)
+            .await
+            .unwrap();
+        AutomationService::new(runtime)
+            .tick(Utc::now())
+            .await
+            .unwrap();
+        let run = runs(runtime, &automation).await.remove(0);
+        assert_eq!(run.trigger, AutomationTrigger::Schedule);
+        assert_eq!(
+            Automation::get(pool, automation.id)
+                .await
+                .unwrap()
+                .session_id,
+            Some(task.id)
+        );
+        run
+    }
+
+    #[tokio::test]
+    async fn a_different_agent_fails_without_starting_a_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_environment, runtime) = runtime(&temp).await;
+        let run = fire(
+            &runtime,
+            &temp.path().join("repo"),
+            Some(r#"{"executor":"ANTIGRAVITY","model":"gemini-4-carbon-high"}"#),
+        )
+        .await;
+        assert_eq!(run.outcome, AutomationOutcome::Failed);
+        assert!(run.task_run_id.is_none());
+        assert_eq!(
+            TaskRun::list_all(runtime.db().pool()).await.unwrap().len(),
+            1
+        );
+        let detail = run.detail.unwrap();
+        assert!(
+            detail.contains("CLAUDE_CODE") && detail.contains("ANTIGRAVITY"),
+            "{detail}"
+        );
+    }
+
+    async fn assert_follow_up(profile: Option<&str>, model: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let (_environment, runtime) = runtime(&temp).await;
+        let run = fire(&runtime, &temp.path().join("repo"), profile).await;
+        let turn = TaskRun::get(runtime.db().pool(), run.task_run_id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(turn.resume_session_id.as_deref(), Some("claude-session"));
+        let executor = turn.executor.unwrap();
+        assert_eq!(executor.executor, BaseCodingAgent::ClaudeCode);
+        assert_eq!(executor.model.as_deref(), Some(model));
+    }
+
+    #[tokio::test]
+    async fn the_same_agent_uses_the_automation_model() {
+        assert_follow_up(
+            Some(r#"{"executor":"CLAUDE_CODE","model":"sonnet"}"#),
+            "sonnet",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_profile_keeps_the_previous_model() {
+        assert_follow_up(None, "fable").await;
+    }
+}
+
 #[tokio::test]
 async fn occurrences_that_should_not_run_are_recorded_as_skips() {
     let temp = tempfile::tempdir().unwrap();

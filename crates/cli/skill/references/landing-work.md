@@ -5,6 +5,11 @@ produced: your own when it is done, or one you delegated or are overseeing.
 
 ## Review
 
+First check the session's access mode. For a shared checkout, inspect the
+reported paths and Git status directly in that directory. Verify changes
+against the handoff brief and existing edits. There is no child branch to
+merge or rebase. The branch workflow below applies to isolated sessions.
+
 1. Read what merging would bring in, file by file, before deciding anything
    (guide section "Land work"). A change you have not read is not reviewed.
 2. Read the session's last turns to learn what it claims it did and how it

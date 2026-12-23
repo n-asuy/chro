@@ -224,6 +224,13 @@ pub struct Codex {
 pub(crate) const RESERVED_LAUNCH_FLAGS: &[&str] = &["--oss"];
 
 impl Codex {
+    /// Apply after the configured profile, including on follow-up turns.
+    pub fn restrict_to_review(&mut self) {
+        self.sandbox = Some(SandboxMode::ReadOnly);
+        self.ask_for_approval = Some(AskForApproval::Never);
+        self.include_apply_patch_tool = Some(false);
+    }
+
     /// Arguments of the one-shot call that titles a session: no saved thread,
     /// no writes, and little reasoning, on the model the person already uses
     /// (a small model is not available to every account). Every argument is
@@ -640,6 +647,25 @@ mod tests {
                 serde_json::from_value::<ReasoningEffort>(wire.into()).unwrap(),
                 effort
             );
+        }
+    }
+
+    #[test]
+    fn shared_review_restricts_both_new_and_resumed_threads() {
+        let mut codex: Codex = serde_json::from_str("{}").unwrap();
+        codex.sandbox = Some(SandboxMode::DangerFullAccess);
+        codex.restrict_to_review();
+        let params = codex.build_new_conversation_params(std::path::Path::new("/repo"));
+        let fork = fork_params_from(
+            "prior".into(),
+            codex.build_new_conversation_params(std::path::Path::new("/repo")),
+        );
+        for wire in [
+            serde_json::to_value(params).unwrap(),
+            serde_json::to_value(fork).unwrap(),
+        ] {
+            assert_eq!(wire["sandbox"], "read-only");
+            assert_eq!(wire["approvalPolicy"], "never");
         }
     }
 

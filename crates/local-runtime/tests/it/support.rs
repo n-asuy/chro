@@ -16,6 +16,7 @@ pub async fn environment() -> Environment {
             "CHRO_WORKTREE_DIR",
             "CHRO_RUNTIME_FILE",
             "CLAUDE_BIN",
+            "CODEX_BIN",
         ]
         .into_iter()
         .map(|key| (key, std::env::var_os(key)))

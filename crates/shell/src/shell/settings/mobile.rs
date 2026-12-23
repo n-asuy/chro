@@ -22,17 +22,22 @@ fn install_destination(invite: Option<&'static str>) -> (&'static str, T, T) {
         url.strip_prefix("https://testflight.apple.com/join/")
             .is_some_and(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()))
     }) {
-        (url, T::MobileInstallChro, T::MobileOpenInvite)
+        (url, T::MobileInstallChro, T::MobileCopyInvite)
     } else {
         (
             "https://apps.apple.com/app/testflight/id899247664",
             T::MobileInstallTestFlight,
-            T::MobileOpenAppStore,
+            T::MobileCopyAppStore,
         )
     }
 }
 
 const TESTFLIGHT_INVITE: Option<&str> = option_env!("CHRO_TESTFLIGHT_URL");
+
+fn copy_install_link(invite: Option<&'static str>, cx: &mut App) {
+    let (url, _, _) = install_destination(invite);
+    cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+}
 
 fn mobile_button(
     id: impl Into<SharedString>,
@@ -132,6 +137,11 @@ fn mobile_qr(url: &str) -> Option<AnyElement> {
 }
 
 impl ChroShell {
+    fn copy_mobile_install_link(&mut self, cx: &mut Context<Self>) {
+        copy_install_link(TESTFLIGHT_INVITE, cx);
+        self.show_toast(self.text(T::MobileInstallLinkCopied).into(), false, cx);
+    }
+
     fn mobile_request(&self, action: MobileAction) {
         self.api.request_mobile(MobileRequest {
             generation: 0,
@@ -990,7 +1000,7 @@ impl ChroShell {
                         "mobile-install",
                         self.text(action),
                         false,
-                        cx.surface_listener(move |_, _, _, cx| cx.open_url(url)),
+                        cx.surface_listener(|shell, _, _, cx| shell.copy_mobile_install_link(cx)),
                     ))),
             )
             .when(show_install_qr, |card| {
@@ -1230,7 +1240,7 @@ impl ChroShell {
         let busy = self.settings_state.mobile_panel.address_saving
             || self.settings_state.mobile_panel.interfaces_loading;
         match control {
-            "install" if click => cx.open_url(install_destination(TESTFLIGHT_INVITE).0),
+            "install" if click => self.copy_mobile_install_link(cx),
             "address-input" => {
                 if !busy && event.action == Action::SetValue {
                     if let Some(value) = &event.value {
@@ -1345,8 +1355,23 @@ mod tests {
         let (url, hint, button) = install_destination(Some(link));
         assert_eq!(url, link);
         assert_eq!(hint, T::MobileInstallChro);
-        assert_eq!(button, T::MobileOpenInvite);
+        assert_eq!(button, T::MobileCopyInvite);
         assert!(mobile_qr(url).is_some());
+    }
+
+    #[gpui::test]
+    fn mobile_install_copies_only_the_public_qr_destination(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            for invite in [
+                Some("https://testflight.apple.com/join/AbCd1234"),
+                Some("chro://pair/example"),
+                None,
+            ] {
+                copy_install_link(invite, cx);
+                let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                assert_eq!(copied.as_deref(), Some(install_destination(invite).0));
+            }
+        });
     }
 
     #[test]
@@ -1361,7 +1386,7 @@ mod tests {
             let (url, hint, button) = install_destination(link);
             assert_eq!(url, "https://apps.apple.com/app/testflight/id899247664");
             assert_eq!(hint, T::MobileInstallTestFlight);
-            assert_eq!(button, T::MobileOpenAppStore);
+            assert_eq!(button, T::MobileCopyAppStore);
         }
     }
 }

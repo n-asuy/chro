@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.76
+
+- Chro checks for updates every hour while it is running. You can see a new release without restarting the app
+- Use `chro session delegate --workspace same` to let Codex review uncommitted changes in your checkout. Add `--edit` to hand off editing after your turn ends
+- Scheduled automations in an existing session now use the configured model while keeping the session's agent. If the agents differ, Chro reports the mismatch before starting a turn
+- In Settings → Mobile, scan the QR code with your iPhone or copy the invitation link. The button no longer opens TestFlight on your computer
+
 ## 0.1.75
 
 - The desktop app now supports read-only previews of `SKILL.md` files from a paired iPhone. Opening a skill from a conversation requires an iPhone app update that supports previews

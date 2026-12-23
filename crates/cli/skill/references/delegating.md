@@ -2,9 +2,7 @@
 
 Use this when the user asks you to delegate, or when the work splits into
 parts that can run at the same time. In a chro session "delegate" means a chro
-session, not the harness's built-in subagent: a chro session has its own
-worktree and branch, the user can watch and steer it, and chro wakes you when
-it finishes.
+session. The user can watch and steer it, and chro wakes you when it finishes.
 
 Commands: guide section "Hand work to another session".
 
@@ -40,9 +38,13 @@ or message to a session leaves its reporting relationship unchanged.
 
 ## Before you delegate
 
-1. Commit what the other sessions need. A delegated session gets a new
-   worktree cut from the committed state of your branch. Files you have not
-   committed do not exist there.
+1. Choose a checkout using "Hand work to another session" in the guide.
+   Keep the default separate worktree for parallel implementation or a
+   reproducible review. Commit what that child needs first. For a live
+   review of local edits, choose the shared read-only option with Codex.
+   For a sequential handoff, choose shared editing, describe existing edits
+   and what to preserve, then end your turn so the child can take over.
+   Do not wait in the same turn or send parallel writers to that checkout.
 2. Split so that no two sessions edit the same files. Shared files (an index,
    a lockfile, a migration sequence) belong to exactly one session, or to you
    at integration time.
@@ -97,8 +99,9 @@ For each result:
 3. If something is missing, send that session a message that names the gap
    precisely and what would close it. Do not redo the work in your own
    worktree.
-4. Integrate one branch at a time and run the project's checks after each
-   one. Parts that passed alone can still break together.
+4. Check the session's access mode first. Review shared work in place and
+   skip merging it. Integrate separate branches one at a time and run the
+   project's checks after each one.
 
 ## Your own report
 

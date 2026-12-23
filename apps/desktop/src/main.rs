@@ -228,7 +228,7 @@ fn main() {
         process.follow_backend(cx);
         host::DesktopServices::install(
             std::rc::Rc::new(host::DesktopServices {
-                process,
+                process: process.clone(),
                 storage: host::storage::DesktopStorage::shared(),
                 clock: shell_clock,
                 terminals: std::rc::Rc::new(host::terminals::DesktopTerminals::new(|| {
@@ -283,6 +283,9 @@ fn main() {
         if let Err(error) = tray::install(windowing::initial_tray_snapshot()) {
             tracing::warn!(%error, "failed to install system tray");
         }
+        // Reuse the activation poll so even a still-focused window catches
+        // up on the first tick after sleep, without another wakeup timer.
+        let updates = process.clone();
         cx.spawn(async move |cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(100))
@@ -290,6 +293,7 @@ fn main() {
             let _profile = ::shell::metrics::idle::scope("activation.poll");
             // The task is dropped with the app, so the loop ends with it.
             cx.update(|cx| {
+                updates.check_updates(false, cx);
                 let tray_reopen = tray::apply_actions(cx);
                 let window_count = windowing::window_count();
                 let no_windows = window_count == 0;
@@ -329,6 +333,7 @@ fn main() {
 
         // Phase 2 — start background services now the shell is visible.
         windowing::start_window_services(window, cx);
+        process.check_updates(false, cx);
 
         // Deterministic native-window E2E hook. It exercises the same typed
         // action and registry as the desktop bridge while remaining inert in

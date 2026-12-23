@@ -75,6 +75,14 @@ pub enum SessionCommand {
         /// The delegating session
         #[arg(long, default_value = "self")]
         from: String,
+        /// Use the parent's live local Git checkout (Codex read-only by default).
+        /// Omit for a separate worktree.
+        #[arg(long, value_parser = ["same"])]
+        workspace: Option<String>,
+        /// Let the shared child edit after the current writer's turn ends.
+        /// Finish your turn after delegating so the child can start.
+        #[arg(long, requires = "workspace")]
+        edit: bool,
         #[command(flatten)]
         agent: AgentArgs,
         /// Where the new session runs: computer (default), cloud, or a remote
@@ -447,6 +455,8 @@ pub(crate) fn run(
             from,
             agent,
             location,
+            workspace,
+            edit,
         } => finish(
             mode,
             prompt_text(prompt)
@@ -458,6 +468,13 @@ pub(crate) fn run(
                         &[],
                         Some(&Delegate {
                             prompt,
+                            workspace: workspace.map(|_| {
+                                if edit {
+                                    DelegateWorkspace::SameEdit
+                                } else {
+                                    DelegateWorkspace::Same
+                                }
+                            }),
                             agent: agent.into(),
                             location,
                         }),
@@ -752,5 +769,41 @@ mod tests {
         assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("5d").is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use crate::args::{Commands, TerminalCli};
+    use clap::Parser;
+
+    #[test]
+    fn shared_workspace_is_explicit_and_edit_requires_it() {
+        let parse = |flags: &[&str]| {
+            TerminalCli::try_parse_from(
+                ["chro", "session", "delegate", "--prompt", "review"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        for flags in [
+            &[][..],
+            &["--workspace", "same"],
+            &["--workspace", "same", "--edit"],
+        ] {
+            let Some(Commands::Session {
+                command:
+                    super::SessionCommand::Delegate {
+                        workspace, edit, ..
+                    },
+            }) = parse(flags).unwrap().command
+            else {
+                panic!("expected delegate");
+            };
+            assert_eq!(workspace.is_some(), !flags.is_empty());
+            assert_eq!(edit, flags.contains(&"--edit"));
+        }
+        assert!(parse(&["--edit"]).is_err());
+        assert!(parse(&["--workspace", "/tmp/other"]).is_err());
     }
 }

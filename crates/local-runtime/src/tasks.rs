@@ -18,7 +18,7 @@ use image::ImageService;
 use log_types::LogEntry;
 use serde::{Deserialize, Serialize};
 use serde_json;
-use server_contract::ExecutionLocation;
+use server_contract::{operator::api::DelegateWorkspace, ExecutionLocation};
 use server_contract::{BaseCodingAgent, ExecutorProfileId};
 use skills::{apply_materialized_skills, SkillRegistry};
 use sqlx::{Pool, Sqlite};
@@ -32,6 +32,7 @@ use config::{render_merge_commit_template, DEFAULT_MERGE_COMMIT_TEMPLATE};
 use crate::{
     execution::ExecutionStartParams,
     session_context::{apply_session_context, run_status_label, SessionContextDigest},
+    shared_workspace::SharedWorkspace,
     LocalRuntime, RuntimeError,
 };
 
@@ -174,6 +175,8 @@ pub struct StartExecutionSessionParams {
 pub enum TaskMessageMode {
     #[default]
     Auto,
+    /// Like Auto, but an explicitly configured agent must be honored.
+    Automation,
     New,
 }
 
@@ -746,8 +749,23 @@ impl<'a> TaskService<'a> {
         executor_profile_id: Option<ExecutorProfileId>,
         location: Option<ExecutionLocation>,
     ) -> Result<TaskRecord, RuntimeError> {
+        self.delegate_with_workspace(source_task_id, prompt, executor_profile_id, location, None)
+            .await
+    }
+
+    pub async fn delegate_with_workspace(
+        &self,
+        source_task_id: Uuid,
+        prompt: String,
+        mut executor_profile_id: Option<ExecutorProfileId>,
+        location: Option<ExecutionLocation>,
+        workspace: Option<DelegateWorkspace>,
+    ) -> Result<TaskRecord, RuntimeError> {
         let prompt = normalize_optional_text(Some(prompt))
             .ok_or(RuntimeError::BadRequest("prompt is required"))?;
+        if workspace.is_some() && location.unwrap_or_default() != ExecutionLocation::Computer {
+            return Err(RuntimeError::BadRequest("shared delegation is local only"));
+        }
         if let Some(ExecutionLocation::RemoteHost(host)) = location {
             // Refused before the child exists, not after.
             self.runtime().check_remote_host(host)?;
@@ -757,14 +775,64 @@ impl<'a> TaskService<'a> {
 
         let title = infer_task_title(&prompt);
         let description = infer_task_description(&prompt);
-        let task = TaskRecord::new_with_prompt(
+        let mut task = TaskRecord::new_with_prompt(
             source_task.project_id,
             title,
             description,
             Some(prompt.clone()),
         );
+        let shared = if let Some(mode) = workspace {
+            if SessionLocation::get(self.pool(), source_task.id)
+                .await?
+                .unwrap_or_default()
+                != ExecutionLocation::Computer
+            {
+                return Err(RuntimeError::BadRequest(
+                    "shared delegation needs a local parent",
+                ));
+            }
+            let path = source_task
+                .worktree_path
+                .clone()
+                .ok_or(RuntimeError::BadRequest(
+                    "the parent has no live Git checkout",
+                ))?;
+            let git = self.runtime().git();
+            let branch = git.get_current_branch(&path).map_err(|_| {
+                RuntimeError::BadRequest("the parent needs a live Git checkout on a branch")
+            })?;
+            let shared = SharedWorkspace {
+                path,
+                branch,
+                read_only: mode == DelegateWorkspace::Same,
+            };
+            shared.validate(git, &project, &source_task)?;
+            if self.runtime().held_by_cloud_turn(Path::new(&shared.path)) {
+                return Err(RuntimeError::SessionBusy);
+            }
+            if shared.read_only {
+                let profile = executor_profile_id
+                    .get_or_insert_with(|| ExecutorProfileId::new(BaseCodingAgent::Codex));
+                shared.validate_agent(profile.executor)?;
+            }
+            task.worktree_path = Some(shared.path.clone());
+            task.branch = source_task.branch.as_ref().map(|_| shared.branch.clone());
+            task.home_dir = source_task.home_dir.clone();
+            Some(shared)
+        } else {
+            None
+        };
         let mut tx = db::begin_write(self.pool()).await?;
         task.insert(&mut *tx).await?;
+        if let Some(shared) = &shared {
+            sqlx::query("INSERT INTO shared_delegations (task_id, path, branch, read_only) VALUES (?, ?, ?, ?)")
+                .bind(task.id)
+                .bind(&shared.path)
+                .bind(&shared.branch)
+                .bind(shared.read_only)
+                .execute(&mut *tx)
+                .await?;
+        }
         TaskContextRef::insert_with(
             &mut *tx,
             task.id,
@@ -937,6 +1005,7 @@ impl<'a> TaskService<'a> {
                 info.run_id,
                 build_handoff_packet(
                     &child_title,
+                    self.delegated_workspace(child).await?,
                     info.branch.as_deref(),
                     workspace_path.as_deref(),
                     info.commit.as_deref(),
@@ -1461,6 +1530,22 @@ impl<'a> TaskService<'a> {
             None
         };
 
+        let shared = match &requested_task {
+            Some(task) => SharedWorkspace::load(self.pool(), task.id).await?,
+            None => None,
+        };
+        if let (Some(shared), Some(task)) = (&shared, &requested_task) {
+            shared.validate(self.runtime().git(), &project, task)?;
+            shared.validate_agent(executor_profile.executor)?;
+            if location != ExecutionLocation::Computer
+                || image_ids.as_ref().is_some_and(|v| !v.is_empty())
+            {
+                return Err(RuntimeError::BadRequest(
+                    "shared delegates require local turns without image attachments",
+                ));
+            }
+        }
+
         let (task, run) = if let Some(mut task) = requested_task {
             if let Some(prompt) = provided_prompt.as_deref() {
                 self.title_fork_from_first_prompt(&mut task, prompt).await?;
@@ -1589,7 +1674,12 @@ impl<'a> TaskService<'a> {
             branch_name
         };
 
-        let (worktree_path, container_ref) = if let Some(adopted) = adopted_workspace {
+        // A borrowed branch has no independent merge/rebase target. Never
+        // silently provision a different checkout if the source disappeared.
+        let target_branch = if shared.is_some() { None } else { target_branch };
+        let (worktree_path, container_ref) = if let Some(shared) = &shared {
+            (PathBuf::from(&shared.path), shared.path.clone())
+        } else if let Some(adopted) = adopted_workspace {
             info!(
                 task_id = %task.id,
                 workspace = %adopted,
@@ -1818,6 +1908,11 @@ impl<'a> TaskService<'a> {
             .or_else(|| run.container_ref.clone())
             .map(PathBuf::from);
         let git = self.runtime().git();
+        if let Some(shared) = SharedWorkspace::load(self.pool(), run.task_id).await? {
+            let task = TaskRecord::get(self.pool(), run.task_id).await?;
+            shared.validate(git, project, &task)?;
+            return Ok(PathBuf::from(shared.path));
+        }
         if let Some(recorded) = recorded.as_ref().filter(|path| git.is_repository(path)) {
             return Ok(recorded.clone());
         }
@@ -1875,6 +1970,11 @@ impl<'a> TaskService<'a> {
         task_id: Uuid,
         location: ExecutionLocation,
     ) -> Result<(), RuntimeError> {
+        if location != ExecutionLocation::Computer
+            && SharedWorkspace::load(self.pool(), task_id).await?.is_some()
+        {
+            return Err(RuntimeError::BadRequest("shared delegation is local only"));
+        }
         let current = SessionLocation::get(self.pool(), task_id).await?;
         if current == Some(location) {
             return Ok(());
@@ -1935,9 +2035,9 @@ impl<'a> TaskService<'a> {
         Ok(())
     }
 
-    pub(crate) async fn follow_up_execution_with_options(
+    async fn follow_up_execution_with_options(
         &self,
-        run_id: Uuid,
+        previous_run: &TaskRun,
         prompt: String,
         image_ids: Option<Vec<Uuid>>,
         selected_skill_ids: Vec<String>,
@@ -1948,19 +2048,25 @@ impl<'a> TaskService<'a> {
             return Err(RuntimeError::BadRequest("prompt is required"));
         }
 
-        let previous_run = TaskRun::get(self.pool(), run_id).await?;
         let task = TaskRecord::get(self.pool(), previous_run.task_id).await?;
+        if image_ids.as_ref().is_some_and(|v| !v.is_empty())
+            && SharedWorkspace::load(self.pool(), task.id).await?.is_some()
+        {
+            return Err(RuntimeError::BadRequest(
+                "shared delegates cannot stage image attachments",
+            ));
+        }
         self.ensure_no_cloud_result_waiting(task.id).await?;
         let project = ProjectRecord::get(self.pool(), task.project_id).await?;
         self.validate_context_refs_for_project(project.id, &context_refs)
             .await?;
 
         let resume_session_id = Some(
-            self.resolve_required_resume_session_id_for_follow_up(&previous_run)
+            self.resolve_required_resume_session_id_for_follow_up(previous_run)
                 .await?,
         );
 
-        let workspace_path_buf = self.ensure_run_workspace(&previous_run, &project).await?;
+        let workspace_path_buf = self.ensure_run_workspace(previous_run, &project).await?;
         let workspace_path = workspace_path_buf.to_string_lossy().to_string();
 
         let prompt = ImageService::canonicalize_worktree_links(&prompt, &workspace_path_buf);
@@ -2026,7 +2132,7 @@ impl<'a> TaskService<'a> {
         let provision: Result<ExecutionSessionStart, RuntimeError> = async {
         info!(
             new_task_run_id = %new_run.id,
-            previous_task_run_id = %run_id,
+            previous_task_run_id = %previous_run.id,
             task_id = %task.id,
             "[follow_up_execution] created new TaskRun for follow-up"
         );
@@ -2253,12 +2359,23 @@ impl<'a> TaskService<'a> {
                     previous_task_run_id: None,
                 })
             }
-            TaskMessageMode::Auto => {
+            TaskMessageMode::Auto | TaskMessageMode::Automation => {
                 if let Some(latest_run) = TaskRun::latest_for_task(self.pool(), task_id).await? {
-                    let previous_task_run_id = latest_run.id;
+                    // Resume ids belong to one agent. Check the actual turn we
+                    // will resume under the turn lock, before doing any work.
+                    if let (TaskMessageMode::Automation, Some(requested), Some(previous)) =
+                        (mode, &executor_profile_id, &latest_run.executor)
+                    {
+                        if requested.executor != previous.executor {
+                            return Err(RuntimeError::Invalid(format!(
+                                "This automation requires {requested}, but the session uses {previous}. \
+                                 Choose the same agent or run in a new session."
+                            )));
+                        }
+                    }
                     let execution = self
                         .follow_up_execution_with_options(
-                            latest_run.id,
+                            &latest_run,
                             prompt,
                             image_ids,
                             selected_skill_ids,
@@ -2269,7 +2386,7 @@ impl<'a> TaskService<'a> {
                     return Ok(TaskMessageStart {
                         execution,
                         continued_existing_run: true,
-                        previous_task_run_id: Some(previous_task_run_id),
+                        previous_task_run_id: Some(latest_run.id),
                     });
                 }
 
@@ -2323,12 +2440,22 @@ impl<'a> TaskService<'a> {
         self.runtime().register_run(run).await
     }
 
+    async fn require_branch_owner(&self, run: &TaskRun) -> Result<(), RuntimeError> {
+        if self.delegated_workspace(run.task_id).await?.is_some() {
+            return Err(RuntimeError::BadRequest(
+                "this delegate shares a checkout; manage the branch from its owning session",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn merge_task_run(
         &self,
         run_id: Uuid,
         commit_message: Option<String>,
     ) -> Result<MergeOutcome, RuntimeError> {
         let run = TaskRun::get(self.pool(), run_id).await?;
+        self.require_branch_owner(&run).await?;
         if run.worktree_deleted {
             return Err(RuntimeError::BadRequest(
                 "worktree for this run has already been cleaned up",
@@ -2473,6 +2600,7 @@ impl<'a> TaskService<'a> {
         old_base_branch: Option<String>,
     ) -> Result<RebaseOutcome, RuntimeError> {
         let run = TaskRun::get(self.pool(), run_id).await?;
+        self.require_branch_owner(&run).await?;
         if run.worktree_deleted {
             return Err(RuntimeError::BadRequest(
                 "worktree for this run has already been cleaned up",
@@ -2699,6 +2827,7 @@ impl<'a> TaskService<'a> {
     /// Abort any in-progress conflict (rebase, merge, cherry-pick, revert) in the task run's worktree.
     pub async fn abort_conflicts(&self, run_id: Uuid) -> Result<(), RuntimeError> {
         let run = TaskRun::get(self.pool(), run_id).await?;
+        self.require_branch_owner(&run).await?;
         let worktree_path = run
             .container_ref
             .as_ref()
@@ -2945,12 +3074,23 @@ fn short_id_from_uuid(id: &Uuid) -> String {
 /// One delegated result, rendered for the barrier wake packet.
 fn build_handoff_packet(
     child_title: &str,
+    shared: Option<DelegateWorkspace>,
     branch: Option<&str>,
     workspace_path: Option<&str>,
     commit: Option<&str>,
     summary: Option<&str>,
 ) -> String {
     let mut packet = format!("Task: \"{child_title}\"\n");
+    if let Some(mode) = shared {
+        packet.push_str(match mode {
+            DelegateWorkspace::Same => {
+                "Read-only review of a shared checkout. No branch to merge.\n"
+            }
+            DelegateWorkspace::SameEdit => {
+                "Shared edit. Inspect the working tree in place. No child branch to merge.\n"
+            }
+        });
+    }
     match (branch, workspace_path) {
         (Some(branch), Some(path)) => {
             packet.push_str(&format!("Branch: {branch} (worktree: {path})\n"))
@@ -3253,6 +3393,7 @@ mod tests {
     fn barrier_wake_prompt_carries_packets_and_degrades_per_field() {
         let full = build_handoff_packet(
             "DB schema migration",
+            None,
             Some("ch/a1b2"),
             Some("/worktrees/ch/a1b2"),
             Some("b7d9e2f"),
@@ -3264,7 +3405,7 @@ mod tests {
         assert!(full.contains("Applied the migration and updated the models."));
 
         // A General-chat child has no git side at all.
-        let bare = build_handoff_packet("meeting notes", None, None, None, None);
+        let bare = build_handoff_packet("meeting notes", None, None, None, None, None);
         assert!(!bare.contains("Branch"));
         assert!(!bare.contains("Commit:"));
         assert!(!bare.contains("Workspace:"));

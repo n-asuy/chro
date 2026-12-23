@@ -109,6 +109,13 @@ impl Human for SessionView {
         optional(&mut out, "agent", self.agent.as_deref());
         optional(&mut out, "branch", self.branch.as_deref());
         optional(&mut out, "worktree", self.worktree.as_deref());
+        if let Some(mode) = self.delegated_workspace {
+            let access = match mode {
+                DelegateWorkspace::Same => "shared (read-only)",
+                DelegateWorkspace::SameEdit => "shared (edit)",
+            };
+            line(&mut out, "access", access);
+        }
         optional(&mut out, "note", self.note.as_deref());
         optional(&mut out, "icon", self.icon.as_deref());
         optional(&mut out, "summary", self.summary.as_deref());
@@ -822,6 +829,7 @@ mod tests {
             agent: None,
             branch: None,
             worktree: None,
+            delegated_workspace: None,
             note: None,
             summary: None,
             turn: None,

@@ -37,6 +37,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::run_log::{self, RunLog, RunLogWriter};
+use crate::shared_workspace::{CheckoutGates, SharedWorkspace};
 use crate::{
     container::ContainerError, session_tokens::SessionTokens, ExecutionStartParams, LocalRuntime,
     MsgStoreMap,
@@ -127,6 +128,7 @@ impl RunEnd {
 
 /// One run, as its driver sees it.
 pub struct RunContext {
+    pub(crate) shared: Option<SharedWorkspace>,
     pub params: ExecutionStartParams,
     /// Every entry the turn produces is recorded here, in order. The
     /// supervisor already reads it into conversation entries; a driver
@@ -168,6 +170,7 @@ pub(crate) struct RunSupervisor {
     session_tokens: SessionTokens,
     live: Arc<Mutex<HashMap<Uuid, LiveRun>>>,
     admission: Arc<Mutex<crate::turn_admission::TurnAdmission>>,
+    checkouts: Arc<CheckoutGates>,
 }
 
 impl RunSupervisor {
@@ -188,6 +191,7 @@ impl RunSupervisor {
             session_tokens,
             live: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::default(),
+            checkouts: Arc::default(),
         }
     }
 
@@ -343,6 +347,12 @@ impl RunSupervisor {
                 self.release(run_id).await;
                 return Ok(());
             }
+            let shared = SharedWorkspace::load(self.db.pool(), run.task_id).await?;
+            if shared.is_some() && location != ExecutionLocation::Computer {
+                return Err(ContainerError::BadRequest(
+                    "shared delegation is local only",
+                ));
+            }
             let store = self.store_for(run_id).await;
             let (log, writer) = run_log::open(&self.logs_dir, run_id, store).await?;
             let stop = CancellationToken::new();
@@ -384,7 +394,12 @@ impl RunSupervisor {
                 &params.workspace_path,
             );
             let supervisor = self.clone();
-            let run = RunContext { params, log, stop };
+            let run = RunContext {
+                params,
+                log,
+                stop,
+                shared,
+            };
             tokio::spawn(async move {
                 supervisor
                     .clone()
@@ -664,7 +679,32 @@ impl RunSupervisor {
             Arc::clone(run.log.store()),
             run.params.executor_session_id,
         );
-        let end = {
+        // Wait in the detached supervisor. The delegating agent can finish
+        // its turn and release the checkout after the CLI call returns.
+        let needs_checkout = !run.shared.as_ref().is_some_and(|s| s.read_only)
+            && !matches!(location, ExecutionLocation::RemoteHost(_));
+        let permit = if needs_checkout {
+            tokio::select! {
+                biased;
+                permit = self.checkouts.enter(&run.params.workspace_path, run.shared.is_some()) => Some(permit),
+                () = run.stop.cancelled() => None,
+            }
+        } else {
+            None
+        };
+        // Only skip a driver that was waiting for the checkout or a
+        // cancelled shared delegate. Ordinary drivers own their stop grace.
+        let end = if (needs_checkout && permit.is_none())
+            || (run.shared.is_some() && run.stop.is_cancelled())
+        {
+            if let Err(err) = self
+                .apply(run_id, &RunInput::StopRequested, None, None)
+                .await
+            {
+                warn!(%run_id, error = %err, "failed to record the stop request");
+            }
+            RunEnd::reported(RunOutcome::Cancelled)
+        } else {
             let drive = AssertUnwindSafe(driver.drive(&run)).catch_unwind();
             tokio::pin!(drive);
             let ended = tokio::select! {
@@ -748,7 +788,10 @@ impl RunSupervisor {
         self.stores.write().await.remove(&run_id);
 
         let container = &runtime.container;
-        if phase == RunPhase::Completed && location == ExecutionLocation::Computer {
+        if phase == RunPhase::Completed
+            && location == ExecutionLocation::Computer
+            && run.shared.is_none()
+        {
             container
                 .try_commit_changes(run_id, &run.params.workspace_path)
                 .await;
@@ -766,12 +809,15 @@ impl RunSupervisor {
         }
         // The agent may have opened a pull request (`gh pr create`): track
         // it so its mark and the archive after its merge work.
-        if let Err(err) = runtime
-            .merge_auto_archive()
-            .discover_pull_request(&runtime, run_id, &crate::GhCli::default())
-            .await
-        {
-            warn!(%run_id, error = %err, "pull request discovery failed");
+        // Only the owner tracks pull requests for a borrowed branch.
+        if run.shared.is_none() {
+            if let Err(err) = runtime
+                .merge_auto_archive()
+                .discover_pull_request(&runtime, run_id, &crate::GhCli::default())
+                .await
+            {
+                warn!(%run_id, error = %err, "pull request discovery failed");
+            }
         }
         if let Some(summary) = summary {
             if let Err(err) = summary.await {

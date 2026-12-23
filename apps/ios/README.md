@@ -114,14 +114,19 @@ requires separate review and distribution steps. With
 
 ### Desktop installation link
 
-Settings → Mobile shows an iPhone installation QR code and a button. Once
-the external group has a public link, use its exact
+Settings → Mobile shows an iPhone installation QR code. The button copies
+the same public link so it can be opened on the iPhone. Opening the link
+on an Apple silicon Mac can install the iPhone app alongside the desktop app.
+In App Store Connect, check the TestFlight settings for each public tester
+group and keep testing on Apple silicon Macs disabled.
+
+Once the external group has a public link, use its exact
 `https://testflight.apple.com/join/<code>` URL as the desktop build variable
 `CHRO_TESTFLIGHT_URL`. The desktop release workflow reads the repository
 variable of the same name. For a Spark build, include `CHRO_TESTFLIGHT_URL`
 in `MACOS_CROSS_ENV`. A changed invitation requires a new desktop build.
 
-Without a valid invitation URL, the button and code open the App Store
+Without a valid invitation URL, the copied link and QR code point to the App Store
 listing for TestFlight. A separate invitation is then required to install
 chro. Use the iPhone camera for installation and the scanner in chro for
 pairing. The installation code is hidden while a pairing code is active.

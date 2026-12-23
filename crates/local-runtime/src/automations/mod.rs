@@ -33,7 +33,7 @@ use uuid::Uuid;
 pub use schedule::{parse_timezone, Rule, Schedule, ScheduleError};
 
 use crate::{
-    tasks::{MessageOptions, SendTaskMessageParams, TaskService},
+    tasks::{MessageOptions, SendTaskMessageParams, TaskMessageMode, TaskService},
     LocalRuntime, RuntimeError, SendOutcome, WhenBusy,
 };
 
@@ -660,6 +660,7 @@ impl<'a> AutomationService<'a> {
             }
         };
         let options = MessageOptions {
+            mode: TaskMessageMode::Automation,
             executor_profile_id: profile,
             use_worktree: Some(a.use_worktree),
             ..MessageOptions::default()

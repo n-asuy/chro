@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use futures::channel::mpsc;
 use gpui::{AnyWindowHandle, AsyncApp};
@@ -25,19 +26,48 @@ use super::accessibility::AccessibilityBridge;
 use super::services::{BackendBroker, OperatorWindows};
 use ::shell::metrics::LaunchMetrics;
 
-/// What the updater keeps between a check, a download and an install.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// All windows share a single check and the package it advertises.
 #[derive(Default)]
 struct Updates {
+    last_check: Option<SystemTime>,
+    checking: bool,
+    downloading: bool,
     /// The release the last check found.
     release: Option<UpdateRelease>,
     /// The verified package the last download staged: version and path.
     staged: Option<(String, PathBuf)>,
 }
 
+impl Updates {
+    fn begin_check(&mut self, now: SystemTime, manual: bool) -> bool {
+        if self.checking {
+            return false;
+        }
+        // Wall time includes sleep on macOS. A clock correction backwards
+        // starts a fresh interval instead of blocking checks indefinitely.
+        if !manual
+            && (self.downloading
+                || self.staged.is_some()
+                || self.last_check.is_some_and(|last| {
+                    now.duration_since(last)
+                        .is_ok_and(|elapsed| elapsed < UPDATE_INTERVAL)
+                }))
+        {
+            return false;
+        }
+        self.last_check = Some(now);
+        self.checking = true;
+        true
+    }
+}
+
 /// Desktop services every window shares.
 pub(crate) struct DesktopProcess {
     pub(crate) broker: BackendBroker,
     pub(crate) metrics: LaunchMetrics,
+    updates_enabled: bool,
     updates: RefCell<Updates>,
     /// Every window's host events, for process-wide statuses.
     windows: RefCell<Vec<std::rc::Weak<HostEvents>>>,
@@ -51,11 +81,58 @@ impl DesktopProcess {
         Self {
             broker,
             metrics,
+            updates_enabled: crate::updater::enabled(),
             updates: RefCell::default(),
             windows: RefCell::default(),
             operator_windows: OperatorWindows::default(),
             operator_api_started: std::cell::Cell::new(false),
         }
+    }
+
+    /// The first visible window, activation and the desktop's existing
+    /// heartbeat all use the same deadline. Manual requests bypass the
+    /// deadline or join a running check through its broadcast result.
+    pub(crate) fn check_updates(self: &Rc<Self>, manual: bool, cx: &mut gpui::App) {
+        if !self.updates_enabled
+            || !self
+                .updates
+                .borrow_mut()
+                .begin_check(SystemTime::now(), manual)
+        {
+            return;
+        }
+        let process = self.clone();
+        cx.spawn(async move |_| {
+            let result = match crate::external_io::spawn(crate::updater::check_for_update()) {
+                Ok(task) => task
+                    .await
+                    .unwrap_or_else(|_| Err("The update check stopped.".into())),
+                Err(error) => Err(error),
+            };
+            process.finish_check(result);
+        })
+        .detach();
+    }
+
+    fn finish_check(&self, result: Result<Option<UpdateRelease>, String>) {
+        let mut updates = self.updates.borrow_mut();
+        updates.checking = false;
+        // Only a verified manifest can retract the cached download (including
+        // a signed emergency disable). Transport errors leave it usable.
+        let withdrawn = updates.release.is_some() && matches!(result, Ok(None));
+        if let Ok(release) = &result {
+            updates.release = release.clone();
+        }
+        drop(updates);
+        let event = if withdrawn {
+            UpdaterEvent::Withdrawn
+        } else {
+            UpdaterEvent::Checked { result }
+        };
+        self.publish_to_windows(&HostEvent::NativeResult {
+            operation: UPDATE_STATUS.into(),
+            json: serde_json::json!(event),
+        });
     }
 
     /// Starts the local operator API the first time a window is visible, so
@@ -221,6 +298,11 @@ impl DesktopRuntime {
     pub(crate) fn events_stream(&self) -> HostStream<HostEvent> {
         let stream = self.events.subscribe();
         self.events.publish(self.process.backend_status());
+        if let Some(release) = self.process.updates.borrow().release.clone() {
+            self.update_status(UpdaterEvent::Checked {
+                result: Ok(Some(release)),
+            });
+        }
         stream
     }
 
@@ -254,6 +336,7 @@ impl DesktopRuntime {
                 self.app.update(crate::host::edge::wake);
                 self.accessibility.borrow_mut().set_window_focused(active);
                 if active {
+                    self.app.update(|cx| self.process.check_updates(false, cx));
                     self.process.operator_windows.activate(&self.window_id);
                     self.sync_menus();
                 }
@@ -307,7 +390,11 @@ impl DesktopRuntime {
             Lifecycle::InstallSkills { dry_run } => self.skill_install(dry_run).await,
             // Desktop "Open in" applications are fixed per platform.
             Lifecycle::ProbeOpenIn => Ok(()),
-            Lifecycle::CheckUpdate => self.check_update().await,
+            Lifecycle::CheckUpdate => {
+                Self::require_updates()?;
+                self.app.update(|cx| self.process.check_updates(true, cx));
+                Ok(())
+            }
             Lifecycle::DownloadUpdate => self.download_update().await,
             Lifecycle::InstallUpdate => self.install_update().await,
             Lifecycle::Quit => {
@@ -442,28 +529,16 @@ impl DesktopRuntime {
         }
     }
 
-    async fn check_update(&self) -> Result<(), HostError> {
-        Self::require_updates()?;
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        crate::external_io::spawn(async move {
-            let _ = sender.send(crate::updater::check_for_update().await);
-        })
-        .map_err(HostError::Io)?;
-        let result = receiver
-            .await
-            .unwrap_or_else(|_| Err("The update check stopped.".into()));
-        if let Ok(release) = &result {
-            self.process.updates.borrow_mut().release = release.clone();
-        }
-        self.update_status(UpdaterEvent::Checked { result });
-        Ok(())
-    }
-
     async fn download_update(&self) -> Result<(), HostError> {
         Self::require_updates()?;
         let Some(release) = self.process.updates.borrow().release.clone() else {
             return Err(HostError::InvalidInput("no release to download".into()));
         };
+        if self.process.updates.borrow().downloading {
+            return Err(HostError::InvalidInput(
+                "download already in progress".into(),
+            ));
+        }
         let (progress, mut reports) = mpsc::unbounded();
         let (sender, receiver) = futures::channel::oneshot::channel();
         let staging = release.clone();
@@ -475,6 +550,7 @@ impl DesktopRuntime {
             let _ = sender.send(result);
         })
         .map_err(HostError::Io)?;
+        self.process.updates.borrow_mut().downloading = true;
         use futures::StreamExt as _;
         while let Some((downloaded, total)) = reports.next().await {
             self.update_status(UpdaterEvent::DownloadProgress { downloaded, total });
@@ -482,6 +558,7 @@ impl DesktopRuntime {
         let result = receiver
             .await
             .unwrap_or_else(|_| Err("The download stopped.".into()));
+        self.process.updates.borrow_mut().downloading = false;
         let outcome = result.map(|path| {
             self.process.updates.borrow_mut().staged = Some((release.version.clone(), path));
         });
@@ -695,6 +772,102 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+
+    #[test]
+    fn update_checks_share_one_hourly_deadline_across_focus_and_sleep() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let mut updates = Updates::default();
+        assert!(updates.begin_check(start, false));
+        assert!(!updates.begin_check(start, true));
+        assert!(!updates.begin_check(start + UPDATE_INTERVAL, false));
+        updates.checking = false;
+        assert!(!updates.begin_check(start + Duration::from_secs(3599), false));
+        assert!(updates.begin_check(start + Duration::from_secs(3600), false));
+        updates.checking = false;
+
+        // A long sleep costs one request, even with simultaneous focus and timer events.
+        let wake = start + UPDATE_INTERVAL * 8;
+        assert!(updates.begin_check(wake, false));
+        assert!(!updates.begin_check(wake, false));
+        updates.checking = false;
+        assert!(!updates.begin_check(wake, false));
+        assert!(updates.begin_check(wake + Duration::from_secs(1), true));
+        updates.checking = false;
+        assert!(!updates.begin_check(wake + UPDATE_INTERVAL, false));
+        assert!(updates.begin_check(start, false));
+        updates.checking = false;
+        assert!(!updates.begin_check(start, false));
+    }
+
+    #[test]
+    fn update_checks_wait_for_downloads_and_leave_staged_packages_alone() {
+        let now = SystemTime::UNIX_EPOCH;
+        let mut updates = Updates {
+            downloading: true,
+            ..Updates::default()
+        };
+        assert!(!updates.begin_check(now, false));
+        updates.downloading = false;
+        updates.staged = Some(("1.2.3".into(), "staged".into()));
+        assert!(!updates.begin_check(now, false));
+        assert!(updates.last_check.is_none());
+        updates.staged = None;
+        assert!(updates.begin_check(now, false));
+    }
+
+    #[test]
+    fn update_checks_reach_all_windows_and_offline_retries_keep_the_offer() {
+        let broker = BackendBroker::new(super::super::clock::DesktopClock::new(
+            std::time::Instant::now(),
+        ));
+        let process = DesktopProcess::new(broker, LaunchMetrics::disabled());
+        let windows = [
+            Rc::new(HostEvents::default()),
+            Rc::new(HostEvents::default()),
+        ];
+        let mut streams = windows.each_ref().map(|window| {
+            process.attach_window(window);
+            window.subscribe()
+        });
+        let release = UpdateRelease {
+            version: "1.2.3".into(),
+            release_notes: None,
+            download_url: "https://example.com/update".into(),
+            signature: "signature".into(),
+            disabled: false,
+            allow_downgrade: false,
+        };
+        let now = SystemTime::UNIX_EPOCH;
+        assert!(process.updates.borrow_mut().begin_check(now, false));
+        process.finish_check(Ok(Some(release.clone())));
+        let retry = now + UPDATE_INTERVAL;
+        assert!(process.updates.borrow_mut().begin_check(retry, false));
+        process.finish_check(Err("offline".into()));
+        assert!(!process.updates.borrow_mut().begin_check(retry, false));
+        assert_eq!(process.updates.borrow().release.as_ref(), Some(&release));
+        assert!(process.updates.borrow_mut().begin_check(retry, true));
+        process.finish_check(Ok(None));
+        assert!(process.updates.borrow().release.is_none());
+        for stream in &mut streams {
+            let mut state = shell::updater::UpdaterState::new(true);
+            let available = shell::updater::UpdateView::Available(release.clone());
+            for expected in [
+                available.clone(),
+                available,
+                shell::updater::UpdateView::Hidden,
+            ] {
+                let Some(Some(Ok(HostEvent::NativeResult { operation, json }))) =
+                    stream.next().now_or_never()
+                else {
+                    panic!("missing update result");
+                };
+                assert_eq!(operation, UPDATE_STATUS);
+                state.apply(serde_json::from_value(json).unwrap());
+                assert_eq!(state.view, expected);
+            }
+            assert!(stream.next().now_or_never().is_none());
+        }
+    }
 
     fn status(phase: &str, message: Option<&str>) -> Option<Result<HostEvent, HostError>> {
         Some(Ok(HostEvent::BackendStatus {

@@ -9,7 +9,7 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use crate::container::ContainerError;
-use db::models::{TaskRecord, TaskRun};
+use db::models::{ProjectRecord, TaskRecord, TaskRun};
 use executors::{
     ExecutionEnv, ExecutionProcess, ExecutorApprovalService, ProcessExit, RepoContext, RunOutcome,
     SpawnedChild, StandardCodingAgentExecutor, TurnReport,
@@ -84,6 +84,30 @@ impl LocalAgentDriver {
         }
 
         let task_id = TaskRun::get(container.db.pool(), run_id).await?.task_id;
+        let mut prompt = params.prompt.clone();
+        if let Some(shared) = &run.shared {
+            // The preceding writer may have switched branches during the wait.
+            let task = TaskRecord::get(container.db.pool(), task_id).await?;
+            let project = ProjectRecord::get(container.db.pool(), task.project_id).await?;
+            shared
+                .validate(&container.git, &project, &task)
+                .map_err(|err| anyhow::anyhow!(err))?;
+            if params.workspace_path != std::path::Path::new(&shared.path) {
+                return Err(ContainerError::BadRequest("shared checkout changed"));
+            }
+            let instruction = if shared.read_only {
+                let executors::CodingAgent::Codex(codex) = &mut agent else {
+                    return Err(ContainerError::BadRequest(
+                        "read-only review requires Codex",
+                    ));
+                };
+                codex.restrict_to_review();
+                "Read-only review of a live shared checkout. Do not modify files, Git, or external state."
+            } else {
+                "You have the edit turn in a shared checkout. Preserve others' changes. No automatic commit or separate merge. Do not switch branches."
+            };
+            prompt = format!("{instruction}\n\n{prompt}");
+        }
         let approvals: Arc<dyn ExecutorApprovalService> = ExecutorApprovalBridge::new(
             container.approvals.clone(),
             run_id,
@@ -117,21 +141,15 @@ impl LocalAgentDriver {
 
         let spawned = match params.resume_session_id.as_deref() {
             Some(session_id) if params.fork_session => agent
-                .spawn_fork(&params.workspace_path, &params.prompt, session_id, &env)
+                .spawn_fork(&params.workspace_path, &prompt, session_id, &env)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to spawn agent fork: {err}"))?,
             Some(session_id) => agent
-                .spawn_follow_up(
-                    &params.workspace_path,
-                    &params.prompt,
-                    session_id,
-                    None,
-                    &env,
-                )
+                .spawn_follow_up(&params.workspace_path, &prompt, session_id, None, &env)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to spawn agent follow-up: {err}"))?,
             None => agent
-                .spawn(&params.workspace_path, &params.prompt, &env)
+                .spawn(&params.workspace_path, &prompt, &env)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to spawn agent: {err}"))?,
         };

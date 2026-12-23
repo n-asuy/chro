@@ -1255,7 +1255,6 @@ impl ChroShell {
             self.api.select_task(task_id);
         }
         self.sync_active_task_from_tab(cx);
-        self.start_update_check(false, cx);
         cx.notify();
 
         // Low-frequency housekeeping remains timer-driven because these

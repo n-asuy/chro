@@ -104,6 +104,12 @@ impl UpdaterState {
     }
 
     pub fn finish_check(&mut self, result: Result<Option<UpdateRelease>, String>) {
+        // Another window or the automatic schedule may have made this
+        // request. A failed background probe must not erase a retry action.
+        if !self.check_in_flight && result.is_err() && matches!(self.view, UpdateView::Error { .. })
+        {
+            return;
+        }
         let user_initiated = self.check_user_initiated;
         self.check_in_flight = false;
         self.check_user_initiated = false;
@@ -250,6 +256,8 @@ pub enum UpdaterEvent {
     Checked {
         result: Result<Option<UpdateRelease>, String>,
     },
+    /// The host no longer has a download for the previously offered release.
+    Withdrawn,
     DownloadProgress {
         downloaded: u64,
         total: Option<u64>,
@@ -266,6 +274,12 @@ impl UpdaterState {
     pub fn apply(&mut self, event: UpdaterEvent) {
         match event {
             UpdaterEvent::Checked { result } => self.finish_check(result),
+            UpdaterEvent::Withdrawn => {
+                if matches!(self.view, UpdateView::Available(_)) {
+                    self.view = UpdateView::Hidden;
+                }
+                self.finish_check(Ok(None));
+            }
             UpdaterEvent::DownloadProgress { downloaded, total } => {
                 self.set_progress(downloaded, total)
             }
@@ -310,6 +324,35 @@ mod tests {
                 assert_eq!(state.view, view);
             }
         }
+    }
+
+    #[test]
+    fn scheduled_checks_refresh_offers_without_downloading_or_dismissing_errors() {
+        let mut state = UpdaterState::new(true);
+        let offer = |version| UpdaterEvent::Checked {
+            result: Ok(Some(release(version))),
+        };
+        state.apply(offer("0.1.59"));
+        state.apply(offer("0.1.60"));
+        assert_eq!(state.view, UpdateView::Available(release("0.1.60")));
+        state.begin_download().unwrap();
+        state.finish_download(Err("retry".into()));
+        let error = state.view.clone();
+        state.apply(UpdaterEvent::Checked {
+            result: Err("offline".into()),
+        });
+        assert_eq!(state.view, error);
+        state.apply(offer("0.1.60"));
+        assert!(state.begin_check(true));
+        state.apply(UpdaterEvent::Withdrawn);
+        assert!(!state.busy());
+        assert_eq!(state.view, UpdateView::Hidden);
+        assert!(state.begin_download().is_none());
+        state.apply(offer("0.1.61"));
+        state.begin_download().unwrap();
+        state.finish_download(Ok(()));
+        state.apply(UpdaterEvent::Withdrawn);
+        assert!(matches!(state.view, UpdateView::Downloaded { .. }));
     }
 
     #[test]

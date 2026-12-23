@@ -1526,7 +1526,9 @@ impl ChroShell {
                     message: self.text(T::UpdateFailedMessage).to_string(),
                 }
             }
-            progress @ UpdaterEvent::DownloadProgress { .. } => progress,
+            unchanged @ (UpdaterEvent::Withdrawn | UpdaterEvent::DownloadProgress { .. }) => {
+                unchanged
+            }
         };
         self.updater.apply(event);
         cx.notify();

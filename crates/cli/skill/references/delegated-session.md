@@ -7,6 +7,15 @@ The session that delegated you is not watching. It is woken once, when you
 finish, with your last message as the result. Everything it learns about your
 work comes from that message.
 
+## Shared checkout
+
+If the turn says it is a live read-only review, inspect the requested files
+and return findings directly. Skip note writes, file edits, commits and
+further delegation. For a shared edit turn, inspect existing changes first,
+preserve unrelated work and stay on the current branch. Report changed
+paths and any uncommitted changes. Chro skips the child's automatic commit.
+The parent reviews in place.
+
 ## Finish inside the turn
 
 - Work until the brief's "done" condition holds. Do not end the turn to report
