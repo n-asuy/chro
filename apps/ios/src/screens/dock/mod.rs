@@ -6,6 +6,7 @@
 //! other screens open the dock with `present`.
 mod localhost;
 mod memory;
+pub(crate) mod screen;
 
 pub use memory::{DockMemory, PendingDelete, SearchState, TreeView};
 
@@ -152,14 +153,16 @@ pub enum DockPanel {
     Search,
     SourceControl,
     Localhost,
+    Screen,
 }
 
 impl DockPanel {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Files,
         Self::Search,
         Self::SourceControl,
         Self::Localhost,
+        Self::Screen,
     ];
     /// The last panel shown, like the desktop's right-dock store.
     pub const STORAGE_KEY: &'static str = "chro.dock.panel";
@@ -170,6 +173,7 @@ impl DockPanel {
             Self::Search => "search",
             Self::SourceControl => "source-control",
             Self::Localhost => "localhost",
+            Self::Screen => "mac-screen",
         }
     }
 
@@ -183,6 +187,7 @@ impl DockPanel {
             Self::Search => "Search files",
             Self::SourceControl => "Source Control",
             Self::Localhost => "Localhost preview",
+            Self::Screen => "Mac screen",
         }
     }
 
@@ -190,6 +195,7 @@ impl DockPanel {
     fn icon(self, selected: bool) -> &'static str {
         match (self, selected) {
             (Self::Localhost, _) => "globe",
+            (Self::Screen, _) => "monitor",
             (Self::Files, true) => "folder-tree",
             (Self::Files, false) => "folder-tree-sw1_5",
             (Self::Search, true) => "search",
@@ -262,6 +268,7 @@ pub fn screen(route: &PanelRoute, panels: &Rc<Panels>, cx: &mut App) -> Option<A
                 )
             })
             .into(),
+        PanelRoute::MacScreen => cx.new(|cx| screen::Viewer::new(panels, cx)).into(),
         PanelRoute::ReleaseNotes => return None,
     })
 }
@@ -275,6 +282,7 @@ pub struct DockSheet {
     search: Option<AnyView>,
     source_control: Option<AnyView>,
     localhost: Option<AnyView>,
+    screen: Option<AnyView>,
 }
 
 impl DockSheet {
@@ -297,6 +305,7 @@ impl DockSheet {
             search: None,
             source_control: None,
             localhost: None,
+            screen: None,
         }
     }
 
@@ -318,12 +327,14 @@ impl DockSheet {
     fn panel_view(&mut self, cx: &mut Context<Self>) -> AnyView {
         let (panels, context) = (self.panels.clone(), self.context.clone());
         let slot = match self.selection {
+            DockPanel::Screen => &mut self.screen,
             DockPanel::Localhost => &mut self.localhost,
             DockPanel::Files => &mut self.files,
             DockPanel::Search => &mut self.search,
             DockPanel::SourceControl => &mut self.source_control,
         };
         slot.get_or_insert_with(|| match self.selection {
+            DockPanel::Screen => cx.new(|_| screen::Entry(panels)).into(),
             DockPanel::Localhost => cx
                 .new(|cx| localhost::Preview::new(panels.calls.client().clone(), cx))
                 .into(),
@@ -361,7 +372,7 @@ impl DockSheet {
                 let selected = panel == self.selection;
                 div()
                     .id(SharedString::from(format!("dock-{}", panel.key())))
-                    .w(px(48.))
+                    .w(px(44.))
                     .h(px(36.))
                     .flex()
                     .items_center()
@@ -449,6 +460,7 @@ mod tests {
         for panel in DockPanel::ALL {
             assert_eq!(DockPanel::from_key(panel.key()), Some(panel));
         }
+        assert_eq!(DockPanel::from_key("mac-screen"), Some(DockPanel::Screen));
         assert_eq!(DockPanel::from_key("filetree"), Some(DockPanel::Files));
         assert_eq!(DockPanel::from_key("other"), None);
     }

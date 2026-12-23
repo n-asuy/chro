@@ -372,6 +372,10 @@ pub struct StartedExecution {
     pub task_run_slug: Option<String>,
 }
 
+/// `Run::run_reason` of a turn chro started to hand a session the reports of
+/// the sessions it delegated to: its prompt is the report, not the user's words.
+pub const DELEGATION_REPORT_RUN: &str = "delegation-report";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     #[serde(default)]

@@ -5,7 +5,8 @@ use backend_protocol::PatchDocument;
 use chrono::{DateTime, Utc};
 use log_types::{ActionType, NormalizedEntry, NormalizedEntryError, NormalizedEntryType};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use server_contract::operator::api::ApprovalList;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The desktop loads the newest three finished runs (plus the running one) and three more per page.
 pub const HISTORY_PAGE: usize = 3;
@@ -16,6 +17,10 @@ pub struct Run {
     pub id: String,
     pub status: String,
     pub created_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Why the turn ran (`server_contract::DELEGATION_REPORT_RUN`, ...).
+    pub reason: Option<String>,
     pub target_branch: Option<String>,
     pub container_ref: Option<String>,
 }
@@ -29,6 +34,9 @@ impl Run {
                 .get("created_at")
                 .and_then(Value::as_str)
                 .and_then(parse_time),
+            started_at: time(value, "started_at"),
+            completed_at: time(value, "completed_at"),
+            reason: opt_str(value, "run_reason"),
             target_branch: opt_str(value, "target_branch"),
             container_ref: opt_str(value, "container_ref"),
         })
@@ -36,6 +44,21 @@ impl Run {
 
     pub fn is_active(&self) -> bool {
         self.status == "running" || self.status == "pending"
+    }
+
+    /// The run's prompt is what delegated sessions reported, not the user's words.
+    pub fn is_delegation_report(&self) -> bool {
+        self.reason.as_deref() == Some(server_contract::DELEGATION_REPORT_RUN)
+    }
+
+    /// None until the run has started, and for a finished run that recorded no end.
+    pub fn time(&self) -> Option<RunTime> {
+        let completed = self.completed_at.filter(|_| !self.is_active());
+        (self.is_active() || completed.is_some()).then_some(())?;
+        Some(RunTime {
+            started: self.started_at?,
+            completed,
+        })
     }
 }
 
@@ -78,6 +101,10 @@ impl TaskSession {
 
 fn opt_str(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn time(value: &Value, key: &str) -> Option<DateTime<Utc>> {
+    value.get(key).and_then(Value::as_str).and_then(parse_time)
 }
 
 pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
@@ -342,7 +369,11 @@ pub fn run_entries(
                 id: format!("{}:synthetic-user-{}", run.id, session.id),
                 run_id: run.id.clone(),
                 timestamp: run.created_at,
-                kind: EntryKind::User(text.to_owned()),
+                kind: if run.is_delegation_report() {
+                    EntryKind::DelegationReport(text.to_owned())
+                } else {
+                    EntryKind::User(text.to_owned())
+                },
             });
         }
     }
@@ -399,62 +430,49 @@ pub fn selected(runs: &[Run]) -> Option<&Run> {
 }
 
 /// The pending AskUserQuestion, MCP approval or command approval of `run_id`, in that order.
-pub fn pending_approval(log: Option<&RunLog>, run_id: &str) -> Option<PendingApproval> {
-    let log = log?;
-    let pending: Vec<(&String, &Value)> = log
-        .approvals
+pub fn pending_approval(log: Option<&RunLog>, run_id: &str) -> Option<WaitingApproval> {
+    let text =
+        |approval: &Value, key: &str| approval.get(key).and_then(Value::as_str).map(str::to_owned);
+    log?.approvals
         .iter()
         .filter(|(_, approval)| {
-            approval
-                .get("task_run_id")
-                .and_then(Value::as_str)
-                .is_none_or(|id| id == run_id)
+            text(approval, "task_run_id").is_none_or(|id| id == run_id)
                 && approval.pointer("/status/status").and_then(Value::as_str) == Some("pending")
         })
-        .collect();
-    let id_of = |key: &String, approval: &Value| {
-        approval
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| key.clone())
-    };
-    let tool_of = |approval: &Value| {
-        approval
-            .get("tool_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    pending
-        .iter()
-        .find_map(|(key, approval)| {
-            (tool_of(approval) == question::TOOL_NAME).then_some(())?;
-            let questions = Question::parse_all(approval.get("tool_input"));
-            (!questions.is_empty()).then(|| PendingApproval::Question {
-                approval_id: id_of(key, approval),
-                questions,
-            })
+        .filter_map(|(key, approval)| {
+            let tool = text(approval, "tool_name")?;
+            let id = text(approval, "id").unwrap_or_else(|| key.clone());
+            let waiting = WaitingApproval {
+                approval: PendingApproval::parse(id, &tool, approval.get("tool_input"))?,
+                timeout_at: text(approval, "timeout_at").and_then(|at| at.parse().ok()),
+            };
+            Some((PendingApproval::rank(&tool), waiting))
         })
-        .or_else(|| {
-            pending.iter().find_map(|(key, approval)| {
-                (tool_of(approval) == McpPrompt::TOOL_NAME).then_some(())?;
-                McpPrompt::parse(approval.get("tool_input")).map(|prompt| PendingApproval::Mcp {
-                    approval_id: id_of(key, approval),
-                    prompt,
-                })
-            })
-        })
-        .or_else(|| {
-            pending.iter().find_map(|(key, approval)| {
-                let tool = tool_of(approval);
-                (!tool.is_empty() && tool != question::TOOL_NAME && tool != McpPrompt::TOOL_NAME)
-                    .then(|| PendingApproval::Mcp {
-                        approval_id: id_of(key, approval),
-                        prompt: McpPrompt::tool(&tool, approval.get("tool_input")),
-                    })
-            })
-        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, waiting)| waiting)
+}
+
+/// The approval each waiting session asks first, by session id.
+pub fn waiting_approvals(list: ApprovalList) -> HashMap<String, WaitingApproval> {
+    let mut views = list.approvals;
+    views.sort_by_key(|view| (PendingApproval::rank(&view.tool), view.requested_at));
+    let mut waiting = HashMap::new();
+    for view in views {
+        let Some(session) = view.session else {
+            continue;
+        };
+        let Some(approval) = PendingApproval::parse(view.id, &view.tool, view.input.as_ref())
+        else {
+            continue;
+        };
+        waiting
+            .entry(session.id.to_string())
+            .or_insert(WaitingApproval {
+                approval,
+                timeout_at: view.timeout_at,
+            });
+    }
+    waiting
 }
 
 /// `POST /v1/approvals/:id/respond` (single-agent-session.tsx, mcp-approval-mapping.ts).
@@ -491,18 +509,6 @@ pub fn respond_body(response: &ApprovalResponse) -> server_contract::operator::a
     }
 }
 
-/// One `RefView` of `GET /v1/sessions/:id/refs` as the relation it gives.
-pub fn relation(kind: &str, inbound: bool) -> Relation {
-    match (kind, inbound) {
-        ("delegate", false) | ("handoff", true) => Relation::DelegatedFrom,
-        ("handoff", false) | ("delegate", true) => Relation::DelegatedTo,
-        ("fork", false) => Relation::ContinuedFrom,
-        ("fork", true) => Relation::ContinuedIn,
-        (_, false) => Relation::Uses,
-        (_, true) => Relation::ReferencedBy,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +542,45 @@ mod tests {
             "1": {"id": "1", "prompt": "one", "seq": 1}
         }})));
         assert_eq!(queue[0].prompt, "one");
+    }
+
+    #[test]
+    fn a_run_says_how_long_it_worked_and_whether_it_delivers_reports() {
+        let run = |extra: Value| {
+            let mut row = json!({"id": "r", "status": "completed",
+                "created_at": "2026-12-04T10:00:00Z", "started_at": "2026-12-04T10:00:01Z",
+                "completed_at": "2026-12-04T10:07:57Z", "run_reason": "follow-up"});
+            for (key, value) in extra.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            Run::parse(&row).unwrap()
+        };
+        let prompt = TaskSession::parse(
+            &json!({"id": "s", "task_run_id": "r", "prompt": "All 2 tasks you delegated have finished."}),
+        )
+        .unwrap();
+        let first = |run: &Run| run_entries(run, None, Some(&prompt), false)[0].kind.clone();
+
+        let finished = run(json!({}));
+        let worked = finished.time().unwrap().worked().unwrap();
+        assert_eq!(worked.num_seconds(), 476);
+        assert!(
+            matches!(first(&finished), EntryKind::User(_)),
+            "the words of a prompt never make it a report"
+        );
+        assert!(matches!(
+            first(&run(json!({"run_reason": "delegation-report"}))),
+            EntryKind::DelegationReport(_)
+        ));
+
+        let live = run(json!({"status": "running", "completed_at": null}))
+            .time()
+            .unwrap();
+        assert_eq!(live.worked(), None);
+        let now = parse_time("2026-12-04T10:01:55Z").unwrap();
+        assert_eq!(live.working(now).unwrap().num_seconds(), 114);
+        assert_eq!(run(json!({"completed_at": null})).time(), None);
+        assert_eq!(run(json!({"started_at": null})).time(), None);
     }
 
     #[test]
@@ -593,6 +638,9 @@ mod tests {
             id: "r".into(),
             status: "running".into(),
             created_at: parse_time("2026-12-04T09:59:00Z"),
+            started_at: None,
+            completed_at: None,
+            reason: None,
             target_branch: None,
             container_ref: None,
         };
@@ -654,6 +702,9 @@ mod tests {
             id: id.into(),
             status: status.into(),
             created_at: None,
+            started_at: None,
+            completed_at: None,
+            reason: None,
             target_branch: None,
             container_ref: None,
         };
@@ -689,24 +740,31 @@ mod tests {
         log.apply(&json!([{"op": "replace", "path": "/approvals", "value": {
             "a": {"id": "a", "status": {"status": "pending"}, "tool_name": "Bash", "tool_input": {"command": "rm"}},
             "b": {"id": "b", "status": {"status": "pending"}, "tool_name": "AskUserQuestion",
+                  "timeout_at": "2026-12-23T10:52:00.123456Z",
                   "tool_input": {"questions": [{"question": "Which?", "header": "Pick", "options": [{"label": "A"}], "multiSelect": false}]}},
             "c": {"id": "c", "status": {"status": "approved"}, "tool_name": "AskUserQuestion"},
             "d": {"id": "d", "task_run_id": "other", "status": {"status": "pending"}, "tool_name": "Edit"}
         }}]));
-        let Some(PendingApproval::Question {
+        let asked = pending_approval(Some(&log), "r").unwrap();
+        assert_eq!(
+            asked.timeout_at.map(|at| at.timestamp()),
+            Some(1_798_023_120),
+            "the deadline arrives with the question"
+        );
+        let PendingApproval::Question {
             approval_id,
             questions,
-        }) = pending_approval(Some(&log), "r")
+        } = asked.approval
         else {
             panic!()
         };
         assert_eq!(approval_id, "b");
         assert_eq!(questions[0].name(), "Pick");
         log.apply(&json!([{"op": "remove", "path": "/approvals/b"}]));
-        let Some(PendingApproval::Mcp {
+        let PendingApproval::Mcp {
             approval_id,
             prompt,
-        }) = pending_approval(Some(&log), "r")
+        } = pending_approval(Some(&log), "r").unwrap().approval
         else {
             panic!()
         };
@@ -714,6 +772,41 @@ mod tests {
             (approval_id.as_str(), prompt.message.as_str()),
             ("a", "Allow Bash?")
         );
+    }
+
+    #[test]
+    fn each_waiting_session_shows_the_approval_it_asks_first() {
+        let session = |n: u8| json!({"id": format!("{n}1111111-1111-1111-1111-111111111111"), "slug": null, "title": "S"});
+        let approval = |id: &str, on: Value, tool: &str, input: Value, at: &str| {
+            json!({
+                "id": id, "session": on, "turn": "33333333-3333-3333-3333-333333333333",
+                "tool": tool, "input": input, "status": "pending",
+                "requested_at": at, "timeout_at": "2026-12-23T11:00:00Z"
+            })
+        };
+        let ask =
+            |text: &str| json!({"questions": [{"question": text, "options": [{"label": "A"}]}]});
+        let list = serde_json::from_value(json!({"approvals": [
+            approval("bash", session(1), "Bash", json!({"command": "ls"}), "2026-12-23T10:00:00Z"),
+            approval("late", session(1), "AskUserQuestion", ask("Late?"), "2026-12-23T10:02:00Z"),
+            approval("early", session(1), "AskUserQuestion", ask("Early?"), "2026-12-23T10:01:00Z"),
+            approval("tool", session(2), "Bash", json!({"command": "ls"}), "2026-12-23T10:00:00Z"),
+            approval("empty", session(3), "AskUserQuestion", json!({}), "2026-12-23T10:00:00Z"),
+            approval("orphan", Value::Null, "Bash", json!({}), "2026-12-23T10:00:00Z"),
+        ]}))
+        .unwrap();
+        let waiting = waiting_approvals(list);
+        let asked = |n: u8| {
+            waiting
+                .get(&format!("{n}1111111-1111-1111-1111-111111111111"))
+                .map(|w| w.approval.approval_id())
+        };
+        assert_eq!(
+            (asked(1), asked(2), asked(3)),
+            (Some("early"), Some("tool"), None)
+        );
+        assert_eq!(waiting.len(), 2);
+        assert!(waiting.values().all(|w| w.timeout_at.is_some()));
     }
 
     #[test]
@@ -730,8 +823,5 @@ mod tests {
             answer: "A, B".into(),
         }]));
         assert_eq!(answered.answers["Which?"], "A, B");
-        assert_eq!(relation("fork", true), Relation::ContinuedIn);
-        assert_eq!(relation("delegate", false), Relation::DelegatedFrom);
-        assert_eq!(relation("file", false), Relation::Uses);
     }
 }

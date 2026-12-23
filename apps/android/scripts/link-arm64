@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Invoked by rustc only inside Spark's Linux ARM64 build container.
+set -eu
+ndk=/cache/chro-android-r28
+toolchain=$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin
+exec clang --target=aarch64-linux-android26 --sysroot="$ndk/sysroot" \
+    --ld-path="$toolchain/gcc-ld/ld.lld" -resource-dir="$ndk/lib/clang/19" \
+    -L"$ndk/lib/clang/19/lib/linux/aarch64" -Wl,-z,max-page-size=16384 \
+    -Wl,--no-undefined "$@"

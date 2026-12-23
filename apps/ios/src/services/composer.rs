@@ -268,16 +268,35 @@ impl RuntimeChoice {
         }
     }
 
-    /// The composer pill: the model label, or the runtime's name for its default.
+    /// The model's name and the effort its label carries: a catalogue lists
+    /// some models once per effort, as "Name (High)".
+    fn model_parts(&self) -> Option<(&str, Option<Effort>)> {
+        let label = self.model.as_deref()?;
+        let split = label
+            .strip_suffix(')')
+            .and_then(|rest| rest.rsplit_once(" ("))
+            .and_then(|(name, tail)| {
+                let effort = Effort::low_to_persistent().into_iter().find(|effort| {
+                    effort.label() == tail || effort.raw().eq_ignore_ascii_case(tail)
+                })?;
+                Some((name, Some(effort)))
+            });
+        Some(split.unwrap_or((label, None)))
+    }
+
+    /// The composer pill: the model's name, or the runtime's for its default.
     pub fn pill_label(&self) -> String {
-        self.model
-            .clone()
-            .unwrap_or_else(|| self.agent.display_name())
+        match self.model_parts() {
+            Some((name, _)) => name.to_owned(),
+            None => self.agent.display_name(),
+        }
     }
 
     pub fn pill_secondary(&self) -> Option<String> {
         let parts: Vec<&str> = [
-            self.effort.map(Effort::label),
+            self.effort
+                .or(self.model_parts().and_then(|(_, effort)| effort))
+                .map(Effort::label),
             (self.speed == Some(Speed::Fast)).then_some("Fast"),
         ]
         .into_iter()
@@ -952,6 +971,18 @@ mod tests {
         runtime.speed = Some(Speed::Fast);
         assert_eq!(runtime.pill_label(), "Opus");
         assert_eq!(runtime.pill_secondary().as_deref(), Some("Max · Fast"));
+        runtime.speed = None;
+        runtime.effort = None;
+        for (label, name, effort) in [
+            ("Gemini Carbon (High)", "Gemini Carbon", Some("High")),
+            ("Gemini Neon (XHigh)", "Gemini Neon", Some("Extra High")),
+            ("Sonnet (1M context)", "Sonnet (1M context)", None),
+        ] {
+            runtime.model = Some(label.into());
+            assert_eq!(runtime.pill_label(), name);
+            assert_eq!(runtime.pill_secondary().as_deref(), effort);
+        }
+        runtime.effort = Some(Effort::Max);
         let astra = models.iter().find(|m| m.value == "gpt-6.3-astra").unwrap();
         runtime.pick(astra);
         assert_eq!(runtime.agent.raw(), "CODEX");

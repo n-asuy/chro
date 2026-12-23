@@ -437,7 +437,7 @@ pub mod keys {
 }
 
 /// The session list's view preferences, shared with the desktop.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionListPreferences {
     /// Session id to pin time.
     pub pins: HashMap<String, DateTime<Utc>>,
@@ -449,7 +449,7 @@ pub struct SessionListPreferences {
     pub show: ShowOptions,
     pub filters: SidebarFilters,
     pub collapsed_sections: BTreeSet<SessionListSection>,
-    /// Settings → Workspace; off unless set.
+    /// Settings → Workspace; on unless set.
     pub nest_delegations: bool,
     /// Rows lead with the session's icon; on unless set.
     pub session_icons: bool,
@@ -493,16 +493,21 @@ impl SessionListPreferences {
             show: ShowOptions::from_value(state.get(keys::SHOW)),
             filters: SidebarFilters::from_value(state.get(keys::FILTERS)),
             collapsed_sections,
-            nest_delegations: state
-                .get(keys::NEST_DELEGATIONS)
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            nest_delegations: nests_delegations(state),
             session_icons: state
                 .get(keys::SESSION_ICONS)
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         }
     }
+}
+
+/// Whether the list nests delegated sessions: on unless the desktop stored a choice.
+pub fn nests_delegations(state: &Map<String, Value>) -> bool {
+    state
+        .get(keys::NEST_DELEGATIONS)
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 /// `new Date().toISOString()`, as the desktop stores pin and read times.
@@ -810,14 +815,14 @@ pub(crate) mod tests {
     fn preferences_read_the_desktop_keys_with_their_defaults() {
         let empty = SessionListPreferences::from_ui_state(&Map::new());
         assert_eq!(empty.sort_mode, SessionSortMode::Recent);
-        assert!(!empty.nest_delegations);
+        assert!(empty.nest_delegations);
         assert!(empty.session_icons);
         let state = json!({
             keys::PINS: {"s1": "2026-12-01T10:00:00.000Z", "bad": 3},
             keys::VIEWED_AT: {"s2": "2026-12-02T10:00:00Z"},
             keys::SORT_MODE: "name-desc",
             keys::COLLAPSED_SECTIONS: ["chats", "nope", "pinned"],
-            keys::NEST_DELEGATIONS: true,
+            keys::NEST_DELEGATIONS: false,
             keys::SESSION_ICONS: false,
         });
         let preferences = SessionListPreferences::from_ui_state(state.as_object().unwrap());
@@ -832,7 +837,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             [SessionListSection::Pinned, SessionListSection::Chats]
         );
-        assert!(preferences.nest_delegations);
+        assert!(!preferences.nest_delegations);
         assert!(!preferences.session_icons);
     }
 

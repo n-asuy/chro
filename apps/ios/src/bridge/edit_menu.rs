@@ -117,6 +117,8 @@ pub fn dismiss(window: &Window) {
 }
 
 #[cfg(not(target_os = "ios"))]
+// Android's thread_local! expansion triggers this lint even for the const block below.
+#[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local))]
 mod non_ios {
     use super::{EditAction, EditMenuSpec};
     use futures::channel::oneshot;

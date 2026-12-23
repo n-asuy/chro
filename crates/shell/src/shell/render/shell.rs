@@ -676,6 +676,7 @@ impl Render for ChroShell {
                     gpui::StyleRefinement::default().absolute().inset_0(),
                     cx,
                 ))
+                .children(self.screen_share_banner(cx))
                 .children(self.surfaces.render_overlay(
                     "toast",
                     self.toast.clone(),

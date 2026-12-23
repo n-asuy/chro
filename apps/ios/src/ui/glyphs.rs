@@ -1,10 +1,15 @@
 //! Glyphs beyond lucide: session icons, the status and leading markers of a
 //! session row, the activity glyph, agent logos, the chro symbol and the solid
 //! folder.
-use crate::screens::sessions::layout::{Badge, LeadingMarker, StatusMarker};
+use crate::screens::sessions::layout::{Badge, LeadingMarker, RunState, StatusMarker};
 use crate::services::composer::AgentKind;
+use crate::services::conversation::Relation;
 use crate::theme::Palette;
-use gpui::{div, prelude::*, px, svg, AnyElement, Hsla, IntoElement, SharedString};
+use gpui::{
+    div, prelude::*, px, svg, Animation, AnimationExt, AnyElement, Hsla, IntoElement, SharedString,
+    Transformation,
+};
+use std::time::Duration;
 
 /// A tinted glyph of the app's catalogs (`session-icon/…`, `brand/…`, `file-type/…`).
 pub fn glyph(path: impl Into<SharedString>, size: f32, color: Hsla) -> impl IntoElement {
@@ -110,7 +115,70 @@ pub fn activity(awaiting_input: bool, size: f32, p: &Palette) -> AnyElement {
     if awaiting_input {
         super::icon("pause", size, p.primary).into_any_element()
     } else {
-        fluid_ui::spinner::spinner(p.primary, size).into_any_element()
+        working(size, p.primary).into_any_element()
+    }
+}
+
+/// A session at work: three quarters of a ring, turning, so any moment of it
+/// reads as a ring even in a line of small text.
+pub fn working(size: f32, color: Hsla) -> impl IntoElement {
+    const REVOLUTION: Duration = Duration::from_millis(1000);
+    svg()
+        .path("lucide/loader-circle.svg")
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+        .with_animation(
+            "working",
+            Animation::new(REVOLUTION).repeat(),
+            |ring, turned| {
+                ring.with_transformation(Transformation::rotate(gpui::radians(
+                    turned * std::f32::consts::TAU,
+                )))
+            },
+        )
+}
+
+/// How a related session stands, on its row.
+pub fn session_state(state: RunState, size: f32, p: &Palette) -> AnyElement {
+    let mark = match state {
+        RunState::NeedsInput => waiting_dot(p).into_any_element(),
+        RunState::Running => working(size, p.t300).into_any_element(),
+        RunState::Pending => super::icon("circle", size, p.t400).into_any_element(),
+        RunState::Completed => super::icon("check", size, p.done).into_any_element(),
+        RunState::Failed => super::icon("circle-alert", size, p.destructive).into_any_element(),
+        RunState::Cancelled => super::icon("circle-slash", size, p.t400).into_any_element(),
+    };
+    div()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
+}
+
+/// Something waits on the user.
+pub fn waiting_dot(p: &Palette) -> impl IntoElement {
+    div().size(px(8.)).flex_none().rounded_full().bg(p.amber)
+}
+
+/// The mark of a relation between sessions: a paper plane for a delegation, a
+/// fork for a continuation, a link for a reference.
+pub fn relation_mark(relation: Relation) -> &'static str {
+    match relation {
+        Relation::DelegatedTo | Relation::DelegatedFrom => "send",
+        Relation::ContinuedFrom | Relation::ContinuedIn => "git-fork",
+        Relation::Uses | Relation::ReferencedBy => "link",
+    }
+}
+
+pub fn relation_color(relation: Relation, p: &Palette) -> Hsla {
+    match relation {
+        Relation::DelegatedTo | Relation::DelegatedFrom => p.primary,
+        Relation::ContinuedFrom | Relation::ContinuedIn => p.fork,
+        Relation::Uses | Relation::ReferencedBy => p.t300,
     }
 }
 

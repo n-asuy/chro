@@ -47,10 +47,12 @@ impl World {
             &format!("GET /v1/sessions/{SESSION_ID}"),
             envelope(session_view("running", "Fix it")),
         );
-        routes.set(
-            &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-            envelope(json!({"refs": []})),
-        );
+        for direction in ["context-refs", "referenced-by"] {
+            routes.set(
+                &format!("GET /rpc/tasks/{SESSION_ID}/{direction}"),
+                ok_body(json!({"refs": []})),
+            );
+        }
         let answers = routes.clone();
         desk.answer(move |r: &Received| {
             if r.method != "request" {
@@ -406,46 +408,70 @@ async fn pending_questions_come_from_the_selected_runs_log() {
     world.client.link().stop();
 }
 
+/// A context-ref edge from `from` to `to`.
+fn edge(kind: &str, from: &str, to: Option<&str>) -> Value {
+    json!({
+        "id": "44444444-4444-4444-4444-444444444444", "task_id": from,
+        "task_session_id": null, "task_run_id": null, "kind": kind,
+        "target_task_id": to, "target_session_id": null, "path": null, "branch": null,
+        "mode": "link", "label": null, "metadata_json": null,
+        "sort_order": 0, "created_at": "2026-12-04T10:00:00Z", "updated_at": "2026-12-04T10:00:00Z"
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn references_join_both_directions_with_each_sessions_state() {
     let world = World::new().await;
-    let other = "33333333-3333-3333-3333-333333333333";
-    let session_ref = json!({"id": other, "slug": null, "title": "Child"});
+    let copy = "55555555-5555-5555-5555-555555555555";
+    let mut file = edge("file", SESSION_ID, None);
+    file["path"] = json!("src/main.rs");
     world.routes.set(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": [
-            {"kind": "file", "session": null, "label": "src/main.rs", "created_at": "2026-12-04T10:00:00Z"},
-            {"kind": "session", "session": session_ref, "label": null, "created_at": "2026-12-04T10:00:00Z"}
-        ]})),
+        &format!("GET /rpc/tasks/{SESSION_ID}/context-refs"),
+        ok_body(json!({"refs": [file, edge("session", SESSION_ID, Some(SOURCE_ID))]})),
     );
-    let mut child = session_view("idle", "Child");
-    child["id"] = json!(other);
-    world
-        .routes
-        .set(&format!("GET /v1/sessions/{other}"), envelope(child));
+    let mut fork = edge("fork", copy, Some(SESSION_ID));
+    fork["metadata_json"] = json!(r#"{"run_id":"r1","commit":"1ee09e47"}"#);
+    world.routes.set(
+        &format!("GET /rpc/tasks/{SESSION_ID}/referenced-by"),
+        ok_body(json!({"refs": [edge("delegate", SOURCE_ID, Some(SESSION_ID)), fork]})),
+    );
+    for (id, title) in [(SOURCE_ID, "Child"), (copy, "Copy")] {
+        let mut view = session_view("idle", title);
+        view["id"] = json!(id);
+        world
+            .routes
+            .set(&format!("GET /v1/sessions/{id}"), envelope(view));
+    }
     let mut feed = world.service.open(SESSION_ID);
     world.runs(json!({})).await;
     let loaded = until(&mut feed, "the references", |c| {
         c.references_state == ReferencesState::Loaded
     })
     .await;
-    // Inbound answers the same refs here: a session both used and referencing keeps the stronger relation.
-    let [Reference::Session { session, relation }, Reference::Path { path, .. }] =
-        loaded.references.as_slice()
+    // The child is both used and delegated to: it keeps the stronger relation.
+    let [Reference::Session {
+        session, relation, ..
+    }, Reference::Session {
+        relation: continued,
+        fork,
+        ..
+    }, Reference::Path { path, .. }] = loaded.references.as_slice()
     else {
         panic!("{:#?}", loaded.references)
     };
     assert_eq!(
         (session.title.as_str(), *relation),
-        ("Child", Relation::Uses)
+        ("Child", Relation::DelegatedTo)
     );
-    assert_eq!(session.suffix(), Some(" · Done"));
+    assert_eq!(session.status, "completed");
+    assert_eq!(session.agent.as_deref(), Some("CLAUDE_CODE"));
+    assert_eq!(*continued, Relation::ContinuedIn);
+    let fork = fork.as_ref().expect("where it branched off");
+    assert_eq!(
+        (fork.run_id.as_str(), fork.commit.as_deref()),
+        ("r1", Some("1ee09e47"))
+    );
     assert_eq!(path, "src/main.rs");
-    let sent = world.desk.received("request");
-    assert!(sent.iter().any(
-        |r| r.params["path"] == format!("/v1/sessions/{SESSION_ID}/refs")
-            && r.params["query"]["direction"] == "inbound"
-    ));
     world.client.link().stop();
 }
 
@@ -642,6 +668,79 @@ async fn earlier_history_reads_runs_older_than_the_window() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_jump_to_a_run_older_than_the_window_reads_back_to_it() {
+    let world = World::new().await;
+    let finished = |n: usize| {
+        run(
+            &format!("r{n}"),
+            "completed",
+            &format!("2026-12-04T10:00:0{n}Z"),
+        )
+    };
+    world.routes.set(
+        &format!("GET /rpc/tasks/{SESSION_ID}/turns"),
+        ok_body(json!({
+            "runs": (1..=4).map(finished).collect::<Vec<_>>(), "sessions": [], "has_older": true
+        })),
+    );
+    let feed = world.service.open(SESSION_ID);
+    // Asked for before the session's runs are known.
+    let jump = feed.load_history_through("r1");
+    let desk = async {
+        world
+            .push(
+                RUNS_STREAM,
+                window_params(),
+                json!({"type": "json_patch", "payload": [
+                    {"op": "replace", "path": "/task_runs", "value": {"r5": finished(5)}},
+                    {"op": "add", "path": "/run_window", "value": {"has_older": true}}
+                ]}),
+            )
+            .await;
+        world.sessions(json!({})).await;
+        for n in 1..=5 {
+            let run = format!("r{n}");
+            let reply = entries(vec![assistant(&format!("reply {n}"))]);
+            world.log(&run, reply).await;
+            world.log(&run, json!({"finished": true})).await;
+        }
+    };
+    futures::join!(jump, desk);
+    assert_eq!(kinds(&feed.current())[0], "assistant:reply 1");
+    // A page that brings nothing new ends the search.
+    feed.load_history_through("gone").await;
+    world.client.link().stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jump_asked_for_just_before_the_runs_arrive_finds_its_run_among_them() {
+    let world = World::new().await;
+    let mut feed = world.service.open(SESSION_ID);
+    let jump = feed.load_history_through("r1");
+    let runs: serde_json::Map<String, Value> = (1..=6)
+        .map(|n| {
+            let id = format!("r{n}");
+            let row = run(&id, "completed", &format!("2026-12-04T10:00:0{n}Z"));
+            (id, row)
+        })
+        .collect();
+    world.runs(Value::Object(runs)).await;
+    world.sessions(json!({})).await;
+    until(&mut feed, "the runs", |c| c.is_loaded).await;
+    let desk = async {
+        for n in 1..=6 {
+            let run = format!("r{n}");
+            let reply = entries(vec![assistant(&format!("reply {n}"))]);
+            world.log(&run, reply).await;
+            world.log(&run, json!({"finished": true})).await;
+        }
+    };
+    futures::join!(jump, desk);
+    assert_eq!(kinds(&feed.current())[0], "assistant:reply 1");
+    world.client.link().stop();
+}
+
+#[tokio::test(start_paused = true)]
 async fn queue_edits_rename_continue_and_abort_use_the_desktops_routes() {
     let world = World::new().await;
     world.routes.set(
@@ -758,7 +857,7 @@ async fn a_continued_session_inlines_its_sources_turns_up_to_the_anchor() {
         &format!("GET /rpc/tasks/{SOURCE_ID}/turns"),
         ok_body(json!({"runs": [
             run("s1", "completed", "2026-12-04T08:00:00Z")
-        ], "sessions": [], "has_older": false})),
+        ], "sessions": [{"id": "t1", "task_run_id": "s1", "prompt": "Look into it"}], "has_older": false})),
     );
     let mut feed = world.service.open(SESSION_ID);
     world
@@ -770,12 +869,13 @@ async fn a_continued_session_inlines_its_sources_turns_up_to_the_anchor() {
     world.log("s1", json!({"finished": true})).await;
     let shown = until(&mut feed, "the origin", |c| c.continuation.is_some()).await;
     let origin = shown.continuation.unwrap();
-    assert_eq!(origin.source_session_id, SOURCE_ID);
-    assert_eq!(origin.source_title.as_deref(), Some("The source"));
-    assert_eq!(origin.link_title(), "Continued from task");
-    let OriginHistory::Native(inherited) = origin.history else {
-        panic!("a native continuation");
-    };
+    let point = origin.point;
+    assert_eq!(point.source_session_id, SOURCE_ID);
+    assert_eq!(point.source_title.as_deref(), Some("The source"));
+    assert_eq!(point.fork.unwrap().run_id, "s1");
+    assert_eq!(point.turn_prompt.as_deref(), Some("Look into it"));
+    assert!(point.copied);
+    let inherited = origin.inherited;
     assert_eq!(inherited.len(), 1);
     assert_eq!(
         inherited[0].kind,
@@ -793,32 +893,29 @@ async fn a_continued_session_inlines_its_sources_turns_up_to_the_anchor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_digest_continuation_carries_the_sources_last_exchange() {
+async fn a_continuation_from_a_summary_names_its_turn_and_copies_nothing() {
     let world = World::new().await;
     world.routes.set(
         &format!("GET /rpc/tasks/{SESSION_ID}/context-refs"),
         ok_body(fork_edge("digest", "s1")),
     );
     world.routes.set(
-        &format!("GET /rpc/tasks/{SOURCE_ID}/last-message"),
-        ok_body(json!({"user": "Do it", "assistant": "Done."})),
+        &format!("GET /rpc/tasks/{SOURCE_ID}/turns"),
+        ok_body(json!({"runs": [
+            run("s1", "failed", "2026-12-04T08:00:00Z")
+        ], "sessions": [{"id": "t1", "task_run_id": "s1", "prompt": "Do it"}], "has_older": true})),
     );
     let mut feed = world.service.open(SESSION_ID);
     world
         .runs(json!({"r1": run("r1", "completed", "2026-12-04T10:00:00Z")}))
         .await;
-    let origin = until(&mut feed, "the digest", |c| c.continuation.is_some())
+    let origin = until(&mut feed, "the origin", |c| c.continuation.is_some())
         .await
         .continuation
         .unwrap();
-    assert_eq!(origin.link_title(), "Continued from task (summary)");
-    assert_eq!(
-        origin.history,
-        OriginHistory::Digest {
-            user: Some("Do it".into()),
-            assistant: Some("Done.".into())
-        }
-    );
+    assert!(!origin.point.copied);
+    assert_eq!(origin.point.turn_prompt.as_deref(), Some("Do it"));
+    assert!(origin.inherited.is_empty());
     world.client.link().stop();
 }
 

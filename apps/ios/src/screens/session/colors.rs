@@ -17,6 +17,7 @@ pub struct ConversationColors {
     pub shimmer_base: Hsla,
     pub emerald600: Hsla,
     pub red500: Hsla,
+    pub rose600: Hsla,
     pub blue600: Hsla,
     /// A plan's border, fill and text by tone: proposed, denied, timed out.
     pub plan: [(Hsla, Hsla, Hsla); 3],
@@ -46,6 +47,7 @@ impl ConversationColors {
             shimmer_base: pick(a, 0xA1A1AA, 0x71717A),
             emerald600: rgb(0x059669).into(),
             red500: rgb(0xEF4444).into(),
+            rose600: rgb(0xE11D48).into(),
             blue600: rgb(0x2563EB).into(),
             plan: [
                 (

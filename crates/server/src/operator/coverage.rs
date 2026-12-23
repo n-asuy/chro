@@ -828,6 +828,11 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ),
     (
         "mobile/routes.rs",
+        "/mobile/screen/:id",
+        Excluded("only the desktop UI can share a screen with a phone"),
+    ),
+    (
+        "mobile/routes.rs",
         "/mobile/devices",
         Operator(routes::DEVICES.template),
     ),

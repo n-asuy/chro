@@ -1,10 +1,10 @@
 //! The live workspace the left panel, the palette and Home read: sessions,
 //! projects and the shared list preferences, kept current from the services'
 //! watches, plus the left panel's own browsing state.
-use super::attention::{session_inbox_state, unread_count, InboxItem, InboxState};
+use super::attention::{session_inbox_state, InboxItem, InboxState};
 use super::layout::{
-    related_sessions, LayoutInput, LeadingMarker, SessionListLayout, SessionListRow, StatusMarker,
-    Subline,
+    related_sessions, LayoutInput, LeadingMarker, Nesting, SessionListLayout, SessionListRow,
+    StatusMarker, Subline,
 };
 use crate::api::ApiError;
 use crate::screens::home::composer::ComposerModel;
@@ -96,6 +96,8 @@ pub struct Workspace {
     pub collapsed_projects: HashSet<String>,
     pub collapsed_groups: HashSet<String>,
     pub collapsed_delegations: HashSet<String>,
+    /// Delegators whose finished sessions are all listed.
+    pub unfolded_delegations: HashSet<String>,
     pub unfolded_groups: HashSet<String>,
     drafts: HashMap<String, Entity<ComposerModel>>,
     /// Sessions whose delete is confirmed: hidden everywhere until the stream drops them.
@@ -171,7 +173,7 @@ impl Workspace {
             ui: services.ui.snapshot(),
             rows: services.projects.rows(),
             projects: ProjectsState::default(),
-            preferences: SessionListPreferences::default(),
+            preferences: services.ui.snapshot().preferences(),
             services,
             shell,
             system: None,
@@ -184,6 +186,7 @@ impl Workspace {
             collapsed_projects: HashSet::new(),
             collapsed_groups: HashSet::new(),
             collapsed_delegations: HashSet::new(),
+            unfolded_delegations: HashSet::new(),
             unfolded_groups: HashSet::new(),
             drafts: HashMap::new(),
             deleting: HashSet::new(),
@@ -249,12 +252,15 @@ impl Workspace {
     /// The held sessions as every screen shows them: one whose delete is
     /// confirmed leaves before the desktop finishes removing it.
     pub fn sessions(&self) -> Vec<SessionSummary> {
+        self.held().cloned().collect()
+    }
+
+    /// The held sessions without the ones being deleted.
+    pub fn held(&self) -> impl Iterator<Item = &SessionSummary> {
         self.sessions
             .sessions
             .iter()
             .filter(|s| !self.deleting.contains(&s.id))
-            .cloned()
-            .collect()
     }
 
     pub fn session(&self, id: &str) -> Option<SessionSummary> {
@@ -285,8 +291,10 @@ impl Workspace {
             group_mode: self.preferences.group_mode,
             chat_order: self.preferences.chat_order,
             filters: &self.preferences.filters,
-            nest_delegations: self.preferences.nest_delegations,
-            collapsed_delegations: &self.collapsed_delegations,
+            nesting: self.preferences.nest_delegations.then_some(Nesting {
+                collapsed: &self.collapsed_delegations,
+                unfolded: &self.unfolded_delegations,
+            }),
             now: Utc::now(),
         })
     }
@@ -324,23 +332,20 @@ impl Workspace {
                     id: s.id,
                     state,
                     updated_at: s.updated_at,
-                    created_at: s.created_at,
                 })
             })
             .collect()
     }
 
-    /// Unread / waiting session count for the left panel's Inbox badge.
-    pub fn inbox_unread_count(&self) -> Option<usize> {
-        let items = self.inbox_items();
-        unread_count(&items, None)
-    }
-
-    /// What the tab bar's badges count: sessions waiting or unread, and
+    /// What the tab bar's badges count: sessions waiting on the user, and
     /// automations whose last run is unread.
     pub fn tab_badges(&self) -> TabBadges {
         TabBadges {
-            inbox: self.inbox_unread_count().unwrap_or(0),
+            inbox: self
+                .inbox_items()
+                .iter()
+                .filter(|item| item.state == InboxState::Waiting)
+                .count(),
             automations: self
                 .automations
                 .automations()
@@ -431,8 +436,9 @@ impl Workspace {
         )
     }
 
-    /// session-subline.ts for a row of the list.
-    pub fn subline(&self, row: &SessionListRow, in_pinned: bool) -> Option<Subline> {
+    /// The line under a row's title. `names_project` where the row does not
+    /// already stand under its project.
+    pub fn subline(&self, row: &SessionListRow, names_project: bool) -> Option<Subline> {
         let session = &row.session;
         let delegator = session.delegated_from_id.as_deref().and_then(|id| {
             self.sessions
@@ -444,9 +450,12 @@ impl Workspace {
         Subline::derive(
             session,
             delegator.as_deref(),
-            in_pinned,
-            self.project_name(&session.project_id).as_deref(),
+            names_project
+                .then(|| self.project_name(&session.project_id))
+                .flatten()
+                .as_deref(),
             row.depth > 0,
+            self.preferences.show.summary,
         )
     }
 
@@ -666,7 +675,7 @@ impl Workspace {
         self.write_ui(move |ui| async move { ui.set_filters(&next).await }, cx);
     }
 
-    /// Marks a session viewed without moving `focused_session_id` (e.g. Inbox paging).
+    /// Marks a session viewed and its automation run read, without moving `focused_session_id`.
     pub fn mark_viewed_quietly(&self, session_id: &str, cx: &mut Context<Self>) {
         let (sessions, ui) = (self.services.sessions.clone(), self.services.ui.clone());
         let automations = self.automations.clone();
@@ -780,6 +789,12 @@ impl Workspace {
 
     pub fn toggle_delegation(&mut self, session_id: &str, cx: &mut Context<Self>) {
         toggle(&mut self.collapsed_delegations, session_id);
+        cx.notify();
+    }
+
+    /// Shows every finished session of a delegation, or folds them again.
+    pub fn toggle_finished_delegations(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        toggle(&mut self.unfolded_delegations, session_id);
         cx.notify();
     }
 
@@ -1087,13 +1102,17 @@ mod automation_tests {
         cx.run_until_parked();
 
         workspace.read_with(cx, |w, _| {
+            assert!(
+                w.preferences().nest_delegations,
+                "the defaults hold before the desktop's choices arrive"
+            );
             assert_eq!(
                 w.leading_marker(&session(SCHEDULED), true),
                 LeadingMarker::Clock(Some(super::super::layout::Badge::Completed))
             );
             assert_eq!(
                 w.leading_marker(&session(SCHEDULED), false),
-                LeadingMarker::Status(Some(StatusMarker::CompletedUnread)),
+                LeadingMarker::Icon("chat".into(), Some(super::super::layout::Badge::Completed)),
                 "only the list shows the clock"
             );
             assert_eq!(
@@ -1103,7 +1122,7 @@ mod automation_tests {
             );
             assert_eq!(
                 w.leading_marker(&session(PLAIN), true),
-                LeadingMarker::Status(Some(StatusMarker::CompletedUnread))
+                LeadingMarker::Icon("chat".into(), Some(super::super::layout::Badge::Completed))
             );
         });
 

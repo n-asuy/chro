@@ -41,6 +41,15 @@ const STRONG_BORDER: Themed = Themed(0xD1D4DA, 0x3F414A);
 const PRIMARY: Themed = Themed(0x0C6CBE, 0x4AA3EC);
 /// `hsl(0 0% 100%)` / `hsl(201.4 38.9% 7.1%)`.
 const PRIMARY_FOREGROUND: Themed = Themed(0xFFFFFF, 0x0B1418);
+/// Continuations: the mark, text on its tint, and the tint.
+const FORK: Themed = Themed(0x7C3AED, 0xA78BFA);
+const FORK_TEXT: Themed = Themed(0x6D28D9, 0xC4B5FD);
+const FORK_FILL: Themed = Themed(0xF5F3FF, 0x2A2440);
+/// Behind a delegation named in the conversation.
+const DELEGATION_FILL: Themed = Themed(0xEAF2FB, 0x16283A);
+/// Behind what waits on the user.
+const WAITING_FILL: Themed = Themed(0xFEF3C7, 0x3D3115);
+const DONE: Themed = Themed(0x16A34A, 0x4ADE80);
 const TOAST: Themed = Themed(0x17181B, 0x2E2E2E);
 const DESTRUCTIVE: Themed = Themed(0xD34049, 0xE0555D);
 
@@ -73,6 +82,14 @@ pub struct Palette {
     /// The unread "completed" dot.
     pub dot: Hsla,
     pub amber: Hsla,
+    pub waiting_fill: Hsla,
+    /// A session's continuation of another.
+    pub fork: Hsla,
+    pub fork_text: Hsla,
+    pub fork_fill: Hsla,
+    pub delegation_fill: Hsla,
+    /// The check of a session that is done.
+    pub done: Hsla,
     pub emerald500: Hsla,
     pub rose500: Hsla,
 }
@@ -98,9 +115,19 @@ impl Palette {
             pressed: TEXT_100.with_alpha(a, 0.05),
             grabber: STRONG_BORDER.pick(a),
             toast: TOAST.pick(a),
-            scrim: rgba(0x00000047).into(),
+            scrim: rgba(match a {
+                Appearance::Light => 0x0000002E,
+                Appearance::Dark => 0x00000047,
+            })
+            .into(),
             dot: rgb(0x307BD0).into(),
             amber: rgb(0xF59E0B).into(),
+            waiting_fill: WAITING_FILL.pick(a),
+            fork: FORK.pick(a),
+            fork_text: FORK_TEXT.pick(a),
+            fork_fill: FORK_FILL.pick(a),
+            delegation_fill: DELEGATION_FILL.pick(a),
+            done: DONE.pick(a),
             emerald500: rgb(0x10B981).into(),
             rose500: rgb(0xF43F5E).into(),
         }

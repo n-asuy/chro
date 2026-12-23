@@ -39,7 +39,7 @@ fn copy_install_link(invite: Option<&'static str>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
 }
 
-fn mobile_button(
+pub(super) fn mobile_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     disabled: bool,
@@ -250,7 +250,8 @@ impl ChroShell {
         renewing: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_state.mobile_panel.address_saving
+        if super::screen_share::sharing_screen(cx)
+            || self.settings_state.mobile_panel.address_saving
             || self.settings_state.mobile_panel.interfaces_loading
         {
             return;
@@ -307,6 +308,7 @@ impl ChroShell {
             return;
         }
         if let Some(device) = self.settings_state.mobile_panel.pending_revoke.clone() {
+            Self::stop_sharing_with(device.id, cx);
             self.settings_state.mobile_panel.devices_generation = self
                 .settings_state
                 .mobile_panel
@@ -629,6 +631,9 @@ impl ChroShell {
                 self.text(T::MobileAddressSaveError),
                 state.address_error.as_deref(),
             ));
+        // Never render pairing credentials while another device can see the screen,
+        // including in other windows or when a previous offer finishes late.
+        let sharing = super::screen_share::sharing_screen(cx);
         let mut offer = div()
             .flex()
             .flex_col()
@@ -640,7 +645,7 @@ impl ChroShell {
                 } else {
                     self.text(T::MobileGenerate)
                 },
-                busy || state.generating || state.selected_address().is_none(),
+                sharing || busy || state.generating || state.selected_address().is_none(),
                 cx.surface_listener(|shell, _, _, cx| shell.generate_mobile_offer(false, cx)),
             )))
             .when(state.generating, |view| {
@@ -655,7 +660,7 @@ impl ChroShell {
                 self.text(T::MobileOfferError),
                 state.offer_error.as_deref(),
             ));
-        if let Some(current) = &state.offer {
+        if let Some(current) = state.offer.as_ref().filter(|_| !sharing) {
             if state.expired(now) {
                 offer = offer.child(
                     div()
@@ -830,6 +835,7 @@ impl ChroShell {
                                     ),
                             ),
                     )
+                    .children(self.screen_share_control(device, index, cx))
                     .child(mobile_button(
                         format!("mobile-revoke-{index}"),
                         self.text(T::MobileDeviceRevoke),

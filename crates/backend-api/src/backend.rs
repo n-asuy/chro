@@ -2205,6 +2205,25 @@ impl<A: HttpAdapter> Backend<A> {
         .await
     }
 
+    pub async fn screen_request(&self, device: uuid::Uuid) -> Result<Option<uuid::Uuid>> {
+        self.json_response(
+            get(format!("/rpc/mobile/screen/{device}")),
+            "screen_request",
+        )
+        .await
+    }
+
+    pub async fn send_screen_frame(
+        &self,
+        device: uuid::Uuid,
+        request: uuid::Uuid,
+        jpeg: Vec<u8>,
+    ) -> Result<()> {
+        let mut call = put(format!("/rpc/mobile/screen/{device}?request={request}"));
+        call.body = Some(("image/jpeg".into(), jpeg));
+        self.empty_response(call, "send_screen_frame").await
+    }
+
     pub async fn revoke_mobile_device(&self, device_id: uuid::Uuid) -> Result<()> {
         self.empty_response(
             delete(format!("/rpc/mobile/devices/{device_id}")),

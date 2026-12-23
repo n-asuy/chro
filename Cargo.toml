@@ -55,6 +55,7 @@ members = [
     "crates/shell",
     "apps/desktop",
     "apps/ios",
+    "apps/android",
     "crates/cli",
 ]
 # `cargo run` (no -p) at the workspace root launches the GUI shell.

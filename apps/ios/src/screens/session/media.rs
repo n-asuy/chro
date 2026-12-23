@@ -403,6 +403,45 @@ impl SessionMedia {
             .ok();
     }
 
+    /// An image attached to a prompt, small; a tap opens it. None until it has
+    /// arrived, and where it cannot be drawn.
+    pub fn prompt_thumbnail(&self, id: &str, path: &str, cx: &App) -> Option<AnyElement> {
+        const WIDTH: f32 = 96.;
+        const MAX_HEIGHT: f32 = 240.;
+        let source = ImageSource::of(path);
+        let image = match self.images.image(&source) {
+            Answer::Found(image) => image,
+            Answer::Unknown => {
+                self.state.borrow_mut().wanted_images.push(source);
+                return None;
+            }
+            Answer::Missing => return None,
+        };
+        let decoded = self.decoded(path, &image)?;
+        let (width, height) = image_size(&image.data)?;
+        let screen = self.screen.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("prompt-image-{id}")))
+                .w(px(WIDTH))
+                .h(px((WIDTH * height / width.max(1.)).min(MAX_HEIGHT)))
+                .rounded(px(12.))
+                .overflow_hidden()
+                .border(px(0.5))
+                .border_color(cx.palette().border)
+                .child(
+                    img(decoded.clone())
+                        .size_full()
+                        .rounded(px(12.))
+                        .object_fit(ObjectFit::Cover),
+                )
+                .on_click(move |_, window, cx| {
+                    review_image(&screen, &decoded, window, cx);
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Opens an attached prompt image on the whole screen.
     pub fn view_prompt_image(&self, name: String, path: String, cx: &mut App) {
         let links = self.links.clone();

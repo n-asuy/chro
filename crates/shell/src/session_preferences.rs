@@ -151,13 +151,13 @@ static SHARED_INBOX_RESULTS: OnceLock<Mutex<SharedChoice<bool>>> = OnceLock::new
 static SHARED_COLLAPSED_SECTIONS: OnceLock<Mutex<SharedChoice<CollapsedSections>>> =
     OnceLock::new();
 
-/// Whether delegated sessions sit under the session that delegated them. Off
+/// Whether delegated sessions sit under the session that delegated them. On
 /// unless the persisted value says otherwise; anything but a boolean is ignored.
 pub fn read_nest_delegations(ui_state: &Map<String, Value>) -> bool {
     ui_state
         .get(NEST_DELEGATIONS_STORAGE_KEY)
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// The user's choice once they have made one this session, otherwise the
@@ -409,15 +409,17 @@ mod tests {
     }
 
     #[test]
-    fn the_list_stays_flat_until_the_ui_state_says_otherwise() {
-        assert!(!read_nest_delegations(&Map::new()));
+    fn the_list_nests_until_the_ui_state_says_otherwise() {
+        assert!(read_nest_delegations(&Map::new()));
     }
 
     #[test]
     fn the_persisted_nesting_choice_is_read_back() {
-        let mut ui_state = Map::new();
-        ui_state.insert(NEST_DELEGATIONS_STORAGE_KEY.into(), Value::Bool(true));
-        assert!(read_nest_delegations(&ui_state));
+        for chosen in [false, true] {
+            let mut ui_state = Map::new();
+            ui_state.insert(NEST_DELEGATIONS_STORAGE_KEY.into(), Value::Bool(chosen));
+            assert_eq!(read_nest_delegations(&ui_state), chosen);
+        }
     }
 
     #[test]
@@ -425,9 +427,9 @@ mod tests {
         let mut ui_state = Map::new();
         ui_state.insert(
             NEST_DELEGATIONS_STORAGE_KEY.into(),
-            Value::String("yes".into()),
+            Value::String("no".into()),
         );
-        assert!(!read_nest_delegations(&ui_state));
+        assert!(read_nest_delegations(&ui_state));
     }
 
     #[test]

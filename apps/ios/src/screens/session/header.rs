@@ -1,25 +1,30 @@
-//! The session header: Back, the title (tap to rename), Find in conversation
-//! and the right panel; and the find bar over the conversation.
-use super::{find, FindState, SessionScreen};
+//! The session header: Back, the title over its project's name, and one
+//! capsule with the artifacts, the right panel and the rest (find, past
+//! messages, rename, icon); and the find bar over the conversation.
+use super::{find, relations, FindState, SessionScreen};
 use crate::screens::dock::{self, DockContext};
-use crate::screens::sessions::layout::session_icon;
 use crate::screens::sessions::sheets::SessionIconSheet;
-use crate::services::conversation::SessionConversation;
+use crate::services::conversation::{Relation, SessionConversation};
+use crate::shell::Sheets;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::elevation::glass;
+use crate::ui::menu::{self, MenuChoice};
 use crate::ui::search_field::bare_input;
-use crate::ui::{glyphs, icon, Action};
+use crate::ui::{icon, sheet_header, Action};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClickEvent, Context, IntoElement, ListOffset,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, ClickEvent, Context, Entity, IntoElement,
+    ListOffset, WeakEntity, Window,
 };
 
+/// The bar's height; the conversation scrolls under it.
+pub const HEIGHT: f32 = 48.;
+
 impl SessionScreen {
-    /// The 48pt header: the blue Back, the session icon & title, Find, and the right panel.
+    /// The bar floating over the conversation.
     pub(super) fn header(
         &mut self,
         shown: &SessionConversation,
         back: Action,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
@@ -28,11 +33,7 @@ impl SessionScreen {
             .as_ref()
             .map(|f| f.title.clone())
             .unwrap_or_default();
-        let current_icon = self
-            .summary(cx)
-            .and_then(|s| s.icon)
-            .unwrap_or_else(|| "chat".to_owned());
-        let icon_name = session_icon(Some(current_icon.as_str())).to_owned();
+        let project = self.project_id(cx);
         let title_area = match &self.title_edit {
             Some((field, _)) => div()
                 .flex_1()
@@ -42,108 +43,206 @@ impl SessionScreen {
                 .border_color(p.primary)
                 .text_style(crate::ui::text::NAV_TITLE)
                 .text_color(p.fg)
-                .child(field.clone())
-                .into_any_element(),
+                .child(field.clone()),
             None => div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_row()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(px(2.))
+                .gap(px(1.))
                 .child(
-                    div()
-                        .id("session-icon-picker")
-                        .size(px(34.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .active(|s| s.bg(p.pressed))
-                        .child(glyphs::session_icon(&icon_name, 16.5, p.t300))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let sheets = this.shell.sheets.clone();
-                            let view = SessionIconSheet::view(
-                                this.workspace.clone(),
-                                this.session_id.clone(),
-                                cx,
-                            );
-                            sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
-                        })),
+                    title_line(title)
+                        .text_style(TextStyle::new(15.5).weight(650.).line_height(1.2))
+                        .text_color(p.fg),
                 )
-                .child(
-                    div()
-                        .id("session-title")
-                        .min_w_0()
-                        .min_h(px(44.))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .text_style(crate::ui::text::NAV_TITLE)
-                        .text_color(p.fg)
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(title.clone()),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.begin_title_edit(title.clone(), window, cx)
-                        })),
-                )
-                .into_any_element(),
+                .child(self.origin_line(shown, cx)),
         };
-        let panel = self.panels.clone().filter(|_| !self.is_scratch(cx));
-        let project = self.project_id(cx);
+        let panel = self
+            .panels
+            .clone()
+            .filter(|_| !self.is_scratch(cx))
+            .zip(project);
         let session = self.session_id.clone();
-        let _ = window;
         div()
-            .relative()
-            .w_full()
-            .h(px(48.))
+            .id("session-header")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .block_mouse_except_scroll()
+            .h(px(HEIGHT))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(2.))
-            .px(px(4.))
+            .gap(px(10.))
+            .px(px(12.))
             .child(
-                div()
+                glass(div(), cx)
                     .id("session-back")
-                    .size(px(44.))
+                    .flex_none()
+                    .size(px(40.))
+                    .rounded(px(20.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
-                    .active(|s| s.bg(p.pressed))
-                    .child(icon("chevron-left-sw2_2", 22., p.primary))
+                    .active(|s| s.opacity(0.6))
+                    .child(icon("chevron-left-sw2_2", 22., p.fg))
                     .on_click(move |_, window, cx| back(window, cx)),
             )
             .child(title_area)
             .child(
-                header_button("session-artifacts", "file-text", 19., cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_artifacts(cx))),
-            )
-            .child(
-                header_button("find-in-conversation", "search", 19., cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx))),
-            )
-            .when_some(panel.zip(project), |header, (panels, project)| {
-                header.child(
-                    header_button("open-right-panel", "panel-right", 20., cx).on_click(
-                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            dock::present(
-                                &panels,
-                                DockContext::new(project.clone(), Some(session.clone()), None),
-                                cx,
-                            )
-                        },
+                glass(div(), cx)
+                    .flex_none()
+                    .h(px(40.))
+                    .rounded(px(20.))
+                    .px(px(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        capsule_button("session-artifacts", "file-text", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_artifacts(cx))),
+                    )
+                    .when_some(panel, |capsule, (panels, project)| {
+                        capsule.child(
+                            capsule_button("open-right-panel", "panel-right", cx).on_click(
+                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    dock::present(
+                                        &panels,
+                                        DockContext::new(
+                                            project.clone(),
+                                            Some(session.clone()),
+                                            None,
+                                        ),
+                                        cx,
+                                    )
+                                },
+                            ),
+                        )
+                    })
+                    .child(
+                        capsule_button("session-more", "ellipsis", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.show_more(cx))),
                     ),
-                )
+            )
+            .into_any_element()
+    }
+
+    /// Under the title: the session this one continues or was delegated by, else the project.
+    fn origin_line(&self, shown: &SessionConversation, cx: &mut Context<Self>) -> AnyElement {
+        let p = cx.palette().clone();
+        let small = TextStyle::new(12.).line_height(1.2);
+        let Some((relation, source)) = self
+            .continued_from(shown, cx)
+            .map(|source| (Relation::ContinuedFrom, source))
+            .or_else(|| Some((Relation::DelegatedFrom, self.delegated_from()?)))
+        else {
+            return div()
+                .max_w_full()
+                .children(self.project_name(cx).map(title_line))
+                .text_style(small)
+                .text_color(p.t300)
+                .into_any_element();
+        };
+        let point = shown.continuation.as_ref().map(|origin| &origin.point);
+        let run = point
+            .filter(|_| relation == Relation::ContinuedFrom)
+            .and_then(|point| Some(point.fork.as_ref()?.run_id.clone()));
+        div()
+            .id("session-origin")
+            .max_w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .text_style(small)
+            .text_color(crate::ui::glyphs::relation_color(relation, &p))
+            .active(|s| s.opacity(0.6))
+            .child(relations::mark(relation, 11., cx))
+            .child(relations::ellipsis(source.title))
+            .when_some(source.id, |line, id| {
+                line.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_session_at(id.clone(), run.clone(), window, cx)
+                }))
             })
             .into_any_element()
+    }
+
+    fn delegated_from(&self) -> Option<Source> {
+        let delegator = relations::with(&self.relatives, Relation::DelegatedFrom).next()?;
+        Some(Source {
+            id: Some(delegator.id.clone()),
+            title: delegator.title.clone(),
+        })
+    }
+
+    /// The session this one continues, by its live title once it is known.
+    fn continued_from(&self, shown: &SessionConversation, cx: &App) -> Option<Source> {
+        if let Some(source) = relations::with(&self.relatives, Relation::ContinuedFrom).next() {
+            return Some(Source {
+                id: Some(source.id.clone()),
+                title: source.title.clone(),
+            });
+        }
+        let point = shown.continuation.as_ref().map(|origin| &origin.point);
+        let recorded = point.and_then(|point| point.source_title.clone());
+        let title = recorded.or_else(|| self.summary(cx)?.forked_from_title)?;
+        Some(Source {
+            id: point.map(|point| point.source_session_id.clone()),
+            title,
+        })
+    }
+
+    /// The session's title as this screen or the session list knows it.
+    pub(super) fn session_title(&self, cx: &App) -> String {
+        match &self.streamed.facts {
+            Some(facts) => facts.title.clone(),
+            None => self
+                .summary(cx)
+                .map(|s| s.display_title().to_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn project_name(&self, cx: &App) -> Option<String> {
+        let project = self.project_id(cx)?;
+        self.workspace.upgrade()?.read(cx).project_name(&project)
+    }
+
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        let sheets = self.shell.sheets.clone();
+        let screen = cx.entity().downgrade();
+        let has_messages = self.message_nav(cx).is_some();
+        let has_references = self.offers_references();
+        let view: AnyView = cx
+            .new(|_| ConversationMenu {
+                screen,
+                sheets: sheets.clone(),
+                has_messages,
+                has_references,
+            })
+            .into();
+        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+    }
+
+    fn change_icon(&mut self, cx: &mut Context<Self>) {
+        let view = SessionIconSheet::view(self.workspace.clone(), self.session_id.clone(), cx);
+        self.shell
+            .sheets
+            .clone()
+            .update(cx, |sheets, cx| sheets.present(view, false, cx));
+    }
+
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .streamed
+            .facts
+            .as_ref()
+            .map(|f| f.title.clone())
+            .unwrap_or_default();
+        self.begin_title_edit(title, window, cx);
     }
 
     pub(super) fn begin_title_edit(
@@ -309,19 +408,15 @@ impl SessionScreen {
                 .child(icon(glyph, 16., p.t200))
         };
         Some(
-            div()
+            glass(div(), cx)
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(2.))
-                .pl(px(10.))
+                .pl(px(12.))
                 .pr(px(4.))
                 .py(px(3.))
-                .rounded(px(8.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(p.border)
-                .shadow(crate::ui::elevation::floating_shadow(cx))
+                .rounded(px(22.))
                 .child(icon("search", 15., p.t300))
                 .child(
                     div()
@@ -358,21 +453,97 @@ impl SessionScreen {
     }
 }
 
-fn header_button(
-    id: &'static str,
-    glyph: &'static str,
-    size: f32,
-    cx: &App,
-) -> gpui::Stateful<gpui::Div> {
+/// The session this one came from; no id until the desktop named it.
+struct Source {
+    id: Option<String>,
+    title: String,
+}
+
+/// One line of the title area, cut with an ellipsis.
+fn title_line(text: String) -> gpui::Div {
+    div()
+        .max_w_full()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(text)
+}
+
+fn capsule_button(id: &'static str, glyph: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
     let p = cx.palette();
     div()
-        .id(SharedString::from(id))
-        .size(px(44.))
+        .id(id)
+        .w(px(36.))
+        .h(px(40.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .active(|s| s.bg(p.pressed))
-        .child(icon(glyph, size, p.t300))
+        .active(|s| s.opacity(0.5))
+        .child(icon(glyph, 19., p.fg))
+}
+
+/// What the header's "…" offers.
+struct ConversationMenu {
+    screen: WeakEntity<SessionScreen>,
+    sheets: Entity<Sheets>,
+    has_messages: bool,
+    has_references: bool,
+}
+
+impl ConversationMenu {
+    fn choice(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        glyph: &'static str,
+        act: fn(&mut SessionScreen, &mut Window, &mut Context<SessionScreen>),
+    ) -> AnyElement {
+        let (screen, sheets) = (self.screen.clone(), self.sheets.clone());
+        MenuChoice::new(id, title)
+            .icon(glyph)
+            .on_click(move |_, window, cx| {
+                sheets.update(cx, |sheets, cx| sheets.dismiss(cx));
+                screen.update(cx, |screen, cx| act(screen, window, cx)).ok();
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for ConversationMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = cx.listener(|this, _, _, cx| this.sheets.update(cx, |s, cx| s.dismiss(cx)));
+        let find = self.choice(
+            "more-find",
+            "Find in conversation",
+            "search",
+            SessionScreen::toggle_find,
+        );
+        let messages = self.has_messages.then(|| {
+            self.choice("more-messages", "Past messages", "list", |screen, _, cx| {
+                screen.show_message_nav(cx)
+            })
+        });
+        let references = self.has_references.then(|| {
+            self.choice("more-references", "References", "link", |screen, _, cx| {
+                screen.show_references(cx)
+            })
+        });
+        let rename = self.choice("more-rename", "Rename", "pencil", SessionScreen::rename);
+        let change_icon = self.choice("more-icon", "Change icon", "image", |screen, _, cx| {
+            screen.change_icon(cx)
+        });
+        div()
+            .line_height(gpui::relative(menu::NATURAL_LINE_HEIGHT))
+            .flex()
+            .flex_col()
+            .child(sheet_header("Conversation", close, cx))
+            .child(menu::menu(
+                [find]
+                    .into_iter()
+                    .chain(messages)
+                    .chain(references)
+                    .chain([rename, change_icon]),
+            ))
+    }
 }

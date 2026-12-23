@@ -343,6 +343,71 @@ async fn the_operator_api_admits_devices_without_bearer_or_contract_headers() {
 }
 
 #[tokio::test]
+async fn screen_frame_is_only_delivered_to_a_waiting_phone() {
+    let mut phone = declared_device().await;
+    phone.app.state.install_mobile(phone.hub.clone());
+    let path = mobile_link::routes::SCREEN_FRAME.template;
+    let desktop = format!("/rpc/mobile/screen/{}", phone.device_id);
+    let response = routes::protected_routes()
+        .with_state(phone.app.state.clone())
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let id = phone
+        .send("request", json!({"method":"GET", "path":path}))
+        .await;
+    async fn poll(app: &TestApp, desktop: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let (status, pending) = rpc(app, Method::GET, desktop, None).await;
+                assert_eq!(status, StatusCode::OK);
+                if let Some(id) = pending.as_str() {
+                    break id.to_owned();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let request = poll(&phone.app, &desktop).await;
+    let image = vec![0xff, 0xd8, 42, 0xff, 0xd9];
+    let response = routes::api_router(phone.app.state.clone())
+        .oneshot(
+            Request::put(format!("{desktop}?request={request}"))
+                .header("content-type", "image/jpeg")
+                .body(Body::from(image.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (header, body) = phone.binary_reply().await;
+    assert_eq!(header["id"], id);
+    assert_eq!(body, image);
+    assert!(rpc(&phone.app, Method::GET, &desktop, None)
+        .await
+        .1
+        .is_null());
+    assert_eq!(phone.request("GET", path, json!({})).await["status"], 204);
+    // A producer that polled but took too long is distinct from no consent.
+    let slow = phone
+        .send("request", json!({"method":"GET", "path":path}))
+        .await;
+    assert_ne!(poll(&phone.app, &desktop).await, request);
+    let reply = phone.next_text().await;
+    assert_eq!(reply["id"], slow);
+    assert_eq!(reply["result"]["status"], 202);
+    assert!(phone.hub.revoke(phone.device_id).await.unwrap());
+    let response = routes::api_router(phone.app.state.clone())
+        .oneshot(Request::get(&desktop).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn localhost_preview_is_only_mounted_for_devices() {
     let mut device = declared_device().await;
     let path = "/rpc/localhost-preview";
@@ -371,6 +436,14 @@ async fn endpoints_off_the_allowlist_are_forbidden_and_never_run() {
         ("GET", "/rpc/filesystem/cwd"),
         ("POST", "/rpc/developer/worktree-cleanup"),
         ("POST", "/rpc/mobile/pairing-offer"),
+        (
+            "GET",
+            "/rpc/mobile/screen/00000000-0000-0000-0000-000000000000",
+        ),
+        (
+            "PUT",
+            "/rpc/mobile/screen/00000000-0000-0000-0000-000000000000",
+        ),
         ("POST", "/rpc/events/ui"),
         ("POST", "/v1/projects"),
         ("GET", "/rpc/filesystem/workspace-entries"),

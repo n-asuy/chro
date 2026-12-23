@@ -97,7 +97,6 @@ impl AppState {
     }
 
     /// The hub if it is running now, without waiting for a startup.
-    #[cfg(test)]
     pub(crate) fn mobile(&self) -> Option<Arc<MobileHub>> {
         match &*self.mobile.borrow() {
             MobileStatus::Running(hub) => Some(Arc::clone(hub)),

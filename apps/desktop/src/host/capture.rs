@@ -78,6 +78,7 @@ impl ScreenCapture {
             let (display_id, scale, rect) = target;
             let screen = ScreenInfo {
                 display_id,
+                preview: false,
                 scale,
                 excluded: self.excluded.borrow().clone(),
             };
@@ -97,6 +98,46 @@ impl ScreenCapture {
             let _ = region;
             Box::pin(futures::future::ready(Err(HostError::Unsupported)))
         }
+    }
+
+    /// The first screen is the menu-bar display. Pin it for this consent
+    /// period so moving the key window never shares another display.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn preview(&self) -> Result<ui_core::host::ScreenPreview, HostError> {
+        if !Self::supported() {
+            return Err(HostError::Unsupported);
+        }
+        if !crate::host::edge::native::screen_access(true) {
+            return Err(HostError::Denied);
+        }
+        let main = platform::screens()
+            .map_err(|e| HostError::Io(e.to_string()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| HostError::Io("no display".into()))?;
+        let rect = PickedRect {
+            x: 0.,
+            y: 0.,
+            width: main.bounds.width.into(),
+            height: main.bounds.height.into(),
+        };
+        let screen = ScreenInfo {
+            display_id: main.id.0 as u32,
+            scale: f64::from(main.scale).min(1600. / rect.width.max(rect.height)),
+            excluded: self.excluded.borrow().clone(),
+            preview: true,
+        };
+        Ok(Box::new(move || {
+            let screen = screen.clone();
+            Box::pin(async move {
+                if !crate::host::edge::native::screen_access(false) {
+                    return Err(HostError::Denied);
+                }
+                platform::screenshot(screen, rect)
+                    .await
+                    .map_err(|e| HostError::Io(e.to_string()))
+            })
+        }))
     }
 
     /// Cover the screen under the pointer with `ns_window`, above the menu
@@ -122,6 +163,7 @@ struct PickedRect {
 #[derive(Clone, Debug)]
 struct ScreenInfo {
     display_id: u32,
+    preview: bool,
     scale: f64,
     excluded: Vec<u32>,
 }
@@ -284,8 +326,26 @@ mod platform {
             .unwrap_or_else(|| "unknown error".into())
     }
 
-    fn png(image: &CGImage) -> Result<Vec<u8>> {
+    fn encode(image: &CGImage, preview: bool) -> Result<Vec<u8>> {
         let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+        if preview {
+            // Keep text readable but retry a noisy frame at a lower quality if needed.
+            for quality in [0.80, 0.55, 0.35] {
+                let factor = NSNumber::new_f64(quality);
+                let properties = NSDictionary::from_slices(
+                    &[unsafe { objc2_app_kit::NSImageCompressionFactor }],
+                    &[factor.as_ref() as &objc2::runtime::AnyObject],
+                );
+                let data = unsafe {
+                    rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
+                }
+                .ok_or_else(|| anyhow!("encode the screen frame"))?;
+                if data.len() <= 2 * 1024 * 1024 {
+                    return Ok(data.to_vec());
+                }
+            }
+            return Err(anyhow!("screen frame exceeds the mobile limit"));
+        }
         let data = unsafe {
             rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
         }
@@ -293,7 +353,7 @@ mod platform {
         Ok(data.to_vec())
     }
 
-    /// The PNG of `rect` on the screen, without the excluded windows.
+    /// A single frame of `rect` on the screen, without the excluded windows.
     pub async fn screenshot(screen: ScreenInfo, rect: PickedRect) -> Result<Vec<u8>> {
         let rx = start_screenshot(screen, rect);
         rx.await
@@ -346,13 +406,13 @@ mod platform {
                         ));
                         config.setWidth(width);
                         config.setHeight(height);
-                        config.setShowsCursor(false);
+                        config.setShowsCursor(screen.preview);
                     }
                     let done = {
                         let reply = reply.clone();
                         RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
                             let result = match unsafe { image.as_ref() } {
-                                Some(image) => png(image),
+                                Some(image) => encode(image, screen.preview),
                                 None => Err(anyhow!("capture the region: {}", error_text(error))),
                             };
                             answer(&reply, result);

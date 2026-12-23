@@ -16,7 +16,7 @@ pub enum Tab {
     /// The session list.
     #[default]
     Sessions,
-    /// The attention pager.
+    /// Questions waiting and unread results.
     Inbox,
     /// Scheduled automations.
     Automations,

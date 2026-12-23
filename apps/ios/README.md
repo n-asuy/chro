@@ -37,6 +37,27 @@ Attach adds a PNG to the current draft without sending it. The editor's
 image viewer offers sharing and saving without attaching to a conversation.
 In a run diff, use Before and After or Split to compare image revisions.
 
+### View the Mac screen
+
+On macOS 14 or later, open Chro → Settings → Mobile. Find the paired
+iPhone and select **Share screen for 15 min**. Confirm the phone name and
+grant macOS Screen Recording permission if prompted. If macOS asks you to
+reopen Chro, do so and share again. The selected phone can see the whole
+primary display, including other apps and notifications. Close sensitive
+windows before confirming.
+
+On iPhone, open the dock, tap the monitor next to the globe and select
+**View Mac screen**. Use the zoom buttons and drag to read details. Tap
+the percentage to fit the display. The viewer has no input or audio channel.
+The desktop sends individual JPEGs on demand over the paired connection,
+so the refresh rate depends on screen capture and network latency.
+
+Going back or leaving the iPhone app clears the viewer. The phone can
+request frames again until the 15 minutes expire. Use **Stop sharing**
+in the Mac banner or Mobile settings to end access immediately. Closing
+the Mac window that granted access also ends the session. Sharing is off
+when Chro restarts.
+
 ### Preview a desktop development server
 
 Start a trusted HTTP development server on 127.0.0.1 and launch the desktop

@@ -1,0 +1,21 @@
+#!/bin/sh
+# The Spark driver checks SSH dependencies with a local fetch. Only accept
+# already cached commits here. Never execute a Cargo command on this Mac.
+set -eu
+case "$*" in
+    'fetch --quiet --locked'|'fetch --quiet') ;;
+    *) echo "Local Cargo blocked" >&2; exit 2 ;;
+esac
+for rev in $(sed -n 's|^source = "git+ssh://.*#\([0-9a-f]*\)"$|\1|p' Cargo.lock | sort -u); do
+    cached=false
+    for db in "${CARGO_HOME:-$HOME/.cargo}"/git/db/vorpal-*; do
+        if git --git-dir="$db" cat-file -e "$rev^{commit}" 2>/dev/null; then
+            cached=true
+            break
+        fi
+    done
+    if ! "$cached"; then
+        echo "Missing cached SSH dependency $rev" >&2
+        exit 1
+    fi
+done

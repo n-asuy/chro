@@ -1,7 +1,7 @@
 //! How a conversation is laid out: user turns, the steps timelines inside them,
 //! and how each tool call reads (desktop: conversation-view.tsx).
 use crate::services::conversation::{question, Entry, EntryKind, McpPrompt, Question, ToolUse};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use log_types::{ActionType, CommandExitStatus, FileChange, TodoItem, ToolStatus};
 use regex::Regex;
 use serde_json::Value;
@@ -19,6 +19,22 @@ pub struct Turn {
     pub last_assistant: Option<String>,
     /// When the final message was written: its own time, else the prompt's.
     pub reply_time: Option<DateTime<Utc>>,
+}
+
+impl Turn {
+    /// The run the turn is; None for one the phone shows before its run exists.
+    pub fn run_id(&self) -> Option<&str> {
+        let first = match self.segments.first() {
+            Some(Segment::Entry(entry)) => Some(entry),
+            Some(Segment::Steps(steps)) => steps.entries.first(),
+            None => None,
+        };
+        self.prompt
+            .as_ref()
+            .or(first)
+            .map(|entry| entry.run_id.as_str())
+            .filter(|run| !run.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +79,7 @@ pub fn turns(entries: &[Entry], approval_on_card: Option<&str>) -> Vec<Turn> {
     let mut groups: Vec<(Option<&Entry>, Vec<&Entry>)> = Vec::new();
     let mut prompt_open = false;
     for entry in entries {
-        if matches!(entry.kind, EntryKind::User(_)) {
+        if entry.kind.opens_turn() {
             groups.push((Some(entry), Vec::new()));
             prompt_open = true;
         } else if prompt_open {
@@ -238,6 +254,41 @@ pub fn strip_markdown_markers(line: &str) -> String {
 /// The message actions wait until the turn has finished.
 pub fn shows_message_actions(turn_index: usize, turn_count: usize, is_running: bool) -> bool {
     !(is_running && turn_index + 1 == turn_count)
+}
+
+/// How long the running turn has been at it: `1:54`, `1:02:03`.
+pub fn working_time(elapsed: TimeDelta) -> String {
+    let (hours, minutes, seconds) = clock(elapsed);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// How long a finished turn took: `Worked for 7m 56s`.
+pub fn worked_for(elapsed: TimeDelta) -> String {
+    let (hours, minutes, seconds) = clock(elapsed);
+    match (hours, minutes) {
+        (0, 0) => format!("Worked for {seconds}s"),
+        (0, _) => format!("Worked for {minutes}m {seconds}s"),
+        _ => format!("Worked for {hours}h {minutes}m"),
+    }
+}
+
+/// Whole hours, minutes and seconds; a phone clock behind the desktop's reads zero.
+fn clock(elapsed: TimeDelta) -> (i64, i64, i64) {
+    let seconds = elapsed.num_seconds().max(0);
+    (seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/// A delegation report's headline and the reports under it.
+pub fn report_parts(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text.split_once('\n') {
+        Some((headline, body)) => (headline.trim_end(), body.trim_start()),
+        None => (text, ""),
+    }
 }
 
 /// The "Run with <model> reasoning effort: <effort>" system line.
@@ -814,6 +865,33 @@ mod tests {
             },
             status,
         )
+    }
+
+    #[test]
+    fn times_read_as_a_clock_while_working_and_in_words_once_done() {
+        let seconds = TimeDelta::seconds;
+        assert_eq!(working_time(seconds(0)), "0:00");
+        assert_eq!(working_time(seconds(114)), "1:54");
+        assert_eq!(working_time(seconds(3723)), "1:02:03");
+        assert_eq!(working_time(seconds(-3)), "0:00", "the clocks differ");
+        assert_eq!(worked_for(seconds(9)), "Worked for 9s");
+        assert_eq!(worked_for(seconds(476)), "Worked for 7m 56s");
+        assert_eq!(worked_for(seconds(3723)), "Worked for 1h 2m");
+    }
+
+    #[test]
+    fn a_report_opens_a_turn_and_splits_into_its_headline_and_body() {
+        let entries = [
+            entry("a", EntryKind::User("Go".into())),
+            entry("r", EntryKind::DelegationReport("Done.\n\nTask one".into())),
+            entry("b", EntryKind::Assistant("Merged.".into())),
+        ];
+        let turns = turns(&entries, None);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].id, "r");
+        assert_eq!(turns[1].last_assistant.as_deref(), Some("b"));
+        assert_eq!(report_parts("Done.\n\nTask one"), ("Done.", "Task one"));
+        assert_eq!(report_parts("Done."), ("Done.", ""));
     }
 
     #[test]

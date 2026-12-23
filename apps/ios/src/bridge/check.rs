@@ -27,6 +27,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeCheck {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    Screen,
     Web,
     Diagram,
     Artifact,
@@ -38,6 +40,8 @@ pub enum BridgeCheck {
 impl BridgeCheck {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            "screen" => Self::Screen,
             "web" => Self::Web,
             "diagram" => Self::Diagram,
             "artifact" => Self::Artifact,
@@ -53,6 +57,10 @@ impl BridgeCheck {
 pub fn run(check: BridgeCheck, shell: &Shell, window: &mut Window, cx: &mut App) {
     let sheets = shell.sheets.clone();
     let view: AnyView = match check {
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        BridgeCheck::Screen => cx
+            .new(|cx| crate::screens::dock::screen::Viewer::check(sheets.clone(), cx))
+            .into(),
         BridgeCheck::Web => cx
             .new(|cx| WebCheck::new(sheets.clone(), window, cx))
             .into(),

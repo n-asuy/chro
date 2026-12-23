@@ -372,6 +372,7 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(POST, "/rpc/automations/:id/run", Automations),
     allow(POST, "/rpc/automations/:id/read", Automations),
     // System.
+    allow(GET, "/rpc/screen-frame", System),
     allow(GET, "/rpc/localhost-preview", Editor),
     allow(GET, "/rpc/cli-status", System),
     allow(GET, "/rpc/executor/install-status", System),

@@ -1,7 +1,7 @@
-//! The session screen (desktop: single-agent-session.tsx): the header with the
-//! title, find and the right panel, the branch chip, the conversation with its
-//! prompts pinned while their replies scroll, and under it the notices, the
-//! pending approval and the composer row.
+//! The session screen (desktop: single-agent-session.tsx): the conversation
+//! over the whole screen with its prompts pinned while their replies scroll,
+//! and floating over it the header, and at the bottom the notices, the pending
+//! approval, the branch and references chips and the composer.
 mod approvals;
 pub mod artifact;
 mod colors;
@@ -16,6 +16,7 @@ mod notices;
 pub mod prompt_content;
 pub mod question_flow;
 mod queue;
+mod relations;
 mod rows;
 mod sheets;
 
@@ -27,14 +28,17 @@ use crate::services::composer::{ComposedMessage, Delivery};
 use crate::services::conversation::cloud_result::CloudResult;
 use crate::services::conversation::links::LinkScope;
 use crate::services::conversation::{
-    ApprovalResponse, ConflictBanner, ConversationFeed, ConversationService, Entry, EntryKind,
-    History, OriginHistory, PendingApproval, PendingFollowUp, SessionConversation, SessionFacts,
+    ApprovalResponse, BranchPoint, ConflictBanner, ConversationFeed, ConversationService, Entry,
+    EntryKind, History, PendingApproval, PendingFollowUp, Reference, Relation, RunTime,
+    SessionConversation, SessionFacts,
 };
+use crate::services::sessions::ARCHIVED_STATUS;
 use crate::shell::{Shell, Toast, DEFAULT_DURATION};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::ui::elevation::glass;
 use crate::ui::text_input::TextInput;
 use crate::ui::{icon, Action};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use domain_rules::flags::Flag;
 use gpui::{
     div, list, prelude::*, px, AnyView, App, Context, Entity, FollowMode, Global, IntoElement,
@@ -44,14 +48,20 @@ use gpui::{
 use layout::{Segment, Steps};
 use media::{SessionMedia, Viewer};
 use question_flow::QuestionFlow;
+use relations::Relative;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 /// What Back does: the workspace's navigator pops this screen.
 pub type OnBack = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Rows the list draws beyond the viewport, so a fling does not outrun layout.
 const OVERDRAW: f32 = 800.;
+/// How far the page's fade reaches below the header and above the composer.
+const FADE: f32 = 24.;
+/// How long the rail of past prompts stays once scrolling stops.
+const RAIL_LINGER: Duration = Duration::from_millis(1200);
 
 /// One row of the conversation list.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +70,8 @@ pub enum Row {
     HistoryLoader,
     /// A turn's prompt card; an inherited one belongs to the session this one continues.
     Prompt { entry: Entry, inherited: bool },
+    /// Delegated sessions reported back; it opens a turn as a prompt does.
+    Report { entry: Entry, text: String },
     /// Assistant text, a system or error message; `actions` on a turn's final reply.
     Entry {
         entry: Entry,
@@ -70,21 +82,31 @@ pub enum Row {
         /// The approval the card under the conversation answers.
         dialog: Option<String>,
     },
-    /// A digest continuation: the source's last prompt and reply, muted.
-    Digest {
-        user: Option<String>,
-        assistant: Option<String>,
+    /// Where a continued session branched off; its own turns follow.
+    ForkPoint { point: BranchPoint, title: String },
+    /// The sessions a turn delegated.
+    Delegated {
+        key: String,
+        sessions: Vec<Relative>,
     },
-    /// The boundary above a continued session's own turns.
-    ForkBoundary { source_id: String, title: String },
+    /// The session that delegated this one, or one that branched off after
+    /// the turn above.
+    Related {
+        key: String,
+        relation: Relation,
+        id: String,
+        title: String,
+    },
     /// The space under the last turn.
     Foot,
 }
 
-/// The time, Copy and "Continue in a new session from here" of a turn's final reply.
+/// The turn's times, Copy and "Continue in a new session from here" of a turn's final reply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessageActions {
     pub time: Option<DateTime<Utc>>,
+    /// How long the turn's run took, once it has finished.
+    pub worked: Option<TimeDelta>,
     pub copy: String,
     /// The run a continuation from this turn anchors at; None for an inherited turn.
     pub continue_run: Option<String>,
@@ -95,19 +117,42 @@ impl Row {
     pub fn key(&self) -> &str {
         match self {
             Self::HistoryLoader => "history-loader",
-            Self::Prompt { entry, .. } | Self::Entry { entry, .. } => &entry.id,
+            Self::Prompt { entry, .. } | Self::Report { entry, .. } | Self::Entry { entry, .. } => {
+                &entry.id
+            }
             Self::Steps { steps, .. } => &steps.id,
-            Self::Digest { .. } => "origin-digest",
-            Self::ForkBoundary { .. } => "fork-boundary",
+            Self::ForkPoint { .. } => "fork-point",
+            Self::Delegated { key, .. } | Self::Related { key, .. } => key,
             Self::Foot => "foot",
+        }
+    }
+
+    /// The row a turn begins with.
+    fn opens_turn(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Report { .. })
+    }
+
+    /// The row the session's own turn of `run_id` begins with.
+    fn opens_run(&self, run_id: &str) -> bool {
+        match self {
+            Self::Prompt {
+                entry,
+                inherited: false,
+            }
+            | Self::Report { entry, .. } => entry.run_id == run_id,
+            _ => false,
         }
     }
 }
 
 /// The rows of `conversation`, and for each the row of its turn's prompt: the
-/// history loader, the turns the session continues (or their digest) above the
-/// fork boundary, then the session's own turns.
-pub fn build_rows(conversation: &SessionConversation) -> (Vec<Row>, Vec<Option<usize>>) {
+/// history loader, the turns carried over from the source, the point the session
+/// branched off, then its own turns with the sessions they delegated and
+/// those that continue from them.
+pub fn build_rows(
+    conversation: &SessionConversation,
+    relatives: &[Relative],
+) -> (Vec<Row>, Vec<Option<usize>>) {
     let approval_on_card = match &conversation.pending_approval {
         Some(PendingApproval::Mcp { approval_id, .. }) => Some(approval_id.as_str()),
         _ => None,
@@ -122,67 +167,62 @@ pub fn build_rows(conversation: &SessionConversation) -> (Vec<Row>, Vec<Option<u
         rows.push(Row::HistoryLoader);
         prompts.push(None);
     }
+    for delegator in relations::with(relatives, Relation::DelegatedFrom) {
+        rows.push(related_row(delegator));
+        prompts.push(None);
+    }
     if let Some(origin) = &conversation.continuation {
-        match &origin.history {
-            OriginHistory::Native(inherited) => {
-                for turn in layout::turns(inherited, None) {
-                    push_turn(&mut rows, &mut prompts, turn, true, true, &dialog);
-                }
-            }
-            OriginHistory::Digest { user, assistant } => {
-                rows.push(Row::Digest {
-                    user: user.clone(),
-                    assistant: assistant.clone(),
-                });
-                prompts.push(None);
-            }
+        for turn in layout::turns(&origin.inherited, None) {
+            push_turn(
+                &mut rows,
+                &mut prompts,
+                turn,
+                true,
+                true,
+                &dialog,
+                &conversation.run_times,
+                &[],
+            );
         }
-        rows.push(Row::ForkBoundary {
-            source_id: origin.source_session_id.clone(),
-            title: origin.link_title().to_owned(),
-        });
+        let point = origin.point.clone();
+        let title = relations::with(relatives, Relation::ContinuedFrom)
+            .find(|source| source.id == point.source_session_id)
+            .map(|source| source.title.clone())
+            .or_else(|| point.source_title.clone())
+            .unwrap_or_else(|| "another session".to_owned());
+        rows.push(Row::ForkPoint { point, title });
         prompts.push(None);
     }
     let turns = layout::turns(&conversation.entries, approval_on_card);
     let count = turns.len();
     for (index, turn) in turns.into_iter().enumerate() {
         let shows_actions = layout::shows_message_actions(index, count, conversation.is_running());
-        push_turn(&mut rows, &mut prompts, turn, shows_actions, false, &dialog);
+        push_turn(
+            &mut rows,
+            &mut prompts,
+            turn,
+            shows_actions,
+            false,
+            &dialog,
+            &conversation.run_times,
+            relatives,
+        );
     }
     rows.push(Row::Foot);
     prompts.push(None);
     (rows, prompts)
 }
 
-/// Turns an Inbox session card shows (`crates/shell/src/inbox.rs::CARD_CONVERSATION_TURNS`).
-pub const CARD_CONVERSATION_TURNS: usize = 2;
-
-/// Tail rows for an embedded Inbox card: the session's last two turns, keeping
-/// streaming output and pending approvals live without loading earlier history.
-pub fn build_card_rows(conversation: &SessionConversation) -> (Vec<Row>, Vec<Option<usize>>) {
-    let approval_on_card = match &conversation.pending_approval {
-        Some(PendingApproval::Mcp { approval_id, .. }) => Some(approval_id.as_str()),
-        _ => None,
-    };
-    let dialog = conversation
-        .pending_approval
-        .as_ref()
-        .map(|a| a.approval_id().to_owned());
-    let mut rows = Vec::new();
-    let mut prompts = Vec::new();
-    let all_turns = layout::turns(&conversation.entries, approval_on_card);
-    let skip = all_turns.len().saturating_sub(CARD_CONVERSATION_TURNS);
-    let tail: Vec<_> = all_turns.into_iter().skip(skip).collect();
-    let count = tail.len();
-    for (index, turn) in tail.into_iter().enumerate() {
-        let shows_actions = layout::shows_message_actions(index, count, conversation.is_running());
-        push_turn(&mut rows, &mut prompts, turn, shows_actions, false, &dialog);
+fn related_row(session: &Relative) -> Row {
+    Row::Related {
+        key: format!("related:{}", session.id),
+        relation: session.relation,
+        id: session.id.clone(),
+        title: session.title.clone(),
     }
-    rows.push(Row::Foot);
-    prompts.push(None);
-    (rows, prompts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_turn(
     rows: &mut Vec<Row>,
     prompts: &mut Vec<Option<usize>>,
@@ -190,16 +230,46 @@ fn push_turn(
     shows_actions: bool,
     inherited: bool,
     dialog: &Option<String>,
+    run_times: &HashMap<String, RunTime>,
+    relatives: &[Relative],
 ) {
-    let prompt_row = turn.prompt.as_ref().map(|_| rows.len());
+    let run = turn.run_id().map(str::to_owned);
+    let delegated = run
+        .as_ref()
+        .and_then(|run| run_times.get(run))
+        .map(|time| relations::delegated_during(relatives, time))
+        .unwrap_or_default();
+    let delegated_at = relations::delegated_position(&turn, &delegated);
+    let mut delegated = (!delegated.is_empty()).then(|| Row::Delegated {
+        key: format!("delegated:{}", run.as_deref().unwrap_or_default()),
+        sessions: delegated,
+    });
+    // A report is not pinned over its turn: only the user's own words are.
+    let mut prompt_row = None;
     if let Some(prompt) = turn.prompt {
-        rows.push(Row::Prompt {
-            entry: prompt,
-            inherited,
+        rows.push(match &prompt.kind {
+            EntryKind::DelegationReport(text) => Row::Report {
+                text: text.clone(),
+                entry: prompt,
+            },
+            _ => {
+                prompt_row = Some(rows.len());
+                Row::Prompt {
+                    entry: prompt,
+                    inherited,
+                }
+            }
         });
         prompts.push(prompt_row);
     }
-    for segment in turn.segments {
+    let segments = turn.segments.into_iter().enumerate();
+    for (index, segment) in segments {
+        if index == delegated_at {
+            if let Some(row) = delegated.take() {
+                rows.push(row);
+                prompts.push(prompt_row);
+            }
+        }
         rows.push(match segment {
             Segment::Steps(steps) => Row::Steps {
                 steps,
@@ -210,6 +280,7 @@ fn push_turn(
                     && turn.last_assistant.as_deref() == Some(entry.id.as_str()))
                 .then(|| MessageActions {
                     time: turn.reply_time,
+                    worked: run_times.get(&entry.run_id).and_then(RunTime::worked),
                     copy: entry
                         .kind
                         .assistant_content()
@@ -221,6 +292,13 @@ fn push_turn(
                 Row::Entry { entry, actions }
             }
         });
+        prompts.push(prompt_row);
+    }
+    let continued = relations::with(relatives, Relation::ContinuedIn)
+        .filter(|session| run.is_some() && session.fork.as_ref().map(|f| &f.run_id) == run.as_ref())
+        .map(related_row);
+    for row in delegated.into_iter().chain(continued) {
+        rows.push(row);
         prompts.push(prompt_row);
     }
 }
@@ -240,9 +318,13 @@ struct SessionMemory {
     steps_open: HashMap<String, bool>,
     tools_open: HashSet<String>,
     prompts_open: HashSet<String>,
+    /// Turns whose delegated sessions are folded away.
+    delegations_closed: HashSet<String>,
     queue_collapsed: bool,
     pending: Option<PendingFollowUp>,
     position: Option<ReadingPosition>,
+    /// The turn another session's screen asks the next visit to open at.
+    open_at: Option<String>,
     last: Option<SessionConversation>,
 }
 
@@ -282,6 +364,10 @@ pub struct SessionScreen {
     /// What the streams say; `shown()` is what the screen shows.
     streamed: SessionConversation,
     pending: Option<PendingFollowUp>,
+    /// The related sessions as they stand now.
+    relatives: Vec<Relative>,
+    /// Those of them the session list holds.
+    held_relatives: HashSet<String>,
     rows: Vec<Row>,
     /// For each row, the row of its turn's prompt.
     prompt_rows: Vec<Option<usize>>,
@@ -323,8 +409,10 @@ pub struct SessionScreen {
     runs_synced_on_visit: bool,
     /// Whether the session had an active turn on the previous update.
     was_running: bool,
-    /// Embedded inside Inbox: hides outer header/branch row and limits transcript to last 2 turns.
-    card_mode: bool,
+    /// How much of the bottom the floating prompt area covers, as last laid out.
+    covered_bottom: Pixels,
+    /// The rail of past prompts shows until this ends: the list was just scrolled.
+    rail_shown: Option<Task<()>>,
     _watch: Task<()>,
     _tasks: Vec<Task<()>>,
 }
@@ -333,25 +421,6 @@ impl SessionScreen {
     pub fn new(
         session_id: String,
         context: SessionContext,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::build(session_id, context, false, window, cx)
-    }
-
-    pub fn new_card(
-        session_id: String,
-        context: SessionContext,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::build(session_id, context, true, window, cx)
-    }
-
-    fn build(
-        session_id: String,
-        context: SessionContext,
-        card_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -427,6 +496,10 @@ impl SessionScreen {
 
         let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
+        let scrolled = cx.entity().downgrade();
+        list.set_scroll_handler(move |_, _, cx| {
+            scrolled.update(cx, |this, cx| this.show_rail(cx)).ok();
+        });
         let feed = service.open(&session_id);
         let initial_feed = feed.current();
         let runs_synced_on_visit = initial_feed.is_loaded;
@@ -443,7 +516,8 @@ impl SessionScreen {
         composer.update(cx, |model, cx| {
             model.set_running(streamed.is_running() || summary_running, cx)
         });
-        let restore = if card_mode || is_active_turn {
+        let open_at = memory.open_at.take();
+        let restore = if is_active_turn {
             memory.position = None;
             None
         } else {
@@ -486,6 +560,8 @@ impl SessionScreen {
             feed: Some(feed),
             streamed,
             pending,
+            relatives: Vec::new(),
+            held_relatives: HashSet::new(),
             rows: Vec::new(),
             prompt_rows: Vec::new(),
             list,
@@ -514,25 +590,29 @@ impl SessionScreen {
             cloud_read: None,
             runs_synced_on_visit,
             was_running: is_active_turn,
-            card_mode,
+            covered_bottom: px(0.),
+            rail_shown: None,
             _watch: watch,
             _tasks: Vec::new(),
         };
         screen.sync_rows(cx);
         screen.adopt_project(cx);
-        if !card_mode {
-            let launch = crate::launch::LaunchOptions::current();
-            if let Some(query) = launch.find.filter(|_| {
-                launch.focused_session_id.as_deref() == Some(screen.session_id.as_str())
-            }) {
-                screen.toggle_find(window, cx);
-                if let Some(find) = &screen.find {
-                    find.input
-                        .update(cx, |input, cx| input.set_content(query.clone(), cx));
-                }
-                screen.find_query = Some(query);
-                screen.reveal_pending = true;
+        if let Some(run_id) = open_at {
+            screen.restore = None;
+            screen.jump_to_earlier_run(run_id, cx);
+        }
+        let launch = crate::launch::LaunchOptions::current();
+        if let Some(query) = launch
+            .find
+            .filter(|_| launch.focused_session_id.as_deref() == Some(screen.session_id.as_str()))
+        {
+            screen.toggle_find(window, cx);
+            if let Some(find) = &screen.find {
+                find.input
+                    .update(cx, |input, cx| input.set_content(query.clone(), cx));
             }
+            screen.find_query = Some(query);
+            screen.reveal_pending = true;
         }
         screen
     }
@@ -544,17 +624,15 @@ impl SessionScreen {
         memory.composer = Some(self.composer.clone());
         memory.pending = self.pending.take();
         memory.last = Some(self.streamed.clone());
-        if !self.card_mode {
-            memory.position = (!self.list.is_following_tail())
-                .then(|| {
-                    let top = self.list.logical_scroll_top();
-                    self.rows.get(top.item_ix).map(|row| ReadingPosition {
-                        key: row.key().to_owned(),
-                        offset: top.offset_in_item,
-                    })
+        memory.position = (!self.list.is_following_tail())
+            .then(|| {
+                let top = self.list.logical_scroll_top();
+                self.rows.get(top.item_ix).map(|row| ReadingPosition {
+                    key: row.key().to_owned(),
+                    offset: top.offset_in_item,
                 })
-                .flatten();
-        }
+            })
+            .flatten();
         self.feed = None;
         if let Some(media) = &self.media {
             media.forget();
@@ -676,7 +754,11 @@ impl SessionScreen {
     }
 
     fn on_workspace_changed(&mut self, cx: &mut Context<Self>) {
+        self.reread_gone_relatives(cx);
         if self.runs_synced_on_visit {
+            if self.read_relatives(cx) != self.relatives {
+                self.sync_rows(cx);
+            }
             return;
         }
         let shown = self.effective_shown(cx);
@@ -717,6 +799,9 @@ impl SessionScreen {
                 }
             }
             _ => self.question = None,
+        }
+        if incoming.references != self.streamed.references {
+            self.follow_delegated(&incoming.references, cx);
         }
         self.streamed = incoming;
         let shown = self.effective_shown(cx);
@@ -819,6 +904,72 @@ impl SessionScreen {
         }
     }
 
+    /// Opens another session at the turn of `run_id`.
+    fn open_session_at(
+        &mut self,
+        id: String,
+        run_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.default_global::<SessionMemories>()
+            .0
+            .entry(id.clone())
+            .or_default()
+            .open_at = run_id;
+        self.open_session(id, window, cx);
+    }
+
+    /// The related sessions: the references as read, with what the session
+    /// list says of them now.
+    fn read_relatives(&self, cx: &App) -> Vec<Relative> {
+        let workspace = self.workspace.upgrade();
+        let held = workspace.iter().flat_map(|w| w.read(cx).held());
+        relations::relatives(&self.session_id, &self.streamed.references, held)
+    }
+
+    /// A related session that left the session list was archived or deleted:
+    /// the references say what it is now.
+    fn reread_gone_relatives(&mut self, cx: &App) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let related: HashSet<&str> = self.relatives.iter().map(|r| r.id.as_str()).collect();
+        let held: HashSet<String> = workspace
+            .read(cx)
+            .held()
+            .filter(|s| related.contains(s.id.as_str()))
+            .map(|s| s.id.clone())
+            .collect();
+        let gone = !self.held_relatives.is_subset(&held);
+        self.held_relatives = held;
+        if let Some(feed) = self.feed.as_ref().filter(|_| gone) {
+            feed.reload_references();
+        }
+    }
+
+    /// Keeps the delegated sessions in the held list, so each one's state is
+    /// followed from here on. Archived ones no longer change.
+    fn follow_delegated(&self, references: &[Reference], cx: &mut Context<Self>) {
+        let ids: Vec<String> = references
+            .iter()
+            .filter_map(|reference| match reference {
+                Reference::Session {
+                    session,
+                    relation: Relation::DelegatedTo,
+                    ..
+                } if session.status != ARCHIVED_STATUS => Some(session.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(workspace) = self.workspace.upgrade().filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        let sessions = workspace.read(cx).services.sessions.clone();
+        cx.spawn(async move |_, _| sessions.hold(&ids).await)
+            .detach();
+    }
+
     /// Asks the desktop which of `paths` exist (the Refs sheet's paths).
     fn request_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         if let Some(media) = self.media.clone() {
@@ -838,11 +989,8 @@ impl SessionScreen {
     /// while changed rows are measured again.
     fn sync_rows(&mut self, cx: &App) {
         let shown = self.effective_shown(cx);
-        let (rows, prompts) = if self.card_mode {
-            build_card_rows(&shown)
-        } else {
-            build_rows(&shown)
-        };
+        self.relatives = self.read_relatives(cx);
+        let (rows, prompts) = build_rows(&shown, &self.relatives);
         let was_following = self.list.is_following_tail();
         let top = self.list.logical_scroll_top();
         let anchor_after_loader =
@@ -881,30 +1029,35 @@ impl SessionScreen {
                 self.list.remeasure_items(new_ix..new_ix + 1);
             }
         }
+        // The first row holds the space under the header.
+        let first = |rows: &[Row]| rows.first().map(|row| row.key().to_owned());
+        let first_changed = first(&self.rows) != first(&rows);
+        let was_first = first(&self.rows)
+            .filter(|_| first_changed)
+            .and_then(|key| rows.iter().position(|row| row.key() == key));
         self.rows = rows;
         self.prompt_rows = prompts;
+        if first_changed {
+            for index in was_first.into_iter().chain([0]) {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
 
         if let Some(target_run) = &self.pending_jump_run {
-            if let Some(index) = self.rows.iter().position(
-                |r| matches!(r, Row::Prompt { entry, inherited: false } if entry.run_id == *target_run),
-            ) {
-                self.list.pause_following_tail();
-                self.list.scroll_to(ListOffset {
-                    item_ix: index,
-                    offset_in_item: px(0.),
-                });
-                self.pending_jump_run = None;
+            if let Some(index) = self.rows.iter().position(|r| r.opens_run(target_run)) {
+                self.land_on(index);
+                // A turn kept from the last visit may leave until its log
+                // arrives: it is landed on again until everything has.
+                if !self.is_loading_earlier {
+                    self.pending_jump_run = None;
+                }
                 self.restore = None;
                 return;
             }
         }
         if let Some(first_key) = anchor_after_loader.filter(|_| new_end > old_end) {
             if let Some(index) = self.rows.iter().position(|r| r.key() == first_key) {
-                self.list.pause_following_tail();
-                self.list.scroll_to(ListOffset {
-                    item_ix: index.saturating_sub(1),
-                    offset_in_item: px(0.),
-                });
+                self.land_on(index.saturating_sub(1));
             }
         }
         if let Some(position) = &self.restore {
@@ -1164,36 +1317,101 @@ impl SessionScreen {
     pub(super) fn jump_to(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(index) = self.rows.iter().position(|r| r.key() == key) {
             self.pending_jump_run = None;
-            self.list.pause_following_tail();
-            self.list.scroll_to(ListOffset {
-                item_ix: index,
-                offset_in_item: px(0.),
-            });
+            self.land_on(index);
             cx.notify();
         }
     }
 
+    /// How much of the top the floating header covers.
+    fn covered_top(&self) -> Pixels {
+        px(header::HEIGHT)
+    }
+
+    /// Scrolls `row` to the header's lower edge. The list scrolls by its own
+    /// top, so the row lands below it, at a negative offset, until
+    /// `settle_landing` can say which earlier row is there.
+    fn land_on(&mut self, row: usize) {
+        self.list.pause_following_tail();
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            // The first row holds the space under the header itself.
+            offset_in_item: if row == 0 {
+                px(0.)
+            } else {
+                -self.covered_top()
+            },
+        });
+    }
+
+    /// Names the place `land_on` scrolled to by the row at the list's top,
+    /// once the rows above the landing are measured. False until then.
+    fn settle_landing(&mut self) -> bool {
+        let top = self.list.logical_scroll_top();
+        if top.offset_in_item >= px(0.) {
+            return true;
+        }
+        let (mut row, mut above) = (top.item_ix, -top.offset_in_item);
+        while above > px(0.) && row > 0 {
+            let Some(height) = self.measured_height(row - 1) else {
+                return false;
+            };
+            row -= 1;
+            above -= height;
+        }
+        self.list.scroll_to(ListOffset {
+            item_ix: row,
+            offset_in_item: (-above).max(px(0.)),
+        });
+        true
+    }
+
+    fn measured_height(&self, row: usize) -> Option<Pixels> {
+        self.list
+            .measured_heights(row..row + 1)
+            .first()
+            .copied()
+            .flatten()
+    }
+
+    /// The row at the header's lower edge: the first one the reader sees.
+    fn first_visible_row(&self) -> usize {
+        let top = self.list.logical_scroll_top();
+        let mut bottom = -top.offset_in_item;
+        for row in top.item_ix..self.rows.len() {
+            let Some(height) = self.measured_height(row) else {
+                return row;
+            };
+            bottom += height;
+            if bottom > self.covered_top() {
+                return row;
+            }
+        }
+        top.item_ix
+    }
+
+    /// The list was scrolled: the rail shows, and leaves once it rests.
+    fn show_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_shown = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RAIL_LINGER).await;
+            this.update(cx, |this, cx| {
+                this.rail_shown = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     /// Loads finished turns back through `run_id` and jumps directly to its prompt.
     pub(super) fn jump_to_earlier_run(&mut self, run_id: String, cx: &mut Context<Self>) {
-        if let Some(index) = self.rows.iter().position(
-            |r| matches!(r, Row::Prompt { entry, inherited: false } if entry.run_id == run_id),
-        ) {
-            self.pending_jump_run = None;
-            self.list.pause_following_tail();
-            self.list.scroll_to(ListOffset {
-                item_ix: index,
-                offset_in_item: px(0.),
-            });
-            cx.notify();
-            return;
-        }
         let Some(feed) = &self.feed else {
             return;
         };
-        self.pending_jump_run = Some(run_id.clone());
+        let load = feed.load_history_through(&run_id);
+        self.pending_jump_run = Some(run_id);
         self.is_loading_earlier = true;
         self.list.pause_following_tail();
-        let load = feed.load_history_through(&run_id);
+        self.sync_rows(cx);
         let task = cx.spawn(async move |this, cx| {
             load.await;
             this.update(cx, |this, cx| {
@@ -1301,9 +1519,12 @@ impl Render for SessionScreen {
         if self.reveal_pending {
             self.reveal_match(cx);
         }
+        if !self.settle_landing() {
+            window.request_animation_frame();
+        }
         if let Some(media) = &self.media {
             let width = f32::from(window.viewport_size().width);
-            media.column.set(width - 2. * rows::GUTTER - 28.);
+            media.column.set(width - 2. * rows::GUTTER);
             media.scale.set(window.scale_factor());
         }
         let shown = self.effective_shown(cx);
@@ -1319,153 +1540,14 @@ impl Render for SessionScreen {
             .flex()
             .flex_col()
             .bg(p.bg)
-            .when(!self.card_mode, |screen| {
-                screen
-                    .child(self.header(&shown, back, window, cx))
-                    .when_some(self.chip_row(&shown, cx), |screen, chips| {
-                        screen.child(chips)
-                    })
-            })
             .child(self.conversation_area(&shown, window, cx))
             .child(self.prompt_area(&shown, window, cx))
+            .child(self.header(&shown, back, cx))
             .children(media::viewer(self, cx))
     }
 }
 
 impl SessionScreen {
-    /// The branch chip: branch → target, diff stats, commits behind. A tap
-    /// opens Source Control; a long press shows the chip's facts. A chat has none.
-    fn chip_row(
-        &self,
-        shown: &SessionConversation,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let p = cx.palette().clone();
-        let colors = colors::ConversationColors::of(cx);
-        let facts = shown.facts.as_ref()?;
-        if self.is_scratch(cx) {
-            return None;
-        }
-        let branch = facts.branch.clone()?;
-        let source_control =
-            self.panels
-                .clone()
-                .zip(self.project_id(cx))
-                .map(|(panels, project)| {
-                    let session = self.session_id.clone();
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        let context = crate::screens::dock::DockContext::new(
-                            project.clone(),
-                            Some(session.clone()),
-                            Some(crate::screens::dock::DockPanel::SourceControl),
-                        );
-                        crate::screens::dock::present(&panels, context, cx);
-                    }
-                });
-        let status = &shown.branch;
-        let target = status.target_branch.clone();
-        let facts_sheet = sheets::BranchFacts {
-            branch: branch.clone(),
-            uses_worktree: shown.uses_worktree,
-            from: target.clone(),
-            short_id: self
-                .session_id
-                .replace('-', "")
-                .chars()
-                .take(8)
-                .collect::<String>()
-                .to_lowercase(),
-        };
-        let shell = self.shell.clone();
-        let chip = div()
-            .id("branch-chip")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .h(px(32.))
-            .px(px(10.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(p.border)
-            .text_style(TextStyle::new(13.))
-            .text_color(p.fg)
-            .overflow_hidden()
-            .child(icon("git-branch", 15., p.fg))
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(branch.clone()),
-            )
-            .when_some(target.filter(|t| *t != branch), |chip, target| {
-                chip.child(div().text_color(p.t300).child("→")).child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_color(p.t200)
-                        .child(target),
-                )
-            })
-            .when(status.additions > 0 || status.deletions > 0, |chip| {
-                chip.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .gap(px(4.))
-                        .text_style(TextStyle::new(12.).mono())
-                        .child(
-                            div()
-                                .text_color(colors.emerald600)
-                                .child(format!("+{}", status.additions)),
-                        )
-                        .child(
-                            div()
-                                .text_color(colors.red500)
-                                .child(format!("-{}", status.deletions)),
-                        ),
-                )
-            })
-            .when(status.commits_behind > 0, |chip| {
-                chip.child(
-                    div()
-                        .flex_none()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(p.bg80)
-                        .text_style(TextStyle::new(11.).weight(500.))
-                        .text_color(p.t300)
-                        .child(format!("↓{}", status.commits_behind)),
-                )
-            })
-            .when_some(source_control, |chip, open| chip.on_click(open))
-            .on_aux_click(move |event, _, cx| {
-                if event.is_secondary() {
-                    let view: AnyView = cx
-                        .new(|_| facts_sheet.clone().with_sheets(shell.sheets.clone()))
-                        .into();
-                    shell
-                        .sheets
-                        .update(cx, |sheets, cx| sheets.present(view, false, cx));
-                }
-            });
-        Some(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .min_h(px(44.))
-                .px(px(16.))
-                .pb(px(2.))
-                .child(chip)
-                .into_any_element(),
-        )
-    }
-
     fn conversation_area(
         &mut self,
         shown: &SessionConversation,
@@ -1495,7 +1577,8 @@ impl SessionScreen {
             this.update(cx, |this, cx| this.render_row(index, window, cx))
                 .unwrap_or_else(|_| div().into_any_element())
         })
-        .size_full();
+        .size_full()
+        .pb((self.covered_bottom - px(FADE)).max(px(0.)));
         let rendered_top = self.list.logical_scroll_top();
         let rendered_following = self.list.is_following_tail();
         let probe_list = self.list.clone();
@@ -1516,7 +1599,12 @@ impl SessionScreen {
         .absolute()
         .size(px(0.));
         let pinned = self.pinned_prompt(window, cx);
-        let nav = self.message_nav(shown, cx);
+        let pinned_height = pinned.as_ref().map_or(px(0.), |(_, height)| *height);
+        let rail = self
+            .rail_shown
+            .is_some()
+            .then(|| self.message_rail(cx))
+            .flatten();
         let find_bar = self.find_bar(shown, window, cx);
         let jump_to_latest = self.jump_to_latest_pill(shown, cx);
         div()
@@ -1526,14 +1614,15 @@ impl SessionScreen {
             .min_h_0()
             .child(rows)
             .child(sync_probe)
-            .when_some(pinned, |area, pinned| area.child(pinned))
-            .when_some(nav, |area, nav| area.child(nav))
+            .child(top_fade(self.covered_top() + pinned_height, cx))
+            .children(pinned.map(|(pinned, _)| pinned))
+            .children(rail)
             .when_some(jump_to_latest, |area, pill| area.child(pill))
             .when_some(find_bar, |area, bar| {
                 area.child(
                     div()
                         .absolute()
-                        .top(px(4.))
+                        .top(self.covered_top() + px(4.))
                         .left(px(12.))
                         .right(px(12.))
                         .child(bar),
@@ -1550,7 +1639,7 @@ impl SessionScreen {
         shown: &SessionConversation,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.card_mode || self.list.is_following_tail() || self.rows.len() <= 2 {
+        if self.list.is_following_tail() || self.rows.len() <= 2 {
             return None;
         }
         let p = cx.palette().clone();
@@ -1567,21 +1656,17 @@ impl SessionScreen {
                 .unwrap_or_else(|| "In Progress…".to_owned())
         });
         let control = match live_label {
-            Some(label) => div()
+            Some(label) => glass(div(), cx)
                 .id("jump-to-latest")
                 .min_h(px(36.))
                 .max_w(px(280.))
                 .px(px(12.))
-                .rounded_full()
-                .bg(p.bg)
-                .border_1()
-                .border_color(colors::alpha(p.primary, 0.35))
-                .shadow(crate::ui::elevation::raised_shadow(cx))
+                .rounded(px(18.))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(7.))
-                .active(|s| s.bg(p.pressed))
+                .active(|s| s.opacity(0.6))
                 .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
                 .child(fluid_ui::spinner::spinner(p.primary, 13.))
                 .child(
@@ -1596,18 +1681,14 @@ impl SessionScreen {
                 )
                 .child(icon("arrow-down", 13.5, p.primary))
                 .into_any_element(),
-            None => div()
+            None => glass(div(), cx)
                 .id("jump-to-latest")
                 .size(px(36.))
-                .rounded_full()
-                .bg(p.bg)
-                .border_1()
-                .border_color(p.border)
-                .shadow(crate::ui::elevation::raised_shadow(cx))
+                .rounded(px(18.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .active(|s| s.bg(p.pressed))
+                .active(|s| s.opacity(0.6))
                 .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
                 .child(icon("arrow-down", 15., p.t200))
                 .into_any_element(),
@@ -1615,7 +1696,7 @@ impl SessionScreen {
         Some(
             div()
                 .absolute()
-                .bottom(px(10.))
+                .bottom((self.covered_bottom - px(FADE)).max(px(0.)) + px(10.))
                 .left_0()
                 .right_0()
                 .flex()
@@ -1669,60 +1750,44 @@ impl SessionScreen {
             .into_any_element()
     }
 
-    /// The prompt of the turn under the top edge, pinned while its reply
-    /// scrolls under it, pushed up by the next turn's prompt.
+    /// The prompt of the turn under the header, pinned while its reply scrolls
+    /// under it, pushed up by the next turn; and how much of it shows.
     fn pinned_prompt(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let top = self.list.logical_scroll_top();
-        let prompt_row = (*self.prompt_rows.get(top.item_ix)?)?;
-        if prompt_row == top.item_ix && top.offset_in_item <= px(0.) {
+    ) -> Option<(gpui::AnyElement, Pixels)> {
+        let first = self.first_visible_row();
+        let prompt_row = (*self.prompt_rows.get(first)?)?;
+        if prompt_row == first {
             return None;
         }
         let Row::Prompt { entry, .. } = self.rows.get(prompt_row)?.clone() else {
             return None;
         };
-        // The next turn's prompt pushes the pinned one up as it arrives.
-        let viewport = self.list.viewport_bounds();
-        let next_prompt = (top.item_ix + 1..self.rows.len())
-            .find(|ix| matches!(self.rows[*ix], Row::Prompt { .. }));
-        let shift = next_prompt
-            .and_then(|ix| self.list.bounds_for_item(ix))
-            .map(|bounds| {
-                let height = self
-                    .list
-                    .measured_heights(prompt_row..prompt_row + 1)
-                    .first()
-                    .copied()
-                    .flatten()
-                    .unwrap_or_else(|| rows::estimated_prompt_card_height(self, &entry, window));
-                (bounds.top() - viewport.top() - height).min(px(0.))
-            })
-            .unwrap_or(px(0.));
-        Some(
-            div()
-                .id("pinned-prompt")
-                .absolute()
-                .top(shift)
-                .left_0()
-                .right_0()
-                .child(rows::prompt_card(
-                    self, prompt_row, &entry, true, window, cx,
-                ))
-                .into_any_element(),
-        )
+        let (prompt, height) = rows::pinned_prompt(self, &entry, window, cx);
+        let edge = self.list.viewport_bounds().top() + self.covered_top();
+        let shown = (first + 1..self.rows.len())
+            .find(|row| self.rows[*row].opens_turn())
+            .and_then(|row| self.list.bounds_for_item(row))
+            .map_or(height, |next| (next.top() - edge).clamp(px(0.), height));
+        let pinned = div()
+            .absolute()
+            .top(self.covered_top())
+            .left_0()
+            .right_0()
+            .h(shown)
+            .overflow_hidden()
+            .child(div().mt(shown - height).child(prompt))
+            .into_any_element();
+        Some((pinned, shown))
     }
 
-    /// The right-edge rail of past prompts: includes earlier prompts in the run
-    /// window whose logs replay on demand, with the currently viewed turn
-    /// highlighted. Tapping opens the list to jump to any prompt.
-    fn message_nav(
-        &self,
-        shown: &SessionConversation,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    /// The past prompts to jump to, the one being read marked: those loaded,
+    /// and earlier ones of the run window whose logs replay on demand. None
+    /// where there is nowhere to jump.
+    fn message_nav(&self, cx: &mut Context<Self>) -> Option<sheets::MessageNav> {
+        let shown = self.effective_shown(cx);
         let label_of = |raw: &str| {
             let text = prompt_content::PromptContent::parse(raw).text;
             layout::first_non_empty_line(&text).unwrap_or_else(|| raw.trim().to_owned())
@@ -1746,7 +1811,9 @@ impl SessionScreen {
         {
             loaded_prompts.last().map(|(k, _)| k.clone())
         } else {
-            let clamped = top.item_ix.min(self.rows.len().saturating_sub(1));
+            let clamped = self
+                .first_visible_row()
+                .min(self.rows.len().saturating_sub(1));
             self.prompt_rows
                 .get(clamped)
                 .copied()
@@ -1793,6 +1860,30 @@ impl SessionScreen {
         if items.len() < 2 && !has_older_beyond_items {
             return None;
         }
+        Some(sheets::MessageNav {
+            items,
+            has_older_beyond_items,
+            screen: cx.entity().downgrade(),
+            sheets: self.shell.sheets.clone(),
+        })
+    }
+
+    /// Opens the list of past prompts.
+    pub(super) fn show_message_nav(&mut self, cx: &mut Context<Self>) {
+        let Some(nav) = self.message_nav(cx) else {
+            return;
+        };
+        let view: AnyView = cx.new(|_| nav).into();
+        self.shell
+            .sheets
+            .clone()
+            .update(cx, |sheets, cx| sheets.present(view, false, cx));
+    }
+
+    /// The rail of past prompts at the right edge while the reader scrolls: a
+    /// tick each, the one being read marked. A tap opens the list.
+    fn message_rail(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let items = self.message_nav(cx)?.items;
         let p = cx.palette().clone();
         let total = items.len();
         let active_index = items
@@ -1806,14 +1897,12 @@ impl SessionScreen {
         } else {
             (active_index * (tick_count - 1) + (total - 1) / 2) / (total - 1)
         };
-        let this = cx.entity().downgrade();
-        let shell = self.shell.clone();
         Some(
             div()
                 .absolute()
                 .right(px(2.))
-                .top_0()
-                .bottom_0()
+                .top(self.covered_top())
+                .bottom(self.covered_bottom)
                 .flex()
                 .items_center()
                 .child(
@@ -1840,33 +1929,20 @@ impl SessionScreen {
                                     colors::alpha(p.t300, 0.4)
                                 })
                         }))
-                        .on_click(move |_, _, cx| {
-                            let view: AnyView = cx
-                                .new(|_| sheets::MessageNav {
-                                    items: items.clone(),
-                                    has_older_beyond_items,
-                                    screen: this.clone(),
-                                    sheets: shell.sheets.clone(),
-                                })
-                                .into();
-                            shell
-                                .sheets
-                                .update(cx, |sheets, cx| sheets.present(view, false, cx));
-                        }),
+                        .on_click(cx.listener(|this, _, _, cx| this.show_message_nav(cx))),
                 )
                 .into_any_element(),
         )
     }
 
-    /// Under the conversation (`.gprompt`): the cloud result, the conflict
-    /// banner and the pending approval, then the composer.
+    /// Floating over the conversation's end (`.gprompt`): the cloud result, the
+    /// conflict banner and the pending approval, the chips, then the composer.
     fn prompt_area(
         &mut self,
         shown: &SessionConversation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let p = cx.palette().clone();
         let cloud = self
             .shows_cloud_result(cx)
             .then(|| notices::cloud_result(self, cx))
@@ -1912,15 +1988,41 @@ impl SessionScreen {
         } else {
             (available * 0.55).clamp(px(140.), px(400.))
         };
-        div()
+        // Cards are read, not looked through.
+        let veil = if cards.is_empty() { 0.92 } else { 0.96 };
+        let cards_empty = cards.is_empty();
+        let this = cx.entity().downgrade();
+        let measured = self.covered_bottom;
+        let measure = gpui::canvas(
+            move |bounds, window, cx| {
+                let height = bounds.size.height;
+                if height != measured {
+                    window.defer(cx, move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.covered_bottom = height;
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let chips = (!hide_composer)
+            .then(|| composer::context_chips(self, shown, window, cx))
+            .flatten();
+        let content = div()
+            .id("prompt-area")
+            .block_mouse_except_scroll()
             .flex()
             .flex_col()
-            .bg(colors::alpha(p.bg, 0.8))
             .when(!cards.is_empty(), |area| {
                 area.child(
                     div()
                         .id("approval-area")
-                        .px(px(12.))
+                        .px(px(10.))
                         .pt(px(8.))
                         .when(hide_composer, |d| d.pb(px(8.)))
                         .max_h(max_card)
@@ -1931,9 +2033,36 @@ impl SessionScreen {
                         .children(cards),
                 )
             })
+            .when(!cards_empty, |area| area.child(div().h(px(8.))))
+            .children(chips)
             .when(!hide_composer, |area| {
                 area.child(self.composer_view.clone())
-            })
+            });
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .pt(px(FADE))
+            .child(measure)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(FADE))
+                            .bg(crate::ui::elevation::page_fade(0., veil, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .bg(crate::ui::elevation::page_fade(veil, veil, cx)),
+                    ),
+            )
+            .child(content)
             .into_any_element()
     }
 
@@ -1946,38 +2075,51 @@ impl SessionScreen {
         let Some(row) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
-        // The turns a continued session inherited are dimmed above the boundary.
+        // The turns a continued session was copied with are dimmed above the branch point.
         let inherited = matches!(
             row,
-            Row::Prompt { .. } | Row::Entry { .. } | Row::Steps { .. }
+            Row::Prompt { .. } | Row::Report { .. } | Row::Entry { .. } | Row::Steps { .. }
         ) && self
             .rows
             .iter()
-            .position(|r| matches!(r, Row::ForkBoundary { .. }))
+            .position(|r| matches!(r, Row::ForkPoint { .. }))
             .is_some_and(|boundary| index < boundary);
         let element = match row {
             Row::HistoryLoader => rows::history_loader(self, cx),
-            Row::Prompt { entry, .. } => rows::prompt_card(self, index, &entry, false, window, cx),
+            Row::Prompt { entry, .. } => rows::prompt_card(self, index, &entry, window, cx),
+            Row::Report { entry, text } => rows::report_row(self, index, &entry, &text, cx),
             Row::Entry { entry, actions } => {
                 rows::entry_row(self, index, &entry, actions, window, cx)
             }
             Row::Steps { steps, dialog } => rows::steps(self, index, &steps, dialog.as_deref(), cx),
-            Row::Digest { user, assistant } => {
-                notices::digest_summary(user.as_deref(), assistant.as_deref(), cx)
+            Row::ForkPoint { point, title } => relations::fork_point(&point, &title, cx),
+            Row::Delegated { key, sessions } => {
+                relations::delegated_row(self, index, &key, &sessions, cx)
             }
-            Row::ForkBoundary { source_id, title } => {
-                notices::fork_boundary(&source_id, &title, cx)
-            }
+            Row::Related {
+                relation,
+                id,
+                title,
+                ..
+            } => relations::related_event(relation, &id, &title, cx),
             Row::Foot => div().h(px(16.)).into_any_element(),
         };
         if let Some(media) = self.media.clone() {
             media.flush(cx);
         }
-        if inherited {
+        let element = if inherited {
             div().opacity(0.8).child(element).into_any_element()
         } else {
             element
+        };
+        if index == 0 {
+            return div()
+                .w_full()
+                .pt(self.covered_top() + px(8.))
+                .child(element)
+                .into_any_element();
         }
+        element
     }
 
     /// What a reply's text is shown with: its paths, images and diagrams, the
@@ -1986,11 +2128,7 @@ impl SessionScreen {
         if let Some(media) = &self.media {
             media.want_paths(markdown::path_candidates(&markdown::parse(text)));
         }
-        let in_last_turn = !self
-            .rows
-            .iter()
-            .skip(row + 1)
-            .any(|r| matches!(r, Row::Prompt { .. }));
+        let in_last_turn = !self.rows.iter().skip(row + 1).any(Row::opens_turn);
         markdown::Extras {
             host: self.media.clone().map(|m| m as Rc<dyn markdown::ReplyHost>),
             find: self.find_highlight(entry_id, cx),
@@ -2016,10 +2154,10 @@ impl SessionScreen {
     /// The matches of `query` in what the conversation shows, the inherited turns first.
     fn find_matches(&self, query: &str) -> Vec<find::Match> {
         let shown = self.shown();
-        let inherited = match shown.continuation.as_ref().map(|o| &o.history) {
-            Some(OriginHistory::Native(entries)) => entries.clone(),
-            _ => Vec::new(),
-        };
+        let inherited = shown
+            .continuation
+            .map(|origin| origin.inherited)
+            .unwrap_or_default();
         let all: Vec<Entry> = inherited.into_iter().chain(shown.entries).collect();
         find::matches(query, &all)
     }
@@ -2033,6 +2171,19 @@ impl SessionScreen {
             _ => None,
         })
     }
+}
+
+/// The page's colour behind the header and the pinned prompt, `solid` tall,
+/// fading out over what scrolls under them.
+fn top_fade(solid: Pixels, cx: &App) -> impl IntoElement {
+    use crate::ui::elevation::page_fade;
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .child(div().h(solid).bg(page_fade(1., 0.98, cx)))
+        .child(div().h(px(FADE)).bg(page_fade(0.98, 0., cx)))
 }
 
 /// `EntryKind` helpers the rows use.

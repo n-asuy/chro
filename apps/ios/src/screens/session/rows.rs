@@ -17,17 +17,27 @@ use crate::ui::icon;
 use chrono::{DateTime, Local, Utc};
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, FontWeight, Hsla,
-    IntoElement, SharedString, TextRun, Window,
+    IntoElement, Pixels, SharedString, TextRun, Window,
 };
 use log_types::{FileChange, TodoItem};
 use std::time::Duration;
 
-/// The gutter inside every row, so a pinned prompt's background spans the full width.
-pub const GUTTER: f32 = 12.;
-/// A collapsed prompt keeps two lines.
-const COLLAPSED_LINES: usize = 2;
-const PROMPT_SIZE: f32 = 15.;
-const PROMPT_LINE_HEIGHT: f32 = 1.625;
+/// The margin beside every row.
+pub const GUTTER: f32 = 18.;
+/// A reply's text.
+const REPLY_SIZE: f32 = 15.5;
+/// A collapsed prompt keeps this many lines.
+const COLLAPSED_LINES: usize = 6;
+const PROMPT_SIZE: f32 = 15.5;
+const PROMPT_LINE_HEIGHT: f32 = 1.5;
+/// How much of the column a prompt's bubble may take, and its side padding.
+const BUBBLE_SHARE: f32 = 0.84;
+const BUBBLE_PADDING: f32 = 14.;
+/// The pinned prompt: up to two lines of small text and the space around them.
+const PINNED_LINES: usize = 2;
+const PINNED_SIZE: f32 = 13.5;
+const PINNED_LINE_HEIGHT: f32 = 1.4;
+const PINNED_PADDING: f32 = 6.;
 
 /// When a message was sent or answered, in the phone's clock (hours and minutes).
 pub fn message_time(at: DateTime<Utc>) -> String {
@@ -76,42 +86,62 @@ pub fn history_loader(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -
         .into_any_element()
 }
 
-/// Estimated height of `prompt_card` before `ListState` has measured that row,
-/// used only when an incoming next prompt pushes the pinned header upward.
-pub fn estimated_prompt_card_height(
+/// The pinned prompt's one paragraph: its text, else what it attached.
+fn pinned_text(screen: &SessionScreen, entry: &Entry) -> String {
+    let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
+    if content.text.trim().is_empty() {
+        let labels: Vec<String> = content.pills().map(Attachment::label).collect();
+        return labels.join(", ");
+    }
+    let shown = prompt_text(screen, &content, false).display.text;
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The turn's prompt under the header while its reply scrolls, one or two
+/// lines as the text needs, and its height. A tap goes back to the prompt.
+pub fn pinned_prompt(
     screen: &SessionScreen,
     entry: &Entry,
     window: &mut Window,
-) -> gpui::Pixels {
-    let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
-    let shown = prompt_text(screen, &content, false);
-    let width = window.viewport_size().width - px(2. * GUTTER + 28.);
-    let lines = line_count(&shown.display.text, width, window);
-    let overflows = lines > COLLAPSED_LINES || content.annotation_cards().next().is_some();
-    let open = screen.memory.prompts_open.contains(&entry.id);
-    let text_h = if content.text.is_empty() {
-        0.
-    } else if overflows && !open {
-        COLLAPSED_LINES as f32 * PROMPT_SIZE * PROMPT_LINE_HEIGHT + 6.
-    } else {
-        lines as f32 * PROMPT_SIZE * PROMPT_LINE_HEIGHT
-    };
-    let pills_h = if content.pills().next().is_some() {
-        30.
-    } else {
-        0.
-    };
-    let chevron_h = if overflows { 22. } else { 0. };
-    px(16. + text_h + pills_h + chevron_h)
+    cx: &mut Context<SessionScreen>,
+) -> (AnyElement, Pixels) {
+    let p = cx.palette().clone();
+    let text = pinned_text(screen, entry);
+    let style = TextStyle::new(PINNED_SIZE)
+        .weight(500.)
+        .line_height(PINNED_LINE_HEIGHT);
+    let width = window.viewport_size().width - px(2. * GUTTER);
+    let lines = line_count(&text, style, width, window).clamp(1, PINNED_LINES);
+    let height = px(lines as f32 * PINNED_SIZE * PINNED_LINE_HEIGHT + 2. * PINNED_PADDING);
+    let id = entry.id.clone();
+    let element = div()
+        .id("pinned-prompt")
+        .w_full()
+        .h(height)
+        .px(px(GUTTER))
+        .py(px(PINNED_PADDING))
+        .text_style(style)
+        .text_color(p.t200)
+        .child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .line_clamp(PINNED_LINES)
+                .child(text),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.jump_to(&id, cx)))
+        .into_any_element();
+    (element, height)
 }
 
-/// How many lines `text` takes at the prompt's size in `width`.
-fn line_count(text: &str, width: gpui::Pixels, window: &mut Window) -> usize {
+/// How many lines `text` takes in `style` at `width`.
+fn line_count(text: &str, style: TextStyle, width: Pixels, window: &mut Window) -> usize {
     if text.is_empty() {
         return 0;
     }
     let mut font = gpui::font(FAMILY);
-    font.weight = FontWeight(500.);
+    font.weight = FontWeight(style.weight);
     let run = TextRun {
         len: text.len(),
         font,
@@ -124,7 +154,7 @@ fn line_count(text: &str, width: gpui::Pixels, window: &mut Window) -> usize {
         .text_system()
         .shape_text(
             SharedString::from(text.to_owned()),
-            px(PROMPT_SIZE),
+            style.size(),
             &[run],
             Some(width),
             None,
@@ -133,14 +163,13 @@ fn line_count(text: &str, width: gpui::Pixels, window: &mut Window) -> usize {
         .unwrap_or(1)
 }
 
-/// `.ucard`: the turn's prompt on the gray card, pills above the text. A long
-/// prompt collapses to its pills and two lines, fading into the card; the
-/// chevron that opens or closes it has its own strip at the card's foot.
+/// The turn's prompt in a bubble at the right, pills above the text. A long
+/// prompt collapses to its pills and first lines, fading into the bubble; the
+/// chevron that opens or closes it has its own strip at the bubble's foot.
 pub fn prompt_card(
     screen: &SessionScreen,
     row: usize,
     entry: &Entry,
-    pinned: bool,
     window: &mut Window,
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
@@ -148,23 +177,38 @@ pub fn prompt_card(
     let colors = ConversationColors::of(cx);
     let content = PromptContent::parse(entry.kind.user_content().unwrap_or_default());
     let shown = prompt_text(screen, &content, true);
-    let width = window.viewport_size().width - px(2. * GUTTER + 28.);
-    let overflows = line_count(&shown.display.text, width, window) > COLLAPSED_LINES
+    let style = TextStyle::new(PROMPT_SIZE).line_height(PROMPT_LINE_HEIGHT);
+    let bubble = (window.viewport_size().width - px(2. * GUTTER)) * BUBBLE_SHARE;
+    let width = bubble - px(2. * BUBBLE_PADDING);
+    let overflows = line_count(&shown.display.text, style, width, window) > COLLAPSED_LINES
         || content.annotation_cards().next().is_some();
     let open = screen.memory.prompts_open.contains(&entry.id);
     let collapsed = overflows && !open;
-    let pills: Vec<Attachment> = content.pills().cloned().collect();
+    // A picture that has arrived shows itself above the bubble; until then its pill does.
+    let (mut thumbnails, mut pills) = (Vec::new(), Vec::new());
+    for pill in content.pills() {
+        let thumbnail = match (pill, &screen.media) {
+            (Attachment::Image { path, .. }, Some(media)) => {
+                media.prompt_thumbnail(&format!("{}-{}", entry.id, thumbnails.len()), path, cx)
+            }
+            _ => None,
+        };
+        match thumbnail {
+            Some(thumbnail) => thumbnails.push(thumbnail),
+            None => pills.push(pill.clone()),
+        }
+    }
     let id = entry.id.clone();
     let card = div()
         .flex()
         .flex_col()
         .gap(px(4.))
-        .w_full()
-        .px(px(14.))
-        .pt(px(6.))
-        .pb(px(if overflows { 2. } else { 6. }))
-        .rounded(px(6.))
-        .bg(p.bg80)
+        .max_w(bubble)
+        .px(px(BUBBLE_PADDING))
+        .pt(px(9.))
+        .pb(px(if overflows { 3. } else { 9. }))
+        .rounded(px(20.))
+        .bg(p.muted)
         .when(!pills.is_empty(), |card| {
             card.child(
                 div()
@@ -192,12 +236,7 @@ pub fn prompt_card(
             card.child(
                 div()
                     .relative()
-                    .w_full()
-                    .text_style(
-                        TextStyle::new(PROMPT_SIZE)
-                            .weight(500.)
-                            .line_height(PROMPT_LINE_HEIGHT),
-                    )
+                    .text_style(style)
                     .text_color(p.fg)
                     .when(collapsed, |text| {
                         // The kept lines and the gap below them, clipped: the text still wraps.
@@ -209,7 +248,7 @@ pub fn prompt_card(
                     })
                     .child(prompt_body(
                         screen,
-                        SharedString::from(format!("prompt-text-{}-{pinned}", entry.id)),
+                        SharedString::from(format!("prompt-text-{}", entry.id)),
                         &shown,
                         screen.find_highlight(&entry.id, cx).as_ref(),
                         &colors,
@@ -225,8 +264,8 @@ pub fn prompt_card(
                                 .h(px(12.))
                                 .bg(gpui::linear_gradient(
                                     180.,
-                                    gpui::linear_color_stop(alpha(p.bg80, 0.), 0.),
-                                    gpui::linear_color_stop(p.bg80, 1.),
+                                    gpui::linear_color_stop(alpha(p.muted, 0.), 0.),
+                                    gpui::linear_color_stop(p.muted, 1.),
                                 )),
                         )
                     }),
@@ -235,7 +274,7 @@ pub fn prompt_card(
         .when(overflows, |card| {
             card.child(
                 div()
-                    .id(SharedString::from(format!("prompt-chevron-{id}-{pinned}")))
+                    .id(SharedString::from(format!("prompt-chevron-{id}")))
                     .w_full()
                     .min_h(px(18.))
                     .flex()
@@ -261,23 +300,106 @@ pub fn prompt_card(
                     })),
             )
         });
-    let jump_id = entry.id.clone();
     div()
-        .id(SharedString::from(format!(
-            "prompt-card-{}-{pinned}",
-            entry.id
-        )))
         .w_full()
         .px(px(GUTTER))
-        .pt(px(4.))
-        .when(pinned, |d| {
-            d.pb(px(4.))
-                .border_b_1()
-                .border_color(alpha(p.border, 0.6))
-                .on_click(cx.listener(move |this, _, _, cx| this.jump_to(&jump_id, cx)))
+        .pt(px(8.))
+        .pb(px(12.))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(14.))
+        .when(!thumbnails.is_empty(), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(6.))
+                    .children(thumbnails),
+            )
         })
-        .bg(p.bg)
-        .child(card)
+        .when(!pills.is_empty() || !content.text.is_empty(), |column| {
+            column.child(card)
+        })
+        .into_any_element()
+}
+
+/// Delegated sessions reported back: an event of the conversation, not the
+/// user's words. A tap opens the reports.
+pub fn report_row(
+    screen: &SessionScreen,
+    row: usize,
+    entry: &Entry,
+    text: &str,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
+    let p = cx.palette().clone();
+    let (headline, body) = layout::report_parts(text);
+    let open = screen.memory.tools_open.contains(&entry.id);
+    let id = entry.id.clone();
+    div()
+        .w_full()
+        .px(px(GUTTER))
+        .pt(px(8.))
+        .pb(px(12.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .id(SharedString::from(format!("report-{}", entry.id)))
+                .max_w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_h(px(30.))
+                .pl(px(10.))
+                .pr(px(12.))
+                .rounded(px(15.))
+                .bg(p.bg90)
+                .active(|s| s.bg(p.pressed))
+                .text_style(TextStyle::new(12.5))
+                .text_color(p.t300)
+                .child(icon("circle-check", 14., p.done))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(headline.to_owned()),
+                )
+                .child(rotated_icon(
+                    "chevron-right",
+                    13.,
+                    p.t300,
+                    if open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    this.toggle(
+                        row,
+                        move |memory| toggle_set(&mut memory.tools_open, id),
+                        cx,
+                    );
+                })),
+        )
+        .when(open && !body.is_empty(), |column| {
+            column.child(div().w_full().child(markdown(
+                entry.id.clone(),
+                body,
+                MarkdownStyle::new(14., p.t200),
+                cx,
+            )))
+        })
         .into_any_element()
 }
 
@@ -399,7 +521,6 @@ fn prompt_body(
         return styled.into_any_element();
     };
     let opens = shown.opens.clone();
-    // A tap elsewhere on a pinned prompt still jumps to its turn.
     super::markdown::tappable_text(
         ElementId::Name(id),
         styled,
@@ -591,12 +712,11 @@ pub fn entry_row(
         EntryKind::Assistant(text) => {
             let extras = screen.reply_extras(row, &entry.id, text, cx);
             div()
-                .px(px(14.))
                 .py(px(4.))
                 .child(rich_markdown(
                     entry.id.clone(),
                     text,
-                    MarkdownStyle::new(15., p.fg),
+                    MarkdownStyle::new(REPLY_SIZE, p.fg),
                     &extras,
                     cx,
                 ))
@@ -610,13 +730,13 @@ pub fn entry_row(
             error_card(screen, row, entry, text, kind.retry_prompt(), cx)
         }
         EntryKind::User(text) => div()
-            .px(px(14.))
             .text_style(TextStyle::new(15.).weight(500.))
             .child(PromptContent::parse(text).text)
             .into_any_element(),
-        EntryKind::Thinking(_) | EntryKind::Loading(_) | EntryKind::Tool(_) => {
-            div().into_any_element()
-        }
+        EntryKind::DelegationReport(_)
+        | EntryKind::Thinking(_)
+        | EntryKind::Loading(_)
+        | EntryKind::Tool(_) => div().into_any_element(),
     };
     div()
         .w_full()
@@ -640,7 +760,6 @@ fn run_with(line: &RunWithLine, cx: &mut Context<SessionScreen>) -> AnyElement {
         .flex_row()
         .flex_wrap()
         .gap(px(6.))
-        .px(px(14.))
         .py(px(6.))
         .text_style(TextStyle::new(13.))
         .text_color(p.t300)
@@ -664,7 +783,6 @@ fn collapsible(
     let notice = CollapsibleNotice { text };
     let open = screen.memory.tools_open.contains(&entry.id);
     div()
-        .px(px(14.))
         .py(px(4.))
         .child(collapsible_row(
             &entry.id,
@@ -733,7 +851,7 @@ fn collapsible_row(
 }
 
 /// A glyph turned by `angle` radians (a disclosure chevron).
-fn rotated_icon(name: &'static str, size: f32, color: Hsla, angle: f32) -> impl IntoElement {
+pub fn rotated_icon(name: &'static str, size: f32, color: Hsla, angle: f32) -> impl IntoElement {
     gpui::svg()
         .path(SharedString::from(format!("lucide/{name}.svg")))
         .size(px(size))
@@ -813,7 +931,8 @@ fn error_card(
         .into_any_element()
 }
 
-/// `.mact`: the time, Copy and "Continue in a new session from here", always visible on touch.
+/// `.mact`: Copy, "Continue in a new session from here", how long the turn
+/// worked and when it was answered, always visible on touch.
 fn message_actions(
     screen: &SessionScreen,
     entry_id: &str,
@@ -836,23 +955,14 @@ fn message_actions(
             .justify_center()
             .rounded(px(4.))
             .active(|s| s.bg(p.pressed))
-            .child(icon(glyph, 15., p.t300))
+            .child(icon(glyph, 15., p.t400))
     };
     div()
         .flex()
         .flex_row()
         .items_center()
-        .px(px(6.))
-        .text_color(p.t300)
-        .when_some(actions.time, |row, time| {
-            row.child(
-                div()
-                    .pl(px(8.))
-                    .pr(px(2.))
-                    .text_style(TextStyle::new(12.))
-                    .child(message_time(time)),
-            )
-        })
+        // The glyphs, not their 44pt targets, start at the text's edge.
+        .ml(px(-14.5))
         .child(
             button(
                 SharedString::from(format!("copy-{entry_id}")),
@@ -889,6 +999,16 @@ fn message_actions(
                 })),
             )
         })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .text_style(TextStyle::new(12.5))
+                .text_color(p.t400)
+                .children(actions.worked.map(layout::worked_for))
+                .children(actions.time.map(message_time)),
+        )
         .into_any_element()
 }
 
@@ -907,7 +1027,6 @@ pub fn steps(
         .get(&steps.id)
         .copied()
         .unwrap_or(steps.awaiting_approval);
-    let label = steps.header_text().to_owned();
     let key = steps.id.clone();
     let count = steps.entries.len();
     let header = div()
@@ -916,39 +1035,34 @@ pub fn steps(
         .flex_row()
         .items_center()
         .gap(px(6.))
-        .p(px(8.))
         .min_h(px(44.))
-        .rounded(px(6.))
-        .active(|s| s.bg(p.pressed))
-        .child(if steps.is_live {
-            div()
-                .min_w_0()
-                .child(TextShimmer::new(
-                    SharedString::from(format!("shimmer-{}", steps.id)),
-                    label,
+        .active(|s| s.opacity(0.6))
+        .map(|header| {
+            if steps.is_live {
+                return header.child(working(screen, steps, cx));
+            }
+            header
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_style(TextStyle::new(14.).weight(if open { 500. } else { 400. }))
+                        .text_color(if open { p.fg } else { p.t300 })
+                        .child(steps.header_text().to_owned()),
+                )
+                .child(rotated_icon(
+                    "chevron-right",
+                    15.,
+                    p.t300,
+                    if open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    },
                 ))
-                .into_any_element()
-        } else {
-            div()
-                .min_w_0()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_style(TextStyle::new(14.).weight(if open { 500. } else { 400. }))
-                .text_color(if open { p.fg } else { p.t300 })
-                .child(label)
-                .into_any_element()
         })
-        .child(rotated_icon(
-            "chevron-right",
-            15.,
-            p.t300,
-            if open {
-                std::f32::consts::FRAC_PI_2
-            } else {
-                0.
-            },
-        ))
         .on_click(cx.listener(move |this, _, _, cx| {
             let key = key.clone();
             this.toggle(
@@ -961,7 +1075,7 @@ pub fn steps(
         }));
     div()
         .w_full()
-        .px(px(GUTTER + 6.))
+        .px(px(GUTTER))
         .pb(px(8.))
         .flex()
         .flex_col()
@@ -975,6 +1089,66 @@ pub fn steps(
                     .map(|(n, entry)| step_row(screen, row, entry, n + 1 == count, dialog, cx)),
             )
         })
+        .into_any_element()
+}
+
+/// The running turn: the agent's mark, "Working" and how long it has been,
+/// over the step it is at. Waiting for the user is not working.
+fn working(screen: &SessionScreen, steps: &Steps, cx: &App) -> AnyElement {
+    let p = cx.palette().clone();
+    let style = TextStyle::new(14.).weight(550.);
+    let time = steps
+        .entries
+        .last()
+        .and_then(|entry| screen.streamed.run_times.get(&entry.run_id))
+        .and_then(|run| run.working(Utc::now()))
+        .map(layout::working_time);
+    let waits = steps.awaiting_approval || screen.streamed.pending_approval.is_some();
+    let agent = &screen.composer.read(cx).runtime.agent;
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(crate::ui::glyphs::agent_logo(agent, 16., p.t300))
+                .child(if waits {
+                    div()
+                        .text_style(style)
+                        .text_color(p.t300)
+                        .child("Needs your input")
+                        .into_any_element()
+                } else {
+                    TextShimmer::new(
+                        SharedString::from(format!("shimmer-{}", steps.id)),
+                        "Working",
+                    )
+                    .style(style)
+                    .into_any_element()
+                })
+                .children(time.map(|time| {
+                    div()
+                        .text_style(TextStyle::new(14.))
+                        .text_color(p.t400)
+                        .child(time)
+                })),
+        )
+        .children(steps.label.clone().map(|step| {
+            div()
+                .pl(px(24.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_style(TextStyle::new(13.5))
+                .text_color(p.t400)
+                .child(step)
+        }))
         .into_any_element()
 }
 

@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
-/// A drag lowers the sheet when it travels this far, or is still moving down fast.
+/// A drag lowers the sheet when it travels this far.
 const DISMISS_DISTANCE: f32 = 120.;
 /// Height of the zone at the panel's top that a finger can drag.
 const GRAB_ZONE: f32 = 28.;
@@ -21,7 +21,7 @@ const GRAB_ZONE: f32 = 28.;
 struct Layer {
     id: u64,
     view: AnyView,
-    tall: bool,
+    shape: Shape,
     /// How far the sheet has risen: 0 below the screen, 1 resting.
     motion: Motion,
     leaving: bool,
@@ -29,6 +29,19 @@ struct Layer {
     height: Rc<Cell<Option<Pixels>>>,
     /// How far a finger has pulled the panel down.
     drag: Rc<Cell<f32>>,
+    /// The touch under way began on the grabber. Decided once: the panel
+    /// moves with the finger, so its top is elsewhere by the next event.
+    grabbed: Rc<Cell<bool>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Takes its content's height.
+    Fitted,
+    /// Covers 92% of the screen.
+    Tall,
+    /// Fitted, its page grey under white tables.
+    Grouped,
 }
 
 #[derive(Default)]
@@ -54,17 +67,28 @@ impl Sheets {
     /// Shows `view` in a sheet, replacing the one on screen. A tall sheet
     /// takes 92% of the screen; a fitted one takes its content's height.
     pub fn present(&mut self, view: AnyView, tall: bool, cx: &mut Context<Self>) {
+        let shape = if tall { Shape::Tall } else { Shape::Fitted };
+        self.present_shaped(view, shape, cx);
+    }
+
+    /// Shows a fitted sheet of white tables on a grey page.
+    pub fn present_grouped(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.present_shaped(view, Shape::Grouped, cx);
+    }
+
+    fn present_shaped(&mut self, view: AnyView, shape: Shape, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.lower_all(now);
         self.next_id += 1;
         self.layers.push(Layer {
             id: self.next_id,
             view,
-            tall,
+            shape,
             motion: self.motion(0., 1., now),
             leaving: false,
             height: Rc::default(),
             drag: Rc::default(),
+            grabbed: Rc::default(),
         });
         cx.notify();
     }
@@ -151,6 +175,7 @@ impl Render for Sheets {
             let offset = travel * (1. - shown) + px(layer.drag.get().max(0.));
             let measured = layer.height.clone();
             let drag = layer.drag.clone();
+            let grabbed = layer.grabbed.clone();
             let id = layer.id;
             let sheets = cx.entity().downgrade();
             let grab_zone = Rc::new(Cell::new(Bounds::<Pixels>::default()));
@@ -162,13 +187,17 @@ impl Render for Sheets {
                     .left_0()
                     .right_0()
                     .bottom(-offset)
-                    .when(layer.tall, |panel| panel.h(screen * 0.92))
+                    .when(layer.shape == Shape::Tall, |panel| panel.h(screen * 0.92))
                     .flex()
                     .flex_col()
                     // 30pt above the screen's bottom edge, or above the keyboard.
                     .pb(bottom_padding)
-                    .rounded_t(px(12.))
-                    .bg(p.bg)
+                    .rounded_t(px(34.))
+                    .bg(if layer.shape == Shape::Grouped {
+                        crate::ui::elevation::grouped_page(cx)
+                    } else {
+                        p.bg
+                    })
                     .occlude()
                     // Taps on the panel stay in the panel.
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -193,6 +222,7 @@ impl Render for Sheets {
                             },
                             move |_, _, window, _| {
                                 let drag = drag.clone();
+                                let grabbed = grabbed.clone();
                                 let sheets = sheets.clone();
                                 let zone = grab_zone.clone();
                                 window.on_mouse_event(
@@ -202,12 +232,15 @@ impl Render for Sheets {
                                         }
                                         match event.phase {
                                             TouchPhase::Started => {
-                                                if zone.get().contains(&event.start_position) {
+                                                grabbed.set(
+                                                    zone.get().contains(&event.start_position),
+                                                );
+                                                if grabbed.get() {
                                                     window.prevent_default();
                                                 }
                                             }
                                             TouchPhase::Moved => {
-                                                if zone.get().contains(&event.start_position) {
+                                                if grabbed.get() {
                                                     drag.set(f32::from(
                                                         event.position.y - event.start_position.y,
                                                     ));
@@ -215,7 +248,7 @@ impl Render for Sheets {
                                                 }
                                             }
                                             TouchPhase::Ended | TouchPhase::Cancelled => {
-                                                if zone.get().contains(&event.start_position) {
+                                                if grabbed.replace(false) {
                                                     sheets
                                                         .update(cx, |sheets, cx| {
                                                             sheets.release(id, cx)
@@ -283,6 +316,58 @@ mod tests {
             sheets.release(id, cx);
             assert!(!sheets.is_presented());
         });
+    }
+
+    #[gpui::test]
+    fn a_pull_that_begins_on_the_grabber_moves_the_sheet_until_the_finger_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::point;
+        let (sheets, cx) = sheets(cx);
+        let present = |cx: &mut VisualTestContext| {
+            sheets.update_in(cx, |sheets, window, cx| {
+                sheets.layers.clear();
+                sheets.present(cx.new(|_| Content).into(), false, cx);
+                sheets.layers[0].motion = Motion::new(1., 1., Instant::now());
+                window.refresh();
+            });
+            cx.run_until_parked();
+            sheets.update_in(cx, |sheets, window, _| {
+                let height = sheets.layers[0]
+                    .height
+                    .get()
+                    .expect("the panel was laid out");
+                window.viewport_size().height - height
+            })
+        };
+        let pull = |cx: &mut VisualTestContext, from: Pixels, steps: &[f32]| {
+            let start_position = point(px(80.), from);
+            let touch = |phase, by: f32| TouchDragEvent {
+                phase,
+                start_position,
+                position: point(px(80.), from + px(by)),
+            };
+            cx.simulate_event(touch(TouchPhase::Started, 8.));
+            for by in steps {
+                cx.simulate_event(touch(TouchPhase::Moved, *by));
+            }
+            cx.simulate_event(touch(TouchPhase::Ended, *steps.last().unwrap()));
+        };
+
+        let top = present(cx);
+        // Past the grabber's own height, where the panel's top has moved off
+        // the place the finger came down.
+        pull(cx, top + px(6.), &[20., 60., 110., DISMISS_DISTANCE + 20.]);
+        sheets.read_with(cx, |sheets, _| assert!(!sheets.is_presented()));
+
+        let top = present(cx);
+        pull(cx, top + px(6.), &[20., 60.]);
+        sheets.read_with(cx, |sheets, _| {
+            assert!(sheets.is_presented());
+            assert_eq!(sheets.layers[0].drag.get(), 0., "it rises back");
+        });
+        pull(cx, top + px(90.), &[20., 200.]);
+        sheets.read_with(cx, |sheets, _| assert!(sheets.is_presented()));
     }
 
     #[gpui::test]

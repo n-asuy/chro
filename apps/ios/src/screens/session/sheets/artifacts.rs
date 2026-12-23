@@ -232,7 +232,7 @@ fn artifacts(rows: &[Row]) -> Vec<Artifact> {
     let mut index = Index::default();
     let start = rows
         .iter()
-        .rposition(|row| matches!(row, Row::ForkBoundary { .. }))
+        .rposition(|row| matches!(row, Row::ForkPoint { .. }))
         .map_or(0, |i| i + 1);
     for row in &rows[start..] {
         match row {
@@ -546,7 +546,17 @@ mod tests {
     fn only_current_session_outputs_and_no_code_samples_or_prompt_attachments() {
         let items = artifacts(&[
             reply("old", "[old](previous.pdf)"),
-            Row::ForkBoundary { source_id: "parent".into(), title: String::new() },
+            Row::ForkPoint {
+                point: crate::services::conversation::BranchPoint {
+                    source_session_id: "parent".into(),
+                    source_title: None,
+                    fork: None,
+                    turn_prompt: None,
+                    turn_ended: None,
+                    copied: true,
+                },
+                title: String::new(),
+            },
             reply("a", "![input](.chro-context/input.png) [web](https://example.com/a.pdf)\n\n```rust\n[example](demo.pdf)\n```"),
             reply("b", "<html><body>page</body></html>"),
             reply("c", "![one](https://example.com/a.png?secret=1) ![two](data:image/png;base64,YQ==)"),

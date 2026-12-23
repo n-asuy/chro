@@ -375,7 +375,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "0.1.76"
+version = "0.1.78"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3088,6 +3088,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "chro-android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "gpui",
+ "gpui_wgpu",
+ "ios",
+ "jni",
+ "log",
+ "raw-window-handle",
+ "uuid",
+]
+
+[[package]]
 name = "chro-image"
 version = "0.1.0"
 dependencies = [
@@ -3106,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "chro-server"
-version = "0.1.76"
+version = "0.1.78"
 dependencies = [
  "analytics",
  "anyhow",
@@ -3286,7 +3301,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.1.76"
+version = "0.1.78"
 dependencies = [
  "anyhow",
  "axum",

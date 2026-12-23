@@ -1,8 +1,7 @@
 //! The one composer of the app: the draft, its context references and photos,
 //! what the session runs with, and its view, the card with the execution tray
 //! above it. Home and New session use it as it is; a session's conversation
-//! gives it its queue, its Refs button and its Send / Add to queue / Stop
-//! through [`ComposerParts`].
+//! gives it its queue and its Send / Add to queue / Stop through [`ComposerParts`].
 use super::pickers::{
     BranchSheet, CheckoutSheet, ContextLevel, ContextPicker, ContextSheet, ModelSheet,
 };
@@ -20,19 +19,23 @@ use crate::services::sessions::{
 };
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::dictation::{self as dictation_ui, composer_target, DeliverWords};
+use crate::ui::elevation::glass;
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::text_area::TextArea;
 use crate::ui::{glyphs, icon};
 use gpui::{
-    div, img, prelude::*, px, rgb, AnyElement, AnyView, App, BoxShadow, Context, ElementId, Entity,
-    Image, ImageFormat, IntoElement, ObjectFit, SharedString, Task, WeakEntity, Window,
+    div, img, prelude::*, px, rgb, AnyElement, AnyView, App, Context, ElementId, Entity, Image,
+    ImageFormat, IntoElement, ObjectFit, SharedString, Task, WeakEntity, Window,
 };
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub const PLACEHOLDER: &str =
-    "Research, write, or ship from your notes... @ for files, / for skills";
-const COMPOSER_TEXT: TextStyle = TextStyle::new(15.).line_height(1.625);
+/// One line at the phone's width; the desktop's is longer.
+pub const PLACEHOLDER: &str = "Message, @ files, / skills";
+const COMPOSER_TEXT: TextStyle = TextStyle::new(16.).line_height(1.5);
+/// The diameter of the composer's round buttons, and the target around them.
+const ROUND: f32 = 32.;
+const ROUND_TARGET: f32 = 40.;
 /// The field grows to five lines, then scrolls (`lineLimit(1...5)`).
 pub const MAX_LINES: usize = 5;
 
@@ -150,7 +153,7 @@ impl ComposerModel {
         let this = cx.entity().downgrade();
         input.update(cx, |input, cx| {
             input.set_placeholder(PLACEHOLDER);
-            input.set_placeholder_color(cx.palette().t300);
+            input.set_placeholder_color(cx.palette().t400);
             input.set_max_lines(MAX_LINES);
             input.set_on_change(move |text, _, cx| {
                 let text = text.to_owned();
@@ -584,13 +587,11 @@ pub fn typed_trigger(old: &str, new: &str) -> Option<ContextLevel> {
 }
 
 /// What a session's conversation puts into the composer (ComposerView's
-/// `header`, `accessory` and `trailing`).
+/// `header` and `trailing`).
 #[derive(Default)]
 pub struct ComposerParts {
     /// Inside the card above the editor: the cleaned-workspace notice and the queue.
     pub header: Vec<AnyElement>,
-    /// After the model pill: the Refs button.
-    pub accessory: Option<AnyElement>,
     /// In place of Send: Send, Add to queue, Stop.
     pub trailing: Option<AnyElement>,
 }
@@ -793,8 +794,8 @@ impl ComposerView {
         )
     }
 
-    /// Context, the model and the accessory; the recorder takes their place while dictating.
-    fn controls(&self, accessory: Option<AnyElement>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Context, the model and the microphone; the recorder takes their place while dictating.
+    fn controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = cx.palette().clone();
         let model = self.model.read(cx);
         let target = model.dictation_target();
@@ -810,93 +811,51 @@ impl ComposerView {
         let deliver: DeliverWords = Rc::new(move |words, cx| {
             weak.update(cx, |m, cx| m.insert_dictated(&words, cx)).ok();
         });
-        // The row (spacing 2) holds these, the microphone and Send: a short row
-        // first drops the accessory's word, then truncates the model's name.
-        // The accessory is a row item so that it can take the row's free space
-        // (`ui::fits`); the spacer's 6 and the 6 before the microphone and Send
-        // make a spacing of 8 around the spacer and between them.
-        let mut controls = vec![div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .min_w_0()
-            .child(
-                div()
-                    .id("composer-context")
-                    .flex_none()
-                    .size(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(20.))
-                    .active(|s| s.bg(p.pressed))
-                    .child(icon("plus", 19., p.t300))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let view =
-                            ContextSheet::view(this.model.clone(), this.workspace.clone(), cx);
-                        this.present(view, false, cx);
-                    })),
+        // The model's name keeps its width: a short row first drops what
+        // follows the name (`ui::fits`).
+        let mut controls = vec![
+            round_target("composer-context")
+                .child(
+                    div()
+                        .size(px(ROUND))
+                        .rounded(px(ROUND / 2.))
+                        .bg(p.muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("plus", 18., p.t200)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let view = ContextSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                    this.present(view, false, cx);
+                }))
+                .into_any_element(),
+            crate::ui::fits::first_that_fits(
+                self.model_button("composer-model", &runtime, true, disabled, cx),
+                self.model_button("composer-model-compact", &runtime, false, disabled, cx),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .mx(px(4.))
-                    .w(px(1.))
-                    .h(px(18.))
-                    .bg(p.border),
-            )
-            .child(self.model_pill(&runtime, disabled, cx))
-            .into_any_element()];
-        controls.extend(accessory);
-        controls.push(div().flex_1().min_w(px(6.)).into_any_element());
-        // The microphone keeps a 44pt hit area.
+            .into_any_element(),
+            div().flex_1().into_any_element(),
+        ];
         controls.extend(
-            dictation_ui::dictation_button(&self.dictation, target, deliver, cx).map(|button| {
-                div()
-                    .flex_none()
-                    .ml(px(6.))
-                    .size(px(44.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(button)
-                    .into_any_element()
-            }),
+            dictation_ui::dictation_button(&self.dictation, target, deliver, cx)
+                .map(|button| div().flex_none().child(button).into_any_element()),
         );
         controls
     }
 
     fn send_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = cx.palette().clone();
         let model = self.model.read(cx);
         let sending = model.is_sending;
         let can_send = model.can_send(cx) || (!sending && self.dictating_words(cx));
-        let foreground = if can_send {
-            p.primary_foreground
+        let face = if sending {
+            RoundButton::Busy
+        } else if can_send {
+            RoundButton::Solid("arrow-up-sw3")
         } else {
-            p.disabled_foreground
+            RoundButton::Disabled("arrow-up-sw3")
         };
-        div()
-            .id("composer-send")
-            .size(px(44.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size(px(36.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(if can_send { p.primary } else { p.disabled_fill })
-                    .child(if sending {
-                        fluid_ui::spinner::spinner(p.primary_foreground, 17.).into_any_element()
-                    } else {
-                        icon("arrow-up-sw3", 18., foreground).into_any_element()
-                    }),
-            )
+        round_button("composer-send", face, cx)
             .when(can_send, |b| {
                 b.on_click(cx.listener(|this, _, window, cx| {
                     let settle = ComposerModel::settle_dictation(&this.model, cx);
@@ -916,40 +875,30 @@ impl ComposerView {
     fn card(
         &self,
         parts: ComposerParts,
-        window: &mut Window,
+        over_tray: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = cx.palette().clone();
         let model = self.model.read(cx);
         let input = model.input.clone();
         let focus = input.read(cx).focus_handle();
-        let focused = focus.is_focused(window);
         let target = model.dictation_target();
         let pills = self.pills(cx);
         let tiles = self.upload_tiles(cx);
-        let ComposerParts {
-            header,
-            accessory,
-            trailing,
-        } = parts;
-        let controls = self.controls(accessory, cx);
+        let ComposerParts { header, trailing } = parts;
+        let controls = self.controls(cx);
         let trailing = trailing.unwrap_or_else(|| self.send_button(cx));
-        let shadows = if focused {
-            vec![shadow(0.10, 1., 1.), shadow(0.07, 4., 3.)]
-        } else {
-            vec![shadow(0.05, 1., 1.)]
-        };
-        div()
+        glass(div(), cx)
+            // The tray behind the card must not show through it.
+            .when(over_tray, |card| card.bg(p.bg))
             .id("composer-card")
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .p(px(14.))
-            .rounded(px(16.))
-            .bg(p.bg)
-            .border_1()
-            .border_color(p.border)
-            .shadow(shadows)
+            .gap(px(10.))
+            .px(px(8.))
+            .pt(px(12.))
+            .pb(px(8.))
+            .rounded(px(24.))
             .children(header)
             .children(tiles)
             .when(!pills.is_empty(), |card| {
@@ -967,6 +916,7 @@ impl ComposerView {
                 div()
                     .id("composer-editor")
                     .relative()
+                    .px(px(8.))
                     .min_h(px(24.))
                     .text_style(COMPOSER_TEXT)
                     .text_color(p.fg)
@@ -989,84 +939,119 @@ impl ComposerView {
             .children(dictation_ui::dictation_notice(&self.dictation, &target, cx))
             .child(
                 div()
+                    // The buttons' circles, not their larger targets, meet
+                    // the card's padding.
+                    .h(px(ROUND))
+                    .mx(px((ROUND - ROUND_TARGET) / 2.))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(2.))
                     .children(controls)
-                    .child(div().flex_none().ml(px(6.)).child(trailing)),
+                    .child(div().flex_none().child(trailing)),
             )
     }
 
-    fn model_pill(
+    /// The agent's mark and the model's name, with `details` also the effort
+    /// and the chevron. While a turn runs the model cannot change: only the
+    /// text fades.
+    fn model_button(
         &self,
+        id: &'static str,
         runtime: &RuntimeChoice,
+        details: bool,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = cx.palette().clone();
-        let mut faint = p.t300;
-        faint.a = 0.3;
-        let mut secondary_color = p.t300;
-        secondary_color.a = 0.7;
-        let mut disabled_fill = p.muted;
-        disabled_fill.a = 0.4;
         div()
-            .id("composer-model")
-            .min_w_0()
+            .id(id)
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .h(px(40.))
-            .px(px(8.))
-            .rounded(px(4.))
-            .text_style(TextStyle::new(13.5).weight(500.))
-            .text_color(p.t300)
-            .child(
-                div()
-                    .flex_none()
-                    .child(glyphs::agent_logo(&runtime.agent, 16., p.t300)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(runtime.pill_label()),
-            )
-            .when_some(runtime.pill_secondary(), |pill, secondary| {
-                pill.child(div().flex_none().text_color(faint).child("·"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(secondary_color)
-                            .child(secondary),
+            .h(px(ROUND_TARGET))
+            .px(px(4.))
+            .whitespace_nowrap()
+            .text_style(TextStyle::new(13.5))
+            .text_color(if disabled { p.t300 } else { p.t200 })
+            .child(glyphs::agent_logo(&runtime.agent, 15., p.t300))
+            .child(runtime.pill_label())
+            .when(details, |button| {
+                button
+                    .children(
+                        runtime
+                            .pill_secondary()
+                            .map(|effort| div().text_color(p.t400).child(effort)),
                     )
+                    .when(!disabled, |button| {
+                        button.child(icon("chevron-down", 13., p.t400))
+                    })
             })
-            .child(
-                div()
-                    .flex_none()
-                    .opacity(0.6)
-                    .child(icon("chevron-down", 13., p.t300)),
-            )
-            .map(|pill| {
-                if disabled {
-                    pill.bg(disabled_fill).opacity(0.4)
-                } else {
-                    pill.active(|s| s.bg(p.pressed))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let view =
-                                ModelSheet::view(this.model.clone(), this.workspace.clone(), cx);
-                            this.present(view, false, cx);
-                        }))
-                }
+            .when(!disabled, |button| {
+                button
+                    .active(|s| s.opacity(0.6))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let view = ModelSheet::view(this.model.clone(), this.workspace.clone(), cx);
+                        this.present(view, false, cx);
+                    }))
             })
     }
+}
+
+/// What a round button at the composer's end shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundButton {
+    /// Its glyph on the primary colour.
+    Solid(&'static str),
+    Disabled(&'static str),
+    /// A page-coloured square on the text colour.
+    Stop,
+    /// It was pressed, and the desktop has not answered.
+    Busy,
+}
+
+/// A target a little larger than the round button it centres.
+fn round_target(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(ROUND_TARGET))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+pub fn round_button(id: &'static str, face: RoundButton, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let p = cx.palette();
+    let (fill, face) = match face {
+        RoundButton::Solid(glyph) => (
+            p.primary,
+            icon(glyph, 18., p.primary_foreground).into_any_element(),
+        ),
+        RoundButton::Disabled(glyph) => (p.grabber, icon(glyph, 18., p.bg).into_any_element()),
+        RoundButton::Stop => (
+            p.fg,
+            div()
+                .size(px(10.))
+                .rounded(px(2.))
+                .bg(p.bg)
+                .into_any_element(),
+        ),
+        RoundButton::Busy => (
+            p.grabber,
+            fluid_ui::spinner::spinner(p.bg, 16.).into_any_element(),
+        ),
+    };
+    round_target(id).child(
+        div()
+            .size(px(ROUND))
+            .rounded(px(ROUND / 2.))
+            .bg(fill)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(face),
+    )
 }
 
 /// The launch options' draft went into the first composer shown.
@@ -1103,29 +1088,25 @@ fn apply_launch_draft(model: &Entity<ComposerModel>, cx: &mut App) {
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         apply_launch_draft(&self.model, cx);
-        let p = cx.palette().clone();
         let model = self.model.read(cx);
         let shows_tray = self.host.is_none() && !model.is_scratch && model.is_repository;
         let parts = match &self.host {
             Some(host) => host(window, cx),
             None => ComposerParts::default(),
         };
-        let mut backdrop = p.bg;
-        backdrop.a = 0.8;
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .w_full()
             .flex()
             .flex_col()
-            .px(px(12.))
+            .px(px(10.))
             .pt(px(8.))
             .pb(px(8.))
-            .bg(backdrop)
             .when(shows_tray, |column| column.child(self.tray(cx)))
             .child(
                 div()
                     .when(shows_tray, |card| card.mt(px(-16.)))
-                    .child(self.card(parts, window, cx)),
+                    .child(self.card(parts, shows_tray, cx)),
             )
     }
 }
@@ -1297,16 +1278,6 @@ fn upload_tile(photo: ComposerPhoto, cx: &mut Context<ComposerView>) -> AnyEleme
                 .children(status),
         )
         .into_any_element()
-}
-
-fn shadow(opacity: f32, radius: f32, y: f32) -> BoxShadow {
-    BoxShadow {
-        color: gpui::hsla(0., 0., 0., opacity),
-        offset: gpui::point(px(0.), px(y)),
-        blur_radius: px(radius),
-        spread_radius: px(0.),
-        inset: false,
-    }
 }
 
 pub fn checkout_icon(mode: CheckoutMode) -> &'static str {

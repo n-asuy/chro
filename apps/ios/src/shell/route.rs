@@ -43,6 +43,7 @@ pub enum PanelRoute {
         project_id: String,
         id: String,
     },
+    MacScreen,
     ReleaseNotes,
 }
 
@@ -76,7 +77,10 @@ impl Route {
             | Route::NewSession { .. }
             | Route::FolderPicker(_)
             | Route::Panel(
-                PanelRoute::Skills { .. } | PanelRoute::Skill { .. } | PanelRoute::ReleaseNotes,
+                PanelRoute::Skills { .. }
+                | PanelRoute::Skill { .. }
+                | PanelRoute::MacScreen
+                | PanelRoute::ReleaseNotes,
             ) => None,
         }
     }

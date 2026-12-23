@@ -1550,7 +1550,8 @@ impl<'a> TaskService<'a> {
             if let Some(prompt) = provided_prompt.as_deref() {
                 self.title_fork_from_first_prompt(&mut task, prompt).await?;
             }
-            let mut run = TaskRun::new_local(task.id, Some("codingagent".into()));
+            let mut run =
+                TaskRun::new_local(task.id, Some(run_reason(&self.wake_reports, "codingagent")));
             run.executor = Some(stored_executor.clone());
             (task, run)
         } else {
@@ -1573,7 +1574,8 @@ impl<'a> TaskService<'a> {
             task.home_dir = home_dir_from_refs(&context_refs);
             task.insert(self.pool()).await?;
             self.runtime().events().task_created(task.id).await;
-            let mut run = TaskRun::new_local(task.id, Some("codingagent".into()));
+            let mut run =
+                TaskRun::new_local(task.id, Some(run_reason(&self.wake_reports, "codingagent")));
             run.executor = Some(stored_executor.clone());
             (task, run)
         };
@@ -2113,7 +2115,8 @@ impl<'a> TaskService<'a> {
             }
         }
 
-        let mut new_run = TaskRun::new_local(task.id, Some("follow-up".to_string()));
+        let mut new_run =
+            TaskRun::new_local(task.id, Some(run_reason(&self.wake_reports, "follow-up")));
         new_run.executor = Some(follow_up_profile(
             previous_run.executor.as_ref(),
             requested_profile.as_ref(),
@@ -3127,6 +3130,17 @@ If this is outside what you were asked to oversee, leave it for the user instead
     )
 }
 
+/// Why a turn runs, as its run records it. A turn that delivers delegation
+/// reports says so: clients tell its prompt from the user's by this.
+fn run_reason(wake_reports: &[Uuid], started_as: &str) -> String {
+    if wake_reports.is_empty() {
+        started_as
+    } else {
+        server_contract::DELEGATION_REPORT_RUN
+    }
+    .to_owned()
+}
+
 /// A busy parent may accumulate several turns of the same child. Keep
 /// each run's own result, compact adjacent identical results from that
 /// child, and count children by identity, never by title or packet count.
@@ -3419,6 +3433,15 @@ mod tests {
         let multi = build_barrier_wake_prompt(vec![packet, (Uuid::new_v4(), Uuid::new_v4(), bare)]);
         assert!(multi.starts_with("All 2 tasks you delegated have finished."));
         assert!(multi.contains("\n\n---\n\n"));
+    }
+
+    #[test]
+    fn only_a_turn_that_delivers_reports_is_recorded_as_a_delegation_report() {
+        assert_eq!(run_reason(&[], "follow-up"), "follow-up");
+        assert_eq!(
+            run_reason(&[Uuid::new_v4()], "follow-up"),
+            server_contract::DELEGATION_REPORT_RUN
+        );
     }
 
     #[test]

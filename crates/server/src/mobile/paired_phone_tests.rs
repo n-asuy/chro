@@ -993,6 +993,53 @@ async fn the_phone_client_pairs_calls_subscribes_exchanges_and_is_cut_off() {
         .unwrap();
     assert_eq!(status["deviceId"], device_id);
 
+    // Use the same paired phone transport as the viewer. A multi-chunk
+    // frame must reach the phone as one binary reply, with no JSON conversion.
+    let image = vec![0xff, 0xd8]
+        .into_iter()
+        .chain(vec![42; 300_000])
+        .collect::<Vec<u8>>();
+    let route = RawRequest::route(&mobile_link::routes::SCREEN_FRAME, &[]);
+    let publish = async {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let path = format!("/rpc/mobile/screen/{device_id}");
+        let request = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (status, pending) = rpc(&server.app, Method::GET, &path, None).await;
+                assert_eq!(status, StatusCode::OK);
+                if let Some(id) = pending.as_str() {
+                    break id.to_owned();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let response = crate::routes::api_router(server.app.state.clone())
+            .oneshot(
+                Request::put(format!("{path}?request={request}"))
+                    .header("content-type", "image/jpeg")
+                    .body(Body::from(image.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    };
+    let (reply, ()) = tokio::join!(own_link.send(&route, None), publish);
+    let RawResponse::Binary {
+        data,
+        content_type,
+        status,
+    } = reply.unwrap()
+    else {
+        panic!("the paired phone gets a binary frame")
+    };
+    assert_eq!(status, 200);
+    assert_eq!(content_type, "image/jpeg");
+    assert_eq!(data, image);
+
     // The spent ticket is refused on its next frame and on every reconnect.
     let _ = ticket_link.request("status.get", json!({}), None).await;
     reach(&ticket_link, LinkState::AuthFailed).await;

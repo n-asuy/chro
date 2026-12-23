@@ -435,11 +435,10 @@ impl AppRoot {
         let scale = self.options.motion_scale;
         let shell = self.shell.clone();
         let system = self.system();
-        let panels = self.panels.clone();
         self.navigator = self.links.active().map(|active| {
             let client = active.client.clone();
             let tabs: AnyView = cx
-                .new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, panels, cx))
+                .new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, cx))
                 .into();
             let navigator = cx.new(|_| Navigator::new(tabs, factory).with_motion_scale(scale));
             cx.observe(&navigator, |_, _, cx| cx.notify()).detach();
@@ -1381,7 +1380,6 @@ pub struct WorkspaceRoot {
     root: Entity<AppRoot>,
     workspace: Entity<Workspace>,
     client: crate::services::Client,
-    panels: Option<Rc<Panels>>,
     list: Entity<SessionListScreen>,
     /// The other tabs' screens, each built when its tab is first shown and
     /// kept, so a tab is found as it was left.
@@ -1416,7 +1414,6 @@ impl WorkspaceRoot {
         client: crate::services::Client,
         shell: Shell,
         system: Option<SystemContext>,
-        panels: Option<Rc<Panels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&root, |_, _, cx| cx.notify()).detach();
@@ -1432,7 +1429,6 @@ impl WorkspaceRoot {
             root,
             workspace,
             client,
-            panels,
             list,
             inbox: None,
             automations: None,
@@ -1448,15 +1444,9 @@ impl WorkspaceRoot {
         match tab {
             Tab::Sessions => self.list.clone().into(),
             Tab::Inbox => {
-                let (workspace, client, panels) = (
-                    self.workspace.clone(),
-                    self.client.clone(),
-                    self.panels.clone(),
-                );
+                let (workspace, client) = (self.workspace.clone(), self.client.clone());
                 self.inbox
-                    .get_or_insert_with(|| {
-                        cx.new(|cx| InboxScreen::new(workspace, client, panels, cx))
-                    })
+                    .get_or_insert_with(|| cx.new(|cx| InboxScreen::new(workspace, client, cx)))
                     .clone()
                     .into()
             }
@@ -1664,20 +1654,22 @@ impl WorkspaceRoot {
         });
     }
 
-    /// Tells the root which colour is above this screen: the session list's
-    /// panel grey, or the page background of the other tabs, onboarding and
+    /// Tells the root which colour is above this screen: the Inbox's
+    /// grouped grey, or the page background of the other tabs, onboarding and
     /// the first-launch page.
     fn report_edge(&self, refused: bool, cx: &mut Context<Self>) {
         let p = cx.palette();
-        let shows_list = match self.onboarding {
+        let shows_tabs = match self.onboarding {
             Onboarding::Complete => true,
             _ => refused,
-        } && {
-            let workspace = self.workspace.read(cx);
-            workspace.tab() == Tab::Sessions
-                && !(workspace.is_loaded() && workspace.projects().open_projects.is_empty())
         };
-        let edge = if shows_list { p.muted } else { p.bg };
+        let workspace = self.workspace.read(cx);
+        let has_project = !(workspace.is_loaded() && workspace.projects().open_projects.is_empty());
+        let edge = match workspace.tab() {
+            Tab::Sessions if shows_tabs && has_project => p.bg,
+            Tab::Inbox if shows_tabs && has_project => crate::ui::elevation::grouped_page(cx),
+            _ => p.bg,
+        };
         if self.root.read(cx).left_panel_edge != Some(edge) {
             let root = self.root.clone();
             cx.defer(move |cx| {

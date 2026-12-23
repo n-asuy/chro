@@ -1,30 +1,54 @@
-//! The AskUserQuestions card's steps: one question at a time, single-select
-//! answers on tap, multi-select on Continue/Finish, an "Other" field, Back and
-//! Skip (desktop: ask-user-questions.tsx).
+//! The steps through an agent's AskUserQuestion: a tab per question,
+//! single-select answers on tap, multi-select on Continue/Finish, an "Other"
+//! field, Back and Skip. The answer is ready once every question has been
+//! answered or skipped.
 use crate::services::conversation::{AnswerPair, ApprovalResponse, Question};
-use std::collections::HashMap;
 
+pub mod view;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Answered,
+    Skipped,
+}
+
+/// What is entered for one question; `outcome` is set once the user moved on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Answer {
-    labels: Vec<String>,
-    skipped: bool,
+struct Draft {
+    /// The chosen options, in the order they were chosen.
+    picked: Vec<usize>,
+    /// The free text typed into "Other".
+    other: String,
+    outcome: Option<Outcome>,
+}
+
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.picked.is_empty() && self.other.trim().is_empty()
+    }
+}
+
+/// One question's tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionTab {
+    pub label: String,
+    pub is_current: bool,
+    pub is_answered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionFlow {
-    pub questions: Vec<Question>,
+    questions: Vec<Question>,
+    drafts: Vec<Draft>,
     index: usize,
-    answers: HashMap<usize, Answer>,
-    others: HashMap<usize, String>,
 }
 
 impl QuestionFlow {
     pub fn new(questions: Vec<Question>) -> Self {
         Self {
+            drafts: vec![Draft::default(); questions.len()],
             questions,
             index: 0,
-            answers: HashMap::new(),
-            others: HashMap::new(),
         }
     }
 
@@ -40,175 +64,175 @@ impl QuestionFlow {
         self.questions.len()
     }
 
-    /// `{header} • {n} of {total}`, or `Question {n} of {total}` without a header.
-    pub fn header_parts(&self) -> Vec<String> {
-        let current = self.current();
-        let n = self.index + 1;
-        if current.header.is_empty() {
-            return vec![format!("Question {n} of {}", self.total())];
+    /// `3 questions`, or `Question` for a single one.
+    pub fn heading(&self) -> String {
+        match self.total() {
+            1 => "Question".to_owned(),
+            total => format!("{total} questions"),
         }
-        if self.total() > 1 {
-            vec![current.header.clone(), format!("{n} of {}", self.total())]
-        } else {
-            vec![current.header.clone()]
+    }
+
+    /// One question whose options need no explanation: they are shown as
+    /// buttons, and a list may offer them in place.
+    pub fn is_plain(&self) -> bool {
+        self.total() == 1
+            && self
+                .current()
+                .options
+                .iter()
+                .all(|option| option.description.is_empty())
+    }
+
+    /// The questions' tabs; a single question has none.
+    pub fn tabs(&self) -> Vec<QuestionTab> {
+        if self.total() < 2 {
+            return Vec::new();
         }
+        self.questions
+            .iter()
+            .zip(&self.drafts)
+            .enumerate()
+            .map(|(n, (question, draft))| QuestionTab {
+                label: if question.header.is_empty() {
+                    format!("Question {}", n + 1)
+                } else {
+                    question.header.clone()
+                },
+                is_current: n == self.index,
+                is_answered: draft.outcome == Some(Outcome::Answered),
+            })
+            .collect()
+    }
+
+    fn draft(&self) -> &Draft {
+        &self.drafts[self.index]
     }
 
     /// The free text typed into "Other" for the current question.
     pub fn other_text(&self) -> &str {
-        self.others
-            .get(&self.index)
-            .map(String::as_str)
-            .unwrap_or_default()
+        &self.draft().other
     }
 
+    /// Typing reopens the question, and in a single-select replaces the option.
     pub fn set_other_text(&mut self, text: impl Into<String>) {
-        self.others.insert(self.index, text.into());
-    }
-
-    pub fn selected_labels(&self) -> &[String] {
-        match self.answers.get(&self.index) {
-            Some(answer) if !answer.skipped => &answer.labels,
-            _ => &[],
+        let multi_select = self.current().multi_select;
+        let draft = &mut self.drafts[self.index];
+        draft.other = text.into();
+        draft.outcome = None;
+        if !multi_select && !draft.other.trim().is_empty() {
+            draft.picked.clear();
         }
     }
 
     pub fn is_selected(&self, option: usize) -> bool {
-        let label = &self.current().options[option].label;
-        self.selected_labels().contains(label)
-    }
-
-    /// A single-select answer that is none of the options was typed into Other.
-    fn recorded_other(&self) -> Option<&str> {
-        let current = self.current();
-        match self.selected_labels() {
-            [label]
-                if !current.multi_select && !current.options.iter().any(|o| &o.label == label) =>
-            {
-                Some(label)
-            }
-            _ => None,
-        }
-    }
-
-    /// What the Other field shows: the typed text, or a recorded free answer.
-    pub fn other_field_text(&self) -> &str {
-        let typed = self.other_text();
-        if typed.is_empty() {
-            self.recorded_other().unwrap_or_default()
-        } else {
-            typed
-        }
+        self.draft().picked.contains(&option)
     }
 
     pub fn is_other_selected(&self) -> bool {
-        !self.other_field_text().trim().is_empty()
+        !self.other_text().trim().is_empty()
     }
 
     /// Single-select only: the arrow that submits the Other text.
     pub fn shows_submit_arrow(&self) -> bool {
-        !self.current().multi_select && !self.other_field_text().trim().is_empty()
+        !self.current().multi_select && self.is_other_selected()
     }
 
-    pub fn can_continue(&self) -> bool {
-        !self.selected_labels().is_empty() || !self.other_text().trim().is_empty()
+    pub fn can_confirm(&self) -> bool {
+        !self.draft().is_empty()
     }
 
     pub fn shows_back(&self) -> bool {
-        self.total() > 1 && self.index > 0
+        self.index > 0
     }
 
-    pub fn shows_continue(&self) -> bool {
+    pub fn shows_confirm(&self) -> bool {
         self.current().multi_select
     }
 
-    pub fn continue_title(&self) -> &'static str {
-        if self.index + 1 == self.total() {
-            "Finish"
+    pub fn confirm_title(&self) -> &'static str {
+        match self.next_open() {
+            None => "Finish",
+            Some(_) => "Continue",
+        }
+    }
+
+    /// Chooses an option without moving on: a single-select replaces the
+    /// earlier choice, a multi-select toggles it.
+    pub fn choose(&mut self, option: usize) {
+        let multi_select = self.current().multi_select;
+        let draft = &mut self.drafts[self.index];
+        draft.outcome = None;
+        if !multi_select {
+            draft.picked = vec![option];
+            draft.other.clear();
+        } else if draft.picked.contains(&option) {
+            draft.picked.retain(|picked| *picked != option);
         } else {
-            "Continue"
+            draft.picked.push(option);
         }
     }
 
-    /// Single-select records and advances; multi-select toggles.
+    /// A tap on an option: single-select answers and advances; multi-select toggles.
     pub fn pick(&mut self, option: usize) -> Option<ApprovalResponse> {
-        let label = self.current().options[option].label.clone();
+        self.choose(option);
         if self.current().multi_select {
-            let mut labels = self.selected_labels().to_vec();
-            match labels.iter().position(|l| *l == label) {
-                Some(at) => {
-                    labels.remove(at);
-                }
-                None => labels.push(label),
-            }
-            self.answers.insert(
-                self.index,
-                Answer {
-                    labels,
-                    skipped: false,
-                },
-            );
             return None;
         }
-        self.record(Answer {
-            labels: vec![label],
-            skipped: false,
-        })
+        self.confirm()
     }
 
-    pub fn submit_other(&mut self) -> Option<ApprovalResponse> {
-        let text = self.other_field_text().trim().to_owned();
-        if text.is_empty() {
+    /// Answers the current question with what is entered.
+    pub fn confirm(&mut self) -> Option<ApprovalResponse> {
+        if !self.can_confirm() {
             return None;
         }
-        self.record(Answer {
-            labels: vec![text],
-            skipped: false,
-        })
-    }
-
-    pub fn continue_multi(&mut self) -> Option<ApprovalResponse> {
-        let mut labels = self.selected_labels().to_vec();
-        let other = self.other_text().trim().to_owned();
-        if !other.is_empty() {
-            labels.push(other);
-        }
-        if labels.is_empty() {
-            return None;
-        }
-        self.record(Answer {
-            labels,
-            skipped: false,
-        })
+        self.settle(Outcome::Answered)
     }
 
     pub fn skip(&mut self) -> Option<ApprovalResponse> {
-        self.record(Answer {
-            labels: Vec::new(),
-            skipped: true,
-        })
+        self.drafts[self.index] = Draft::default();
+        self.settle(Outcome::Skipped)
     }
 
     pub fn back(&mut self) {
         self.index = self.index.saturating_sub(1);
     }
 
-    fn record(&mut self, answer: Answer) -> Option<ApprovalResponse> {
-        self.answers.insert(self.index, answer);
-        if self.index + 1 < self.total() {
-            self.index += 1;
+    /// Shows question `index`, as a tap on its tab does.
+    pub fn open(&mut self, index: usize) {
+        self.index = index.min(self.total() - 1);
+    }
+
+    /// The next question after the current one, wrapping, that is still open.
+    fn next_open(&self) -> Option<usize> {
+        (1..self.total())
+            .map(|step| (self.index + step) % self.total())
+            .find(|n| self.drafts[*n].outcome.is_none())
+    }
+
+    fn settle(&mut self, outcome: Outcome) -> Option<ApprovalResponse> {
+        self.drafts[self.index].outcome = Some(outcome);
+        if let Some(next) = self.next_open() {
+            self.index = next;
             return None;
         }
         let pairs: Vec<AnswerPair> = self
             .questions
             .iter()
-            .enumerate()
-            .filter_map(|(at, question)| {
-                let answer = self.answers.get(&at)?;
-                (!answer.skipped && !answer.labels.is_empty()).then(|| AnswerPair {
+            .zip(&self.drafts)
+            .filter(|(_, draft)| draft.outcome == Some(Outcome::Answered))
+            .map(|(question, draft)| {
+                let other = draft.other.trim();
+                let answers: Vec<&str> = draft
+                    .picked
+                    .iter()
+                    .map(|n| question.options[*n].label.as_str())
+                    .chain((!other.is_empty()).then_some(other))
+                    .collect();
+                AnswerPair {
                     question: question.question.clone(),
-                    answer: answer.labels.join(", "),
-                })
+                    answer: answers.join(", "),
+                }
             })
             .collect();
         Some(if pairs.is_empty() {
@@ -239,35 +263,54 @@ mod tests {
         }
     }
 
+    fn answered(pairs: &[(&str, &str)]) -> Option<ApprovalResponse> {
+        Some(ApprovalResponse::Answered(
+            pairs
+                .iter()
+                .map(|(question, answer)| AnswerPair {
+                    question: (*question).into(),
+                    answer: (*answer).into(),
+                })
+                .collect(),
+        ))
+    }
+
+    /// Each tab as `label`, `[label]` when current, with `+` once answered.
+    fn tabs(flow: &QuestionFlow) -> Vec<String> {
+        flow.tabs()
+            .into_iter()
+            .map(|tab| {
+                let mark = if tab.is_answered { "+" } else { "" };
+                match tab.is_current {
+                    true => format!("[{}]{mark}", tab.label),
+                    false => format!("{}{mark}", tab.label),
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn single_select_advances_and_the_last_answer_responds() {
         let mut flow = QuestionFlow::new(vec![
             question("Which file?", "File", &["a.rs", "b.rs"], false),
             question("Which tests?", "", &["unit", "ui"], true),
         ]);
-        assert_eq!(flow.header_parts(), ["File", "1 of 2"]);
+        assert_eq!(flow.heading(), "2 questions");
+        assert_eq!(tabs(&flow), ["[File]", "Question 2"]);
         assert!(!flow.shows_back());
         assert_eq!(flow.pick(1), None);
-        assert_eq!(flow.header_parts(), ["Question 2 of 2"]);
-        assert!(flow.shows_back() && flow.shows_continue());
-        assert_eq!(flow.continue_title(), "Finish");
-        assert!(!flow.can_continue());
+        assert_eq!(tabs(&flow), ["File+", "[Question 2]"]);
+        assert!(flow.shows_back() && flow.shows_confirm());
+        assert_eq!(flow.confirm_title(), "Finish");
+        assert!(!flow.can_confirm());
+        assert_eq!(flow.confirm(), None, "nothing is entered yet");
         assert_eq!(flow.pick(0), None);
         assert_eq!(flow.pick(1), None);
         assert_eq!(flow.pick(0), None, "a second tap deselects");
         flow.set_other_text("e2e");
         assert_eq!(
-            flow.continue_multi(),
-            Some(ApprovalResponse::Answered(vec![
-                AnswerPair {
-                    question: "Which file?".into(),
-                    answer: "b.rs".into()
-                },
-                AnswerPair {
-                    question: "Which tests?".into(),
-                    answer: "ui, e2e".into()
-                },
-            ]))
+            flow.confirm(),
+            answered(&[("Which file?", "b.rs"), ("Which tests?", "ui, e2e")])
         );
     }
 
@@ -280,16 +323,76 @@ mod tests {
         assert!(!flow.shows_submit_arrow());
         flow.set_other_text("  Ada ");
         assert!(flow.shows_submit_arrow() && flow.is_other_selected());
-        assert_eq!(flow.submit_other(), None);
+        assert_eq!(flow.confirm(), None);
         flow.back();
-        assert_eq!(flow.index(), 0);
-        flow.set_other_text("");
-        assert_eq!(
-            flow.other_field_text(),
-            "Ada",
-            "the recorded free answer shows again"
-        );
+        assert_eq!(flow.other_text(), "  Ada ", "the free answer shows again");
         assert_eq!(flow.skip(), None);
+        assert_eq!(tabs(&flow), ["Name", "[Color]"], "a skip is not a check");
         assert_eq!(flow.skip(), Some(ApprovalResponse::Skipped));
+    }
+
+    #[test]
+    fn an_option_and_the_free_text_replace_each_other_in_a_single_select() {
+        let mut flow = QuestionFlow::new(vec![question("Name?", "", &["x", "y"], false)]);
+        flow.choose(0);
+        flow.set_other_text("Ada");
+        assert!(!flow.is_selected(0));
+        flow.choose(1);
+        assert!(flow.is_selected(1) && flow.other_text().is_empty());
+        assert_eq!(flow.confirm(), answered(&[("Name?", "y")]));
+    }
+
+    #[test]
+    fn a_changed_answer_returns_to_the_question_still_open() {
+        let mut flow = QuestionFlow::new(vec![
+            question("One?", "One", &["a", "b"], false),
+            question("Two?", "Two", &["a", "b"], false),
+            question("Three?", "Three", &["a", "b"], false),
+        ]);
+        flow.pick(0);
+        flow.pick(0);
+        assert_eq!(flow.index(), 2);
+        flow.open(0);
+        assert_eq!(flow.pick(1), None);
+        assert_eq!(tabs(&flow), ["One+", "Two+", "[Three]"]);
+        assert_eq!(
+            flow.pick(1),
+            answered(&[("One?", "b"), ("Two?", "a"), ("Three?", "b")])
+        );
+    }
+
+    #[test]
+    fn a_question_opened_out_of_order_does_not_respond_before_the_others() {
+        let mut flow = QuestionFlow::new(vec![
+            question("One?", "One", &["a"], false),
+            question("Two?", "Two", &["a"], false),
+        ]);
+        flow.open(1);
+        assert_eq!(flow.pick(0), None);
+        assert_eq!(flow.index(), 0);
+        assert_eq!(flow.pick(0), answered(&[("One?", "a"), ("Two?", "a")]));
+    }
+
+    #[test]
+    fn the_answer_keeps_the_label_the_agent_wrote() {
+        let mut flow = QuestionFlow::new(vec![question(
+            "Format?",
+            "",
+            &["WebP (Recommended)", "PNG"],
+            false,
+        )]);
+        assert_eq!(flow.heading(), "Question");
+        assert!(flow.tabs().is_empty());
+        assert_eq!(flow.pick(0), answered(&[("Format?", "WebP (Recommended)")]));
+    }
+
+    #[test]
+    fn only_one_question_without_descriptions_is_plain() {
+        let plain = question("One?", "", &["a", "b"], false);
+        assert!(QuestionFlow::new(vec![plain.clone()]).is_plain());
+        assert!(!QuestionFlow::new(vec![plain.clone(), plain.clone()]).is_plain());
+        let mut described = plain;
+        described.options[1].description = "Slower".into();
+        assert!(!QuestionFlow::new(vec![described]).is_plain());
     }
 }

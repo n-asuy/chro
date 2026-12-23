@@ -1,459 +1,629 @@
-//! The Inbox tab (`crates/shell/src/inbox.rs`, `crates/shell/src/session_card.rs`):
-//! pages through sessions waiting on input (oldest first) and unread finished
-//! or failed runs (newest first), embedding the live 2-turn conversation,
-//! inline approval cards, and reply composer for the focused session.
-use crate::screens::dock::Panels;
-use crate::screens::session::{SessionContext, SessionScreen};
-use crate::screens::sessions::attention::{InboxPager, InboxState, PagerIndicator};
-use crate::screens::sessions::layout::session_icon;
-use crate::screens::sessions::sheets::SessionIconSheet;
+//! The Inbox tab: a grouped table of the sessions waiting for an answer, which
+//! can be given in place, then of the unread finished and failed runs.
+mod answer_sheet;
+mod waiting;
+
+use crate::screens::session::question_flow::view::{
+    choice, pill_button, sandbox_badge, tool_params, Choice, Countdown,
+};
+use crate::screens::session::question_flow::QuestionFlow;
+use crate::screens::sessions::attention::{InboxItem, InboxSections, InboxState};
+use crate::screens::sessions::sheets::SessionRowMenu;
 use crate::screens::sessions::store::{self, Workspace};
-use crate::services::conversation::ConversationService;
+use crate::services::composer::AgentKind;
+use crate::services::conversation::{
+    ApprovalResponse, ConversationService, McpPrompt, PendingApproval, WaitingApproval,
+};
 use crate::services::sessions::{MergeState, SessionSummary};
 use crate::services::Client;
 use crate::shell::tabs::covered_bottom;
-use crate::shell::{PanelRoute, Route, Tab};
+use crate::shell::{Route, Tab};
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
-use crate::ui::agent_logo::agent_logo_by_name;
-use crate::ui::{glyphs, icon};
-use chrono::{DateTime, Utc};
+use crate::ui::agent_logo::agent_logo_or_fallback;
+use crate::ui::long_press::long_press_target;
+use crate::ui::menu::{self, MenuChoice};
+use crate::ui::{glyphs, icon, sheet_header};
+use answer_sheet::AnswerSheet;
+use chrono::{DateTime, Local};
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, ElementId, Entity, IntoElement,
-    SharedString, Window,
+    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, IntoElement, SharedString,
+    WeakEntity, Window,
 };
-use server_contract::TaskId;
 use std::collections::HashSet;
-use std::rc::Rc;
+use waiting::WaitingApprovals;
+
+/// A result's time: the clock today, the day before that.
+fn result_time(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    let format = if at.date_naive() == now.date_naive() {
+        "%-H:%M"
+    } else {
+        "%b %-d"
+    };
+    at.format(format).to_string()
+}
 
 pub struct InboxScreen {
     workspace: Entity<Workspace>,
-    client: Client,
-    panels: Option<Rc<Panels>>,
-    pager: InboxPager,
-    embedded: Option<(String, Entity<SessionScreen>)>,
-    marked_viewed: HashSet<(String, DateTime<Utc>)>,
+    waiting: Entity<WaitingApprovals>,
 }
 
 impl InboxScreen {
-    pub fn new(
-        workspace: Entity<Workspace>,
-        client: Client,
-        panels: Option<Rc<Panels>>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.observe(&workspace, |this, workspace, cx| {
-            // The card's conversation is live only while this tab is shown.
-            if workspace.read(cx).tab() != Tab::Inbox {
-                this.embedded = None;
-            }
-            this.sync(cx);
+    pub fn new(workspace: Entity<Workspace>, client: Client, cx: &mut Context<Self>) -> Self {
+        let service = ConversationService::new(client);
+        let waiting = cx.new(|_| WaitingApprovals::new(service, workspace.downgrade()));
+        cx.observe(&workspace, |this, _, cx| {
+            this.follow_waiting(cx);
             cx.notify();
         })
         .detach();
-        let mut screen = Self {
-            workspace,
-            client,
-            panels,
-            pager: InboxPager::default(),
-            embedded: None,
-            marked_viewed: HashSet::new(),
-        };
-        screen.sync(cx);
+        cx.observe(&waiting, |_, _, cx| cx.notify()).detach();
+        let mut screen = Self { workspace, waiting };
+        screen.follow_waiting(cx);
         screen
     }
 
-    fn sync(&mut self, cx: &mut Context<Self>) {
-        let (items, existing) = {
-            let w = self.workspace.read(cx);
-            let items = w.inbox_items();
-            let existing: HashSet<String> = w.sessions().into_iter().map(|s| s.id).collect();
-            (items, existing)
-        };
-        self.pager.sync(&items, &existing);
-        self.mark_cursor_viewed_if_finished(cx);
-    }
-
-    fn mark_cursor_viewed_if_finished(&mut self, cx: &mut Context<Self>) {
-        let Some(cursor) = self.pager.cursor.clone() else {
-            return;
-        };
-        let to_mark = {
-            let w = self.workspace.read(cx);
-            w.session(&cursor).and_then(|session| {
-                let state = w.inbox_state(&session)?;
-                matches!(state, InboxState::Completed | InboxState::Failed)
-                    .then_some((session.id, session.updated_at))
-            })
-        };
-        if let Some((id, updated_at)) = to_mark {
-            if self.marked_viewed.insert((id.clone(), updated_at)) {
-                self.workspace
-                    .update(cx, |w, cx| w.mark_viewed_quietly(&id, cx));
+    /// Approvals are read only while this tab is shown.
+    fn follow_waiting(&mut self, cx: &mut Context<Self>) {
+        let sessions: HashSet<String> = {
+            let workspace = self.workspace.read(cx);
+            match workspace.tab() {
+                Tab::Inbox => workspace
+                    .inbox_items()
+                    .into_iter()
+                    .filter(|item| item.state == InboxState::Waiting)
+                    .map(|item| item.id)
+                    .collect(),
+                _ => HashSet::new(),
             }
-        }
+        };
+        self.waiting
+            .update(cx, |waiting, cx| waiting.follow(sessions, cx));
     }
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let before = self.pager.cursor.clone();
-        self.pager.step(delta);
-        if self.pager.cursor != before {
-            self.embedded = None;
-            self.mark_cursor_viewed_if_finished(cx);
-            cx.notify();
-        }
+    /// Both groups; the question that times out first leads.
+    fn sections(&self, cx: &App) -> InboxSections {
+        let mut sections = InboxSections::of(self.workspace.read(cx).inbox_items());
+        let waiting = self.waiting.read(cx);
+        sections
+            .waiting
+            .retain(|item| !waiting.is_answered(&item.id));
+        sections.waiting.sort_by_key(|item| {
+            let timeout_at = waiting.approval(&item.id).and_then(|w| w.timeout_at);
+            (timeout_at.is_none(), timeout_at)
+        });
+        sections
     }
 
-    fn open_full_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Drop the embedded card first so `SessionMemories` captures any in-progress draft.
-        self.embedded = None;
-        self.workspace
-            .update(cx, |w, cx| w.open_session(&id, window, cx));
+    /// Opens the conversation; a result opened from here reads as viewed.
+    fn open_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.mark_viewed_quietly(id, cx);
+            workspace.open_session(id, window, cx);
+        });
     }
 
-    fn ensure_embedded(
+    fn present_row_menu(&self, id: String, cx: &mut App) {
+        let view = SessionRowMenu::view(self.workspace.downgrade(), id, cx);
+        let sheets = self.workspace.read(cx).shell.sheets.clone();
+        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+    }
+
+    fn open_answer_sheet(
         &mut self,
+        session: &SessionSummary,
+        approval_id: String,
+        on_other: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<SessionScreen>> {
-        let on_top = {
-            let workspace = self.workspace.read(cx);
-            workspace.tab() == Tab::Inbox
-                && workspace
-                    .navigator()
-                    .is_none_or(|nav| nav.read(cx).top().is_none())
-        };
-        if !on_top {
-            self.embedded = None;
-            return None;
-        }
-        let Some(cursor) = self.pager.cursor.clone() else {
-            self.embedded = None;
-            return None;
-        };
-        if let Some((current_id, screen)) = &self.embedded {
-            if current_id == &cursor {
-                return Some(screen.clone());
-            }
-        }
-        let (shell, system) = {
-            let w = self.workspace.read(cx);
-            (w.shell.clone(), w.system.clone())
-        };
-        let weak = self.workspace.downgrade();
-        let on_back = Rc::new(move |_: &mut Window, cx: &mut App| {
-            store::pop(&weak, cx);
-        });
-        let context = SessionContext {
-            service: ConversationService::new(self.client.clone()),
-            shell,
-            on_back,
-            panels: self.panels.clone(),
-            system,
-        };
-        let id = cursor.clone();
-        let screen = cx.new(|cx| SessionScreen::new_card(id, context, window, cx));
-        self.embedded = Some((cursor, screen.clone()));
-        Some(screen)
+    ) {
+        let sheets = self.workspace.read(cx).shell.sheets.clone();
+        AnswerSheet::present(
+            self.waiting.clone(),
+            session.id.clone(),
+            approval_id,
+            agent_of(session).display_name(),
+            on_other,
+            sheets,
+            window,
+            cx,
+        );
     }
 
-    fn top_bar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let indicator = self.pager.indicator();
-        let can_prev = self.pager.index > 0;
-        let can_next = self.pager.index + 1 < self.pager.order.len();
-        let current_project = self
-            .pager
-            .cursor
-            .as_deref()
-            .and_then(|id| self.workspace.read(cx).session(id))
-            .map(|s| s.project_id)
-            .filter(|pid| !self.workspace.read(cx).is_scratch(pid));
-
+    /// The bar over the table: its menu, as the title scrolls with the rows.
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
         div()
             .w_full()
             .h(px(48.))
-            .pl(px(16.))
-            .pr(px(4.))
+            .px(px(16.))
             .flex()
-            .flex_row()
+            .flex_none()
             .items_center()
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(p.border)
+            .justify_end()
             .child(
                 div()
+                    .id("inbox-menu")
+                    .size(px(40.))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_style(crate::ui::text::NAV_TITLE)
-                            .text_color(p.fg)
-                            .child("Inbox"),
-                    )
-                    .when_some(indicator, |row, ind| row.child(pager_indicator(ind, p))),
+                    .justify_center()
+                    .rounded(px(20.))
+                    .bg(p.bg)
+                    .active(|s| s.opacity(0.7))
+                    .child(icon("ellipsis", 19., p.fg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let sheets = this.workspace.read(cx).shell.sheets.clone();
+                        let workspace = this.workspace.downgrade();
+                        let view = cx.new(|_| InboxMenu { workspace }).into();
+                        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+                    })),
             )
-            .child(div().flex_1())
-            .when(self.pager.order.len() > 1, |bar| {
-                bar.child(
-                    nav_icon_button("inbox-prev", "chevron-left", can_prev, p)
-                        .when(can_prev, |btn| {
-                            btn.on_click(cx.listener(|this, _, _, cx| this.step(-1, cx)))
-                        }),
-                )
-                .child(
-                    nav_icon_button("inbox-next", "chevron-right", can_next, p)
-                        .when(can_next, |btn| {
-                            btn.on_click(cx.listener(|this, _, _, cx| this.step(1, cx)))
-                        }),
-                )
+    }
+
+    /// A waiting session: who asks, the time left, the question and its answers.
+    fn waiting_row(
+        &self,
+        session: &SessionSummary,
+        is_first: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let waiting = self.waiting.read(cx);
+        let approval = waiting.approval(&session.id).cloned();
+        let responding = approval
+            .as_ref()
+            .is_some_and(|w| waiting.is_responding(w.approval.approval_id()));
+        let (open_id, menu_id) = (session.id.clone(), session.id.clone());
+        let screen = cx.entity().downgrade();
+        div()
+            .id(SharedString::from(format!("inbox-waiting-{}", session.id)))
+            .when(!is_first, |row| {
+                row.child(div().ml(px(14.)).h(px(0.5)).bg(p.border))
             })
             .child(
-                nav_icon_button("inbox-new-chat", "plus", true, p).on_click({
-                    let workspace = self.workspace.clone();
-                    move |_, window, cx| {
-                        let weak = workspace.downgrade();
-                        if let Some(project_id) = current_project.clone() {
-                            store::push(&weak, Route::NewSession { project_id }, window, cx);
-                        } else {
-                            workspace.update(cx, |w, cx| {
-                                let target = weak.clone();
-                                w.open_scratch_chat(
-                                    move |project_id, window, cx| {
-                                        store::push(
-                                            &target,
-                                            Route::NewSession { project_id },
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            });
+                div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when(responding, |row| row.opacity(0.5))
+                    .child(self.asker_line(session, approval.as_ref(), cx))
+                    .child(
+                        div()
+                            .id("inbox-question")
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .active(|s| s.opacity(0.6))
+                            .child(long_press_target(move |_, cx| {
+                                screen
+                                    .update(cx, |this, cx| {
+                                        this.present_row_menu(menu_id.clone(), cx)
+                                    })
+                                    .ok();
+                            }))
+                            .child(
+                                div()
+                                    .text_style(TextStyle::new(15.).weight(600.).line_height(1.35))
+                                    .text_color(p.fg)
+                                    .child(session.display_title().to_owned()),
+                            )
+                            .when_some(approval.as_ref(), |column, waiting| {
+                                column.child(
+                                    div()
+                                        .text_style(TextStyle::new(14.).line_height(1.5))
+                                        .text_color(p.t200)
+                                        .line_clamp(3)
+                                        .text_ellipsis()
+                                        .child(asked_text(&waiting.approval)),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_session(&open_id, window, cx)
+                            })),
+                    )
+                    .children(approval.map(|waiting| match waiting.approval {
+                        PendingApproval::Question { approval_id, .. } => {
+                            self.question_answers(session, approval_id, cx)
                         }
-                    }
-                }),
+                        PendingApproval::Mcp {
+                            approval_id,
+                            prompt,
+                        } => self.tool_answers(session, approval_id, &prompt, cx),
+                    })),
             )
             .into_any_element()
     }
 
-    fn card_header(
+    /// The agent, the session that delegated the work (or else the project),
+    /// and the time left.
+    fn asker_line(
         &self,
         session: &SessionSummary,
-        p: &Palette,
+        approval: Option<&WaitingApproval>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let w = self.workspace.read(cx);
-        let state = w.inbox_state(session).unwrap_or(InboxState::Completed);
-        let project_name = w.project_name(&session.project_id);
-        let automation = session
-            .id
-            .parse::<TaskId>()
-            .ok()
-            .and_then(|id| w.automations.automation_for_session(id));
-        let icon_name = session_icon(session.icon.as_deref()).to_owned();
-        let executor = session
-            .last_executor
+        let p = cx.palette().clone();
+        let workspace = self.workspace.read(cx);
+        let delegator = session
+            .delegated_from_id
             .as_deref()
-            .or_else(|| Some(session.agent.raw()));
-        let status_dot_color = match state {
-            InboxState::Waiting => p.amber,
-            InboxState::Running => p.primary,
-            InboxState::Completed => p.emerald500,
-            InboxState::Failed => p.destructive,
+            .and_then(|id| workspace.session(id));
+        let project = workspace.project_name(&session.project_id);
+        let origin = div()
+            .id("inbox-origin")
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .text_style(TextStyle::new(12.5))
+            .text_color(p.t300);
+        let name = |name: String| {
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(name)
         };
-        let meta_text = match project_name.as_deref() {
-            Some(project) if !project.is_empty() => format!("{} · {project}", state.label()),
-            _ => state.label().to_owned(),
+        let origin = match delegator {
+            Some(delegator) => origin
+                .child(name(delegator.display_title().to_owned()))
+                .child(icon("chevron-right", 11., p.t300))
+                .active(|s| s.opacity(0.6))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_session(&delegator.id, window, cx)
+                })),
+            None => origin.children(project.map(name)),
         };
-        let branch_label: Option<String> =
-            session
-                .branch
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .map(|b| {
-                    match session
-                        .target_branch
-                        .as_deref()
-                        .filter(|t| !t.is_empty() && *t != b)
-                    {
-                        Some(target) => format!("{b} · {target}"),
-                        None => b.to_owned(),
-                    }
-                });
-
-        let session_id = session.id.clone();
-        let open_title_id = session.id.clone();
-        let open_btn_id = session.id.clone();
-        let diff_session_id = session.id.clone();
-        let workspace_weak = self.workspace.downgrade();
-        let sheets = w.shell.sheets.clone();
-
         div()
-            .w_full()
-            .px(px(14.))
-            .py(px(10.))
-            .bg(p.bg90)
-            .border_b_1()
-            .border_color(p.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(p.muted)
+                    .child(session_logo(session, 15., &p)),
+            )
+            .child(div().flex_1().min_w_0().flex().child(origin))
+            .children(
+                approval
+                    .and_then(|w| w.timeout_at)
+                    .map(|at| Countdown::new(at, p.fg)),
+            )
+            .into_any_element()
+    }
+
+    /// A plain question's options, sent once one is chosen; a longer one opens
+    /// the answer sheet.
+    fn question_answers(
+        &self,
+        session: &SessionSummary,
+        approval_id: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let Some(flow) = self.waiting.read(cx).flow(&approval_id).cloned() else {
+            return div().into_any_element();
+        };
+        let open = {
+            let (session, approval_id) = (session.clone(), approval_id.clone());
+            move |on_other: bool| {
+                let (session, approval_id) = (session.clone(), approval_id.clone());
+                move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.open_answer_sheet(&session, approval_id.clone(), on_other, window, cx)
+                }
+            }
+        };
+        let open_sheet = open(false);
+        if !flow.is_plain() {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_style(TextStyle::new(12.5))
+                        .text_color(p.t300)
+                        .child(match flow.total() {
+                            1 => format!("{} options", flow.current().options.len()),
+                            _ => flow.heading(),
+                        }),
+                )
+                .child(
+                    pill_button("inbox-open", "Open", true, true, cx)
+                        .w(px(150.))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| open_sheet(this, window, cx)),
+                        ),
+                )
+                .into_any_element();
+        }
+        let open_other = open(true);
+        let (typed, can_send) = (flow.other_text().trim().to_owned(), flow.can_confirm());
+        let has_typed = !typed.is_empty();
+        let other = Choice {
+            placeholder: !has_typed,
+            ..Choice::button(if has_typed { &typed } else { "Other…" }, has_typed)
+        };
+        let send_id = session.id.clone();
+        div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(
+                        flow.current()
+                            .options
+                            .iter()
+                            .enumerate()
+                            .map(|(n, option)| {
+                                let (label, recommended) = option.shown();
+                                let id = session.id.clone();
+                                choice(
+                                    ("inbox-option", n),
+                                    Choice {
+                                        recommended,
+                                        ..Choice::button(label, flow.is_selected(n))
+                                    },
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.waiting.update(cx, |waiting, cx| {
+                                            waiting.step(
+                                                &id,
+                                                |flow| {
+                                                    flow.choose(n);
+                                                    None
+                                                },
+                                                cx,
+                                            )
+                                        })
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(choice("inbox-other", other, cx).on_click(
+                        cx.listener(move |this, _, window, cx| open_other(this, window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(
+                        pill_button("inbox-open", "Open", false, true, cx)
+                            .flex_1()
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    open_sheet(this, window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        pill_button("inbox-send", "Send", true, can_send, cx)
+                            .flex_1()
+                            .when(can_send, |button| {
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.waiting.update(cx, |waiting, cx| {
+                                        waiting.step(&send_id, QuestionFlow::confirm, cx)
+                                    })
+                                }))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A tool call's parameters and decisions, sent once one is chosen.
+    fn tool_answers(
+        &self,
+        session: &SessionSummary,
+        approval_id: String,
+        prompt: &McpPrompt,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let decision = self.waiting.read(cx).decision(&approval_id);
+        let (open_id, send_id) = (session.id.clone(), session.id.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
+                    .text_style(TextStyle::new(12.5))
+                    .text_color(p.t300)
                     .child(
                         div()
-                            .id("inbox-card-icon")
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.border)
-                            .active(|s| s.bg(p.pressed))
-                            .child(glyphs::session_icon(&icon_name, 17., p.t200))
-                            .on_click({
-                                let weak = workspace_weak.clone();
-                                move |_, _, cx| {
-                                    let view = SessionIconSheet::view(
-                                        weak.clone(),
-                                        session_id.clone(),
-                                        cx,
-                                    );
-                                    sheets.update(cx, |s, cx| s.present(view, false, cx));
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("inbox-card-title")
-                            .flex_1()
                             .min_w_0()
-                            .py(px(2.))
-                            .text_style(TextStyle::new(15.5).weight(600.))
-                            .text_color(p.fg)
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(session.display_title().to_owned())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_full_session(open_title_id.clone(), window, cx);
-                            })),
+                            .child(prompt.header_label()),
                     )
-                    .child(
-                        div()
-                            .id("inbox-open-session")
-                            .h(px(30.))
-                            .px(px(9.))
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(6.))
-                            .bg(p.bg)
-                            .border_1()
-                            .border_color(p.border)
-                            .active(|s| s.bg(p.pressed))
-                            .text_style(TextStyle::new(12.5).weight(500.))
-                            .text_color(p.t200)
-                            .child("Open")
-                            .child(icon("external-link", 12.5, p.t300))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_full_session(open_btn_id.clone(), window, cx);
-                            })),
-                    ),
+                    .children(sandbox_badge(prompt, cx)),
             )
+            .children(tool_params(prompt, cx))
+            .child(div().flex().flex_col().gap(px(6.)).children(
+                prompt.options.iter().enumerate().map(|(n, option)| {
+                    let (option, approval_id) = (*option, approval_id.clone());
+                    choice(
+                        ("inbox-decision", n),
+                        Choice {
+                            detail: option.detail(),
+                            ..Choice::button(option.title(), decision == Some(option))
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.waiting
+                            .update(cx, |waiting, cx| waiting.decide(&approval_id, option, cx))
+                    }))
+                }),
+            ))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(7.))
-                    .when_some(agent_logo_by_name(executor, 13.5, p.t300), |row, logo| {
-                        row.child(logo)
-                    })
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(div().size(px(6.5)).rounded_full().bg(status_dot_color))
-                            .child(
-                                div()
-                                    .text_style(TextStyle::new(13.))
-                                    .text_color(p.t300)
-                                    .child(meta_text),
-                            ),
+                        pill_button("inbox-open", "Open", false, true, cx)
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_session(&open_id, window, cx)
+                            })),
                     )
-                    .when_some(session.merge_state, |row, merge| {
-                        row.child(pr_badge(merge, p))
-                    })
-                    .when_some(branch_label, |row, label| {
-                        let weak = workspace_weak.clone();
-                        row.child(
-                            div()
-                                .id("inbox-card-branch")
-                                .max_w(px(190.))
-                                .px(px(6.))
-                                .py(px(1.5))
-                                .rounded(px(5.))
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .active(|s| s.bg(p.pressed))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(icon("git-branch", 11.5, p.t300))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_style(TextStyle::new(12.))
-                                        .text_color(p.t300)
-                                        .child(label),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    store::push(
-                                        &weak,
-                                        Route::Panel(PanelRoute::Diff {
-                                            session_id: diff_session_id.clone(),
-                                            path: None,
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                        )
-                    }),
+                    .child(
+                        pill_button("inbox-send", "Send", true, decision.is_some(), cx)
+                            .flex_1()
+                            .when_some(decision, |button, decision| {
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.waiting.update(cx, |waiting, cx| {
+                                        waiting.respond(
+                                            &send_id,
+                                            ApprovalResponse::Mcp(decision),
+                                            cx,
+                                        )
+                                    })
+                                }))
+                            }),
+                    ),
             )
-            .when_some(automation, |col, auto| {
-                col.child(
+            .into_any_element()
+    }
+
+    /// An unread result: the agent, the session, where and how it ended.
+    fn unread_row(
+        &self,
+        item: &InboxItem,
+        session: &SessionSummary,
+        is_first: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let failed = item.state == InboxState::Failed;
+        let project = self
+            .workspace
+            .read(cx)
+            .project_name(&session.project_id)
+            .filter(|name| !name.is_empty());
+        let time = result_time(item.updated_at.with_timezone(&Local), Local::now());
+        let (open_id, menu_id) = (session.id.clone(), session.id.clone());
+        let screen = cx.entity().downgrade();
+        div()
+            .id(SharedString::from(format!("inbox-unread-{}", session.id)))
+            .relative()
+            .active(|s| s.bg(p.pressed))
+            .when(!is_first, |row| {
+                row.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_style(TextStyle::new(12.5))
-                        .text_color(p.t300)
-                        .child(icon("calendar-check", 13., p.t300))
-                        .child(auto.name),
+                        .absolute()
+                        .top_0()
+                        .left(px(46.))
+                        .right_0()
+                        .h(px(0.5))
+                        .bg(p.border),
                 )
             })
+            .child(long_press_target(move |_, cx| {
+                screen
+                    .update(cx, |this, cx| this.present_row_menu(menu_id.clone(), cx))
+                    .ok();
+            }))
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(11.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .child(session_logo(session, 16., &p)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_style(TextStyle::new(14.5).weight(500.))
+                                    .text_color(p.fg)
+                                    .child(session.display_title().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_style(TextStyle::new(12.))
+                                    .text_color(p.t300)
+                                    .when_some(project, |line, project| {
+                                        line.child(
+                                            div()
+                                                .min_w_0()
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .child(project),
+                                        )
+                                        .child("·")
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .when(failed, |state| state.text_color(p.destructive))
+                                            .child(item.state.label()),
+                                    )
+                                    .child("·")
+                                    .child(div().flex_none().child(time)),
+                            ),
+                    )
+                    .children(session.merge_state.map(|merge| pr_badge(merge, &p)))
+                    .child(div().size(px(9.)).flex_none().rounded_full().bg(if failed {
+                        p.destructive
+                    } else {
+                        p.primary
+                    })),
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_session(&open_id, window, cx)),
+            )
             .into_any_element()
     }
 
@@ -486,107 +656,172 @@ impl InboxScreen {
     }
 }
 
+/// What a waiting session asks, in its words.
+fn asked_text(approval: &PendingApproval) -> String {
+    match approval {
+        PendingApproval::Question { questions, .. } => questions
+            .first()
+            .map(|question| question.question.clone())
+            .unwrap_or_default(),
+        PendingApproval::Mcp { prompt, .. } => prompt.message.clone(),
+    }
+}
+
+/// The agent of the session's latest run, or the one it starts with.
+fn agent_of(session: &SessionSummary) -> AgentKind {
+    session
+        .last_executor
+        .clone()
+        .map_or_else(|| session.agent.clone(), AgentKind)
+}
+
+fn session_logo(session: &SessionSummary, size: f32, p: &Palette) -> AnyElement {
+    let agent = agent_of(session);
+    agent_logo_or_fallback(agent.raw(), &agent.display_name(), size, p.fg)
+}
+
+/// A group's heading over its white rounded table.
+fn group(title: String, rows: Vec<AnyElement>, p: &Palette) -> impl IntoElement {
+    div()
+        .w_full()
+        .pb(px(18.))
+        .child(
+            div()
+                .px(px(32.))
+                .pb(px(6.))
+                .text_style(TextStyle::new(13.).weight(600.))
+                .text_color(p.t300)
+                .child(title),
+        )
+        .child(
+            div()
+                .mx(px(16.))
+                .rounded(px(14.))
+                .overflow_hidden()
+                .bg(p.bg)
+                .children(rows),
+        )
+}
+
 impl Render for InboxScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let current_session = self
-            .pager
-            .cursor
-            .as_deref()
-            .and_then(|id| self.workspace.read(cx).session(id));
-        let embedded = self.ensure_embedded(window, cx);
-        let top_bar = self.top_bar(&p, cx);
-
-        let body = match (current_session, embedded) {
-            (Some(session), Some(card_screen)) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(self.card_header(&session, &p, cx))
-                .child(div().flex_1().min_h_0().w_full().child(card_screen))
-                .into_any_element(),
-            (Some(session), None) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(self.card_header(&session, &p, cx))
-                .child(div().flex_1())
-                .into_any_element(),
-            (None, _) => self.empty_state(&p),
+        let sections = self.sections(cx);
+        let find = |items: Vec<InboxItem>, cx: &App| -> Vec<(InboxItem, SessionSummary)> {
+            let workspace = self.workspace.read(cx);
+            items
+                .into_iter()
+                .filter_map(|item| workspace.session(&item.id).map(|session| (item, session)))
+                .collect()
         };
-
+        let (waiting, unread) = (find(sections.waiting, cx), find(sections.unread, cx));
+        let waiting: Vec<AnyElement> = waiting
+            .iter()
+            .enumerate()
+            .map(|(n, (_, session))| self.waiting_row(session, n == 0, cx))
+            .collect();
+        let unread: Vec<AnyElement> = unread
+            .iter()
+            .enumerate()
+            .map(|(n, (item, session))| self.unread_row(item, session, n == 0, cx))
+            .collect();
+        let is_empty = waiting.is_empty() && unread.is_empty();
+        let title = div()
+            .px(px(20.))
+            .pt(px(4.))
+            .pb(px(16.))
+            .text_style(TextStyle::new(32.).weight(700.))
+            .text_color(p.fg)
+            .child("Inbox");
+        let bottom = covered_bottom(&window.insets());
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.bg)
-            // The reply composer and the pager's card end above the tab bar.
-            .pb(covered_bottom(&window.insets()))
-            .child(top_bar)
-            .child(body)
+            .bg(crate::ui::elevation::grouped_page(cx))
+            .child(self.top_bar(cx))
+            .map(|screen| {
+                if is_empty {
+                    return screen.child(title).child(self.empty_state(&p)).pb(bottom);
+                }
+                screen.child(
+                    div()
+                        .id("inbox-table")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        // The last rows scroll clear of the tab bar.
+                        .pb(bottom + px(24.))
+                        .child(title)
+                        .when(!waiting.is_empty(), |table| {
+                            table.child(group(
+                                format!("Needs you · {}", waiting.len()),
+                                waiting,
+                                &p,
+                            ))
+                        })
+                        .when(!unread.is_empty(), |table| {
+                            table.child(group(format!("Unread · {}", unread.len()), unread, &p))
+                        }),
+                )
+            })
     }
 }
 
-fn nav_icon_button(
-    id: &'static str,
-    glyph: &'static str,
-    enabled: bool,
-    p: &Palette,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
-        .size(px(40.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .when(enabled, |s| s.active(|s| s.bg(p.pressed)))
-        .child(icon(
-            glyph,
-            19.,
-            if enabled {
-                p.t200
-            } else {
-                p.t400.opacity(0.45)
-            },
-        ))
+/// The Inbox's own menu: a new chat, and marking every result read.
+struct InboxMenu {
+    workspace: WeakEntity<Workspace>,
 }
 
-fn pager_indicator(ind: PagerIndicator, p: &Palette) -> AnyElement {
-    if ind.dots {
+impl InboxMenu {
+    fn close(&self, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            let sheets = workspace.read(cx).shell.sheets.clone();
+            sheets.update(cx, |sheets, cx| sheets.dismiss(cx));
+        }
+    }
+
+    fn new_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.workspace.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.open_scratch_chat(
+                    move |project_id, window, cx| {
+                        store::push(&target, Route::NewSession { project_id }, window, cx)
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .ok();
+    }
+}
+
+impl Render for InboxMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = cx.listener(|this, _, _, cx| this.close(cx));
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .children((0..ind.total).map(|ix| {
-                let active = ix == ind.index;
-                div()
-                    .id(ElementId::Name(format!("inbox-dot-{ix}").into()))
-                    .size(if active { px(6.5) } else { px(5.) })
-                    .rounded_full()
-                    .bg(if active {
-                        p.primary
-                    } else {
-                        p.t400.opacity(0.45)
-                    })
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .px(px(7.))
-            .py(px(1.5))
-            .rounded_full()
-            .bg(p.muted)
-            .text_style(TextStyle::new(12.).weight(500.))
-            .text_color(p.t300)
-            .child(format!("{} / {}", ind.index + 1, ind.total))
-            .into_any_element()
+            .flex_col()
+            .child(sheet_header("Inbox", close, cx))
+            .child(menu::menu([
+                MenuChoice::new("inbox-new-chat", "New chat")
+                    .icon("plus")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close(cx);
+                        this.new_chat(window, cx);
+                    }))
+                    .into_any_element(),
+                MenuChoice::new("inbox-mark-all-read", "Mark all as read")
+                    .icon("check")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close(cx);
+                        this.workspace
+                            .update(cx, |workspace, cx| workspace.mark_all_read(cx))
+                            .ok();
+                    }))
+                    .into_any_element(),
+            ]))
     }
 }
 
@@ -602,3 +837,6 @@ pub fn pr_badge(merge: MergeState, p: &Palette) -> AnyElement {
         .into_any_element(),
     }
 }
+
+#[cfg(test)]
+mod tests;

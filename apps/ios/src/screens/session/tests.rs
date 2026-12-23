@@ -1,6 +1,8 @@
 //! The session screen: its rows from a conversation, and the screen itself
 //! against a fake desktop (streams pushed by the test, routes recorded).
+use super::relations::tests::relative;
 use super::*;
+use crate::screens::sessions::layout::RunState;
 use crate::screens::sessions::store::ActiveWorkspace;
 use crate::services::conversation::{EntryKind, SessionFacts, ToolUse};
 use crate::services::Client;
@@ -56,7 +58,7 @@ fn rows_put_actions_on_finished_replies_and_steps_under_their_prompt() {
         entry("a2", "r2", EntryKind::Assistant("Working on it.".into())),
         entry("l2", "r2", EntryKind::Loading(String::new())),
     ];
-    let (rows, prompts) = build_rows(&conversation);
+    let (rows, prompts) = build_rows(&conversation, &[]);
     let keys: Vec<&str> = rows.iter().map(Row::key).collect();
     assert_eq!(
         keys,
@@ -102,24 +104,66 @@ fn rows_put_actions_on_finished_replies_and_steps_under_their_prompt() {
 }
 
 #[test]
+fn a_delegation_report_is_an_event_that_is_never_pinned_and_a_finished_run_says_how_long() {
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = vec![
+        entry("p1", "r1", EntryKind::User("Split this up".into())),
+        entry("a1", "r1", EntryKind::Assistant("Delegated.".into())),
+        entry(
+            "p2",
+            "r2",
+            EntryKind::DelegationReport("A task you delegated has finished.".into()),
+        ),
+        entry("a2", "r2", EntryKind::Assistant("Merged.".into())),
+    ];
+    let at = |second| DateTime::from_timestamp(second, 0).unwrap();
+    conversation.run_times.insert(
+        "r1".into(),
+        RunTime {
+            started: at(0),
+            completed: Some(at(476)),
+        },
+    );
+    let (rows, prompts) = build_rows(&conversation, &[]);
+    assert!(matches!(&rows[2], Row::Report { entry, .. } if entry.id == "p2"));
+    assert_eq!(prompts, [Some(0), Some(0), None, None, None]);
+    let worked = |row: &Row| match row {
+        Row::Entry {
+            actions: Some(actions),
+            ..
+        } => actions.worked,
+        _ => panic!("a finished reply has actions"),
+    };
+    assert_eq!(worked(&rows[1]), Some(TimeDelta::seconds(476)));
+    assert_eq!(worked(&rows[3]), None, "its run recorded no times");
+}
+
+#[test]
 fn a_continued_session_shows_its_sources_turns_above_the_boundary_and_continues_only_its_own() {
-    use crate::services::conversation::{ContinuationOrigin, OriginHistory};
+    use crate::services::conversation::ContinuationOrigin;
+    let point = BranchPoint {
+        source_session_id: "src".into(),
+        source_title: Some("Source".into()),
+        fork: None,
+        turn_prompt: None,
+        turn_ended: None,
+        copied: true,
+    };
     let mut conversation = SessionConversation::new("s");
     conversation.entries = vec![
         entry("p1", "r1", EntryKind::User("Mine".into())),
         entry("a1", "r1", EntryKind::Assistant("Done.".into())),
     ];
     conversation.continuation = Some(ContinuationOrigin {
-        source_session_id: "src".into(),
-        source_title: Some("Source".into()),
-        history: OriginHistory::Native(vec![
+        point: point.clone(),
+        inherited: vec![
             entry("sp", "s1", EntryKind::User("Theirs".into())),
             entry("sa", "s1", EntryKind::Assistant("Old.".into())),
-        ]),
+        ],
     });
-    let (rows, prompts) = build_rows(&conversation);
+    let (rows, prompts) = build_rows(&conversation, &[]);
     let keys: Vec<&str> = rows.iter().map(Row::key).collect();
-    assert_eq!(keys, ["sp", "sa", "fork-boundary", "p1", "a1", "foot"]);
+    assert_eq!(keys, ["sp", "sa", "fork-point", "p1", "a1", "foot"]);
     assert_eq!(prompts[1], Some(0));
     assert_eq!(prompts[2], None);
     assert!(matches!(
@@ -154,27 +198,98 @@ fn a_continued_session_shows_its_sources_turns_above_the_boundary_and_continues_
         panic!()
     };
     assert_eq!(own.continue_run.as_deref(), Some("r1"));
-    let Row::ForkBoundary { source_id, title } = &rows[2] else {
-        panic!()
-    };
-    assert_eq!(
-        (source_id.as_str(), title.as_str()),
-        ("src", "Continued from task")
-    );
+    assert!(matches!(&rows[2], Row::ForkPoint { title, .. } if title == "Source"));
 
     conversation.continuation = Some(ContinuationOrigin {
-        source_session_id: "src".into(),
-        source_title: None,
-        history: OriginHistory::Digest {
-            user: Some("Q".into()),
-            assistant: None,
+        point: BranchPoint {
+            copied: false,
+            ..point
         },
+        inherited: Vec::new(),
     });
-    let (rows, _) = build_rows(&conversation);
-    assert_eq!(rows[0].key(), "origin-digest");
-    assert!(
-        matches!(&rows[1], Row::ForkBoundary { title, .. } if title == "Continued from task (summary)")
+    let mut source = relative("src", Relation::ContinuedFrom, RunState::Completed, 0);
+    source.title = "Renamed since".into();
+    let (rows, _) = build_rows(&conversation, &[source]);
+    assert!(matches!(&rows[0], Row::ForkPoint { title, .. } if title == "Renamed since"));
+    assert_eq!(rows[1].key(), "p1");
+}
+
+#[test]
+fn a_turn_shows_what_it_delegated_before_its_reply_and_where_it_was_continued_after() {
+    use crate::screens::sessions::layout::tests::at;
+    use crate::services::conversation::ForkPoint;
+    let mut conversation = SessionConversation::new("s");
+    let timed = |id: &str, minute: i64, text: &str| Entry {
+        timestamp: Some(at(-minute)),
+        ..entry(id, "r1", EntryKind::Assistant(text.into()))
+    };
+    conversation.entries = vec![
+        entry("p1", "r1", EntryKind::User("Split this up".into())),
+        timed("a1", 1, "I will delegate this."),
+        timed("a2", 9, "Delegated."),
+        entry("p2", "r2", EntryKind::User("Next".into())),
+        entry("a3", "r2", EntryKind::Assistant("Done.".into())),
+    ];
+    for (run, from, to) in [("r1", 0, 10), ("r2", 20, 30)] {
+        conversation.run_times.insert(
+            run.into(),
+            RunTime {
+                started: at(-from),
+                completed: Some(at(-to)),
+            },
+        );
+    }
+    let mut copy = relative("copy", Relation::ContinuedIn, RunState::Completed, 40);
+    copy.fork = Some(ForkPoint {
+        run_id: "r1".into(),
+        commit: None,
+    });
+    let relatives = [
+        relative("kid1", Relation::DelegatedTo, RunState::Running, 4),
+        relative("kid2", Relation::DelegatedTo, RunState::Completed, 5),
+        relative("late", Relation::DelegatedTo, RunState::Completed, 25),
+        relative("elsewhere", Relation::DelegatedTo, RunState::Completed, 15),
+        copy,
+    ];
+    let (rows, prompts) = build_rows(&conversation, &relatives);
+    let keys: Vec<&str> = rows.iter().map(Row::key).collect();
+    assert_eq!(
+        keys,
+        [
+            "p1",
+            "a1",
+            "delegated:r1",
+            "a2",
+            "related:copy",
+            "p2",
+            "delegated:r2",
+            "a3",
+            "foot"
+        ]
     );
+    assert_eq!(prompts[2], Some(0));
+    assert_eq!(prompts[4], Some(0));
+    let Row::Delegated { sessions, .. } = &rows[2] else {
+        panic!()
+    };
+    assert_eq!(sessions.len(), 2);
+}
+
+#[test]
+fn a_delegated_session_names_its_delegator_above_its_first_turn() {
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = vec![entry("p1", "r1", EntryKind::User("Check it".into()))];
+    let lead = relative("lead", Relation::DelegatedFrom, RunState::Running, 1);
+    let (rows, prompts) = build_rows(&conversation, &[lead]);
+    assert!(matches!(
+        &rows[0],
+        Row::Related {
+            relation: Relation::DelegatedFrom,
+            id,
+            ..
+        } if id == "lead"
+    ));
+    assert_eq!(prompts[..2], [None, Some(1)]);
 }
 
 const SESSION_ID: &str = "11111111-1111-1111-1111-111111111111";
@@ -383,10 +498,6 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("running")),
     );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
-    );
     let (screen, cx) = open_screen(cx, &desk);
 
     let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
@@ -497,10 +608,6 @@ fn a_follow_up_to_a_finished_turn_shows_at_once_and_a_refusal_takes_it_back(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("idle")),
     );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
-    );
     let (screen, cx) = open_screen(cx, &desk);
     let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
     desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "completed", "created_at": "2026-12-04T10:00:00Z"}})));
@@ -567,10 +674,6 @@ fn a_photo_uploads_when_picked_and_goes_with_the_next_turn_and_its_model(cx: &mu
     desk.route(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("idle")),
-    );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
     );
     desk.route(
         "POST /rpc/images/upload",
@@ -673,10 +776,6 @@ fn the_header_renames_and_finds_and_the_prompt_area_edits_the_queue_and_aborts_a
     desk.route(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("running")),
-    );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
     );
     desk.route(
         "GET /rpc/flags/registry",
@@ -823,10 +922,6 @@ fn ask_user_question_other_field_focuses_for_uikit_keyboard_and_submits_on_ios_r
     desk.route(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("running")),
-    );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
     );
     let (screen, cx) = open_screen(cx, &desk);
     let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
@@ -1025,10 +1120,6 @@ fn a_large_queue_stays_bounded_in_phone_viewport_and_collapses_across_visits(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("running")),
     );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
-    );
     let (host, screen, cx) = open_remount_host(cx, &desk);
 
     let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
@@ -1067,7 +1158,9 @@ fn a_large_queue_stays_bounded_in_phone_viewport_and_collapses_across_visits(
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
 
-    let expanded_height = screen.read_with(cx, |s, _| s.list.viewport_bounds().size.height);
+    // What the floating composer leaves of the conversation.
+    let readable = |s: &SessionScreen| s.list.viewport_bounds().size.height - s.covered_bottom;
+    let expanded_height = screen.read_with(cx, |s, _| readable(s));
     assert!(
         expanded_height > px(350.),
         "32 queued items must never crush the conversation viewport (got {expanded_height:?})"
@@ -1079,7 +1172,7 @@ fn a_large_queue_stays_bounded_in_phone_viewport_and_collapses_across_visits(
 
     let collapsed_height = screen.read_with(cx, |s, _| {
         assert!(s.memory.queue_collapsed);
-        s.list.viewport_bounds().size.height
+        readable(s)
     });
     assert!(
         collapsed_height > expanded_height + px(100.),
@@ -1115,10 +1208,6 @@ fn reopening_a_session_after_sending_or_while_running_keeps_live_progress_and_fo
     desk.route(
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("idle")),
-    );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
     );
     let messages = format!("/rpc/tasks/{SESSION_ID}/messages");
     desk.route(
@@ -1255,10 +1344,6 @@ fn pinned_prompt_renders_over_tall_replies_and_message_nav_jumps_to_unloaded_ear
         &format!("GET /v1/sessions/{SESSION_ID}"),
         envelope(session_view("idle")),
     );
-    desk.route(
-        &format!("GET /v1/sessions/{SESSION_ID}/refs"),
-        envelope(json!({"refs": []})),
-    );
     let (_host, screen, cx) = open_remount_host(cx, &desk);
 
     let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
@@ -1348,6 +1433,43 @@ fn pinned_prompt_renders_over_tall_replies_and_message_nav_jumps_to_unloaded_ear
             "pinned prompt must still render at the top when its row is above OVERDRAW"
         );
     });
+
+    // A jump lands under the header, with the row above it named as the list's top.
+    screen.update(cx, |s, cx| s.jump_to("r5:synthetic-user-s5", cx));
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    screen.update_in(cx, |s, window, cx| {
+        let row = s
+            .rows
+            .iter()
+            .position(|r| r.key() == "r5:synthetic-user-s5")
+            .unwrap();
+        let top = s.list.logical_scroll_top();
+        assert!(top.offset_in_item >= px(0.) && top.item_ix < row);
+        let landed = s.list.bounds_for_item(row).unwrap().top();
+        let edge = s.list.viewport_bounds().top() + s.covered_top();
+        assert!((landed - edge).abs() < px(1.), "{landed:?} at {edge:?}");
+        assert_eq!(s.first_visible_row(), row);
+        assert!(
+            s.pinned_prompt(window, cx).is_none(),
+            "the prompt itself shows"
+        );
+    });
+
+    // The rail of past prompts is there only while the reader scrolls.
+    screen.read_with(cx, |s, _| assert!(s.rail_shown.is_none()));
+    let middle = gpui::point(px(200.), px(400.));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: middle,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    screen.read_with(cx, |s, _| assert!(s.rail_shown.is_some()));
+    cx.executor().advance_clock(RAIL_LINGER * 2);
+    cx.run_until_parked();
+    screen.read_with(cx, |s, _| assert!(s.rail_shown.is_none()));
 
     // Jumping to unloaded r1 replays r1..r2 and scrolls straight to r1's prompt.
     screen.update(cx, |s, cx| s.jump_to_earlier_run("r1".into(), cx));

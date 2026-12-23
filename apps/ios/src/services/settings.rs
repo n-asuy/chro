@@ -7,6 +7,7 @@
 //! dropped connection) the value is read again before the save is reported
 //! as failed, so the pane shows what the computer actually has.
 use super::model::{outcome_unknown, Observed};
+use super::ui_state::nests_delegations;
 use super::Client;
 use crate::api::ApiError;
 use crate::store::Defaults;
@@ -630,15 +631,11 @@ impl SettingsService {
         Ok(wire.appearance.accent)
     }
 
-    /// The session list's `workspace-layout:nest-delegations:v1`; off unless the desktop stored it.
+    /// The session list's `workspace-layout:nest-delegations:v1`; on unless the desktop stored a choice.
     pub async fn nest_delegations(&self) -> Result<bool, ApiError> {
         let wire: server_contract::UiStateEnvelope =
             self.get(RawRequest::route(&routes::UI_STATE, &[])).await?;
-        Ok(wire
-            .ui_state
-            .get(NEST_DELEGATIONS_KEY)
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+        Ok(nests_delegations(&wire.ui_state))
     }
 
     pub async fn set_nest_delegations(&self, on: bool) -> Result<(), ApiError> {
@@ -1554,7 +1551,7 @@ mod tests {
         let desk = FakeDesk::new();
         let stored = Arc::new(Mutex::new(json!({
             "language": "en", "show_hidden_entries": false,
-            "template": "{{title}}", "line_height": 1.6, "accent": null, "nest": false,
+            "template": "{{title}}", "line_height": 1.6, "accent": null, "nest": null,
         })));
         let lose = Arc::new(Mutex::new(false));
         let refuse = Arc::new(Mutex::new(false));
@@ -1629,7 +1626,7 @@ mod tests {
         model.load(SettingsPane::Workspace).await;
         let state = model.state();
         assert_eq!(state.template_draft, "{{title}}");
-        assert_eq!(state.nest_delegations, Some(false));
+        assert_eq!(state.nest_delegations, Some(true), "nothing is stored yet");
 
         model.edit_template("{{title}} done".into());
         let commit = tokio::spawn(model.commit_template());
@@ -1643,8 +1640,11 @@ mod tests {
         assert!(desk.stored.lock().unwrap()["template"].is_null());
         assert_eq!(model.state().template_draft, merge_template::DEFAULT);
 
-        model.set_nest_delegations(true).await;
-        assert_eq!(desk.stored.lock().unwrap()["nest"], true);
+        model.set_nest_delegations(false).await;
+        assert_eq!(desk.stored.lock().unwrap()["nest"], false);
+        let reopened = SettingsModel::new(client.clone());
+        reopened.load(SettingsPane::Workspace).await;
+        assert_eq!(reopened.state().nest_delegations, Some(false));
         model.set_line_height(2.0).await;
         assert_eq!(model.state().line_height, Some(2.0));
         client.link().stop();

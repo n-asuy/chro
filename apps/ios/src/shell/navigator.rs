@@ -82,6 +82,11 @@ impl Navigator {
         self.pages.last().map(|p| &p.route)
     }
 
+    /// Two pages can have the same route but own different live resources.
+    pub(crate) fn top_view(&self) -> Option<&AnyView> {
+        self.pages.last().map(|page| &page.view)
+    }
+
     /// Whether `route` has a screen, so a control that opens it may be shown.
     /// Whether `route` has a screen, so a control that opens it may be
     /// shown. Answered without building the screen.

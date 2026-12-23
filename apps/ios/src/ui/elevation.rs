@@ -1,6 +1,6 @@
 //! The design system's elevations as GPUI shadows.
 use crate::theme::{Appearance, Theme};
-use gpui::{px, App, BoxShadow};
+use gpui::{px, rgba, App, Background, BoxShadow, Hsla, Styled};
 
 fn shadows(layers: [(f32, f32, f32); 2]) -> Vec<BoxShadow> {
     layers
@@ -42,4 +42,64 @@ pub fn floating_shadow(cx: &App) -> Vec<BoxShadow> {
     } else {
         [(0.10, 1., 1.), (0.08, 8., 4.)]
     })
+}
+
+/// The one wide, faint shadow of glass, and the light along its upper inner edge.
+fn glass_shadow(cx: &App) -> Vec<BoxShadow> {
+    let (drop, light) = if dark(cx) { (0.35, 0.08) } else { (0.06, 0.9) };
+    vec![
+        BoxShadow::new(px(0.), px(1.), gpui::hsla(0., 0., 1., light)).inset(),
+        BoxShadow::new(px(0.), px(8.), gpui::hsla(0., 0., 0., drop)).blur_radius(px(24.)),
+    ]
+}
+
+/// The material of a control that floats over content it lets through: a
+/// translucent fill over the blurred content, a hairline edge and
+/// `glass_shadow`. The corners come from the element.
+pub fn glass<E: Styled>(element: E, cx: &App) -> E {
+    let (fill, edge) = if dark(cx) {
+        (rgba(0x2E2F35B8), rgba(0xFFFFFF1A))
+    } else {
+        (rgba(0xFFFFFFA8), rgba(0x0000000F))
+    };
+    element
+        .bg(fill)
+        .backdrop_blur(px(18.))
+        .backdrop_saturate(1.8)
+        .border(px(0.5))
+        .border_color(edge)
+        .shadow(glass_shadow(cx))
+}
+
+/// A card that floats over content and must hide it: the page's colour with
+/// glass's edge and shadow.
+pub fn floating_card<E: Styled>(element: E, cx: &App) -> E {
+    let page = cx.global::<Theme>().palette.bg;
+    let edge = if dark(cx) { 0xFFFFFF1A } else { 0x0000000F };
+    element
+        .bg(page)
+        .border(px(0.5))
+        .border_color(rgba(edge))
+        .shadow(glass_shadow(cx))
+}
+
+/// The page behind white tables.
+pub fn grouped_page(cx: &App) -> Hsla {
+    gpui::rgb(if dark(cx) { 0x101114 } else { 0xF2F2F7 }).into()
+}
+
+/// The flat fill of a small control on the page: no edge, no shadow.
+pub fn control_fill(cx: &App) -> Hsla {
+    rgba(if dark(cx) { 0x7676803D } else { 0x7676801F }).into()
+}
+
+/// The page's colour from `top` opacity to `bottom`: content fades out under
+/// floating controls instead of ending at a rule.
+pub fn page_fade(top: f32, bottom: f32, cx: &App) -> Background {
+    let page = cx.global::<Theme>().palette.bg;
+    gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(page.opacity(top), 0.),
+        gpui::linear_color_stop(page.opacity(bottom), 1.),
+    )
 }

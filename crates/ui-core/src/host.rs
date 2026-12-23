@@ -585,7 +585,15 @@ pub struct Screen {
     pub primary: bool,
 }
 
+/// A demand-driven, display-pinned JPEG source, owned by the consenting UI.
+pub type ScreenPreview = Box<dyn Fn() -> HostFuture<Vec<u8>>>;
+
 pub trait Media {
+    /// Only call from a user-initiated screen sharing confirmation.
+    fn begin_screen_preview(&self) -> Result<ScreenPreview, HostError> {
+        Err(HostError::Unsupported)
+    }
+
     /// Font file bytes (collections included) used to populate image font
     /// databases. Desktop returns system fonts, web returns bundled fonts.
     fn font_resources(&self) -> HostFuture<Vec<Blob>>;

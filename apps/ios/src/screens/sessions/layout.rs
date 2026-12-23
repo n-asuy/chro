@@ -2,6 +2,7 @@
 //! session-grouping.ts, session-leading-marker.tsx, session-subline.ts): the
 //! Pinned / Projects / Chats sections, delegation nesting, folding long
 //! sections, and what each row shows.
+use crate::services::conversation::Relation;
 use crate::services::projects::ProjectSummary;
 use crate::services::sessions::{MergeState, SessionSummary};
 use crate::services::ui_state::{
@@ -35,18 +36,39 @@ impl RunState {
     ];
 
     pub fn of(session: &SessionSummary) -> Self {
-        if session.awaiting_input {
+        Self::derive(&session.status, session.is_running, session.awaiting_input)
+    }
+
+    pub fn derive(status: &str, is_running: bool, awaiting_input: bool) -> Self {
+        if awaiting_input {
             return Self::NeedsInput;
         }
-        if session.is_running {
+        if is_running {
             return Self::Running;
         }
-        match session.status.as_str() {
+        match status {
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
             "in_progress" => Self::Running,
             _ => Self::Pending,
+        }
+    }
+
+    /// The latest turn ended and no other is at work.
+    pub const fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// What a delegated session's row says of it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NeedsInput => "Needs you",
+            Self::Running => "Working",
+            Self::Pending => "Pending",
+            Self::Completed => "Done",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
         }
     }
 
@@ -290,6 +312,35 @@ pub fn session_icon(icon: Option<&str>) -> &str {
     }
 }
 
+/// Finished sessions a delegation lists before the rest fold.
+pub const FINISHED_SHOWN: usize = 4;
+
+/// Which of a delegation's sessions show: those not finished, and the first
+/// finished ones. Folding applies only when it hides at least two.
+pub fn fold_finished(finished: &[bool]) -> Vec<bool> {
+    let mut seen = 0;
+    let shown: Vec<bool> = finished
+        .iter()
+        .map(|finished| {
+            seen += usize::from(*finished);
+            !finished || seen <= FINISHED_SHOWN
+        })
+        .collect();
+    if shown.iter().filter(|shown| !**shown).count() < 2 {
+        return vec![true; finished.len()];
+    }
+    shown
+}
+
+/// The outcome finished sessions share, else "Finished".
+pub fn shared_outcome(states: impl IntoIterator<Item = RunState>) -> &'static str {
+    let mut states = states.into_iter();
+    match states.next() {
+        Some(first) if states.all(|state| state == first) => first.label(),
+        _ => "Finished",
+    }
+}
+
 /// The one fact a row shows under its title.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subline {
@@ -298,50 +349,56 @@ pub enum Subline {
     Forked(String),
     Delegated(String),
     Project(String),
+    /// A session nested under its delegator: how it stands.
+    State(RunState),
 }
 
 impl Subline {
+    /// The relation first: a list is where related sessions are told apart.
+    /// `project` is given where the row does not already stand under it.
     pub fn derive(
         session: &SessionSummary,
         delegated_from_title: Option<&str>,
-        show_project: bool,
-        project_name: Option<&str>,
+        project: Option<&str>,
         nested_under_delegator: bool,
+        show_summary: bool,
     ) -> Option<Self> {
-        let present = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
-        if session.is_running {
-            if let Some(note) = present(&session.note) {
-                return Some(Self::Note(note));
-            }
+        if nested_under_delegator {
+            return Some(Self::State(RunState::of(session)));
         }
-        if let Some(summary) = present(&session.summary) {
-            return Some(Self::Summary(summary));
-        }
-        if let Some(note) = present(&session.note) {
-            return Some(Self::Note(note));
-        }
-        if let Some(forked) = present(&session.forked_from_title) {
-            return Some(Self::Forked(forked));
-        }
-        if let Some(title) = delegated_from_title.filter(|t| !t.is_empty()) {
-            if !nested_under_delegator {
-                return Some(Self::Delegated(title.to_owned()));
-            }
-        }
-        if show_project {
-            if let Some(name) = project_name.filter(|n| !n.is_empty()) {
-                return Some(Self::Project(name.to_owned()));
-            }
-        }
-        None
+        let present = |text: Option<&str>| text.filter(|t| !t.is_empty()).map(str::to_owned);
+        let note = || present(session.note.as_deref()).map(Self::Note);
+        let activity = || {
+            session
+                .is_running
+                .then(note)
+                .flatten()
+                .or_else(|| present(session.summary.as_deref()).map(Self::Summary))
+                .or_else(note)
+        };
+        present(session.forked_from_title.as_deref())
+            .map(Self::Forked)
+            .or_else(|| present(delegated_from_title).map(Self::Delegated))
+            .or_else(|| show_summary.then(activity).flatten())
+            .or_else(|| present(project).map(Self::Project))
     }
 
     /// As the desktop renders it (en.ts continuedFrom / delegatedFrom).
     pub fn text(&self) -> String {
         match self {
             Self::Note(text) | Self::Summary(text) | Self::Project(text) => text.clone(),
-            Self::Forked(title) => format!("Continued from {title}"),
-            Self::Delegated(title) => format!("Delegated from {title}"),
+            Self::Forked(title) => format!("{} {title}", Relation::ContinuedFrom.label()),
+            Self::Delegated(title) => format!("{} {title}", Relation::DelegatedFrom.label()),
+            Self::State(state) => state.label().to_owned(),
+        }
+    }
+
+    /// The relation the line names, drawn with its mark and colour.
+    pub fn relation(&self) -> Option<Relation> {
+        match self {
+            Self::Forked(_) => Some(Relation::ContinuedFrom),
+            Self::Delegated(_) => Some(Relation::DelegatedFrom),
+            _ => None,
         }
     }
 }
@@ -369,6 +426,16 @@ pub fn relative_time(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// The phone's clock for today, else how long ago (`2d`).
+pub fn recent_time(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let (local, today) = (at.with_timezone(&Local), now.with_timezone(&Local));
+    if local.date_naive() == today.date_naive() {
+        local.format("%-H:%M").to_string()
+    } else {
+        relative_time(at, now)
+    }
+}
+
 /// One rendered line of a section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionListRow {
@@ -380,14 +447,48 @@ pub struct SessionListRow {
     pub descendant_count: usize,
     /// Whether the nested sessions are shown. False for a leaf.
     pub expanded: bool,
-    /// A session hidden under this collapsed row is waiting on the user.
-    pub hidden_needs_input: bool,
+    /// Sessions nested under this row at any depth that wait on the user.
+    pub waiting_descendants: usize,
+    /// Lines under this row for the delegations whose last shown session it is.
+    pub tails: Vec<DelegationTail>,
+}
+
+/// Ends a delegation that folds finished sessions: shows them, or folds them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationTail {
+    pub parent_id: String,
+    /// Nesting level of the sessions it ends.
+    pub depth: usize,
+    /// Sessions folded away and the outcome they share; None once they are shown.
+    pub folded: Option<(usize, &'static str)>,
+}
+
+impl DelegationTail {
+    pub fn label(&self) -> String {
+        match self.folded {
+            Some((count, outcome)) => format!("{count} more · {outcome}"),
+            None => "Show fewer".to_owned(),
+        }
+    }
 }
 
 impl SessionListRow {
     pub fn id(&self) -> &str {
         &self.session.id
     }
+
+    /// A session hidden under this collapsed row is waiting on the user.
+    pub fn hides_waiting(&self) -> bool {
+        !self.expanded && self.waiting_descendants > 0
+    }
+}
+
+/// How delegations nest: the delegators whose sessions are hidden, and those
+/// that show every finished session.
+#[derive(Clone, Copy)]
+pub struct Nesting<'a> {
+    pub collapsed: &'a HashSet<String>,
+    pub unfolded: &'a HashSet<String>,
 }
 
 /// Where a delegation tree sits among its siblings: `Root` keeps the
@@ -410,16 +511,15 @@ fn tree_rank(mode: SessionSortMode) -> TreeRank {
 /// Rows a long section shows before "Show N more".
 pub const PREVIEW_LIMIT: usize = 5;
 
-/// A section's sessions (already sorted) as rows. Only a delegation edge
-/// nests, and only when the delegator is in the same list; sessions on a
-/// delegation cycle stay at the top level.
+/// A section's sessions (already sorted) as rows, flat without `nesting`. Only
+/// a delegation edge nests, and only when the delegator is in the same list;
+/// sessions on a delegation cycle stay at the top level.
 pub fn build_rows(
     sessions: &[SessionSummary],
-    nest: bool,
-    collapsed: &HashSet<String>,
+    nesting: Option<Nesting<'_>>,
     rank: TreeRank,
 ) -> Vec<SessionListRow> {
-    if !nest {
+    let Some(nesting) = nesting else {
         return sessions
             .iter()
             .map(|s| SessionListRow {
@@ -428,10 +528,11 @@ pub fn build_rows(
                 parent_id: None,
                 descendant_count: 0,
                 expanded: false,
-                hidden_needs_input: false,
+                waiting_descendants: 0,
+                tails: Vec::new(),
             })
             .collect();
-    }
+    };
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     for (index, session) in sessions.iter().enumerate() {
         index_of.entry(session.id.as_str()).or_insert(index);
@@ -497,32 +598,77 @@ pub fn build_rows(
             descendants(*kid, children, out);
         }
     }
-    let mut rows = Vec::new();
-    let mut stack: Vec<(usize, usize, Option<String>)> = order(&roots)
+    let hidden_of = |index: usize| {
+        let mut nested = Vec::new();
+        descendants(index, &children, &mut nested);
+        nested
+    };
+    enum Line {
+        Session(usize, usize, Option<String>),
+        Tail(DelegationTail),
+    }
+    let mut rows: Vec<SessionListRow> = Vec::new();
+    let mut stack: Vec<Line> = order(&roots)
         .into_iter()
         .rev()
-        .map(|i| (i, 0, None))
+        .map(|i| Line::Session(i, 0, None))
         .collect();
-    while let Some((index, depth, parent_id)) = stack.pop() {
+    while let Some(line) = stack.pop() {
+        let (index, depth, parent_id) = match line {
+            Line::Session(index, depth, parent_id) => (index, depth, parent_id),
+            Line::Tail(tail) => {
+                rows.last_mut()
+                    .expect("a tail follows its delegation")
+                    .tails
+                    .push(tail);
+                continue;
+            }
+        };
         let session = &sessions[index];
         let kids = order(children.get(&index).map(Vec::as_slice).unwrap_or(&[]));
-        let mut hidden = Vec::new();
-        descendants(index, &children, &mut hidden);
-        let expanded = !kids.is_empty() && !collapsed.contains(&session.id);
+        let nested = hidden_of(index);
+        let state = |i: &usize| RunState::of(&sessions[*i]);
+        let expanded = !kids.is_empty() && !nesting.collapsed.contains(&session.id);
         rows.push(SessionListRow {
             session: session.clone(),
             depth,
             parent_id,
-            descendant_count: hidden.len(),
+            descendant_count: nested.len(),
             expanded,
-            hidden_needs_input: !expanded
-                && hidden
-                    .iter()
-                    .any(|i| RunState::of(&sessions[*i]) == RunState::NeedsInput),
+            waiting_descendants: nested
+                .iter()
+                .filter(|i| state(i) == RunState::NeedsInput)
+                .count(),
+            tails: Vec::new(),
         });
-        if expanded {
-            for kid in kids.into_iter().rev() {
-                stack.push((kid, depth + 1, Some(session.id.clone())));
+        if !expanded {
+            continue;
+        }
+        // A session is finished here once everything it delegated is too.
+        let finished: Vec<bool> = kids
+            .iter()
+            .map(|kid| {
+                state(kid).is_finished() && hidden_of(*kid).iter().all(|i| state(i).is_finished())
+            })
+            .collect();
+        let shown = fold_finished(&finished);
+        let folded: Vec<usize> = kids
+            .iter()
+            .zip(&shown)
+            .filter_map(|(kid, shown)| (!shown).then_some(*kid))
+            .collect();
+        let unfolded = nesting.unfolded.contains(&session.id);
+        if !folded.is_empty() {
+            stack.push(Line::Tail(DelegationTail {
+                parent_id: session.id.clone(),
+                depth: depth + 1,
+                folded: (!unfolded)
+                    .then(|| (folded.len(), shared_outcome(folded.iter().map(state)))),
+            }));
+        }
+        for (kid, shown) in kids.into_iter().zip(shown).rev() {
+            if shown || unfolded {
+                stack.push(Line::Session(kid, depth + 1, Some(session.id.clone())));
             }
         }
     }
@@ -552,7 +698,7 @@ pub fn preview(rows: &[SessionListRow], focused: Option<&str>, unheld: usize) ->
         let keep = index < PREVIEW_LIMIT
             || Some(row.id()) == focused
             || RunState::of(&row.session) == RunState::NeedsInput
-            || row.hidden_needs_input;
+            || row.hides_waiting();
         if !keep {
             continue;
         }
@@ -687,8 +833,8 @@ pub struct LayoutInput<'a> {
     pub group_mode: SessionGroupMode,
     pub chat_order: ChatOrder,
     pub filters: &'a SidebarFilters,
-    pub nest_delegations: bool,
-    pub collapsed_delegations: &'a HashSet<String>,
+    /// None lists delegated sessions like any other.
+    pub nesting: Option<Nesting<'a>>,
     pub now: DateTime<Utc>,
 }
 
@@ -732,14 +878,7 @@ impl SessionListLayout {
         } else {
             tree_rank(input.sort_mode)
         };
-        let rows = |list: Vec<SessionSummary>| {
-            build_rows(
-                &list,
-                input.nest_delegations,
-                input.collapsed_delegations,
-                rank,
-            )
-        };
+        let rows = |list: Vec<SessionSummary>| build_rows(&list, input.nesting, rank);
 
         let mut projects = Vec::new();
         let mut chats = Vec::new();
@@ -828,12 +967,7 @@ impl SessionListLayout {
         Self {
             group_mode: input.group_mode,
             filtering,
-            pinned: build_rows(
-                &sort_pinned(&pinned, input.pins),
-                false,
-                &HashSet::new(),
-                TreeRank::Root,
-            ),
+            pinned: build_rows(&sort_pinned(&pinned, input.pins), None, TreeRank::Root),
             projects,
             chats,
             groups,
@@ -854,15 +988,38 @@ impl SessionListLayout {
         }
     }
 
-    /// Row ids top to bottom, for the relation connector.
-    pub fn visible_order(&self) -> Vec<String> {
+    fn rows(&self) -> impl Iterator<Item = &SessionListRow> {
         self.pinned
             .iter()
             .chain(self.projects.iter().flat_map(|g| g.rows.iter()))
             .chain(&self.chats)
             .chain(self.groups.iter().flat_map(|g| g.rows.iter()))
-            .map(|r| r.session.id.clone())
-            .collect()
+    }
+
+    /// Each delegator with the sessions listed directly under it, for the
+    /// lines between them.
+    pub fn delegations(&self) -> Vec<(String, Vec<String>)> {
+        let mut trees: Vec<(String, Vec<String>)> = Vec::new();
+        for row in self.rows() {
+            let Some(parent) = &row.parent_id else {
+                continue;
+            };
+            match trees.iter_mut().find(|(id, _)| id == parent) {
+                Some((_, kids)) => kids.push(row.session.id.clone()),
+                None => trees.push((parent.clone(), vec![row.session.id.clone()])),
+            }
+        }
+        trees
+    }
+
+    /// The rows of `related`, top to bottom, for the line that joins them.
+    /// None where nesting already joins them: at most one stands on its own.
+    pub fn apart(&self, related: &HashSet<String>) -> Vec<String> {
+        let rows: Vec<_> = self.rows().filter(|r| related.contains(r.id())).collect();
+        if rows.iter().filter(|r| r.depth == 0).count() < 2 {
+            return Vec::new();
+        }
+        rows.into_iter().map(|r| r.session.id.clone()).collect()
     }
 }
 
@@ -931,6 +1088,10 @@ pub(crate) mod tests {
         s
     }
 
+    fn order(layout: &SessionListLayout) -> Vec<&str> {
+        layout.rows().map(SessionListRow::id).collect()
+    }
+
     fn ids(rows: &[SessionListRow]) -> Vec<(&str, usize)> {
         rows.iter().map(|r| (r.id(), r.depth)).collect()
     }
@@ -985,36 +1146,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_subline_shows_one_fact_in_the_desktop_order() {
+    fn the_subline_names_the_relation_before_what_the_agent_said() {
         let mut s = session("a", "p", "A", 0);
+        let line = |s: &SessionSummary, parent, project, nested, summary| {
+            Subline::derive(s, parent, project, nested, summary).map(|line| line.text())
+        };
+        let shown = |s: &SessionSummary| line(s, None, Some("Shop"), false, true).unwrap();
+        assert_eq!(shown(&s), "Shop");
+        assert_eq!(line(&s, None, None, false, true), None);
+        s.note = Some("note".into());
+        assert_eq!(shown(&s), "note");
+        s.summary = Some("summary".into());
+        assert_eq!(shown(&s), "summary");
+        s.is_running = true;
+        assert_eq!(shown(&s), "note", "what the agent is at now");
+        assert_eq!(line(&s, None, Some("Shop"), false, false).unwrap(), "Shop");
         assert_eq!(
-            Subline::derive(&s, None, true, Some("Shop"), false),
-            Some(Subline::Project("Shop".into()))
-        );
-        assert_eq!(
-            Subline::derive(&s, Some("Parent"), false, None, false)
-                .unwrap()
-                .text(),
+            line(&s, Some("Parent"), None, false, false).unwrap(),
             "Delegated from Parent"
         );
-        assert_eq!(Subline::derive(&s, Some("Parent"), false, None, true), None);
+        assert_eq!(
+            line(&s, Some("Parent"), None, true, true).unwrap(),
+            "Working"
+        );
         s.forked_from_title = Some("Old".into());
+        assert_eq!(shown(&s), "Continued from Old");
         assert_eq!(
-            Subline::derive(&s, None, false, None, false)
-                .unwrap()
-                .text(),
-            "Continued from Old"
-        );
-        s.note = Some("note".into());
-        s.summary = Some("summary".into());
-        assert_eq!(
-            Subline::derive(&s, None, false, None, false),
-            Some(Subline::Summary("summary".into()))
-        );
-        s.is_running = true;
-        assert_eq!(
-            Subline::derive(&s, None, false, None, false),
-            Some(Subline::Note("note".into()))
+            Subline::derive(&s, None, None, false, true).and_then(|line| line.relation()),
+            Some(Relation::ContinuedFrom)
         );
     }
 
@@ -1031,6 +1190,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_time_of_today_reads_as_the_clock_and_an_older_one_as_its_age() {
+        let noon = Local
+            .with_ymd_and_hms(2026, 12, 23, 12, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours = chrono::TimeDelta::hours;
+        assert_eq!(recent_time(noon - hours(4), noon), "8:00");
+        assert_eq!(recent_time(noon - hours(13), noon), "13h");
+        assert_eq!(recent_time(noon - hours(48), noon), "2d");
+    }
+
+    #[test]
     fn delegations_nest_under_their_delegator_and_rise_with_their_newest_member() {
         let sessions = vec![
             session("a", "p", "A", 1),
@@ -1041,7 +1212,14 @@ pub(crate) mod tests {
             delegated(session("x", "p", "X", 5), "y"),
             delegated(session("y", "p", "Y", 6), "x"),
         ];
-        let rows = build_rows(&sessions, true, &HashSet::new(), TreeRank::Subtree);
+        let none = HashSet::new();
+        let nesting = |collapsed| {
+            Some(Nesting {
+                collapsed,
+                unfolded: &none,
+            })
+        };
+        let rows = build_rows(&sessions, nesting(&none), TreeRank::Subtree);
         assert_eq!(
             ids(&rows),
             [("a", 0), ("c", 0), ("b", 1), ("d", 2), ("x", 0), ("y", 0)]
@@ -1051,19 +1229,59 @@ pub(crate) mod tests {
         let mut waiting = sessions.clone();
         waiting[3].awaiting_input = true;
         let collapsed: HashSet<String> = ["c".to_owned()].into();
-        let rows = build_rows(&waiting, true, &collapsed, TreeRank::Root);
+        let rows = build_rows(&waiting, nesting(&collapsed), TreeRank::Root);
         assert_eq!(ids(&rows), [("a", 0), ("c", 0), ("x", 0), ("y", 0)]);
-        assert!(rows[1].hidden_needs_input);
+        assert!(rows[1].hides_waiting());
+        let open = build_rows(&waiting, nesting(&none), TreeRank::Root);
+        assert_eq!(open[1].waiting_descendants, 1, "said while they show too");
+        assert!(!open[1].hides_waiting());
+        assert_eq!(build_rows(&sessions, None, TreeRank::Root).len(), 6);
+    }
+
+    #[test]
+    fn finished_delegations_fold_past_the_first_ones_and_unfold() {
+        let mut sessions = vec![session("lead", "p", "Lead", 0)];
+        for n in 0..8 {
+            sessions.push(delegated(
+                session(&format!("k{n}"), "p", "K", 10 + n),
+                "lead",
+            ));
+        }
+        sessions[7].is_running = true;
+        let none = HashSet::new();
+        let unfolded: HashSet<String> = ["lead".to_owned()].into();
+        let rows = |unfolded| {
+            let nesting = Nesting {
+                collapsed: &none,
+                unfolded,
+            };
+            build_rows(&sessions, Some(nesting), TreeRank::Root)
+        };
+        let folded = rows(&none);
+        let shown: Vec<&str> = folded.iter().map(SessionListRow::id).collect();
+        assert_eq!(shown, ["lead", "k0", "k1", "k2", "k3", "k6"]);
+        assert_eq!(folded[0].descendant_count, 8);
+        let tails: Vec<String> = folded
+            .iter()
+            .flat_map(|r| r.tails.iter().map(DelegationTail::label))
+            .collect();
+        assert_eq!(tails, ["3 more · Done"]);
+        assert_eq!(folded[5].tails.len(), 1, "under the last shown session");
+        let all = rows(&unfolded);
+        assert_eq!(all.len(), 9);
+        assert_eq!(all[8].tails[0].label(), "Show fewer");
+    }
+
+    #[test]
+    fn a_single_finished_session_is_not_folded_and_mixed_outcomes_read_as_finished() {
+        assert_eq!(fold_finished(&[true; 5]), [true; 5]);
         assert_eq!(
-            ids(&build_rows(
-                &sessions,
-                false,
-                &HashSet::new(),
-                TreeRank::Root
-            ))
-            .len(),
-            6
+            fold_finished(&[true, true, false, true, true, true, true]),
+            [true, true, true, true, true, false, false]
         );
+        use RunState::*;
+        assert_eq!(shared_outcome([Cancelled, Cancelled]), "Cancelled");
+        assert_eq!(shared_outcome([Completed, Failed]), "Finished");
     }
 
     #[test]
@@ -1071,7 +1289,7 @@ pub(crate) mod tests {
         let sessions: Vec<_> = (0..9)
             .map(|i| session(&format!("s{i}"), "p", "S", i))
             .collect();
-        let rows = build_rows(&sessions, false, &HashSet::new(), TreeRank::Root);
+        let rows = build_rows(&sessions, None, TreeRank::Root);
         let folded = preview(&rows, Some("s7"), 0);
         assert_eq!(folded.visible.len(), 6);
         assert_eq!(folded.hidden_count, 3);
@@ -1119,8 +1337,7 @@ pub(crate) mod tests {
             group_mode: SessionGroupMode::Project,
             chat_order: ChatOrder::Updated,
             filters: &SidebarFilters::default(),
-            nest_delegations: false,
-            collapsed_delegations: &HashSet::new(),
+            nesting: None,
             now: at(0),
         });
         assert_eq!(ids(&layout.pinned), [("f", 0), ("a", 0)]);
@@ -1132,7 +1349,7 @@ pub(crate) mod tests {
         assert_eq!(groups, [("p2", 1), ("p1", 0), ("p4", 0)]);
         assert_eq!(ids(&layout.chats), [("c", 0)]);
         assert_eq!(layout.count(SessionListSection::Projects), 3);
-        assert_eq!(layout.visible_order(), ["f", "a", "b", "c"]);
+        assert_eq!(order(&layout), ["f", "a", "b", "c"]);
     }
 
     #[test]
@@ -1172,12 +1389,11 @@ pub(crate) mod tests {
             group_mode: SessionGroupMode::None,
             chat_order: ChatOrder::Status,
             filters: &SidebarFilters::default(),
-            nest_delegations: false,
-            collapsed_delegations: &HashSet::new(),
+            nesting: None,
             now: at(0),
         });
         assert_eq!(flat.count(SessionListSection::Sessions), 4);
-        assert_eq!(flat.visible_order(), ["w", "r", "m", "d"]);
+        assert_eq!(order(&flat), ["w", "r", "m", "d"]);
 
         // Status grouping creates named bands in SESSION_STATE_ORDER.
         let by_status = SessionListLayout::build(LayoutInput {
@@ -1191,8 +1407,7 @@ pub(crate) mod tests {
             group_mode: SessionGroupMode::Status,
             chat_order: ChatOrder::Updated,
             filters: &SidebarFilters::default(),
-            nest_delegations: false,
-            collapsed_delegations: &HashSet::new(),
+            nesting: None,
             now: at(0),
         });
         let bands: Vec<_> = by_status
@@ -1225,14 +1440,13 @@ pub(crate) mod tests {
             group_mode: SessionGroupMode::Project,
             chat_order: ChatOrder::Updated,
             filters: &filters,
-            nest_delegations: false,
-            collapsed_delegations: &HashSet::new(),
+            nesting: None,
             now: at(0),
         });
         assert!(filtered.filtering);
         assert_eq!(filtered.projects.len(), 1);
         assert_eq!(filtered.projects[0].project.id, "p2");
-        assert_eq!(filtered.visible_order(), ["m"]);
+        assert_eq!(order(&filtered), ["m"]);
     }
 
     #[test]
@@ -1248,5 +1462,32 @@ pub(crate) mod tests {
         );
         assert!(related_sessions(Some("c"), &sessions).is_empty());
         assert!(related_sessions(None, &sessions).is_empty());
+    }
+
+    #[test]
+    fn a_line_joins_a_delegator_to_its_sessions_and_the_focus_only_where_nesting_does_not() {
+        let sessions = vec![
+            session("a", "p", "A", 0),
+            delegated(session("b", "p", "B", 1), "a"),
+            delegated(session("c", "p", "C", 2), "a"),
+        ];
+        let related = related_sessions(Some("a"), &sessions);
+        let none = HashSet::new();
+        let layout = |nesting| SessionListLayout {
+            chats: build_rows(&sessions, nesting, TreeRank::Root),
+            ..SessionListLayout::default()
+        };
+        let nested = layout(Some(Nesting {
+            collapsed: &none,
+            unfolded: &none,
+        }));
+        assert_eq!(
+            nested.delegations(),
+            [("a".to_owned(), vec!["b".to_owned(), "c".to_owned()])]
+        );
+        assert!(nested.apart(&related).is_empty());
+        let flat = layout(None);
+        assert!(flat.delegations().is_empty());
+        assert_eq!(flat.apart(&related), ["a", "b", "c"]);
     }
 }

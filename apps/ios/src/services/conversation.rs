@@ -12,6 +12,7 @@ pub mod cloud_result;
 pub mod images;
 pub mod links;
 pub mod model;
+pub mod relations;
 pub mod web;
 pub mod wire;
 
@@ -27,16 +28,16 @@ use mobile_link::routes;
 use serde::Serialize;
 use serde_json::{json, Value};
 use server_contract::operator::{
-    api::{MessageAccepted, Refs, SendMessage, SessionState, SessionView, UpdateSession, WhenBusy},
+    api::{MessageAccepted, SendMessage, SessionState, SessionView, UpdateSession, WhenBusy},
     routes::{
-        APPROVAL_RESPOND, SESSION, SESSION_CANCEL, SESSION_DIFF, SESSION_REFS, SESSION_SEND,
+        APPROVALS, APPROVAL_RESPOND, SESSION, SESSION_CANCEL, SESSION_DIFF, SESSION_SEND,
         SESSION_UNQUEUE, SESSION_UPDATE,
     },
     ErrorCode,
 };
 use server_contract::{
     ForkRequest, ForkWorkspace, KeyedEvent, KeyedPatchReader, RunWindow, RunWindowMeta,
-    RUN_WINDOW_PATH, TURN_PAGE_SIZE,
+    TaskContextRef, TaskContextRefsEnvelope, RUN_WINDOW_PATH, TURN_PAGE_SIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -252,6 +253,14 @@ impl ConversationService {
         cloud_result::CloudResult::new(self.client.clone(), session_id.to_owned())
     }
 
+    /// What every waiting session asks, by session id.
+    pub fn waiting_approvals(
+        &self,
+    ) -> impl Future<Output = Result<HashMap<String, WaitingApproval>, ApiError>> + 'static {
+        let call = self.client.route(&APPROVALS, &[], &[], None);
+        async move { call.await.map(wire::waiting_approvals) }
+    }
+
     /// Answers a pending question or tool-call approval.
     pub fn respond(
         &self,
@@ -326,7 +335,7 @@ struct FeedState {
     references_state: ReferencesState,
     references_run_count: Option<usize>,
     continuation: Option<ContinuationOrigin>,
-    /// The fork edge's history has been asked for.
+    /// The turn and history a continuation started from have been asked for.
     origin_asked: bool,
     tasks: Vec<AbortHandle>,
     closed: bool,
@@ -528,7 +537,9 @@ impl FeedState {
         let earlier_prompts: Vec<EarlierPrompt> = self
             .runs
             .iter()
-            .filter(|r| !loaded_runs.contains(r.id.as_str()) && !r.is_active())
+            .filter(|r| {
+                !loaded_runs.contains(r.id.as_str()) && !r.is_active() && !r.is_delegation_report()
+            })
             .filter_map(|run| {
                 let prompt = sessions.iter().find_map(|s| {
                     (s.run_id.as_deref() == Some(run.id.as_str()))
@@ -551,6 +562,11 @@ impl FeedState {
                         || self.failed_runs.contains(&r.id)
                 });
         let selected = wire::selected(&self.runs);
+        let (pending_approval, approval_timeout_at) = selected
+            .and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id))
+            .map_or((None, None), |waiting| {
+                (Some(waiting.approval), waiting.timeout_at)
+            });
         SessionConversation {
             session_id: session_id.to_owned(),
             facts: self.facts.clone(),
@@ -560,8 +576,8 @@ impl FeedState {
             has_earlier_history: self.window.has_older()
                 || self.runs.iter().any(|r| self.is_unloaded(r)),
             earlier_prompts,
-            pending_approval: selected
-                .and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id)),
+            pending_approval,
+            approval_timeout_at,
             queue: wire::queue(&self.queue_document),
             references: self.references.clone(),
             references_state: self.references_state,
@@ -576,6 +592,11 @@ impl FeedState {
             uses_worktree: selected.is_none_or(|r| r.container_ref.is_some()),
             continuation: self.continuation.clone(),
             active_run: selected.map(|r| r.id.clone()),
+            run_times: self
+                .runs
+                .iter()
+                .filter_map(|run| Some((run.id.clone(), run.time()?)))
+                .collect(),
         }
     }
 }
@@ -664,6 +685,48 @@ async fn read_turns(
         .ok()
 }
 
+/// Adds the page of runs just older than those held; false when it brought
+/// none: there are none, it could not be read, or another read is under way.
+async fn read_older_page(feed: &Weak<Shared>) -> bool {
+    let Some(shared) = feed.upgrade() else {
+        return false;
+    };
+    let floor = {
+        let mut state = shared.state.lock().unwrap();
+        let floor = state
+            .window
+            .has_older()
+            .then(|| state.window.floor_id())
+            .flatten()
+            .filter(|_| !state.reading_older);
+        state.reading_older |= floor.is_some();
+        floor
+    };
+    let Some(floor) = floor else {
+        return false;
+    };
+    shared.publish();
+    let client = shared.client.clone();
+    let session = shared.session_id.clone();
+    drop(shared);
+    let start = TurnCursor::Before(&floor);
+    let read = read_turns(&client, &session, start, TURN_PAGE_SIZE).await;
+    let Some(shared) = feed.upgrade() else {
+        return false;
+    };
+    let grew = {
+        let mut state = shared.state.lock().unwrap();
+        state.reading_older = false;
+        let held = state.runs.len();
+        if let Some(read) = read {
+            state.apply_older_page(read);
+        }
+        state.runs.len() > held
+    };
+    shared.publish();
+    grew
+}
+
 /// One session's conversation, kept current while it is held. Dropping it
 /// stops every stream it reads.
 pub struct ConversationFeed {
@@ -743,47 +806,13 @@ impl ConversationFeed {
                 Some(shared) => reveal_earlier(&shared),
                 None => return,
             };
-            if page.is_empty() {
+            if page.is_empty() && read_older_page(&weak).await {
                 let Some(shared) = weak.upgrade() else {
                     return;
                 };
-                let floor = {
-                    let mut state = shared.state.lock().unwrap();
-                    let floor = state
-                        .window
-                        .has_older()
-                        .then(|| state.window.floor_id())
-                        .flatten()
-                        .filter(|_| !state.reading_older);
-                    state.reading_older |= floor.is_some();
-                    floor
-                };
-                if let Some(floor) = floor {
-                    shared.publish();
-                    let client = shared.client.clone();
-                    let session = shared.session_id.clone();
-                    drop(shared);
-                    let read = read_turns(
-                        &client,
-                        &session,
-                        TurnCursor::Before(&floor),
-                        TURN_PAGE_SIZE,
-                    )
-                    .await;
-                    let Some(shared) = weak.upgrade() else {
-                        return;
-                    };
-                    {
-                        let mut state = shared.state.lock().unwrap();
-                        state.reading_older = false;
-                        if let Some(read) = read {
-                            state.apply_older_page(read);
-                        }
-                    }
-                    page = reveal_earlier(&shared);
-                    follow_runs(&shared);
-                    shared.publish();
-                }
+                page = reveal_earlier(&shared);
+                follow_runs(&shared);
+                shared.publish();
             }
             // Done once no run of the page is still being read.
             loop {
@@ -801,13 +830,35 @@ impl ConversationFeed {
         }
     }
 
-    /// Loads finished runs back through `target_run_id` so jumping to an older
-    /// prompt in the message navigator reveals that turn directly.
+    /// Loads finished runs back through `target_run_id` so jumping to that
+    /// turn reveals it directly. A run older than the ones held is reached a
+    /// page at a time.
     pub fn load_history_through(&self, target_run_id: &str) -> impl Future<Output = ()> + 'static {
-        let page = reveal_through(&self.shared, target_run_id);
+        let target = target_run_id.to_owned();
+        let mut revealed = reveal_through(&self.shared, &target);
         let weak = Arc::downgrade(&self.shared);
         let mut changes = self.receiver.clone();
         async move {
+            let page = loop {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                // Read before looking for the run: what arrives after is looked at next.
+                let ready = shared.state.lock().unwrap().runs_ready;
+                revealed = revealed.or_else(|| reveal_through(&shared, &target));
+                drop(shared);
+                if let Some(page) = revealed {
+                    break page;
+                }
+                let advanced = if ready {
+                    read_older_page(&weak).await
+                } else {
+                    changes.changed().await.is_ok()
+                };
+                if !advanced {
+                    return;
+                }
+            };
             if page.is_empty() {
                 return;
             }
@@ -1037,8 +1088,9 @@ fn reveal_earlier(shared: &Arc<Shared>) -> Vec<String> {
 }
 
 /// Widens the history window to include `target_run_id` and starts loading every
-/// unloaded finished run from `target_run_id` forward.
-fn reveal_through(shared: &Arc<Shared>, target_run_id: &str) -> Vec<String> {
+/// unloaded finished run from `target_run_id` forward. None while that run is
+/// not held; an active one is shown already.
+fn reveal_through(shared: &Arc<Shared>, target_run_id: &str) -> Option<Vec<String>> {
     let page = {
         let mut state = shared.state.lock().unwrap();
         let finished: Vec<Run> = state
@@ -1048,7 +1100,8 @@ fn reveal_through(shared: &Arc<Shared>, target_run_id: &str) -> Vec<String> {
             .cloned()
             .collect();
         let Some(index) = finished.iter().position(|r| r.id == target_run_id) else {
-            return Vec::new();
+            let held = state.runs.iter().any(|r| r.id == target_run_id);
+            return held.then(Vec::new);
         };
         state.history_limit = state.history_limit.max(finished.len() - index);
         let page: Vec<String> = finished[index..]
@@ -1068,7 +1121,7 @@ fn reveal_through(shared: &Arc<Shared>, target_run_id: &str) -> Vec<String> {
         follow_runs(shared);
         shared.publish();
     }
-    page
+    Some(page)
 }
 
 /// Follows the logs of active runs and loads those of finished ones as they
@@ -1467,153 +1520,133 @@ async fn load_facts(feed: Weak<Shared>) {
 }
 
 /// One row per counterpart session with its strongest relation, then the
-/// paths (lib/session-relations.ts). A session that cannot be read is left out.
+/// paths. A session that cannot be read is left out.
 async fn load_references(feed: Weak<Shared>) {
     let Some(shared) = feed.upgrade() else {
         return;
     };
     let id = shared.session_id.clone();
-    let outbound = shared.client.route(&SESSION_REFS, &[&id], &[], None);
-    let inbound = shared
-        .client
-        .route(&SESSION_REFS, &[&id], &[("direction", "inbound")], None);
     let client = shared.client.clone();
     drop(shared);
-    let (outbound, inbound): (Result<Refs, _>, Result<Refs, _>) = futures::join!(outbound, inbound);
-    let failed = outbound.is_err() || inbound.is_err();
-
-    let mut by_session: Vec<(String, Relation)> = Vec::new();
-    let mut paths: Vec<Reference> = Vec::new();
-    let mut note = |other: String, relation: Relation| {
-        if other == id {
-            return;
-        }
-        match by_session.iter_mut().find(|(s, _)| *s == other) {
-            Some((_, current)) => *current = (*current).min(relation),
-            None => by_session.push((other, relation)),
-        }
+    let edges = |route| {
+        client.json::<TaskContextRefsEnvelope>(
+            RawRequest::route(route, &[&id]).query("per", "counterpart"),
+        )
     };
-    for view in outbound.iter().flat_map(|r| &r.refs) {
-        match &view.session {
-            Some(session) => note(session.id.to_string(), wire::relation(&view.kind, false)),
-            None => {
-                if let Some(path) = &view.label {
-                    let reference = Reference::Path {
-                        path: path.clone(),
-                        is_directory: view.kind == "directory",
-                        relation: Relation::Uses,
-                    };
-                    if !paths.contains(&reference) {
-                        paths.push(reference);
-                    }
-                }
-            }
+    let (outgoing, incoming) = futures::join!(
+        edges(&routes::TASK_CONTEXT_REFS),
+        edges(&routes::TASK_REFERENCED_BY)
+    );
+    let (Ok(outgoing), Ok(incoming)) = (outgoing, incoming) else {
+        if let Some(shared) = feed.upgrade() {
+            shared.state.lock().unwrap().references_state = ReferencesState::Failed;
+            shared.publish();
         }
-    }
-    for view in inbound.iter().flat_map(|r| &r.refs) {
-        if let Some(session) = &view.session {
-            note(session.id.to_string(), wire::relation(&view.kind, true));
-        }
-    }
-    let views = join_all(
-        by_session
-            .iter()
-            .map(|(other, _)| client.route(&SESSION, &[other.as_str()], &[], None)),
-    )
-    .await;
-    let mut references: Vec<Reference> = by_session
-        .into_iter()
-        .zip(views)
-        .filter_map(|((other, relation), view)| {
-            let view = view.ok()?;
-            let facts = facts(&view);
-            Some(Reference::Session {
-                session: ReferencedSession {
-                    id: other,
-                    title: facts.title,
-                    is_running: facts.is_running,
-                    awaiting_input: facts.awaiting_input,
-                    status: facts.status,
-                },
-                relation,
+        return;
+    };
+    let counterparts = relations::counterparts(&id, &outgoing.refs, &incoming.refs);
+    let views: HashMap<String, SessionView> = join_all(counterparts.into_iter().map(|other| {
+        let view = client.route(&SESSION, &[other.as_str()], &[], None);
+        async move { Some((other, view.await.ok()?)) }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let parent_of = |other: &str| Some(views.get(other)?.parent.as_ref()?.id.to_string());
+    let mut references: Vec<Reference> =
+        relations::related(&id, &outgoing.refs, &incoming.refs, parent_of)
+            .into_iter()
+            .filter_map(|row| {
+                let view = views.get(&row.session_id)?;
+                Some(Reference::Session {
+                    session: referenced(row.session_id, view),
+                    relation: row.relation,
+                    since: row.since,
+                    fork: row.fork,
+                })
             })
-        })
-        .collect();
-    references.extend(paths);
+            .collect();
+    references.extend(relations::paths(&outgoing.refs));
+    let origin = outgoing.refs.into_iter().find(|edge| edge.kind == "fork");
     if let Some(shared) = feed.upgrade() {
         {
             let mut state = shared.state.lock().unwrap();
-            if !failed {
-                state.references = references;
-            }
+            state.references = references;
+            state.references_state = ReferencesState::Loaded;
             if !state.origin_asked {
                 state.origin_asked = true;
-                let task = shared.spawn(load_origin(Arc::downgrade(&shared)));
-                state.tasks.push(task);
+                if let Some(edge) = origin {
+                    let task = shared.spawn(load_origin(Arc::downgrade(&shared), edge));
+                    state.tasks.push(task);
+                }
             }
-            state.references_state = if failed {
-                ReferencesState::Failed
-            } else {
-                ReferencesState::Loaded
-            };
         }
         shared.publish();
     }
 }
 
-/// The fork edge's source history (conversation-fork-origin.tsx): the source's
-/// runs up to the anchor replayed, or its last prompt and reply.
-async fn load_origin(feed: Weak<Shared>) {
-    let Some(shared) = feed.upgrade() else {
+fn referenced(id: String, view: &SessionView) -> ReferencedSession {
+    let facts = facts(view);
+    ReferencedSession {
+        id,
+        title: facts.title,
+        is_running: facts.is_running,
+        awaiting_input: facts.awaiting_input,
+        status: facts.status,
+        agent: view.agent.clone(),
+        updated_at: view.updated_at,
+        turn_started: view.turn.as_ref().map(|turn| turn.started_at),
+    }
+}
+
+/// The turn the session branched off after, and what it was copied with
+/// (conversation-fork-origin.tsx): the source's runs up to that turn, replayed.
+async fn load_origin(feed: Weak<Shared>, edge: TaskContextRef) {
+    let Some(client) = feed.upgrade().map(|shared| shared.client.clone()) else {
         return;
     };
-    let client = shared.client.clone();
-    let session = shared.session_id.clone();
-    drop(shared);
-    let refs = client
-        .json::<server_contract::TaskContextRefsEnvelope>(
-            RawRequest::route(&routes::TASK_CONTEXT_REFS, &[&session]).query("per", "counterpart"),
-        )
-        .await;
-    let Ok(refs) = refs else {
-        if let Some(shared) = feed.upgrade() {
-            // Asked again with the next references.
-            shared.state.lock().unwrap().origin_asked = false;
-        }
+    let Some(source) = edge.target_task_id.map(|id| id.to_string()) else {
         return;
     };
-    let Some((source, edge)) = refs
-        .refs
-        .iter()
-        .filter(|r| r.kind == "fork")
-        .find_map(|r| r.target_task_id.map(|t| (t.to_string(), r)))
-    else {
-        return;
-    };
-    let history = if edge.mode == "native" {
-        let anchor = edge
-            .metadata_json
-            .as_deref()
-            .and_then(|m| serde_json::from_str::<Value>(m).ok())
-            .and_then(|m| m.get("run_id").and_then(Value::as_str).map(str::to_owned));
-        // The runs up to the anchor: a page reading back through it.
-        let start = anchor
-            .as_deref()
-            .map_or(TurnCursor::Newest, TurnCursor::Through);
-        let runs = read_turns(
-            &client,
-            &source,
-            start,
-            ContinuationOrigin::MAX_INLINED_RUNS,
-        )
-        .await
-        .map(|page| page.runs)
+    let fork = relations::fork_point(&edge);
+    let anchor = fork.as_ref().map(|fork| fork.run_id.as_str());
+    let native = edge.mode == "native";
+    // A page reading back through the anchor ends with it.
+    let page = read_turns(
+        &client,
+        &source,
+        anchor.map_or(TurnCursor::Newest, TurnCursor::Through),
+        if native {
+            ContinuationOrigin::MAX_INLINED_RUNS
+        } else {
+            1
+        },
+    )
+    .await;
+    let (runs, sessions) = page
+        .map(|page| (page.runs, page.sessions))
         .unwrap_or_default();
-        let mut runs: Vec<Run> = runs.iter().filter_map(Run::parse).collect();
-        runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let mut runs: Vec<Run> = runs.iter().filter_map(Run::parse).collect();
+    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let turn_ended = runs
+        .iter()
+        .find(|run| Some(run.id.as_str()) == anchor)
+        .and_then(|run| run.completed_at);
+    let turn_prompt = sessions
+        .iter()
+        .filter_map(TaskSession::parse)
+        .find(|session| {
+            session
+                .run_id
+                .as_deref()
+                .is_some_and(|run| Some(run) == anchor)
+        })
+        .and_then(|session| session.prompt);
+    let mut inherited = Vec::new();
+    if native {
         let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
-        let mut entries = Vec::new();
-        for id in ContinuationOrigin::inlined_runs(&ids, anchor.as_deref()) {
+        for id in ContinuationOrigin::inlined_runs(&ids, anchor) {
             let run = runs.iter().find(|r| r.id == id).expect("an inlined run");
             let subscription = client.subscribe(LOG_STREAM, {
                 let id = id.clone();
@@ -1621,29 +1654,20 @@ async fn load_origin(feed: Weak<Shared>) {
             });
             // Shown for reading only: a partial replay is better than a gap.
             let log = replay_from(subscription, &id).await.map(|(log, _)| log);
-            entries.extend(wire::run_entries(run, log.as_ref(), None, false));
+            inherited.extend(wire::run_entries(run, log.as_ref(), None, false));
         }
-        OriginHistory::Native(entries)
-    } else {
-        #[derive(serde::Deserialize)]
-        struct LastMessage {
-            user: Option<String>,
-            assistant: Option<String>,
-        }
-        let last = client
-            .json::<LastMessage>(RawRequest::route(&routes::TASK_LAST_MESSAGE, &[&source]))
-            .await
-            .ok();
-        OriginHistory::Digest {
-            user: last.as_ref().and_then(|l| l.user.clone()),
-            assistant: last.and_then(|l| l.assistant),
-        }
-    };
+    }
     if let Some(shared) = feed.upgrade() {
         shared.state.lock().unwrap().continuation = Some(ContinuationOrigin {
-            source_session_id: source,
-            source_title: edge.label.clone(),
-            history,
+            point: BranchPoint {
+                source_session_id: source,
+                source_title: edge.label.clone(),
+                fork,
+                turn_prompt,
+                turn_ended,
+                copied: native,
+            },
+            inherited,
         });
         shared.publish();
     }

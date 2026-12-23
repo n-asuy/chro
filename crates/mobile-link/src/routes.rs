@@ -169,7 +169,7 @@ routes! {
     TASK_RUNS = Get "/rpc/tasks/:id/runs";
     TASK_TURNS = Get "/rpc/tasks/:id/turns";
     TASK_CONTEXT_REFS = Get "/rpc/tasks/:id/context-refs";
-    TASK_LAST_MESSAGE = Get "/rpc/tasks/:id/last-message";
+    TASK_REFERENCED_BY = Get "/rpc/tasks/:id/referenced-by";
     TASK_REPLY_IMAGE = Get "/rpc/tasks/:id/reply-image";
     TASK_PROBE_PATHS = Post "/rpc/tasks/:id/probe-paths";
     TASK_MESSAGES = Post "/rpc/tasks/:id/messages";
@@ -229,6 +229,7 @@ routes! {
     AUTOMATION_RUN = Post "/rpc/automations/:id/run";
     AUTOMATION_READ = Post "/rpc/automations/:id/read";
     // System.
+    SCREEN_FRAME = Get "/rpc/screen-frame";
     LOCALHOST_PREVIEW = Get "/rpc/localhost-preview";
     CLI_STATUS = Get "/rpc/cli-status";
     FLAGS_REGISTRY = Get "/rpc/flags/registry";

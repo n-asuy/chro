@@ -286,7 +286,11 @@ async fn device_gate(request: Request, next: Next) -> Response {
 /// The API router as devices reach it: every route behind the allowlist gate,
 /// and activity recorded like the desktop's.
 pub(crate) fn device_router(state: AppState) -> Router {
-    routes::api_router(state)
+    routes::api_router(state.clone())
+        .route(
+            mobile_link::routes::SCREEN_FRAME.template,
+            axum::routing::get(super::screen::frame).with_state(state),
+        )
         .route(
             mobile_link::routes::LOCALHOST_PREVIEW.template,
             axum::routing::get(super::localhost::preview),

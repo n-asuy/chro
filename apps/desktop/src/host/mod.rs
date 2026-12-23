@@ -258,6 +258,11 @@ impl Surfaces for DesktopHost {
 }
 
 impl Media for DesktopHost {
+    #[cfg(target_os = "macos")]
+    fn begin_screen_preview(&self) -> Result<ui_core::host::ScreenPreview, HostError> {
+        self.services.media.capture().preview()
+    }
+
     fn font_resources(&self) -> HostFuture<Vec<Blob>> {
         self.services.media.font_resources()
     }

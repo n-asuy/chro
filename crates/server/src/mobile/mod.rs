@@ -26,6 +26,7 @@ mod localhost;
 pub(crate) mod mcp_redaction;
 pub(crate) mod network;
 pub(crate) mod routes;
+mod screen;
 
 #[cfg(test)]
 pub(crate) mod fake_link;
@@ -99,6 +100,7 @@ pub(crate) struct MobileHub {
     timing: Timing,
     interfaces: InterfaceSource,
     listener: OnceLock<ListenerHandle>,
+    screen: screen::Requests,
 }
 
 impl MobileHub {
@@ -117,6 +119,7 @@ impl MobileHub {
             timing: config.timing,
             interfaces: config.interfaces,
             listener: OnceLock::new(),
+            screen: Default::default(),
         })
     }
 
@@ -194,6 +197,7 @@ impl MobileHub {
 
     /// Terminate every connection of a device.
     pub(crate) fn disconnect(&self, device_id: Uuid) -> usize {
+        self.screen.cancel(device_id);
         self.table.disconnect(device_id)
     }
 

@@ -7,6 +7,7 @@ mod domain_state;
 pub(in crate::shell) use agent_store::{AgentChanges, AgentStore};
 pub(in crate::shell) use agents::AgentLaunchPanel;
 mod mobile;
+mod screen_share;
 mod skills;
 mod store;
 pub(in crate::shell) use store::{SettingsChanges, SettingsStore};

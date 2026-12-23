@@ -36,7 +36,7 @@ pub enum Screen {
     HostMenu,
     /// The session list (the default once a desktop is connected).
     List,
-    /// The Inbox tab (the attention pager).
+    /// The Inbox tab (questions waiting and unread results).
     Inbox,
     /// The Automations tab.
     Automations,

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.78
+
+- Share your Mac screen with a paired iPhone for 15 minutes from Settings → Mobile with **Share screen for 15 min**. The iPhone can view the screen but cannot control it, and **Stop sharing** in the banner or in Settings ends access at once. Sharing is off when Chro restarts
+- Delegated sessions now sit under the session that delegated them in the sidebar by default. If you already chose a flat list, Chro keeps your choice
+- Chro marks the turns started by a delegation report, so the next iPhone app shows them as events instead of as your messages
+
 ## 0.1.76
 
 - Chro checks for updates every hour while it is running. You can see a new release without restarting the app

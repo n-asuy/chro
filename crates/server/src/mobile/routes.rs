@@ -54,6 +54,10 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/mobile/pairing-offer", post(pairing_offer))
         .route("/mobile/devices", get(devices))
+        .route(
+            "/mobile/screen/:id",
+            get(super::screen::pending).put(super::screen::deliver),
+        )
         .route("/mobile/devices/:id", delete(revoke))
 }
 

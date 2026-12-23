@@ -1,7 +1,8 @@
 //! What the session screen shows of one session's conversation.
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use log_types::{ActionType, ToolStatus};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// One entry of a session's conversation, as the desktop's normalized log
 /// entries carry it.
@@ -20,6 +21,8 @@ pub struct Entry {
 pub enum EntryKind {
     /// The prompt as sent, including its `<context>`, `<skills_context>` and image markup.
     User(String),
+    /// The reports of delegated sessions, delivered as a turn's prompt.
+    DelegationReport(String),
     Assistant(String),
     Thinking(String),
     /// The trailing "agent is working" sentinel; the text is an optional progress message.
@@ -45,6 +48,11 @@ impl EntryKind {
             Self::Assistant(text) => Some(text),
             _ => None,
         }
+    }
+
+    /// A turn begins with it: the user's prompt, or a delivered report.
+    pub fn opens_turn(&self) -> bool {
+        matches!(self, Self::User(_) | Self::DelegationReport(_))
     }
 
     /// Thinking, tool calls and the working sentinel are drawn inside a steps timeline.
@@ -107,8 +115,35 @@ pub mod question {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionOption {
+    /// As the agent wrote it, mark included: the answer sends it back verbatim.
     pub label: String,
     pub description: String,
+}
+
+impl QuestionOption {
+    /// The label as the screen shows it, and whether the agent recommends it.
+    pub fn shown(&self) -> (&str, bool) {
+        split_recommended(&self.label)
+    }
+}
+
+/// `label` without the recommendation mark agents append to it, and whether it
+/// carried one. The mark is "Recommended" (or "推奨") in half-width or
+/// full-width parentheses at the end.
+pub fn split_recommended(label: &str) -> (&str, bool) {
+    const MARKS: [&str; 2] = ["recommended", "推奨"];
+    let trimmed = label.trim();
+    let marked = trimmed
+        .strip_suffix([')', '）'])
+        .and_then(|rest| rest.rsplit_once(['(', '（']))
+        .filter(|(text, mark)| {
+            let mark = mark.trim().to_lowercase();
+            !text.trim().is_empty() && MARKS.contains(&mark.as_str())
+        });
+    match marked {
+        Some((text, _)) => (text.trim_end(), true),
+        None => (trimmed, false),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,11 +261,6 @@ impl McpDecision {
             Self::AllowAlways => Some("Stop asking for this tool"),
             Self::AllowSession | Self::Deny => None,
         }
-    }
-
-    /// Deny reads gray.
-    pub fn is_muted(self) -> bool {
-        self == Self::Deny
     }
 
     pub fn approves(self) -> bool {
@@ -376,6 +406,60 @@ impl PendingApproval {
     }
 }
 
+impl PendingApproval {
+    /// What a tool call waiting for the user asks, from its name and input.
+    /// None for a payload the user could not understand or answer.
+    pub fn parse(approval_id: String, tool: &str, input: Option<&Value>) -> Option<Self> {
+        match tool {
+            "" => None,
+            question::TOOL_NAME => {
+                let questions = Question::parse_all(input);
+                (!questions.is_empty()).then_some(Self::Question {
+                    approval_id,
+                    questions,
+                })
+            }
+            McpPrompt::TOOL_NAME => McpPrompt::parse(input).map(|prompt| Self::Mcp {
+                approval_id,
+                prompt,
+            }),
+            _ => Some(Self::Mcp {
+                approval_id,
+                prompt: McpPrompt::tool(tool, input),
+            }),
+        }
+    }
+
+    /// Which of several pending approvals is asked first: a question, then an
+    /// MCP call, then a command or file approval.
+    pub fn rank(tool: &str) -> u8 {
+        match tool {
+            question::TOOL_NAME => 0,
+            McpPrompt::TOOL_NAME => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// A pending approval and when the desktop gives up waiting for its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingApproval {
+    pub approval: PendingApproval,
+    pub timeout_at: Option<DateTime<Utc>>,
+}
+
+/// The time left before `timeout_at`, in whole minutes.
+pub fn time_left(timeout_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let minutes = (timeout_at - now).num_minutes();
+    match (minutes / 60, minutes % 60) {
+        _ if minutes < 1 => "<1 min left".to_owned(),
+        (0, minutes) => format!("{minutes} min left"),
+        (1, 0) => "60 min left".to_owned(),
+        (hours, 0) => format!("{hours} hr left"),
+        (hours, minutes) => format!("{hours} hr {minutes} min left"),
+    }
+}
+
 /// A question and the answer given to it, in question order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnswerPair {
@@ -407,6 +491,26 @@ pub struct EarlierPrompt {
     pub prompt: String,
 }
 
+/// When a run worked, by its own record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunTime {
+    pub started: DateTime<Utc>,
+    /// None while the run is active.
+    pub completed: Option<DateTime<Utc>>,
+}
+
+impl RunTime {
+    /// How long a finished run took.
+    pub fn worked(&self) -> Option<TimeDelta> {
+        Some(self.completed? - self.started)
+    }
+
+    /// How long an active run has been at it.
+    pub fn working(&self, now: DateTime<Utc>) -> Option<TimeDelta> {
+        self.completed.is_none().then(|| now - self.started)
+    }
+}
+
 /// How a referenced session relates to this one (lib/session-relations.ts),
 /// strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -432,7 +536,7 @@ impl Relation {
     }
 }
 
-/// The facts of a referenced session the Refs sheet shows.
+/// The facts of a referenced session as the desktop last gave them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferencedSession {
     pub id: String,
@@ -441,33 +545,31 @@ pub struct ReferencedSession {
     pub awaiting_input: bool,
     /// The latest turn's outcome (`completed`, `failed`, ...).
     pub status: String,
+    /// The latest turn's executor wire name.
+    pub agent: Option<String>,
+    pub updated_at: DateTime<Utc>,
+    /// When its latest turn started.
+    pub turn_started: Option<DateTime<Utc>>,
 }
 
-impl ReferencedSession {
-    /// The first eight characters of the id, as the desktop's rows show it.
-    pub fn short_id(&self) -> String {
-        self.id.chars().filter(|c| *c != '-').take(8).collect()
-    }
-
-    /// " · Done" / " · Failed" after the relation; a running session draws its glyph instead.
-    pub fn suffix(&self) -> Option<&'static str> {
-        if self.is_running {
-            return None;
-        }
-        match self.status.as_str() {
-            "completed" => Some(" · Done"),
-            "failed" => Some(" · Failed"),
-            _ => None,
-        }
-    }
+/// Where a session branched off its source: after this turn, at this commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkPoint {
+    pub run_id: String,
+    /// None where there was no repository.
+    pub commit: Option<String>,
 }
 
-/// A row of the Refs sheet: a related session or a referenced path.
+/// What the session refers to: a related session or a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reference {
     Session {
         session: ReferencedSession,
         relation: Relation,
+        /// When the relation came about: the delegation, the continuation.
+        since: DateTime<Utc>,
+        /// Where a continuation branched off.
+        fork: Option<ForkPoint>,
     },
     Path {
         path: String,
@@ -638,37 +740,42 @@ impl ConflictBanner {
     }
 }
 
-/// Where a continued session came from (conversation-fork-origin.tsx): the
-/// source's recent history dimmed above a "Continued from task" boundary.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContinuationOrigin {
+/// Where a continued session branched off its source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPoint {
     pub source_session_id: String,
     /// The source's title when the session was continued.
     pub source_title: Option<String>,
-    pub history: OriginHistory,
+    pub fork: Option<ForkPoint>,
+    /// The prompt of the source's turn it branched off after, and that turn's end.
+    pub turn_prompt: Option<String>,
+    pub turn_ended: Option<DateTime<Utc>>,
+    /// The agent took over a copy of the conversation, not a summary of it.
+    pub copied: bool,
 }
 
+impl BranchPoint {
+    /// What the agent began with.
+    pub fn start(&self) -> &'static str {
+        if self.copied {
+            "Started from a copy of the conversation"
+        } else {
+            "Started from a summary"
+        }
+    }
+}
+
+/// Where a continued session came from (conversation-fork-origin.tsx).
 #[derive(Clone, Debug, PartialEq)]
-pub enum OriginHistory {
-    /// The conversation was duplicated: the source's entries up to the anchor.
-    Native(Vec<Entry>),
-    /// Only a summary carried over: the source's last prompt and reply.
-    Digest {
-        user: Option<String>,
-        assistant: Option<String>,
-    },
+pub struct ContinuationOrigin {
+    pub point: BranchPoint,
+    /// The source's entries up to the branch point, where they were copied.
+    pub inherited: Vec<Entry>,
 }
 
 impl ContinuationOrigin {
     /// How many of the source's runs are inlined above the boundary.
     pub const MAX_INLINED_RUNS: usize = 5;
-
-    pub fn link_title(&self) -> &'static str {
-        match self.history {
-            OriginHistory::Digest { .. } => "Continued from task (summary)",
-            OriginHistory::Native(_) => "Continued from task",
-        }
-    }
 
     /// The runs inlined above the boundary: up to the anchor (the fork never
     /// saw what came after), at most the last five. An unknown anchor keeps them all.
@@ -697,6 +804,8 @@ pub struct SessionConversation {
     /// logs have not been replayed yet, oldest first.
     pub earlier_prompts: Vec<EarlierPrompt>,
     pub pending_approval: Option<PendingApproval>,
+    /// When the pending approval times out.
+    pub approval_timeout_at: Option<DateTime<Utc>>,
     pub queue: Vec<QueuedPrompt>,
     pub references: Vec<Reference>,
     pub references_state: ReferencesState,
@@ -708,6 +817,8 @@ pub struct SessionConversation {
     /// The run Stop, the conflict abort and uploads address: the running or
     /// pending one, else the newest.
     pub active_run: Option<String>,
+    /// When each run held worked, by run id.
+    pub run_times: HashMap<String, RunTime>,
 }
 
 impl SessionConversation {
@@ -721,6 +832,7 @@ impl SessionConversation {
             has_earlier_history: false,
             earlier_prompts: Vec::new(),
             pending_approval: None,
+            approval_timeout_at: None,
             queue: Vec::new(),
             references: Vec::new(),
             references_state: ReferencesState::Loading,
@@ -728,6 +840,7 @@ impl SessionConversation {
             uses_worktree: true,
             continuation: None,
             active_run: None,
+            run_times: HashMap::new(),
         }
     }
 
@@ -749,6 +862,9 @@ impl SessionConversation {
         }
         if shown.earlier_prompts.is_empty() && shown.history != History::Loaded {
             shown.earlier_prompts = self.earlier_prompts.clone();
+        }
+        for (run, time) in &self.run_times {
+            shown.run_times.entry(run.clone()).or_insert(*time);
         }
         // The placeholders of a turn on its way belong to no run.
         let kept: Vec<&Entry> = self
@@ -962,6 +1078,44 @@ mod tests {
         assert_eq!(ids, ["1", "2b", "3"]);
         incoming.history = History::Loaded;
         assert_eq!(shown.keeping_loaded_turns(incoming).entries.len(), 2);
+    }
+
+    #[test]
+    fn the_recommendation_mark_leaves_the_label() {
+        for (label, shown) in [
+            ("Use WebP (Recommended)", ("Use WebP", true)),
+            ("Use WebP (recommended) ", ("Use WebP", true)),
+            ("移す（Recommended）", ("移す", true)),
+            ("移す（推奨）", ("移す", true)),
+            ("Keep (as is) (Recommended)", ("Keep (as is)", true)),
+            ("Use WebP", ("Use WebP", false)),
+            ("Keep (as is)", ("Keep (as is)", false)),
+            (
+                "Recommended settings (default)",
+                ("Recommended settings (default)", false),
+            ),
+            (
+                "Not (Recommended) for production",
+                ("Not (Recommended) for production", false),
+            ),
+            ("(Recommended)", ("(Recommended)", false)),
+            ("", ("", false)),
+        ] {
+            assert_eq!(split_recommended(label), shown, "{label}");
+        }
+    }
+
+    #[test]
+    fn time_left_counts_whole_minutes() {
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let left = |seconds: i64| time_left(now + chrono::Duration::seconds(seconds), now);
+        assert_eq!(left(3600), "60 min left");
+        assert_eq!(left(57 * 60 + 59), "57 min left");
+        assert_eq!(left(60), "1 min left");
+        assert_eq!(left(59), "<1 min left");
+        assert_eq!(left(-5), "<1 min left");
+        assert_eq!(left(3660), "1 hr 1 min left");
+        assert_eq!(left(7200), "2 hr left");
     }
 
     #[test]

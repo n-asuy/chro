@@ -2,11 +2,15 @@
 //! `crates/shell/src/shell/render/mod.rs`): title bar tools, `New chat`, and
 //! the `Pinned` + `Projects` / `Chats` (or `Sessions`) bands with view
 //! customization. The left panel's Search, Inbox and Automations are tabs here.
-use super::layout::{preview, relative_time, Badge, ProjectGroup, SessionGroup, SessionListRow};
+use super::layout::{
+    preview, recent_time, Badge, DelegationTail, ProjectGroup, RunState, SessionGroup,
+    SessionListRow, Subline,
+};
 use super::sheets::{ArchiveSheet, CustomizeSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu};
 use super::store::{self, Workspace};
 use crate::screens::automations::future_relative_time;
 use crate::screens::inbox::pr_badge;
+use crate::services::conversation::Relation;
 use crate::services::projects::ProjectBadgeColor;
 use crate::services::ui_state::{SessionGroupMode, SessionListSection};
 use crate::shell::tabs::covered_bottom;
@@ -26,17 +30,20 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const ROW_TITLE: TextStyle = TextStyle::new(15.5);
-pub const ROW_SUBLINE: TextStyle = TextStyle::new(13.);
-pub const ROW_TRAILING: TextStyle = TextStyle::new(13.5);
-const SECTION_HEADER: TextStyle = TextStyle::new(13.).weight(500.);
+const ROW_TITLE: TextStyle = TextStyle::new(15.5).weight(500.);
+const NESTED_TITLE: TextStyle = TextStyle::new(14.5).weight(500.);
+const ROW_SUBLINE: TextStyle = TextStyle::new(13.);
+const SECTION_HEADER: TextStyle = TextStyle::new(13.).weight(600.);
 const EMPTY_LIST: TextStyle = TextStyle::new(14.5);
+
+/// How far a nested session's row moves in, room for the line's elbow.
+const NEST_INDENT: f32 = 40.;
 
 type Anchors = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
 pub struct SessionListScreen {
     workspace: Entity<Workspace>,
-    /// The marker of each related row, for the relation connector.
+    /// The marker of each row a line joins.
     anchors: Anchors,
     loading_more: HashSet<String>,
     _ticker: Task<()>,
@@ -131,7 +138,7 @@ impl SessionListScreen {
     fn new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let workspace = self.workspace.clone();
-        div().px(px(8.)).pt(px(2.)).pb(px(4.)).child(
+        div().pt(px(2.)).pb(px(4.)).child(
             nav_row(
                 "new-chat",
                 glyphs::glyph("brand/navigation-down.svg", 17., p.t300).into_any_element(),
@@ -168,15 +175,17 @@ impl SessionListScreen {
                     .collect::<Vec<_>>(),
             )
         };
-        let order: Vec<String> = layout
-            .visible_order()
-            .into_iter()
-            .filter(|id| related.contains(id))
-            .collect();
+        let order = layout.apart(&related);
+        let delegations = layout.delegations();
         self.anchors.borrow_mut().clear();
         let mut column: Vec<AnyElement> = Vec::new();
         let rows_context = RowsContext {
-            related: related.clone(),
+            joined: delegations
+                .iter()
+                .flat_map(|(parent, kids)| kids.iter().chain([parent]))
+                .chain(&order)
+                .cloned()
+                .collect(),
             anchors: self.anchors.clone(),
         };
 
@@ -314,11 +323,16 @@ impl SessionListScreen {
         }
 
         let anchors = self.anchors.clone();
+        let tree_color = cx.palette().grabber;
         div().relative().flex().flex_col().children(column).child(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    paint_connector(bounds, &anchors.borrow(), &order, window)
+                    let anchors = anchors.borrow();
+                    for (parent, kids) in &delegations {
+                        paint_delegation(&anchors, parent, kids, tree_color, window);
+                    }
+                    paint_relation(bounds, &anchors, &order, window);
                 },
             )
             .absolute()
@@ -396,7 +410,7 @@ impl SessionListScreen {
                                 filtering.then_some(Badge::Completed),
                                 16.5,
                                 &p,
-                                p.muted,
+                                p.bg,
                             ))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
@@ -749,9 +763,11 @@ impl SessionListScreen {
         } else {
             rows.to_vec()
         };
-        let faded = folded
-            .then(|| shown.last().map(|r| r.session.id.clone()))
-            .flatten();
+        // What waits on the user is never dimmed.
+        let faded = shown
+            .last()
+            .filter(|row| folded && RunState::of(&row.session) != RunState::NeedsInput)
+            .map(|row| row.session.id.clone());
         let mut children: Vec<AnyElement> = shown
             .iter()
             .map(|row| {
@@ -763,7 +779,7 @@ impl SessionListScreen {
                     false,
                     show_project_origin,
                     context,
-                    fade.then_some(p.muted),
+                    fade.then_some(p.bg),
                     window,
                     cx,
                 )
@@ -872,15 +888,7 @@ impl SessionListScreen {
         let session = &row.session;
         let show = workspace.preferences().show;
         let leading = workspace.leading_marker(session, true);
-        let subline = if show.summary {
-            workspace.subline(row, show_project_origin)
-        } else if show_project_origin {
-            workspace
-                .project_name(&session.project_id)
-                .map(super::layout::Subline::Project)
-        } else {
-            None
-        };
+        let subline = workspace.subline(row, show_project_origin);
         let branch = show
             .branch
             .then(|| session.branch.clone())
@@ -901,59 +909,53 @@ impl SessionListScreen {
             16.,
             &p,
             if focused {
-                blend(p.muted, p.pressed)
+                blend(p.bg, p.pressed)
             } else {
-                p.muted
+                p.bg
             },
         );
         let anchors = context.anchors.clone();
         let anchor_id = id.clone();
-        let related = context.related.contains(&id);
+        let joined = context.joined.contains(&id);
         let now = Utc::now();
-        let trailing: Option<AnyElement> = if session.is_running {
+        let nested = row.depth > 0;
+        let waiting = row.waiting_descendants;
+        let updated = show.updated_time.then(|| match next_run {
+            Some(next) => future_relative_time(next, now),
+            None => recent_time(session.updated_at, now),
+        });
+        // A relation takes the line for itself, and a running session's time is now.
+        let time = updated.filter(|_| {
+            nested || !session.is_running && subline.as_ref().is_none_or(|s| s.relation().is_none())
+        });
+        let trailing: Option<AnyElement> = if waiting > 0 {
+            Some(glyphs::waiting_dot(&p).into_any_element())
+        } else if nested {
+            Some(glyphs::session_state(RunState::of(session), 15., &p))
+        } else if session.is_running {
             Some(glyphs::activity(session.awaiting_input, 16., &p))
-        } else if row.hidden_needs_input {
-            Some(icon("pause", 15., p.primary).into_any_element())
-        } else if show.updated_time {
-            let label = match next_run {
-                Some(next) => future_relative_time(next, now),
-                None => relative_time(session.updated_at, now),
-            };
-            Some(
-                div()
-                    .text_style(ROW_TRAILING)
-                    .text_color(p.t400)
-                    .child(label)
-                    .into_any_element(),
-            )
         } else {
             None
         };
-        let delegation = (!in_pinned && row.descendant_count > 0).then(|| {
+        let delegates = !in_pinned && row.descendant_count > 0;
+        let disclosure = delegates.then(|| {
             let workspace = self.workspace.clone();
             let id = id.clone();
             div()
                 .id(ElementId::Name(format!("kids-{id}").into()))
+                .w(px(30.))
+                .h(px(40.))
+                .mr(px(-8.))
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap(px(1.))
-                .h(px(22.))
-                .pl(px(6.))
-                .pr(px(3.))
-                .text_color(p.t400)
-                .child(
-                    div()
-                        .text_style(ROW_SUBLINE)
-                        .child(row.descendant_count.to_string()),
-                )
+                .justify_center()
                 .child(icon(
                     if row.expanded {
                         "chevron-down"
                     } else {
                         "chevron-right"
                     },
-                    13.5,
+                    14.,
                     p.t400,
                 ))
                 .on_click(move |_, _, cx| {
@@ -961,19 +963,51 @@ impl SessionListScreen {
                     workspace.update(cx, |w, cx| w.toggle_delegation(&id, cx));
                 })
         });
-        let has_secondary = subline.is_some() || branch.is_some();
+        let mut facts: Vec<AnyElement> = Vec::new();
+        facts.extend(subline.map(|subline| subline_fact(&subline, &p)));
+        facts.extend(time.map(|time| {
+            div()
+                .flex_none()
+                .text_color(p.t400)
+                .child(time)
+                .into_any_element()
+        }));
+        if delegates {
+            facts.push(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.))
+                    .text_color(glyphs::relation_color(Relation::DelegatedTo, &p))
+                    .child(relation_icon(Relation::DelegatedTo, &p))
+                    .child(row.descendant_count.to_string())
+                    .into_any_element(),
+            );
+        }
+        if waiting > 0 {
+            facts.push(
+                div()
+                    .flex_none()
+                    .font_weight(gpui::FontWeight(600.))
+                    .text_color(p.t200)
+                    .child(needs_you(waiting))
+                    .into_any_element(),
+            );
+        }
         let open_id = id.clone();
         let menu_id = id.clone();
-        div()
+        let line = div()
             .id(ElementId::Name(format!("session-{id}").into()))
             .relative()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .min_h(if has_secondary { px(52.) } else { px(44.) })
-            .py(px(6.))
-            .pl(px(base_padding + 16. * row.depth as f32))
+            .gap(px(12.))
+            .min_h(px(44.))
+            .py(px(if nested { 6. } else { 9. }))
+            .pl(px(base_padding + NEST_INDENT * row.depth as f32))
             .pr(px(10.))
             .rounded(px(6.))
             .when(focused, |r| r.bg(p.pressed))
@@ -986,7 +1020,7 @@ impl SessionListScreen {
                     .flex()
                     .justify_center()
                     .child(marker)
-                    .when(related, |m| {
+                    .when(joined, |m| {
                         m.child(
                             canvas(
                                 move |bounds, _, _| {
@@ -1007,32 +1041,31 @@ impl SessionListScreen {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_style(ROW_TITLE)
-                                    .text_color(if session.has_title() { p.fg } else { p.t400 })
-                                    .child(SharedString::from(session.display_title().to_owned())),
-                            )
-                            .children(delegation),
-                    )
-                    .when_some(subline, |column, subline| {
-                        column.child(
+                        div().flex().flex_row().items_center().gap(px(6.)).child(
                             div()
+                                .min_w_0()
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
+                                .text_style(if nested { NESTED_TITLE } else { ROW_TITLE })
+                                .text_color(if session.has_title() { p.fg } else { p.t400 })
+                                .child(SharedString::from(session.display_title().to_owned())),
+                        ),
+                    )
+                    .when(!facts.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
                                 .text_style(ROW_SUBLINE)
-                                .text_color(p.t400)
-                                .child(subline.text()),
+                                .text_color(p.t300)
+                                .children(facts.into_iter().enumerate().flat_map(|(n, fact)| {
+                                    let dot = (n > 0)
+                                        .then(|| div().flex_none().child("·").into_any_element());
+                                    dot.into_iter().chain([fact])
+                                })),
                         )
                     })
                     .when_some(branch, |column, branch_name| {
@@ -1064,7 +1097,8 @@ impl SessionListScreen {
                     .items_center()
                     .gap(px(6.))
                     .when_some(pr, |row, merge| row.child(pr_badge(merge, &p)))
-                    .children(trailing),
+                    .children(trailing)
+                    .children(disclosure),
             )
             .when_some(fade, |row, color| {
                 let mut top = color;
@@ -1088,13 +1122,89 @@ impl SessionListScreen {
                         SessionRowMenu::view(this.workspace.downgrade(), menu_id.clone(), cx);
                     this.present(view, false, cx);
                 }
-            }))
+            }));
+        if row.tails.is_empty() {
+            return line.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(line)
+            .children(
+                row.tails
+                    .iter()
+                    .map(|tail| self.delegation_tail(tail, base_padding, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// `13 more · Cancelled` under a delegation's shown sessions.
+    fn delegation_tail(
+        &self,
+        tail: &DelegationTail,
+        base_padding: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.palette().clone();
+        let workspace = self.workspace.clone();
+        let parent = tail.parent_id.clone();
+        div()
+            .id(ElementId::Name(format!("more-delegated-{parent}").into()))
+            .min_h(px(36.))
+            .flex()
+            .items_center()
+            .pl(px(base_padding + NEST_INDENT * tail.depth as f32))
+            .text_style(ROW_SUBLINE)
+            .text_color(p.t300)
+            .active(|s| s.text_color(p.fg))
+            .child(tail.label())
+            .on_click(move |_, _, cx| {
+                workspace.update(cx, |w, cx| w.toggle_finished_delegations(&parent, cx))
+            })
             .into_any_element()
     }
 }
 
+/// `1 needs you`, `2 need you`.
+pub fn needs_you(count: usize) -> String {
+    format!("{count} {} you", if count == 1 { "needs" } else { "need" })
+}
+
+fn relation_icon(relation: Relation, p: &Palette) -> impl IntoElement {
+    icon(
+        glyphs::relation_mark(relation),
+        12.,
+        glyphs::relation_color(relation, p),
+    )
+}
+
+/// The subline's own fact, cut with an ellipsis: a relation in its colour, else text.
+fn subline_fact(subline: &Subline, p: &Palette) -> AnyElement {
+    let relation = subline.relation();
+    div()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .when_some(relation, |fact, relation| {
+            fact.text_color(glyphs::relation_color(relation, p))
+                .child(relation_icon(relation, p))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(subline.text()),
+        )
+        .into_any_element()
+}
+
 struct RowsContext {
-    related: HashSet<String>,
+    /// The rows whose markers the lines need.
+    joined: HashSet<String>,
     anchors: Anchors,
 }
 
@@ -1108,9 +1218,8 @@ impl Render for SessionListScreen {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.muted)
+            .bg(p.bg)
             .child(self.title_bar(cx))
-            .child(self.new_chat(cx))
             .child(
                 div()
                     .id("session-sections")
@@ -1120,6 +1229,16 @@ impl Render for SessionListScreen {
                     .px(px(8.))
                     // The last rows scroll clear of the tab bar.
                     .pb(covered_bottom(&window.insets()) + px(24.))
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .pt(px(4.))
+                            .pb(px(8.))
+                            .text_style(TextStyle::new(32.).weight(700.))
+                            .text_color(p.fg)
+                            .child("Sessions"),
+                    )
+                    .child(self.new_chat(cx))
                     .child(self.sections(window, cx)),
             )
     }
@@ -1204,39 +1323,78 @@ fn blend(base: Hsla, over: Hsla) -> Hsla {
     .into()
 }
 
-/// The connector between the focused session and its delegation neighbours
-/// (projects-panel relation lines): from each marker left to a shared rail.
-fn paint_connector(
+/// The line from a delegator's marker down to each session listed under it.
+fn paint_delegation(
+    anchors: &HashMap<String, Bounds<Pixels>>,
+    parent: &str,
+    kids: &[String],
+    color: Hsla,
+    window: &mut Window,
+) {
+    let Some(marker) = anchors.get(parent) else {
+        return;
+    };
+    let start = point(marker.center().x, marker.bottom() + px(4.));
+    let stops: Vec<_> = kids.iter().filter_map(|id| stop(anchors, id)).collect();
+    paint_connector(start.x, start, &stops, color, window);
+}
+
+/// The line between the focused session and its delegation neighbours that
+/// nesting does not join (projects-panel relation lines), along the left edge.
+fn paint_relation(
     bounds: Bounds<Pixels>,
     anchors: &HashMap<String, Bounds<Pixels>>,
     order: &[String],
     window: &mut Window,
 ) {
-    let points: Vec<_> = order
-        .iter()
-        .filter_map(|id| anchors.get(id))
-        .map(|b| point(b.origin.x - px(3.), b.origin.y + b.size.height / 2.))
-        .collect();
-    if points.len() < 2 {
+    let mut stops = order.iter().filter_map(|id| stop(anchors, id));
+    let Some(start) = stops.next() else {
         return;
+    };
+    let rest: Vec<_> = stops.collect();
+    paint_connector(
+        bounds.origin.x + px(4.),
+        start,
+        &rest,
+        connector_color(),
+        window,
+    );
+}
+
+/// Where a line meets a row: just left of its marker.
+fn stop(anchors: &HashMap<String, Bounds<Pixels>>, id: &str) -> Option<gpui::Point<Pixels>> {
+    let marker = anchors.get(id)?;
+    Some(point(marker.origin.x - px(3.), marker.center().y))
+}
+
+/// A line from `start` along the vertical `rail`, turning off to each stop;
+/// the turns at its ends are round.
+fn paint_connector(
+    rail: Pixels,
+    start: gpui::Point<Pixels>,
+    stops: &[gpui::Point<Pixels>],
+    color: Hsla,
+    window: &mut Window,
+) {
+    let Some((last, middle)) = stops.split_last() else {
+        return;
+    };
+    let radius = ((last.y - start.y) / 2.).min(px(8.));
+    let mut path = PathBuilder::stroke(px(1.5));
+    path.move_to(start);
+    if start.x != rail {
+        path.line_to(point(rail + radius, start.y));
+        path.curve_to(point(rail, start.y + radius), point(rail, start.y));
     }
-    let rail = bounds.origin.x + px(4.);
-    let (top, bottom) = (points[0], points[points.len() - 1]);
-    let half = (bottom.y - top.y) / 2.;
-    let radius = if half < px(6.) { half } else { px(6.) };
-    let mut path = PathBuilder::stroke(px(1.25));
-    path.move_to(top);
-    path.line_to(point(rail + radius, top.y));
-    path.curve_to(point(rail, top.y + radius), point(rail, top.y));
-    path.line_to(point(rail, bottom.y - radius));
-    path.curve_to(point(rail + radius, bottom.y), point(rail, bottom.y));
-    path.line_to(bottom);
-    for middle in &points[1..points.len() - 1] {
-        path.move_to(point(rail, middle.y));
-        path.line_to(*middle);
+    path.line_to(point(rail, last.y - radius));
+    path.curve_to(point(rail + radius, last.y), point(rail, last.y));
+    path.line_to(*last);
+    for stop in middle {
+        path.move_to(point(rail, stop.y));
+        path.line_to(*stop);
     }
     if let Ok(path) = path.build() {
-        window.paint_path(path, connector_color());
+        window.paint_path(path, color);
     }
 }
 

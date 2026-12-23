@@ -9,16 +9,22 @@ rust-version.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+# The Android host supplies its own GPUI platform when using the phone UI.
+default = ["launcher"]
+launcher = ["dep:gpui_platform"]
+
 [[bin]]
 name = "chro-ios"
 path = "src/main.rs"
+required-features = ["launcher"]
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
 gpui.workspace = true
-gpui_platform.workspace = true
+gpui_platform = { workspace = true, optional = true }
 mobile-link = { path = "../../crates/mobile-link", default-features = false, features = ["client"] }
 backend-protocol.workspace = true
 server-contract.workspace = true
