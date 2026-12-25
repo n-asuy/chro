@@ -303,8 +303,19 @@ mod platform {
         let display_id =
             display_id(&screen).ok_or_else(|| anyhow!("no display id for the screen"))?;
         let window = unsafe { window(ns_window) };
-        window.setFrame_display(screen.frame(), true);
-        window.setLevel(ABOVE_MENU_BAR);
+        // AppKit constrains a titled panel to the visible frame (excluding
+        // the Dock and menu bar). Apply the full frame after configure has
+        // removed the title and after GPUI releases its mutable App borrow.
+        let frame = screen.frame();
+        let retained = unsafe { Retained::retain(ns_window.cast::<NSWindow>()) }
+            .ok_or_else(|| anyhow!("missing capture window"))?;
+        let pointer = Retained::into_raw(retained) as usize;
+        dispatch::Queue::main().exec_async(move || {
+            if let Some(panel) = unsafe { Retained::from_raw(pointer as *mut NSWindow) } {
+                panel.setLevel(ABOVE_MENU_BAR);
+                panel.setFrame_display(frame, true);
+            }
+        });
         Ok((
             display_id,
             screen.backingScaleFactor(),

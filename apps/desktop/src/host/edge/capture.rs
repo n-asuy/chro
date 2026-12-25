@@ -69,7 +69,7 @@ struct ScreenInfo {
 #[cfg(target_os = "macos")]
 pub struct Capture {
     shell: gpui::WeakEntity<::shell::shell::ChroShell>,
-    target: Target,
+    purpose: Purpose,
     /// Resolved before the window opens: the first frame is drawn while the
     /// caller still holds the shell, so render must not read it.
     help: &'static str,
@@ -91,9 +91,16 @@ pub struct Capture {
     shot: Option<Screenshot>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone)]
+pub enum Purpose {
+    Edge(Target),
+    Attachment { full: bool },
+}
+
 pub fn open(
     shell: gpui::WeakEntity<::shell::shell::ChroShell>,
-    target: Target,
+    purpose: Purpose,
     help: &'static str,
     edge_window: &Window,
     cx: &mut App,
@@ -160,7 +167,7 @@ pub fn open(
                     });
                     Capture {
                         shell,
-                        target,
+                        purpose,
                         help,
                         start: None,
                         rect: None,
@@ -184,13 +191,29 @@ pub fn open(
         )?;
         CAPTURE.with(|slot| slot.set(Some(handle)));
         handle.update(cx, |capture, window, cx| {
-            capture.follow_voice(window, cx);
+            if matches!(capture.purpose, Purpose::Edge(_)) {
+                capture.follow_voice(window, cx);
+            }
             capture.life.page_load();
             let ready = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = ready.update(cx, |capture, cx| {
                     let step = capture.life.report(LayerReport::Ready);
                     if step == Step::Show {
+                        if matches!(capture.purpose, Purpose::Attachment { full: true }) {
+                            let size = window.viewport_size();
+                            capture.attach(
+                                Rect {
+                                    x: 0.,
+                                    y: 0.,
+                                    width: size.width.into(),
+                                    height: size.height.into(),
+                                },
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
                         super::native::show(window, true);
                         ::shell::activation::window(window);
                     }
@@ -247,7 +270,7 @@ pub fn open(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shell, target, help, edge_window, cx);
+        let _ = (shell, purpose, help, edge_window, cx);
         anyhow::bail!("Region capture is available on macOS only.")
     }
 }
@@ -277,18 +300,46 @@ impl Capture {
             .shared(),
         );
     }
+    fn attach(&mut self, rect: Rect, window: &mut Window, cx: &mut Context<Self>) {
+        self.sending = true;
+        self.begin_screenshot(rect, cx);
+        let shot = self.shot.take();
+        cx.spawn_in(window, async move |capture, cx| {
+            let result = match shot {
+                Some(shot) => shot.await.map(Some).map_err(|_| ()),
+                None => Err(()),
+            };
+            let _ = capture.update_in(cx, |capture, window, cx| {
+                capture.dismiss(window, cx, result)
+            });
+        })
+        .detach();
+    }
+
     fn fail(
         &mut self,
         failure: super::capture_life::Failure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.purpose, Purpose::Attachment { .. }) {
+            self.dismiss(window, cx, Err(()));
+            return;
+        }
         let _ = self.shell.update(cx, |shell, cx| {
             shell.edge_capture_failed(failure.reason().into(), cx);
         });
         self.close(window, cx);
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx, Ok(None));
+    }
+    fn dismiss(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        result: Result<Option<Vec<u8>>, ()>,
+    ) {
         CAPTURE.with(|slot| slot.set(None));
         self.cancel_voice(cx);
         if let Some(screen) = self.screen.take() {
@@ -296,9 +347,10 @@ impl Capture {
                 self.media.capture().release_window(window);
             }
         }
-        let _ = self
-            .shell
-            .update(cx, |shell, cx| shell.edge_capture_closed(cx));
+        let _ = self.shell.update(cx, |shell, cx| match self.purpose {
+            Purpose::Edge(_) => shell.edge_capture_closed(cx),
+            Purpose::Attachment { .. } => shell.focus_capture_result(result, cx),
+        });
         window.remove_window();
     }
 
@@ -472,7 +524,9 @@ impl Capture {
                 };
                 let _ = capture.update_in(cx, |capture, window, cx| match image {
                     Ok(bytes) => {
-                        let target = capture.target.clone();
+                        let Purpose::Edge(target) = capture.purpose.clone() else {
+                            return;
+                        };
                         let handed = capture.shell.update(cx, |shell, cx| {
                             shell.edge_send(target, text, Some(bytes), cx)
                         });
@@ -521,7 +575,7 @@ impl Render for Capture {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|capture, event: &gpui::MouseDownEvent, _window, cx| {
-                    if capture.rect.is_none() {
+                    if capture.rect.is_none() && !capture.sending {
                         capture.start = Some((event.position.x.into(), event.position.y.into()));
                         cx.notify();
                     }
@@ -529,6 +583,7 @@ impl Render for Capture {
             )
             .on_mouse_move(
                 cx.listener(|capture, event: &gpui::MouseMoveEvent, _window, cx| {
+                    cx.notify();
                     if let Some(start) = capture.start {
                         capture.rect = Some(Rect::between(
                             start,
@@ -551,7 +606,10 @@ impl Render for Capture {
                             return;
                         }
                         capture.rect = Some(rect);
-                        #[cfg(target_os = "macos")]
+                        if matches!(capture.purpose, Purpose::Attachment { .. }) {
+                            capture.attach(rect, window, cx);
+                            return;
+                        }
                         capture.begin_screenshot(rect, cx);
                         let focus = capture.input.read(cx).focus_handle();
                         window.focus(&focus, cx);
@@ -560,7 +618,12 @@ impl Render for Capture {
                 }),
             );
         if self.rect.is_none() || self.start.is_some() {
-            root = root.child(::shell::edge::chrome::picking_chrome(self.help, None));
+            let chrome = ::shell::edge::chrome::picking_chrome(self.help, None);
+            let dragging =
+                self.start.is_some() && matches!(self.purpose, Purpose::Attachment { .. });
+            root = root
+                .cursor(gpui::CursorStyle::Crosshair)
+                .child(chrome.when(dragging, |layer| layer.bg(gpui::transparent_black())));
         }
         if let Some(rect) = self.rect {
             root = root.child(
@@ -591,7 +654,7 @@ impl Render for Capture {
                         },
                     ]),
             );
-            if self.start.is_none() {
+            if self.start.is_none() && matches!(self.purpose, Purpose::Edge(_)) {
                 let left = (rect.x + rect.width / 2.0 - 165.0)
                     .max(12.0)
                     .min((f32::from(frame.width) - 342.0).max(12.0));
@@ -624,6 +687,71 @@ impl Render for Capture {
                 );
             }
         }
+        if matches!(self.purpose, Purpose::Attachment { .. }) {
+            let pos = window.mouse_position();
+            root = root.child(guides(
+                pos.x.into(),
+                pos.y.into(),
+                frame.width.into(),
+                frame.height.into(),
+                self.rect,
+            ));
+        }
         root
     }
+}
+
+#[cfg(target_os = "macos")]
+fn guides(x: f32, y: f32, w: f32, h: f32, rect: Option<Rect>) -> gpui::Div {
+    let line = |x, y, w, h, color| {
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .bg(gpui::rgba(color))
+    };
+    let mut layer = div().absolute().inset_0();
+    for (offset, color) in [(1., 0x00000066), (0., 0xffffffaa)] {
+        layer = layer.child(line(x + offset, 0., 1., h, color)).child(line(
+            0.,
+            y + offset,
+            w,
+            1.,
+            color,
+        ));
+    }
+    for (t, color) in [(3., 0x000000ee), (1., 0xffffffff)] {
+        layer = layer
+            .child(line(x - t / 2., y - 10., t, 20., color))
+            .child(line(x - 10., y - t / 2., 20., t, color));
+    }
+    let label = if let Some(r) = rect {
+        for left in [r.x, r.x + r.width] {
+            for top in [r.y, r.y + r.height] {
+                layer = layer.child(
+                    line(left - 3., top - 3., 6., 6., 0xffffffff)
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui::rgba(0x000000aa)),
+                );
+            }
+        }
+        format!("{:.0} × {:.0}", r.width, r.height)
+    } else {
+        format!("x: {x:.0}, y: {y:.0}")
+    };
+    layer.child(
+        div()
+            .absolute()
+            .left(px(if x + 144. > w { x - 136. } else { x + 14. }))
+            .top(px(if y + 42. > h { y - 38. } else { y + 14. }))
+            .bg(gpui::rgba(0x151519e6))
+            .rounded(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_size(px(12.))
+            .child(label),
+    )
 }

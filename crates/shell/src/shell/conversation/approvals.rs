@@ -119,6 +119,8 @@ impl ChroShell {
                 let hover_background =
                     self.approval_hover_background(&approval_id, index, flow.active_row);
                 let has_measured_hover = hover_background.is_some();
+                let edge_card = self.is_edge()
+                    && matches!(placement, ApprovalPlacement::Composer { card: true, .. });
                 let mut rows = Vec::new();
                 for (option_index, option) in question.options.iter().enumerate() {
                     let selected = answer.selected.contains(&option.label);
@@ -296,6 +298,8 @@ impl ChroShell {
                     );
                 }
 
+                let mut controls =
+                    Some(self.question_action_bar(&approval_id, action, submitting, placement, cx));
                 if let Some(input) = self.session_ui.approval_other_inputs.get(&approval_id) {
                     let other_active = flow.active_row == Some(question.options.len());
                     let other_index = question.options.len();
@@ -415,31 +419,23 @@ impl ChroShell {
                                     .text_size(px(13.0))
                                     .child(AnyView::from(input.clone())),
                             )
-                            .child(self.question_action_bar(
-                                &approval_id,
-                                action,
-                                submitting,
-                                placement,
-                                cx,
-                            ))
+                            .when(!edge_card, |row| row.children(controls.take()))
                             .into_any_element(),
                     );
-                } else {
-                    rows.push(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .child(self.question_action_bar(
-                                &approval_id,
-                                action,
-                                submitting,
-                                placement,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    );
+                }
+                let mut footer = None;
+                if let Some(controls) = controls {
+                    let bar = div()
+                        .flex()
+                        .justify_end()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .child(controls);
+                    if edge_card {
+                        footer = Some(bar.border_t_1().border_color(p::card_border()));
+                    } else {
+                        rows.push(bar.into_any_element());
+                    }
                 }
 
                 let rows_hover_id = approval_id.clone();
@@ -619,34 +615,39 @@ impl ChroShell {
                         .child(question_content)
                         .into_any_element(),
                 };
-                let body_max_height = match placement {
-                    ApprovalPlacement::Composer {
-                        body_max_height, ..
-                    } => Some(body_max_height),
-                    ApprovalPlacement::AboveComposer => None,
+                let header = self.question_header(
+                    &approval_id,
+                    &question.header,
+                    time_left,
+                    index,
+                    questions.len(),
+                    action,
+                    submitting,
+                    cx,
+                );
+                let body = if let Some(footer) = footer {
+                    div()
+                        .child(EdgeQuestionBody {
+                            id: format!("edge-question-{approval_id}-{index}").into(),
+                            content: question_region,
+                        })
+                        .child(footer)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!(
+                            "approval-question-scroll-{approval_id}"
+                        )))
+                        .map(|body| match placement {
+                            ApprovalPlacement::Composer {
+                                body_max_height, ..
+                            } => body.max_h(px(body_max_height)).overflow_y_scroll(),
+                            ApprovalPlacement::AboveComposer => body,
+                        })
+                        .child(question_region)
+                        .into_any_element()
                 };
-                div()
-                    .child(self.question_header(
-                        &approval_id,
-                        &question.header,
-                        time_left,
-                        index,
-                        questions.len(),
-                        action,
-                        submitting,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "approval-question-scroll-{approval_id}"
-                            )))
-                            .when_some(body_max_height, |body, max| {
-                                body.max_h(px(max)).overflow_y_scroll()
-                            })
-                            .child(question_region),
-                    )
-                    .into_any_element()
+                div().child(header).child(body).into_any_element()
             }
             ApprovalPrompt::Mcp { prompt, .. } => {
                 let mut params = Vec::new();
@@ -1260,5 +1261,106 @@ impl RenderOnce for TimeLeftLabel {
                 self.locale,
                 TimeLeft::until(timeout_at, now),
             ))
+    }
+}
+
+// Keep the header and answer controls outside the scrolling viewport. The
+// scroll state belongs to one step, so Next starts at the first line.
+#[derive(IntoElement)]
+struct EdgeQuestionBody {
+    id: SharedString,
+    content: AnyElement,
+}
+
+impl RenderOnce for EdgeQuestionBody {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll = window
+            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let height = super::super::edge::session_panel_height(window.viewport_size().height.into());
+        edge_question_viewport(self.id, self.content, height, scroll)
+    }
+}
+
+fn edge_question_viewport(
+    id: SharedString,
+    content: AnyElement,
+    panel_height: f32,
+    scroll: ScrollHandle,
+) -> impl IntoElement {
+    // Reserve the session title/status, composer insets, question header
+    // and action row. Leave some transcript visible on a full-height card.
+    let max_height = (panel_height - 200.0).clamp(40.0, 340.0);
+    div()
+        .relative()
+        .border_t_1()
+        .border_color(p::card_border())
+        .child(
+            div()
+                .id(id)
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .child(div().py(px(10.0)).child(content)),
+        )
+        .child(super::super::render::scroll_handle_scrollbar(
+            "edge-question-scrollbar",
+            scroll,
+        ))
+}
+
+#[cfg(test)]
+mod edge_question_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    struct QuestionFixture {
+        scroll: ScrollHandle,
+        panel_height: f32,
+    }
+
+    impl Render for QuestionFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content = div()
+                .child(div().h(px(120.0)).child("質問".repeat(60)))
+                .children((1..=8).map(|n| div().h(px(60.0)).child(format!("選択肢 {n}"))));
+            div()
+                .w(px(550.0))
+                .child(div().h(px(36.0)).child("切断の続き"))
+                .child(edge_question_viewport(
+                    "test-question".into(),
+                    content.into_any_element(),
+                    self.panel_height,
+                    self.scroll.clone(),
+                ))
+                .child(div().h(px(42.0)).child("送信"))
+        }
+    }
+
+    #[gpui::test]
+    fn edge_question_scrolls_from_first_line_to_last_option(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let _edge = crate::shell::test_host::open_edge_window(clock, cx);
+        for (panel_height, expected_height) in [(640.0, 340.0), (420.0, 220.0)] {
+            let scroll = ScrollHandle::new();
+            let window = cx.update(|cx| {
+                cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| QuestionFixture {
+                        scroll: scroll.clone(),
+                        panel_height,
+                    })
+                })
+                .unwrap()
+            });
+            cx.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.0));
+            assert_eq!(scroll.bounds().size.height, px(expected_height));
+            assert_eq!(scroll.max_offset().y, px(620.0 - expected_height));
+            scroll.set_offset(point(px(0.0), px(-1000.0)));
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            assert_eq!(-scroll.offset().y + scroll.bounds().size.height, px(620.0));
+        }
     }
 }

@@ -12,6 +12,21 @@ use crate::edge::option_tap::OptionGesture;
 use super::ChroShell;
 
 pub trait EdgePlatform {
+    fn open_focus_bar(
+        &self,
+        shell: gpui::Entity<ChroShell>,
+        window: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()>;
+    fn restore_main(&self, window: &Window);
+    fn capture_attachment(
+        &self,
+        shell: WeakEntity<ChroShell>,
+        full: bool,
+        help: &'static str,
+        window: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()>;
     /// The edge window, while it is open.
     fn window(&self) -> Option<WindowHandle<ChroShell>>;
     /// Shows or hides the edge window without closing it.

@@ -887,6 +887,27 @@ fn pending_preview_extracts_first_nonempty_ask_user_question() {
 }
 
 #[test]
+fn run_start_response_does_not_block_image_uploads_after_feed_arrival() {
+    let (api, mut feeds) = SharedApiState::new();
+    let task = TaskId::from_uuid(Uuid::new_v4());
+    let run = run_record(1, task, backend_protocol::RunStatus::Running, 1);
+    let id = run.id;
+    let mut loading = || {
+        feeds.take().unwrap().session.task_runs[&task]
+            .as_ref()
+            .unwrap()
+            .loading
+    };
+    api.await_task_run(task, Some(id));
+    assert!(loading());
+    api.publish_task_runs(task, vec![run]);
+    api.await_task_run(task, Some(id));
+    assert!(!loading());
+    api.await_task_run(task, Some(RunId::from_uuid(Uuid::new_v4())));
+    assert!(loading());
+}
+
+#[test]
 fn task_run_feed_distinguishes_loading_from_a_loaded_empty_snapshot() {
     let (api, mut feeds) = SharedApiState::new();
     let task_id = TaskId::from_uuid(Uuid::new_v4());

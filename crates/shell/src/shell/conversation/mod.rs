@@ -7890,8 +7890,8 @@ impl ChroShell {
                 };
                 let menu = div()
                     .absolute()
-                    .left(px(48.0))
-                    .bottom(px(46.0))
+                    .when(self.focus_bar.is_some(), |menu| menu.right(px(48.)).bottom(relative(1.)).mb(px(8.)))
+                    .when(self.focus_bar.is_none(), |menu| menu.left(px(48.)).bottom(px(46.)))
                     .occlude()
                     .rounded(px(9.0))
                     .border_1()
@@ -7971,7 +7971,7 @@ impl ChroShell {
                     .child(div().h(px(1.0)).bg(p::card_border()))
                     .child(super::render::ViewportHeightLimit {
                         inset: 0.0,
-                        fraction: 0.5,
+                        fraction: if self.focus_bar.is_some() { 0.53 } else { 0.5 },
                         maximum: 380.0,
                         element: div()
                             .h(px(380.0))
@@ -9642,6 +9642,10 @@ impl ChroShell {
         viewport_height: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Only one window should lay out the shared editor and its popovers.
+        if self.focus_tab() == Some(tab_id) {
+            return div().into_any_element();
+        }
         let card = self.card_surface(tab_id).is_some();
         let dictating = self.dictation.flow.target == Some(tab_id);
         let voice_controls = self.dictation_controls(tab_id, cx);
@@ -10079,6 +10083,7 @@ impl ChroShell {
                                             toolbar.child(button)
                                         })
                                         .child(div().flex_1())
+                                        .when(!self.is_edge() && self.edge_platform.is_some(), |bar| bar.child(self.camera_button(tab_id, false, cx)))
                                         .when_some(voice_mic, |bar, mic| bar.child(mic))
                                         .when_some(accessory, |bar, accessory| bar.child(accessory))
                                         .when(can_queue, |toolbar| {

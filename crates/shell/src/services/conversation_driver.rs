@@ -107,7 +107,7 @@ pub(super) fn run_prompt(
             }
         };
         tracing::info!(target: "backend", run = %started.task_run_id, "run started");
-        api.publish_task_runs_loading(task_id);
+        api.await_task_run(task_id, Some(started.task_run_id));
         if api.resolve_prompt_run(origin_tab, task_id, started.task_run_id) {
             let result = client.cancel_task_run(started.task_run_id).await;
             match result {

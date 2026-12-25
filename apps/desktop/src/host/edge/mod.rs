@@ -100,7 +100,90 @@ pub(crate) fn sync(enabled: bool, cx: &mut App) {
 /// The desktop's edge platform, shared by every window.
 pub(crate) struct DesktopEdgePlatform;
 
+struct FocusBar(gpui::Entity<ChroShell>);
+
+impl gpui::Render for FocusBar {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        self.0.update(cx, |shell, cx| shell.render_focus_bar(cx))
+    }
+}
+
 impl EdgePlatform for DesktopEdgePlatform {
+    fn open_focus_bar(
+        &self,
+        shell: gpui::Entity<ChroShell>,
+        main: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        use gpui::{point, px, size, AppContext as _};
+        let display = main
+            .display(cx)
+            .or_else(|| cx.primary_display())
+            .ok_or_else(|| anyhow::anyhow!("No display"))?;
+        let screen = display.bounds();
+        let width = screen.size.width.min(px(808.));
+        let height = screen.size.height.min(px(520.));
+        let bounds = gpui::Bounds::new(
+            point(screen.center().x - width / 2., screen.bottom() - height),
+            size(width, height),
+        );
+        let handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                display_id: Some(display.id()),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                #[cfg(target_os = "macos")]
+                native::configure(window, true);
+                shell.update(cx, |shell, cx| shell.mount_focus_bar(window, cx));
+                let weak = shell.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.close_focus_bar(false, cx));
+                    false
+                });
+                cx.new(|cx| {
+                    cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+                    FocusBar(shell)
+                })
+            },
+        )?;
+        native::hide_window(main);
+        handle.update(cx, |_, window, cx| {
+            ::shell::activation::app(cx);
+            ::shell::activation::window(window);
+        })?;
+        Ok(())
+    }
+    fn restore_main(&self, window: &Window) {
+        native::reveal_window(window);
+        ::shell::activation::window(window);
+    }
+    fn capture_attachment(
+        &self,
+        shell: WeakEntity<ChroShell>,
+        full: bool,
+        help: &'static str,
+        window: &Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        capture::open(
+            shell,
+            capture::Purpose::Attachment { full },
+            help,
+            window,
+            cx,
+        )?;
+        native::hide_window(window);
+        Ok(())
+    }
+
     fn window(&self) -> Option<WindowHandle<ChroShell>> {
         window_handle()
     }
@@ -168,7 +251,7 @@ impl EdgePlatform for DesktopEdgePlatform {
         window: &Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
-        capture::open(shell, target, help, window, cx)
+        capture::open(shell, capture::Purpose::Edge(target), help, window, cx)
     }
 
     fn capture_listening(&self, cx: &App) -> bool {

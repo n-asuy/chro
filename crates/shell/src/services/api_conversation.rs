@@ -139,11 +139,20 @@ impl SharedApiState {
     }
 
     pub fn publish_task_runs_loading(&self, task_id: TaskId) {
+        self.await_task_run(task_id, None);
+    }
+
+    pub(super) fn await_task_run(&self, task_id: TaskId, expected: Option<RunId>) {
         let mut inner = self.inner.lock().unwrap();
         let changed = inner
             .conversation
             .task_runs
             .update_or_default(task_id, |state| {
+                // The feed can beat the start response. Waiting again would
+                // block image uploads until the next change, often run exit.
+                if expected.is_some_and(|id| state.runs().iter().any(|run| run.id == id)) {
+                    return false;
+                }
                 !std::mem::replace(&mut state.loading, true)
             });
         if changed {

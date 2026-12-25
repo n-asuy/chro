@@ -341,6 +341,7 @@ pub struct PromptInput {
     submit_on_plain_enter: bool,
     submit_on_control_enter: bool,
     single_line: bool,
+    before_focus_bar: Option<(bool, bool, f32, SharedString)>,
     disabled: bool,
     masked: bool,
     strip_zero_width_space: bool,
@@ -416,6 +417,7 @@ impl PromptInput {
             submit_on_plain_enter: false,
             submit_on_control_enter: false,
             single_line: false,
+            before_focus_bar: None,
             disabled: false,
             masked: false,
             strip_zero_width_space: false,
@@ -678,8 +680,34 @@ impl PromptInput {
         self.submit_on_plain_enter = enabled;
     }
 
-    /// Configure native single-line input semantics: both Enter and
-    /// Shift+Enter submit, and neither can insert a newline.
+    pub(crate) fn set_focus_bar(
+        &mut self,
+        active: bool,
+        hint: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+        self.caret.reveal_pending = true;
+        if active {
+            self.before_focus_bar = Some((
+                self.single_line,
+                self.submit_on_plain_enter,
+                self.max_height,
+                self.placeholder.clone(),
+            ));
+            self.set_single_line(true);
+            self.set_max_height(MIN_HEIGHT, cx);
+            self.set_placeholder(hint, cx);
+        } else if let Some((single, submit, height, placeholder)) = self.before_focus_bar.take() {
+            self.set_single_line(single);
+            self.set_submit_on_plain_enter(submit);
+            self.set_max_height(height, cx);
+            self.set_placeholder(placeholder, cx);
+        }
+        cx.notify();
+    }
+
+    /// Both Enter and Shift+Enter submit without inserting a newline.
     pub fn set_single_line(&mut self, enabled: bool) {
         self.single_line = enabled;
         if enabled {
@@ -2665,7 +2693,13 @@ impl Element for PromptTextElement {
         } else {
             build_prompt_display(&content, &input.inline_atoms)
         };
-        let display_text = display.text;
+        let single_line = input.before_focus_bar.is_some();
+        // Preserve byte offsets and the original multiline document.
+        let display_text = if single_line && display.text.contains(['\n', '\r']) {
+            SharedString::from(display.text.replace(['\n', '\r'], " "))
+        } else {
+            display.text
+        };
         let display_atoms = display.atoms;
         let content_color = p::text();
         let placeholder_color = if dropping { p::blue() } else { p::muted() };
@@ -2712,6 +2746,7 @@ impl Element for PromptTextElement {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
+                let wrap_width = wrap_width.filter(|_| !single_line);
                 let mut boundaries = vec![0, display_text.len()];
                 for (range, _) in &syntax {
                     boundaries.extend([range.start, range.end]);
@@ -2840,6 +2875,19 @@ impl Element for PromptTextElement {
         let input = self.input.read(cx);
         let theme = fluid_ui::Theme::of(cx);
         let line_height = layout.line_height();
+        // The pill has one fixed-width line. Translate the layout itself so
+        // the caret, IME, selection and hit testing share the painted origin.
+        if input.before_focus_bar.is_some() {
+            if let Some(caret) = layout.position_for_document_point(input.cursor_point()) {
+                let mut visible = bounds;
+                let overflow = (caret.x + px(3.) - bounds.right()).max(px(0.));
+                visible.origin.x -= overflow;
+                visible.size.width += overflow;
+                if let Some(data) = layout.0.borrow_mut().as_mut() {
+                    data.bounds = Some(visible);
+                }
+            }
+        }
         let cursor_position = layout.position_for_document_point(input.cursor_point());
         let cursor = input
             .document_selection_is_empty()
@@ -2913,6 +2961,7 @@ impl Element for PromptTextElement {
             window.paint_quad(quad);
         }
         if let Some(data) = layout.0.borrow().as_ref() {
+            let bounds = data.bounds.unwrap_or(bounds);
             let mut origin = bounds.origin;
             for (index, line) in data.lines.iter().enumerate() {
                 if let Some(line_number) = state.line_numbers.get(index) {

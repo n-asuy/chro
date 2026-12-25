@@ -1,4 +1,13 @@
 {
+  "focusHint": "何を確認しますか？",
+  "focusThis": "このセッション",
+  "focusNew": "新規",
+  "focusGeneral": "一般",
+  "focusSent": "メッセージを送信しました",
+  "focusError": "送信できません。送信先と添付を確認してください。",
+  "focusPermission": "撮影には macOS 14 以降と画面収録の許可が必要です。",
+  "focusPick": "ドラッグで範囲を選択  Esc でキャンセル",
+  "focusCamera": "フォーカスバーを開く",
   "backToChat": "チャットに戻る",
   "closeSettings": "設定を閉じる",
   "settingsTitle": "設定",

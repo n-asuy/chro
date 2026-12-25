@@ -754,6 +754,7 @@ impl ChroShell {
             composers,
             dictation: crate::dictation_flow::State::default(),
             composer_drafts: HashMap::new(),
+            focus_bar: None,
             composer_popovers: HashMap::new(),
             skills_panel: SkillsPanelState::default(),
             skills_search_input,
@@ -2457,6 +2458,9 @@ impl ChroShell {
         }
         for result in feed.composer_suggestion_results {
             self.apply_composer_suggestion_result(result);
+            if self.focus_bar.is_some() {
+                cx.notify();
+            }
         }
         for result in feed.skills_panel_results {
             self.apply_skills_panel_result(result);
@@ -2505,6 +2509,9 @@ impl ChroShell {
         }
         for result in feed.image_upload_results {
             self.apply_image_upload_result(result);
+            if self.focus_bar.is_some() {
+                cx.notify();
+            }
         }
         self.sync_cloud(cx);
         self.sync_execution_options(cx);
@@ -3481,8 +3488,29 @@ impl ChroShell {
             .get(&origin_tab)
             .cloned()
             .unwrap_or_default();
+        if self.focus_tab() == Some(origin_tab) {
+            if upload_items
+                .iter()
+                .any(|item| !matches!(item.status, ImageUploadStatus::Uploaded(_)))
+            {
+                self.focus_error(T::FocusError, cx);
+                return false;
+            }
+            if let Some(project) = self.focus_new_project() {
+                self.send_focus_new(origin_tab, project, draft, &upload_items, cx);
+                return false;
+            }
+        }
         if !self.submit_prompt_draft(origin_tab, draft, &upload_items, cx) {
             return false;
+        }
+        self.clear_sent_composer(origin_tab, cx);
+        true
+    }
+
+    pub(super) fn clear_sent_composer(&mut self, origin_tab: TabId, cx: &mut Context<Self>) {
+        if self.focus_tab() == Some(origin_tab) {
+            self.close_focus_bar(true, cx);
         }
         self.composer_drafts.remove(&origin_tab);
         self.image_uploads.remove(&origin_tab);
@@ -3495,7 +3523,6 @@ impl ChroShell {
         self.draft_ui_state.remove(&key);
         self.api.set_ui_value(key, None);
         self.api.request_ui_flush();
-        true
     }
 
     /// Sends a prompt from `origin_tab` without touching that tab's composer,

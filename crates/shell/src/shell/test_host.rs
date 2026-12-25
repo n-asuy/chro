@@ -663,6 +663,25 @@ impl TestEdgePlatform {
 }
 
 impl super::EdgePlatform for TestEdgePlatform {
+    fn open_focus_bar(
+        &self,
+        _: gpui::Entity<super::ChroShell>,
+        _: &gpui::Window,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn restore_main(&self, _: &gpui::Window) {}
+    fn capture_attachment(
+        &self,
+        _: gpui::WeakEntity<super::ChroShell>,
+        _: bool,
+        _: &'static str,
+        _: &gpui::Window,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn window(&self) -> Option<gpui::WindowHandle<super::ChroShell>> {
         self.window.get()
     }

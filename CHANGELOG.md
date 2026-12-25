@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.80
+
+- Added a camera button beside the microphone in the desktop composer to hide the main window and open a floating focus bar over the app you are looking at
+- The focus bar keeps the active model, destination switcher, `/` skills and commands, `@` mentions, voice dictation, and draft intact, and supports attaching multiple screenshots with full-screen guide lines, a crosshair cursor, and live coordinate and size readouts
+- Fixed `AskUserQuestion` panels inside Edge session cards so the first line starts cleanly below the header, long questions and options scroll inside a bounded region with a visible scrollbar, and action buttons stay pinned at the bottom
+- Fixed a race condition where image uploads queued for a running session could wait until the run finished if the run feed arrived before the start response
+- Preserved LF line endings on Windows for `browser-view` desktop document test fixtures
+
 ## 0.1.79
 
 - Fixed a macOS crash that could happen when opening a browser tab before the page URL is ready

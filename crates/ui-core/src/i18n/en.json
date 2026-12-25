@@ -1,4 +1,13 @@
 {
+  "focusHint": "What should Chro look at?",
+  "focusThis": "This session",
+  "focusNew": "New",
+  "focusGeneral": "General",
+  "focusSent": "Message submitted",
+  "focusError": "Could not send. Check the destination and attachments.",
+  "focusPermission": "Capture requires macOS 14 or later and Screen Recording permission.",
+  "focusPick": "Drag to select · Esc to cancel",
+  "focusCamera": "Open focus bar",
   "backToChat": "Back to Chat",
   "closeSettings": "Close settings",
   "settingsTitle": "Settings",

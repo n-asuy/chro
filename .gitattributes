@@ -1,3 +1,6 @@
 # Not read by any build: kept off the Spark build tree (macos-cross build.sh).
 docs/** export-ignore
 .claude/** export-ignore
+
+# Preserve byte-for-byte desktop document fixtures on Windows.
+crates/browser-view/testdata/desktop-documents/* text eol=lf

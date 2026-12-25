@@ -2238,6 +2238,7 @@ pub struct ChroShell {
     composers: HashMap<TabId, Entity<PromptInput>>,
     dictation: crate::dictation_flow::State,
     composer_drafts: HashMap<TabId, StoredPromptDraft>,
+    focus_bar: Option<focus_bar::Bar>,
     composer_popovers: HashMap<TabId, ComposerPopoverState>,
     skills_panel: SkillsPanelState,
     skills_search_input: Entity<TextInput>,
@@ -2585,6 +2586,7 @@ mod directory_map;
 mod edge;
 mod edge_chrome;
 mod edge_platform;
+mod focus_bar;
 pub use edge_platform::EdgePlatform;
 mod edge_settings;
 mod edge_side_panel;

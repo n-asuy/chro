@@ -23,6 +23,10 @@ pub(super) struct EdgeDriver {
     _displays: gpui::Subscription,
 }
 
+pub(super) fn session_panel_height(window_height: f32) -> f32 {
+    (window_height - 48.0).clamp(100.0, 640.0)
+}
+
 impl ChroShell {
     pub(crate) fn edge_capture_help(&self) -> &'static str {
         self.text(T::EdgeCaptureHelp)
@@ -1239,7 +1243,7 @@ impl ChroShell {
         self.edge.delays.cancel_collapse();
         cx.notify();
         cx.spawn(async move |shell, cx| {
-            let result = edge::send::send(&backend, target, text, png).await;
+            let result = edge::send::send(&backend, target, text, png.into_iter().collect()).await;
             let _ = shell.update(cx, |shell, cx| {
                 match result {
                     Ok(_) => {
@@ -1636,15 +1640,14 @@ impl ChroShell {
                 .then_some(190.0)
                 .or(list_height)
                 .or(measured_height.filter(|_| !fixed_height))
-                .unwrap_or(
-                    (height - 48.0)
-                        .min(if matches!(panel, Panel::Peek(_)) {
-                            460.0
-                        } else {
-                            640.0
-                        })
-                        .max(100.0),
-                );
+                .unwrap_or_else(|| {
+                    let height = session_panel_height(height);
+                    if matches!(panel, Panel::Peek(_)) {
+                        height.min(460.0)
+                    } else {
+                        height
+                    }
+                });
             let anchor = if panel == Panel::Settings {
                 let more_top = (41.5 + capsule_height + 7.5 + 60.0 + 7.5).round();
                 y + more_top + 256.0 - panel_height

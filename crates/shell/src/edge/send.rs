@@ -12,10 +12,11 @@ pub(crate) async fn send(
     client: &Backend,
     target: Target,
     text: String,
-    png: Option<Vec<u8>>,
+    pngs: Vec<Vec<u8>>,
 ) -> Result<String> {
-    let image = if let Some(bytes) = png {
-        Some(
+    let mut images = Vec::new();
+    for bytes in pngs {
+        images.push(
             client
                 .upload_image(&ImageUploadMultipart {
                     file_name: "Screen capture.png".into(),
@@ -24,22 +25,20 @@ pub(crate) async fn send(
                 })
                 .await?
                 .image,
-        )
-    } else {
-        None
-    };
-    let prompt = image
-        .as_ref()
-        .map(|image| {
-            format!(
-                "![{}]({})\n{}",
-                image.original_name,
-                image.file_path,
-                text.trim()
-            )
-        })
-        .unwrap_or_else(|| text.trim().into());
-    let image_ids = image.map(|image| vec![image.id]);
+        );
+    }
+    let lines = server_contract::image_lines(
+        images
+            .iter()
+            .map(|image| (image.original_name.as_str(), image.file_path.as_str())),
+    );
+    let prompt = [lines, Some(text.trim().into())]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let image_ids =
+        (!images.is_empty()).then(|| images.into_iter().map(|image| image.id).collect());
     match target {
         Target::Session(id) => {
             let task = id.parse()?;
@@ -64,29 +63,50 @@ pub(crate) async fn send(
             Ok(id)
         }
         Target::NewSession(project) => {
-            let project = match project {
-                Some(id) => client.get_project(id.parse()?).await?,
-                None => client.ensure_general_project().await?,
-            };
             let profile = client.executor_profile().await?.profile;
-            let response = client
-                .start_execution_session(&StartExecutionSessionRequest {
-                    execution_location: None,
+            start_new(
+                client,
+                project,
+                profile,
+                crate::drafts::PreparedPromptPayload {
                     prompt,
-                    workspace_path: project.git_repo_path,
-                    resume_session_id: None,
-                    force_new_attempt: Some(false),
-                    task_id: None,
-                    create_task_id: None,
-                    executor_profile_id: Some(profile),
-                    image_ids,
-                    use_worktree: project.is_general.then_some(false),
-                    target_branch: None,
                     selected_skill_ids: Vec::new(),
                     context_refs: Vec::new(),
-                })
-                .await?;
-            Ok(response.task_id.to_string())
+                },
+                image_ids,
+            )
+            .await
         }
     }
+}
+
+pub(crate) async fn start_new(
+    client: &Backend,
+    project: Option<String>,
+    profile: backend_protocol::ExecutorProfileId,
+    prepared: crate::drafts::PreparedPromptPayload,
+    image_ids: Option<Vec<uuid::Uuid>>,
+) -> Result<String> {
+    let project = match project {
+        Some(id) => client.get_project(id.parse()?).await?,
+        None => client.ensure_general_project().await?,
+    };
+    let response = client
+        .start_execution_session(&StartExecutionSessionRequest {
+            execution_location: None,
+            prompt: prepared.prompt,
+            workspace_path: project.git_repo_path,
+            resume_session_id: None,
+            force_new_attempt: Some(false),
+            task_id: None,
+            create_task_id: None,
+            executor_profile_id: Some(profile),
+            image_ids,
+            use_worktree: project.is_general.then_some(false),
+            target_branch: None,
+            selected_skill_ids: prepared.selected_skill_ids,
+            context_refs: prepared.context_refs,
+        })
+        .await?;
+    Ok(response.task_id.to_string())
 }
