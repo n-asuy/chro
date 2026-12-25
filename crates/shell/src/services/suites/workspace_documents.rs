@@ -552,10 +552,8 @@ fn path_probes_are_deduplicated_and_published_by_request_order() {
     );
     api.request_path_probes(scope, vec!["src/lib.rs:8".into()], ui_core::host::Tick(0));
     assert_eq!(
-        api.drain_path_probes(ui_core::host::Tick(0))
-            .remove(&scope)
-            .unwrap(),
-        vec!["src/lib.rs:8"]
+        api.drain_path_probes(ui_core::host::Tick(0)),
+        Some((scope, vec!["src/lib.rs:8".into()]))
     );
     api.publish_path_probes(
         scope,
@@ -569,6 +567,7 @@ fn path_probes_are_deduplicated_and_published_by_request_order() {
             line: Some(8),
             column: None,
         }],
+        None,
         ui_core::host::Tick(0),
     );
     let feed = feeds.take().unwrap();
@@ -594,7 +593,7 @@ fn ses_27_failed_path_probes_retry_and_cached_misses_expire() {
     assert!(api.inner.lock().unwrap().ui.revision > revision);
     api.request_path_probes(scope, vec!["new.md".into()], ui_core::host::Tick(0));
     assert!(
-        api.drain_path_probes(ui_core::host::Tick(0)).is_empty(),
+        api.drain_path_probes(ui_core::host::Tick(0)).is_none(),
         "a failed probe waits for its retry backoff"
     );
     assert!(

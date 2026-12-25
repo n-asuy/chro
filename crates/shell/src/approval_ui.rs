@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use backend_protocol::{ApprovalActor, ApprovalRecord, ApprovalResponse, ApprovalStatus, RunId};
+use backend_protocol::{
+    ApprovalActor, ApprovalRecord, ApprovalResponse, ApprovalStatus, RunId, TimeLeft,
+};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use ui_core::i18n::{Locale, MessageKey as M, TranslationKey as T};
@@ -77,6 +80,27 @@ pub enum QuestionToolPresentation {
         status: Option<String>,
     },
     Answers(Vec<(String, String)>),
+}
+
+/// Finds the live question prompt corresponding to an `AskUserQuestion` log
+/// entry whose status has not yet moved past `Created` / `Unknown`.
+pub fn matching_question_approval_id(
+    arguments: Option<&Value>,
+    prompts: &[ApprovalPrompt],
+) -> Option<String> {
+    let expected = arguments
+        .and_then(|args| args.get("questions"))
+        .cloned()
+        .and_then(|questions| serde_json::from_value::<Vec<UserQuestion>>(questions).ok())
+        .filter(|questions| !questions.is_empty())?;
+    prompts.iter().find_map(|prompt| match prompt {
+        ApprovalPrompt::Questions {
+            approval_id,
+            questions,
+            ..
+        } if *questions == expected => Some(approval_id.clone()),
+        _ => None,
+    })
 }
 
 /// Losslessly collapse AskUserQuestion's action/result/status tuple into the
@@ -272,16 +296,19 @@ pub enum ApprovalPrompt {
     Questions {
         approval_id: String,
         run_id: RunId,
+        timeout_at: DateTime<Utc>,
         questions: Vec<UserQuestion>,
     },
     Mcp {
         approval_id: String,
         run_id: RunId,
+        timeout_at: DateTime<Utc>,
         prompt: McpPrompt,
     },
     Guarded {
         approval_id: String,
         run_id: RunId,
+        timeout_at: DateTime<Utc>,
         request: GuardedRequest,
     },
 }
@@ -355,6 +382,32 @@ impl ApprovalPrompt {
             | Self::Guarded { approval_id, .. } => approval_id,
         }
     }
+
+    /// When the agent stops waiting for the answer.
+    pub fn timeout_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Questions { timeout_at, .. }
+            | Self::Mcp { timeout_at, .. }
+            | Self::Guarded { timeout_at, .. } => *timeout_at,
+        }
+    }
+}
+
+/// How long the agent still waits for an answer, as the cards say it.
+pub fn time_left_text(locale: Locale, left: TimeLeft) -> String {
+    let text = |key| locale.original_text(key);
+    match left {
+        TimeLeft::UnderAMinute => text(T::ApprovalTimeLeftUnderAMinute).to_owned(),
+        TimeLeft::Minutes(minutes) => {
+            text(T::ApprovalTimeLeftMinutes).replace("{minutes}", &minutes.to_string())
+        }
+        TimeLeft::Hours(hours) => {
+            text(T::ApprovalTimeLeftHours).replace("{hours}", &hours.to_string())
+        }
+        TimeLeft::HoursAndMinutes(hours, minutes) => text(T::ApprovalTimeLeftHoursMinutes)
+            .replace("{hours}", &hours.to_string())
+            .replace("{minutes}", &minutes.to_string()),
+    }
 }
 
 pub fn pending_prompt(record: &ApprovalRecord, active_run_id: RunId) -> Option<ApprovalPrompt> {
@@ -373,6 +426,7 @@ pub fn pending_prompt(record: &ApprovalRecord, active_run_id: RunId) -> Option<A
         return Some(ApprovalPrompt::Questions {
             approval_id: record.id.clone(),
             run_id: record.task_run_id,
+            timeout_at: record.timeout_at,
             questions,
         });
     }
@@ -380,12 +434,14 @@ pub fn pending_prompt(record: &ApprovalRecord, active_run_id: RunId) -> Option<A
         return Some(ApprovalPrompt::Mcp {
             approval_id: record.id.clone(),
             run_id: record.task_run_id,
+            timeout_at: record.timeout_at,
             prompt: parse_mcp_prompt(&record.tool_input)?,
         });
     }
     Some(ApprovalPrompt::Guarded {
         approval_id: record.id.clone(),
         run_id: record.task_run_id,
+        timeout_at: record.timeout_at,
         request: GuardedRequest::from_tool(&record.tool_name, &record.tool_input),
     })
 }
@@ -647,6 +703,34 @@ mod tests {
             created_at: now,
             timeout_at: now,
             status: ApprovalStatus::Pending,
+        }
+    }
+
+    #[test]
+    fn prompts_carry_when_the_agent_stops_waiting() {
+        let mut row = approval(
+            "AskUserQuestion",
+            json!({"questions":[{"question":"Format?","header":"Format","options":[{"label":"WebP (Recommended)"}]}]}),
+        );
+        row.timeout_at = Utc.timestamp_opt(1_700_003_600, 0).unwrap();
+        let prompt = pending_prompt(&row, row.task_run_id).expect("a question");
+        assert_eq!(prompt.timeout_at(), row.timeout_at);
+    }
+
+    #[test]
+    fn time_left_reads_in_both_languages() {
+        for (left, en, ja) in [
+            (TimeLeft::UnderAMinute, "<1 min left", "残り1分未満"),
+            (TimeLeft::Minutes(57), "57 min left", "残り57分"),
+            (TimeLeft::Hours(2), "2 hr left", "残り2時間"),
+            (
+                TimeLeft::HoursAndMinutes(1, 5),
+                "1 hr 5 min left",
+                "残り1時間5分",
+            ),
+        ] {
+            assert_eq!(time_left_text(Locale::En, left), en);
+            assert_eq!(time_left_text(Locale::Ja, left), ja);
         }
     }
 
@@ -1159,6 +1243,46 @@ mod shortcut_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn matching_question_approval_id_matches_only_equal_questions() {
+        let question = serde_json::json!({
+            "questions": [{
+                "question": "Which account?",
+                "header": "Login",
+                "options": [{ "label": "Use Chrome", "description": "" }],
+                "multiSelect": false
+            }]
+        });
+        let other = serde_json::json!({
+            "questions": [{
+                "question": "Different?",
+                "header": "Login",
+                "options": [],
+                "multiSelect": false
+            }]
+        });
+        let prompts = vec![ApprovalPrompt::Questions {
+            approval_id: "appr-1".into(),
+            run_id: RunId::from_uuid(uuid::Uuid::from_u128(1)),
+            timeout_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            questions: vec![UserQuestion {
+                question: "Which account?".into(),
+                header: "Login".into(),
+                options: vec![QuestionOption {
+                    label: "Use Chrome".into(),
+                    description: String::new(),
+                }],
+                multi_select: false,
+            }],
+        }];
+        assert_eq!(
+            matching_question_approval_id(Some(&question), &prompts).as_deref(),
+            Some("appr-1")
+        );
+        assert_eq!(matching_question_approval_id(Some(&other), &prompts), None);
+        assert_eq!(matching_question_approval_id(None, &prompts), None);
     }
 
     #[test]

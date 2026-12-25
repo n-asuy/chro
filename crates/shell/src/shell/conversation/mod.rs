@@ -7047,6 +7047,7 @@ impl ChroShell {
             } = action
             {
                 return self.rich_question_tool_entry(
+                    tab_id,
                     arguments.as_ref(),
                     result.as_ref(),
                     status,
@@ -7183,24 +7184,57 @@ impl ChroShell {
 
     pub(super) fn rich_question_tool_entry(
         &self,
+        tab_id: TabId,
         arguments: Option<&serde_json::Value>,
         result: Option<&backend_protocol::ToolResult>,
         status: &backend_protocol::NormalizedToolStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (panel_visible, submitting) = match status {
-            backend_protocol::NormalizedToolStatus::PendingApproval { approval_id, .. } => (
-                self.session_ui.approval_flows.contains_key(approval_id),
-                self.session_ui.approval_submitting.contains(approval_id)
-                    || self.session_ui.approval_completed.contains(approval_id),
-            ),
-            _ => (false, false),
+        // Claude keeps the AskUserQuestion transcript row at `Created` until
+        // the user answers while the live question arrives on the approvals
+        // feed; pair it back so a waiting question does not read Interrupted.
+        let live_approval_id = match status {
+            backend_protocol::NormalizedToolStatus::PendingApproval { approval_id, .. } => {
+                Some(approval_id.clone())
+            }
+            backend_protocol::NormalizedToolStatus::Created
+            | backend_protocol::NormalizedToolStatus::Unknown
+                if result.is_none() =>
+            {
+                let prompts = self.approvals_for_tab(tab_id, cx);
+                crate::approval_ui::matching_question_approval_id(arguments, &prompts)
+            }
+            _ => None,
+        };
+        let effective_status;
+        let (effective_status, panel_visible, submitting) = match &live_approval_id {
+            Some(approval_id) => {
+                let status = match status {
+                    backend_protocol::NormalizedToolStatus::PendingApproval { .. } => status,
+                    _ => {
+                        effective_status =
+                            backend_protocol::NormalizedToolStatus::PendingApproval {
+                                approval_id: approval_id.clone(),
+                                requested_at: String::new(),
+                                timeout_at: String::new(),
+                            };
+                        &effective_status
+                    }
+                };
+                (
+                    status,
+                    self.session_ui.approval_flows.contains_key(approval_id),
+                    self.session_ui.approval_submitting.contains(approval_id)
+                        || self.session_ui.approval_completed.contains(approval_id),
+                )
+            }
+            None => (status, false, false),
         };
         match question_tool_presentation(
             self.locale(),
             arguments,
             result,
-            status,
+            effective_status,
             panel_visible,
             submitting,
         ) {

@@ -2427,6 +2427,7 @@ pub struct ChroShell {
     sidebar_rows_fingerprint: Cell<Option<u64>>,
     sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
     sidebar_row_ancestry: RefCell<Rc<Vec<Vec<sidebar::SidebarGroupKey>>>>,
+    sidebar_delegation_tree: RefCell<Rc<crate::relation_connector::DelegationTree>>,
     sidebar_visible_tasks: session::TaskListMemo<SidebarVisibleInputs>,
     sidebar_sorted_tasks: session::TaskListMemo<(u64, crate::session_preferences::ProjectSortMode)>,
     /// The window's session data, which the session views subscribe to.

@@ -43,6 +43,29 @@ pub struct Config {
     /// hovered state is captured without moving the system cursor.
     #[serde(default)]
     pub pointer: Option<String>,
+    /// Draw the edge window's last frame into a PNG at this absolute path,
+    /// once per path. It needs no screen access.
+    #[serde(default)]
+    pub capture: Option<std::path::PathBuf>,
+}
+
+/// Writes the frame `config` asks for, unless it is there already. Drawing it
+/// renders the shell, so call it outside an update of the shell.
+pub fn capture(config: &Config, window: &mut gpui::Window, cx: &mut gpui::App) {
+    let Some(path) = config.capture.as_deref().filter(|path| !path.exists()) else {
+        return;
+    };
+    let written = window
+        .render_to_image(cx)
+        .map_err(|error| error.to_string())
+        .and_then(|image| {
+            image
+                .save_with_format(path, image::ImageFormat::Png)
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = written {
+        tracing::warn!(%error, path = %path.display(), "edge capture not written");
+    }
 }
 
 /// Seed only state flags of the four explicitly named synthetic sessions.

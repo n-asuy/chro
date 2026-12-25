@@ -122,7 +122,15 @@ async fn probe_reference(raw: &str, candidates: &[String]) -> Option<ProbedPath>
     None
 }
 
+// Only the worktree (first candidate) drives conversation retries. Other
+// open projects remain lookup fallbacks, never invalidation sources.
+type PrimaryIndex = tokio::sync::OnceCell<(
+    std::sync::Arc<file_search_cache::RepoIndex>,
+    Option<(u64, u64)>,
+)>;
+
 async fn probe_via_name_index(
+    primary: &PrimaryIndex,
     state: &AppState,
     raw: &str,
     candidates: &[String],
@@ -144,7 +152,7 @@ async fn probe_via_name_index(
         return Ok(None);
     }
 
-    for candidate in candidates {
+    for (position, candidate) in candidates.iter().enumerate() {
         let root = Path::new(candidate);
         let joined = root.join(stripped);
         if !network_path_allowed(
@@ -154,7 +162,17 @@ async fn probe_via_name_index(
         ) {
             continue;
         }
-        let Some(relative) = super::projects::resolve_in_root(state, root, stripped).await else {
+        let relative = if position == 0 && root.is_dir() {
+            let (index, _) = primary
+                .get_or_init(|| async {
+                    state.runtime().file_search_cache().probe_index(root).await
+                })
+                .await;
+            file_search_cache::resolve_name_in_index(index, stripped)
+        } else {
+            super::projects::resolve_in_root(state, root, stripped).await
+        };
+        let Some(relative) = relative else {
             continue;
         };
         let absolute = root.join(relative.trim_start_matches('/'));
@@ -171,6 +189,7 @@ async fn probe_via_name_index(
 }
 
 async fn probe_path(
+    primary: &PrimaryIndex,
     state: &AppState,
     raw: &str,
     candidates: &[String],
@@ -178,7 +197,7 @@ async fn probe_path(
 ) -> Result<PathProbe, ApiError> {
     let probed = match probe_reference(raw, candidates).await {
         Some(probed) => Some(probed),
-        None => probe_via_name_index(state, raw, name_candidates).await?,
+        None => probe_via_name_index(primary, state, raw, name_candidates).await?,
     };
     let Some(probed) = probed else {
         return Ok(PathProbe {
@@ -235,14 +254,18 @@ pub(super) async fn probe_paths_scoped(
             "at most {MAX_PROBE_PATHS} paths may be probed per request"
         )));
     }
+    let primary = PrimaryIndex::new();
     let results = futures::future::try_join_all(
         request
             .paths
             .iter()
-            .map(|raw| probe_path(state, raw, candidates, name_candidates)),
+            .map(|raw| probe_path(&primary, state, raw, candidates, name_candidates)),
     )
     .await?;
-    Ok(PathProbeBatchResponse { results })
+    Ok(PathProbeBatchResponse {
+        name_index: primary.get().and_then(|(_, stamp)| *stamp),
+        results,
+    })
 }
 
 #[cfg(test)]

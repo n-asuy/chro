@@ -1038,7 +1038,7 @@ fn changes_require_rebuild(index: &RepoIndex, repo_path: &Path, modified: &[Stri
 /// The file's own name is tried before any alias, so a document cannot hijack
 /// a link to a real file by declaring its name as an alias. Ignored files
 /// never resolve: a link target is vault content, not build output.
-fn resolve_name_in_index(index: &RepoIndex, reference: &str) -> Option<String> {
+pub fn resolve_name_in_index(index: &RepoIndex, reference: &str) -> Option<String> {
     let names = &index.names;
     let file_at = |position: &u32| &names.files[*position as usize];
     let resolvable = |file: &&IndexedFile| file.is_file && !file.is_ignored;

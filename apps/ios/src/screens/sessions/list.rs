@@ -4,11 +4,12 @@
 //! customization. The left panel's Search, Inbox and Automations are tabs here.
 use super::layout::{
     preview, recent_time, Badge, DelegationTail, ProjectGroup, RunState, SessionGroup,
-    SessionListRow, Subline,
+    SessionListLayout, SessionListRow, Subline,
 };
 use super::sheets::{ArchiveSheet, CustomizeSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu};
 use super::store::{self, Workspace};
 use crate::screens::automations::future_relative_time;
+use crate::screens::connecting::connecting_bar;
 use crate::screens::inbox::pr_badge;
 use crate::services::conversation::Relation;
 use crate::services::projects::ProjectBadgeColor;
@@ -18,11 +19,11 @@ use crate::shell::Route;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::{glyphs, icon};
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, AnyElement,
     AnyView, App, Bounds, ClickEvent, Context, ElementId, Entity, Hsla, IntoElement, PathBuilder,
-    Pixels, SharedString, Task, Window,
+    Pixels, ScrollHandle, SharedString, Task, Window,
 };
 use server_contract::TaskId;
 use std::cell::RefCell;
@@ -41,7 +42,37 @@ const NEST_INDENT: f32 = 40.;
 
 type Anchors = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
+/// Grouping and relationship topology depend on workspace state and time,
+/// but neither changes as the viewport scrolls. Marker positions do.
+struct Sections {
+    layout: SessionListLayout,
+    order: Vec<String>,
+    delegations: Vec<(String, Vec<String>)>,
+    rows: RowsContext,
+}
+
+#[derive(Clone, Copy)]
+enum RowTime {
+    Updated(DateTime<Utc>),
+    Scheduled(DateTime<Utc>),
+}
+
+impl RowTime {
+    fn label(self, now: DateTime<Utc>) -> String {
+        match self {
+            Self::Updated(at) => recent_time(at, now),
+            Self::Scheduled(at) => future_relative_time(at, now),
+        }
+    }
+}
+
 pub struct SessionListScreen {
+    drawn_at: DateTime<Utc>,
+    times: Vec<RowTime>,
+    /// Kept while the tab is covered or another page stands in for the list,
+    /// so the list comes back where it was.
+    scroll: ScrollHandle,
+    sections: Option<Rc<Sections>>,
     workspace: Entity<Workspace>,
     /// The marker of each row a line joins.
     anchors: Anchors,
@@ -51,22 +82,59 @@ pub struct SessionListScreen {
 
 impl SessionListScreen {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |this, _, cx| {
+            this.sections = None;
+            cx.notify();
+        })
+        .detach();
+        let connection = workspace.read(cx).connection.clone();
+        cx.observe(&connection, |_, _, cx| cx.notify()).detach();
         // Relative times move on.
         let ticker = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(30))
                 .await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
+            if this
+                .update(cx, |this, cx| {
+                    let now = Utc::now();
+                    let new_day = this.drawn_at.with_timezone(&Local).date_naive()
+                        != now.with_timezone(&Local).date_naive();
+                    if new_day {
+                        this.sections = None;
+                    }
+                    if this.workspace.read(cx).tab() == crate::shell::Tab::Sessions
+                        && !this.covered(cx)
+                        && (new_day
+                            || this
+                                .times
+                                .iter()
+                                .any(|time| time.label(this.drawn_at) != time.label(now)))
+                    {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
                 return;
             }
         });
         Self {
             workspace,
+            scroll: ScrollHandle::new(),
+            drawn_at: Utc::now(),
+            times: Vec::new(),
+            sections: None,
             anchors: Rc::default(),
             loading_more: HashSet::new(),
             _ticker: ticker,
         }
+    }
+
+    fn covered(&self, cx: &App) -> bool {
+        self.workspace
+            .read(cx)
+            .navigator()
+            .is_some_and(|nav| nav.read(cx).root_is_covered())
     }
 
     fn present(&self, view: AnyView, tall: bool, cx: &mut App) {
@@ -161,33 +229,41 @@ impl SessionListScreen {
     }
 
     fn sections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (layout, related, collapsed, scratch) = {
-            let workspace = self.workspace.read(cx);
-            (
-                workspace.layout(),
-                workspace.related(),
-                workspace.preferences().collapsed_sections.clone(),
-                workspace
-                    .projects()
-                    .scratch_project_ids
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let order = layout.apart(&related);
-        let delegations = layout.delegations();
+        let workspace = self.workspace.read(cx);
+        let sections = self
+            .sections
+            .get_or_insert_with(|| {
+                let layout = workspace.layout();
+                let order = layout.apart(&workspace.related());
+                let delegations = layout.delegations();
+                let rows = RowsContext {
+                    joined: delegations
+                        .iter()
+                        .flat_map(|(parent, kids)| kids.iter().chain([parent]))
+                        .chain(&order)
+                        .cloned()
+                        .collect(),
+                    anchors: self.anchors.clone(),
+                };
+                Rc::new(Sections {
+                    layout,
+                    order,
+                    delegations,
+                    rows,
+                })
+            })
+            .clone();
+        let layout = &sections.layout;
+        let rows_context = &sections.rows;
+        let collapsed = workspace.preferences().collapsed_sections.clone();
+        let scratch = workspace
+            .projects()
+            .scratch_project_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
         self.anchors.borrow_mut().clear();
         let mut column: Vec<AnyElement> = Vec::new();
-        let rows_context = RowsContext {
-            joined: delegations
-                .iter()
-                .flat_map(|(parent, kids)| kids.iter().chain([parent]))
-                .chain(&order)
-                .cloned()
-                .collect(),
-            anchors: self.anchors.clone(),
-        };
 
         if !layout.pinned.is_empty() {
             let open = !collapsed.contains(&SessionListSection::Pinned);
@@ -204,7 +280,7 @@ impl SessionListScreen {
                     .pinned
                     .iter()
                     .map(|row| {
-                        self.session_row(row, 10., true, true, &rows_context, None, window, cx)
+                        self.session_row(row, 10., true, true, rows_context, None, window, cx)
                     })
                     .collect();
                 column.push(
@@ -243,7 +319,7 @@ impl SessionListScreen {
                     let groups: Vec<AnyElement> = layout
                         .projects
                         .iter()
-                        .map(|group| self.project_group(group, &rows_context, window, cx))
+                        .map(|group| self.project_group(group, rows_context, window, cx))
                         .collect();
                     column.push(
                         div()
@@ -277,7 +353,7 @@ impl SessionListScreen {
                             2.,
                             10.,
                             false,
-                            &rows_context,
+                            rows_context,
                             window,
                             cx,
                         )
@@ -307,7 +383,7 @@ impl SessionListScreen {
                     let groups: Vec<AnyElement> = layout
                         .groups
                         .iter()
-                        .map(|group| self.session_group(group, &rows_context, window, cx))
+                        .map(|group| self.session_group(group, rows_context, window, cx))
                         .collect();
                     column.push(
                         div()
@@ -329,10 +405,10 @@ impl SessionListScreen {
                 |_, _, _| {},
                 move |bounds, _, window, _| {
                     let anchors = anchors.borrow();
-                    for (parent, kids) in &delegations {
+                    for (parent, kids) in &sections.delegations {
                         paint_delegation(&anchors, parent, kids, tree_color, window);
                     }
-                    paint_relation(bounds, &anchors, &order, window);
+                    paint_relation(bounds, &anchors, &sections.order, window);
                 },
             )
             .absolute()
@@ -758,10 +834,10 @@ impl SessionListScreen {
         } else {
             unheld
         };
-        let shown: Vec<SessionListRow> = if folded {
-            folded_preview.visible.clone()
+        let shown = if folded {
+            folded_preview.visible.as_ref()
         } else {
-            rows.to_vec()
+            rows
         };
         // What waits on the user is never dimmed.
         let faded = shown
@@ -873,7 +949,7 @@ impl SessionListScreen {
     /// `branch`, `summary`) and scheduled automation `next_run_at`.
     #[allow(clippy::too_many_arguments)]
     fn session_row(
-        &self,
+        &mut self,
         row: &SessionListRow,
         base_padding: f32,
         in_pinned: bool,
@@ -917,12 +993,11 @@ impl SessionListScreen {
         let anchors = context.anchors.clone();
         let anchor_id = id.clone();
         let joined = context.joined.contains(&id);
-        let now = Utc::now();
         let nested = row.depth > 0;
         let waiting = row.waiting_descendants;
-        let updated = show.updated_time.then(|| match next_run {
-            Some(next) => future_relative_time(next, now),
-            None => recent_time(session.updated_at, now),
+        let updated = show.updated_time.then_some(match next_run {
+            Some(next) => RowTime::Scheduled(next),
+            None => RowTime::Updated(session.updated_at),
         });
         // A relation takes the line for itself, and a running session's time is now.
         let time = updated.filter(|_| {
@@ -966,6 +1041,8 @@ impl SessionListScreen {
         let mut facts: Vec<AnyElement> = Vec::new();
         facts.extend(subline.map(|subline| subline_fact(&subline, &p)));
         facts.extend(time.map(|time| {
+            self.times.push(time);
+            let time = time.label(self.drawn_at);
             div()
                 .flex_none()
                 .text_color(p.t400)
@@ -1000,6 +1077,7 @@ impl SessionListScreen {
         let menu_id = id.clone();
         let line = div()
             .id(ElementId::Name(format!("session-{id}").into()))
+            .debug_selector(|| format!("session-{id}"))
             .relative()
             .flex()
             .flex_row()
@@ -1211,37 +1289,55 @@ struct RowsContext {
 impl Render for SessionListScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
+        // Clipping the covered tab still lays out every row. The scroll handle
+        // outlives the element so the first frame of a swipe back is in place.
+        if self.covered(cx) {
+            return div().size_full();
+        }
+        self.times.clear();
+        self.drawn_at = Utc::now();
         // Which screens of other modules exist is read once, with the window at hand.
         store::screens(&self.workspace.downgrade(), window, cx);
+        let connected = self.workspace.read(cx).connection.read(cx).is_connected();
+        let bar = if connected {
+            self.title_bar(cx).into_any_element()
+        } else {
+            connecting_bar(cx).into_any_element()
+        };
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .size_full()
             .flex()
             .flex_col()
             .bg(p.bg)
-            .child(self.title_bar(cx))
+            .child(bar)
             .child(
                 div()
                     .id("session-sections")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .px(px(8.))
                     // The last rows scroll clear of the tab bar.
                     .pb(covered_bottom(&window.insets()) + px(24.))
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .pt(px(4.))
-                            .pb(px(8.))
-                            .text_style(TextStyle::new(32.).weight(700.))
-                            .text_color(p.fg)
-                            .child("Sessions"),
-                    )
+                    .child(page_title("Sessions", cx))
                     .child(self.new_chat(cx))
                     .child(self.sections(window, cx)),
             )
     }
+}
+
+/// A tab's large title, inside the tab's 8pt margin.
+pub fn page_title(title: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+        .px(px(12.))
+        .pt(px(4.))
+        .pb(px(8.))
+        .text_style(TextStyle::new(32.).weight(700.))
+        .text_color(cx.palette().fg)
+        .child(title)
 }
 
 fn nav_row(
@@ -1379,6 +1475,11 @@ fn paint_connector(
     let Some((last, middle)) = stops.split_last() else {
         return;
     };
+    // Avoid tessellating paths outside the scroll clip. Allow for the stroke.
+    let clip = window.content_mask().bounds;
+    if last.y + px(1.) < clip.top() || start.y - px(1.) > clip.bottom() {
+        return;
+    }
     let radius = ((last.y - start.y) / 2.).min(px(8.));
     let mut path = PathBuilder::stroke(px(1.5));
     path.move_to(start);

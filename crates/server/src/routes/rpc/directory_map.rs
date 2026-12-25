@@ -20,11 +20,42 @@ use crate::{ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/path-index-events", get(path_index_events))
         .route("/projects/:project_id/tree", get(project_tree))
         .route(
             "/projects/:project_id/tree-events",
             get(project_tree_events),
         )
+}
+
+/// One compact snapshot per desktop, including on reconnect. History-only
+/// refreshes and checks that left the names untouched produce no frame.
+async fn path_index_events(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |mut socket| async move {
+        let cache = state.runtime().file_search_cache();
+        let mut updates = cache.subscribe_updates();
+        let mut previous = None;
+        loop {
+            let versions = cache.name_versions();
+            if previous.as_ref() != Some(&versions) {
+                let text = serde_json::to_string(&versions).expect("numeric index versions");
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+                previous = Some(versions);
+            }
+            tokio::select! {
+                changed = updates.changed() => if changed.is_err() { break; },
+                message = socket.recv() => match message {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    _ => {},
+                },
+            }
+        }
+    })
 }
 
 async fn project_tree(

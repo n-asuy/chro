@@ -10,17 +10,21 @@ pub(crate) mod screen;
 
 pub use memory::{DockMemory, PendingDelete, SearchState, TreeView};
 
+use crate::screens::source_control::{ChangeScope, PanelAction, SourceControlPanel};
 use crate::services::checkout::PanelCalls;
 use crate::services::editor::EditorService;
 use crate::services::files::FilesService;
 use crate::services::gallery::GalleryService;
 use crate::services::skills::SkillsService;
+use crate::services::source_control::change_tree::Mode;
 use crate::services::source_control::SourceControlService;
 use crate::services::Client;
 use crate::shell::{FileLocation, Navigator, PanelRoute, Route, Shell};
 use crate::store::Defaults;
 use crate::theme::ThemeExt;
-use crate::ui::{self, elevation::hairline_shadow, icon};
+use crate::ui::menu::MenuChoice;
+use crate::ui::segmented::{segmented, Segment};
+use crate::ui::{self, elevation::glass, icon};
 use gpui::{
     div, prelude::*, px, AnyView, App, Context, Entity, IntoElement, SharedString, WeakEntity,
     Window,
@@ -181,27 +185,26 @@ impl DockPanel {
         Self::ALL.into_iter().find(|p| p.key() == key)
     }
 
+    /// The panels the switcher shows; the others are in the "…".
+    pub const SWITCHED: [Self; 3] = [Self::Files, Self::Search, Self::SourceControl];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Files => "Files",
-            Self::Search => "Search files",
+            Self::Search => "Search",
             Self::SourceControl => "Source Control",
             Self::Localhost => "Localhost preview",
             Self::Screen => "Mac screen",
         }
     }
 
-    /// The selected glyph is drawn at stroke 2, the others at 1.5.
-    fn icon(self, selected: bool) -> &'static str {
-        match (self, selected) {
-            (Self::Localhost, _) => "globe",
-            (Self::Screen, _) => "monitor",
-            (Self::Files, true) => "folder-tree",
-            (Self::Files, false) => "folder-tree-sw1_5",
-            (Self::Search, true) => "search",
-            (Self::Search, false) => "search-sw1_5",
-            (Self::SourceControl, true) => "git-branch",
-            (Self::SourceControl, false) => "git-branch-sw1_5",
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Localhost => "globe",
+            Self::Screen => "monitor",
+            Self::Files => "folder-tree",
+            Self::Search => "search",
+            Self::SourceControl => "git-branch",
         }
     }
 }
@@ -273,14 +276,14 @@ pub fn screen(route: &PanelRoute, panels: &Rc<Panels>, cx: &mut App) -> Option<A
     })
 }
 
-/// The right dock as a sheet: the panel switcher, Done, and the panel.
+/// The right dock as a sheet: the panel switcher, the "…", and the panel.
 pub struct DockSheet {
     panels: Rc<Panels>,
     context: DockContext,
     selection: DockPanel,
     files: Option<AnyView>,
     search: Option<AnyView>,
-    source_control: Option<AnyView>,
+    source_control: Option<Entity<SourceControlPanel>>,
     localhost: Option<AnyView>,
     screen: Option<AnyView>,
 }
@@ -331,7 +334,15 @@ impl DockSheet {
             DockPanel::Localhost => &mut self.localhost,
             DockPanel::Files => &mut self.files,
             DockPanel::Search => &mut self.search,
-            DockPanel::SourceControl => &mut self.source_control,
+            DockPanel::SourceControl => {
+                return self
+                    .source_control
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| SourceControlPanel::new(panels, context, cx))
+                    })
+                    .clone()
+                    .into();
+            }
         };
         slot.get_or_insert_with(|| match self.selection {
             DockPanel::Screen => cx.new(|_| screen::Entry(panels)).into(),
@@ -344,61 +355,50 @@ impl DockSheet {
             DockPanel::Search => cx
                 .new(|cx| crate::screens::files::SearchPanel::new(panels, context, cx))
                 .into(),
-            DockPanel::SourceControl => cx
-                .new(|cx| {
-                    crate::screens::source_control::SourceControlPanel::new(panels, context, cx)
-                })
-                .into(),
+            DockPanel::SourceControl => unreachable!("kept in its own slot"),
         })
         .clone()
     }
 
-    /// `.segc`: the pill-shaped icon switcher of the dock's panels.
-    fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette().clone();
-        let shadow = hairline_shadow(cx);
-        let mut border = p.border;
-        border.a *= 0.5;
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .px(px(4.))
-            .h(px(44.))
-            .rounded_full()
-            .bg(p.muted)
-            .children(DockPanel::ALL.into_iter().map(|panel| {
-                let selected = panel == self.selection;
-                div()
-                    .id(SharedString::from(format!("dock-{}", panel.key())))
-                    .w(px(44.))
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .when(selected, |tab| {
-                        tab.bg(p.bg)
-                            .shadow(shadow.clone())
-                            .border_1()
-                            .border_color(border)
-                    })
-                    .child(icon(
-                        panel.icon(selected),
-                        18.,
-                        if selected { p.fg } else { p.t300 },
-                    ))
-                    .on_click(cx.listener(move |sheet, _, _, cx| sheet.select(panel, cx)))
-            }))
+    /// The "…" sheet: the panels the switcher leaves out, and the shown
+    /// panel's own actions. Choosing one brings this sheet back.
+    fn show_menu(&mut self, cx: &mut Context<Self>) {
+        let actions = self
+            .source_control
+            .as_ref()
+            .filter(|_| self.selection == DockPanel::SourceControl)
+            .map(|panel| panel.read(cx).menu(cx))
+            .unwrap_or_default();
+        let (dock, selection) = (cx.entity(), self.selection);
+        let view: AnyView = cx
+            .new(|_| DockMenu {
+                dock,
+                selection,
+                actions,
+            })
+            .into();
+        self.panels.present(view, false, cx);
     }
 }
 
 impl Render for DockSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette().clone();
         let panel = self.panel_view(cx);
-        let panels = self.panels.clone();
+        let dock = cx.entity().downgrade();
+        let switcher = segmented(
+            "dock-panel",
+            self.selection,
+            DockPanel::SWITCHED
+                .into_iter()
+                .map(|panel| Segment::new(panel, panel.label()))
+                .collect(),
+            move |panel, _, cx| {
+                dock.update(cx, |dock, cx| dock.select(panel, cx)).ok();
+            },
+            cx,
+        )
+        .flex_1()
+        .text_size(px(12.5));
         div()
             .size_full()
             .flex()
@@ -409,28 +409,173 @@ impl Render for DockSheet {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .min_h(px(48.))
-                    .pl(px(10.))
-                    .pr(px(8.))
-                    .pt(px(2.))
-                    .pb(px(6.))
-                    .child(self.switcher(cx))
-                    .child(div().flex_1())
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .child(switcher)
                     .child(
-                        div()
-                            .id("dock-done")
-                            .min_h(px(44.))
-                            .px(px(10.))
+                        glass(div(), cx)
+                            .id("dock-more")
+                            .flex_none()
+                            .size(px(36.))
+                            .rounded(px(18.))
                             .flex()
                             .items_center()
-                            .text_style(ui::text::DONE)
-                            .text_color(p.primary)
+                            .justify_center()
                             .active(|s| s.opacity(0.6))
-                            .child("Done")
-                            .on_click(move |_, _, cx| panels.dismiss(cx)),
+                            .child(icon("ellipsis", 19., cx.palette().fg))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_menu(cx))),
                     ),
             )
             .child(div().flex_1().min_h_0().w_full().child(panel))
+    }
+}
+
+/// The dock's "…" sheet.
+struct DockMenu {
+    dock: Entity<DockSheet>,
+    selection: DockPanel,
+    actions: Vec<PanelAction>,
+}
+
+impl DockMenu {
+    /// Brings the dock back, then runs `act` on it.
+    fn choice(
+        &self,
+        choice: MenuChoice,
+        act: impl Fn(&mut DockSheet, &mut Window, &mut Context<DockSheet>) + 'static,
+    ) -> gpui::AnyElement {
+        let dock = self.dock.clone();
+        choice
+            .on_click(move |_, window, cx| {
+                let panels = dock.read(cx).panels.clone();
+                panels.present(dock.clone().into(), true, cx);
+                dock.update(cx, |dock, cx| act(dock, window, cx));
+            })
+            .into_any_element()
+    }
+}
+
+/// How the "…" shows a panel action: id, title, glyph, value, enabled, checked.
+type ActionRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<String>,
+    bool,
+    bool,
+);
+
+fn action_row(action: PanelAction) -> ActionRow {
+    match action {
+        PanelAction::Scope(ChangeScope::All, on) => (
+            "dock-menu-all",
+            "All changes",
+            "git-compare-arrows",
+            None,
+            true,
+            on,
+        ),
+        PanelAction::Scope(ChangeScope::Uncommitted, on) => (
+            "dock-menu-uncommitted",
+            "Uncommitted",
+            "file-pen",
+            None,
+            true,
+            on,
+        ),
+        PanelAction::ViewAll(can) => (
+            "dock-menu-diff",
+            "View all changes",
+            "file-diff",
+            None,
+            can,
+            false,
+        ),
+        PanelAction::Push(count, can) => (
+            "dock-menu-push",
+            "Push",
+            "upload",
+            Some(count.to_string()),
+            can,
+            false,
+        ),
+        PanelAction::Pull(count, can) => (
+            "dock-menu-pull",
+            "Pull",
+            "download",
+            Some(count.to_string()),
+            can,
+            false,
+        ),
+        PanelAction::Refresh(can) => (
+            "dock-menu-refresh",
+            "Refresh",
+            "refresh-cw",
+            None,
+            can,
+            false,
+        ),
+        PanelAction::ViewMode(Mode::List) => (
+            "dock-menu-tree",
+            "Show as tree",
+            "list-tree",
+            None,
+            true,
+            false,
+        ),
+        PanelAction::ViewMode(Mode::Tree) => {
+            ("dock-menu-list", "Show as list", "list", None, true, false)
+        }
+    }
+}
+
+impl Render for DockMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let back = {
+            let dock = self.dock.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let panels = dock.read(cx).panels.clone();
+                panels.present(dock.clone().into(), true, cx);
+            }
+        };
+        let mut rows: Vec<gpui::AnyElement> = self
+            .actions
+            .iter()
+            .map(|&action| {
+                let (id, title, glyph, value, enabled, checked) = action_row(action);
+                let mut choice = MenuChoice::new(id, title)
+                    .icon(glyph)
+                    .enabled(enabled)
+                    .checked(checked);
+                if let Some(value) = value {
+                    choice = choice.value(value);
+                }
+                self.choice(choice, move |dock, window, cx| {
+                    if let Some(panel) = dock.source_control.clone() {
+                        SourceControlPanel::act(&panel, action, window, cx);
+                    }
+                })
+            })
+            .collect();
+        for panel in [DockPanel::Localhost, DockPanel::Screen] {
+            rows.push(
+                self.choice(
+                    MenuChoice::new(
+                        SharedString::from(format!("dock-menu-{}", panel.key())),
+                        panel.label(),
+                    )
+                    .icon(panel.icon())
+                    .checked(self.selection == panel),
+                    move |dock, _, cx| dock.select(panel, cx),
+                ),
+            );
+        }
+        div()
+            .line_height(gpui::relative(ui::menu::NATURAL_LINE_HEIGHT))
+            .flex()
+            .flex_col()
+            .child(ui::sheet_header(self.selection.label(), back, cx))
+            .child(ui::menu::menu(rows))
     }
 }
 
@@ -439,12 +584,11 @@ use crate::theme::TextStyled;
 /// `SheetHint`: a centred tertiary line in place of a list.
 pub fn sheet_hint(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     let p = cx.palette();
+    // A block, not a flex row: a row would keep the text on one line.
     div()
         .w_full()
         .px(px(16.))
         .py(px(14.))
-        .flex()
-        .justify_center()
         .text_center()
         .text_style(ui::text::HINT)
         .text_color(p.t300)

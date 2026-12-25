@@ -4,7 +4,7 @@
 use backend_protocol::{
     BranchListResponse, CbaseDocument, CbaseQueryRequest, CliStatusResponse, ContextRefRequest,
     EditorConfig, ExecutorInstallStatusResult, ExecutorProfileEnvelope, ImageResponse,
-    ImageUploadMultipart, StreamEvent, TaskLastMessageResponse,
+    ImageUploadMultipart, PathProbeScope, StreamEvent, TaskLastMessageResponse,
 };
 use chrono::{TimeZone, Utc};
 

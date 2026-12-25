@@ -1,19 +1,22 @@
-//! The gallery as a pushed screen (gallery/gallery-panel.tsx): the renderable
-//! images and videos of a run's worktree (with a session) or the project's main
-//! checkout. A tile opens the file in the editor's viewer; a video's tile shows
-//! its first frame.
-use crate::bridge::media::first_frame;
+//! The gallery as a pushed screen: the renderable images and videos of a
+//! run's worktree (with a session) or the project's main checkout, three
+//! square tiles across under All / Images / Videos. A tile opens the file in
+//! the editor's viewer; a video's tile shows its first frame and length.
+use crate::bridge::media::{duration_label, video_poster};
 use crate::screens::diff::image_of;
 use crate::screens::dock::Panels;
 use crate::services::checkout::CheckoutScope;
 use crate::services::files::file_name;
-use crate::services::gallery::{self, MediaItem, MediaKind, MediaListing};
-use crate::shell::{FileLocation, PanelRoute};
+use crate::services::gallery::{self, MediaFilter, MediaItem, MediaKind, MediaListing};
+use crate::shell::{FileLocation, PanelRoute, Sheets};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
-use crate::ui::{icon, nav_bar};
+use crate::ui::floating_bar::{self, glass_circle, title_block};
+use crate::ui::menu::{self, MenuChoice};
+use crate::ui::segmented::{segmented, Segment};
+use crate::ui::{icon, sheet_header};
 use gpui::{
-    canvas, div, img, prelude::*, px, Bounds, Context, Image, ImageFormat, IntoElement, Pixels,
-    SharedString, Task, Window,
+    canvas, div, img, prelude::*, px, AnyView, Bounds, Context, Entity, Image, ImageFormat,
+    IntoElement, Pixels, SharedString, Task, WeakEntity, Window,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,7 +32,8 @@ enum Status {
 #[derive(Clone)]
 enum Thumbnail {
     Loading,
-    Image(Arc<Image>),
+    /// The picture, and a video's length.
+    Image(Arc<Image>, Option<f64>),
     Unavailable,
 }
 
@@ -40,8 +44,12 @@ pub struct GalleryScreen {
     status: Status,
     listing: MediaListing,
     thumbnails: HashMap<String, Thumbnail>,
+    filter: MediaFilter,
+    /// `project · branch` under the title, once both are known.
+    place: Option<String>,
     width: Pixels,
     load: Option<Task<()>>,
+    _place: Task<()>,
 }
 
 impl GalleryScreen {
@@ -51,6 +59,31 @@ impl GalleryScreen {
         session_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let scope = match &session_id {
+            Some(session) => CheckoutScope::Run(session.clone()),
+            None => CheckoutScope::Project(project_id.clone()),
+        };
+        let place = {
+            let (panels, project_id) = (panels.clone(), project_id.clone());
+            cx.spawn(async move |this, cx| {
+                let name = panels.files.project_name(&project_id).await.ok();
+                let branch = panels
+                    .source_control
+                    .status(&scope)
+                    .await
+                    .ok()
+                    .and_then(|status| status.current_branch);
+                let place = match (name.filter(|n| !n.is_empty()), branch) {
+                    (Some(name), Some(branch)) => Some(format!("{name} · {branch}")),
+                    (name, branch) => name.or(branch),
+                };
+                this.update(cx, |this, cx| {
+                    this.place = place;
+                    cx.notify();
+                })
+                .ok();
+            })
+        };
         let mut screen = Self {
             panels,
             project_id,
@@ -58,8 +91,11 @@ impl GalleryScreen {
             status: Status::Loading,
             listing: MediaListing::default(),
             thumbnails: HashMap::new(),
+            filter: MediaFilter::All,
+            place: None,
             width: px(0.),
             load: None,
+            _place: place,
         };
         screen.reload(cx);
         screen
@@ -107,19 +143,22 @@ impl GalleryScreen {
         let video = item.kind == MediaKind::Video;
         cx.spawn(async move |this, cx| {
             let data = panels.gallery.media_data(&scope, &path).await.ok();
-            let image = match data {
-                // A video shows its first frame under the play badge.
-                Some((bytes, _)) if video => {
-                    let frame = cx
-                        .update(|cx| first_frame(bytes, file_name(&path), cx))
-                        .await;
-                    frame.map(|jpeg| Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
+            let thumbnail = match data {
+                // A video shows its first frame and its length.
+                Some((bytes, _)) if video => cx
+                    .update(|cx| video_poster(bytes, file_name(&path), cx))
+                    .await
+                    .map(|poster| {
+                        let frame = Arc::new(Image::from_bytes(ImageFormat::Jpeg, poster.jpeg));
+                        Thumbnail::Image(frame, poster.seconds)
+                    }),
+                Some((bytes, _)) => {
+                    image_of(&path, bytes).map(|image| Thumbnail::Image(image, None))
                 }
-                Some((bytes, _)) => image_of(&path, bytes),
                 None => None,
             };
             this.update(cx, |this, cx| {
-                let thumbnail = image.map_or(Thumbnail::Unavailable, Thumbnail::Image);
+                let thumbnail = thumbnail.unwrap_or(Thumbnail::Unavailable);
                 this.thumbnails.insert(path, thumbnail);
                 cx.notify();
             })
@@ -132,50 +171,17 @@ impl GalleryScreen {
         thumbnail
     }
 
-    fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette().clone();
-        let count = (self.status == Status::Ready && !self.listing.items.is_empty())
-            .then(|| gallery::count_label(&self.listing));
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .pl(px(16.))
-            .pr(px(8.))
-            .h(px(44.))
-            .when_some(count, |row, count| {
-                row.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .opacity(0.6)
-                        .text_style(TextStyle::new(12.5))
-                        .text_color(p.t300)
-                        .child(icon("images", 16., p.t300))
-                        .child(count),
-                )
+    /// The "…" sheet: load the media again.
+    fn show_menu(&mut self, cx: &mut Context<Self>) {
+        let sheets = self.panels.shell.sheets.clone();
+        let screen = cx.entity().downgrade();
+        let view: AnyView = cx
+            .new(|_| GalleryMenu {
+                screen,
+                sheets: sheets.clone(),
             })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("refresh-gallery")
-                    .size(px(44.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(
-                        if self.status == Status::Loading {
-                            "loader-circle"
-                        } else {
-                            "refresh-cw"
-                        },
-                        17.,
-                        p.t300,
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-            )
+            .into();
+        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
     }
 
     fn center_message(
@@ -187,102 +193,97 @@ impl GalleryScreen {
     ) -> impl IntoElement {
         let p = cx.palette().clone();
         div()
-            .flex_1()
+            .pt(px(80.))
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
             .gap(px(12.))
             .text_color(p.t300)
-            .child(div().opacity(0.5).child(icon(glyph, 24., p.t300)))
+            .child(icon(glyph, 24., p.t400))
             .child(div().text_style(TextStyle::new(15.)).child(text))
             .when(retry, |c| {
                 c.child(
                     div()
                         .id("retry-gallery")
-                        .px(px(14.))
-                        .min_h(px(44.))
+                        .px(px(18.))
+                        .h(px(44.))
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(p.border)
-                        .text_style(TextStyle::new(13.))
+                        .rounded(px(22.))
+                        .bg(crate::ui::elevation::control_fill(cx))
+                        .text_style(TextStyle::new(15.).weight(600.))
                         .text_color(p.fg)
-                        .child("Retry")
+                        .child("Try again")
                         .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                 )
             })
     }
 
-    fn grid(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `.grid3`: three square tiles across, 2pt apart, edge to edge.
+    fn grid(&mut self, items: &[MediaItem], cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let columns = gallery::columns(f32::from(self.width) - 32.);
-        let tile = ((f32::from(self.width) - 32. - gallery::GAP * (columns as f32 - 1.))
+        let columns = gallery::COLUMNS;
+        let tile = ((f32::from(self.width) - gallery::GAP * (columns as f32 - 1.))
             / columns as f32)
             .max(1.);
-        let items = self.listing.items.clone();
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(gallery::GAP))
-            .px(px(16.))
-            .pb(px(24.));
+        let mut rows = div().flex().flex_col().gap(px(gallery::GAP));
         for chunk in items.chunks(columns) {
             let mut row = div().flex().flex_row().gap(px(gallery::GAP));
             for item in chunk {
-                let artwork = match self.thumbnail(item, cx) {
-                    Thumbnail::Image(image) => img(image)
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .into_any_element(),
+                let (artwork, length) = match self.thumbnail(item, cx) {
+                    Thumbnail::Image(image, length) => (
+                        img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .into_any_element(),
+                        length,
+                    ),
                     Thumbnail::Loading | Thumbnail::Unavailable => {
-                        div().size_full().bg(p.bg80).into_any_element()
+                        (div().size_full().into_any_element(), None)
                     }
                 };
-                let mut fill = p.bg;
-                fill.a = 0.4;
                 let location = FileLocation {
                     project_id: self.project_id.clone(),
                     session_id: self.session_id.clone(),
                     path: item.relative_path.clone(),
                     line: None,
                 };
+                let video = item.kind == MediaKind::Video;
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("tile:{}", item.relative_path)))
                         .relative()
                         .size(px(tile))
-                        .rounded(px(8.))
                         .overflow_hidden()
-                        .bg(fill)
-                        .border_1()
-                        .border_color(p.border)
+                        .bg(p.muted)
                         .child(artwork)
-                        .when(item.kind == MediaKind::Video, |t| {
+                        .when(video, |t| {
                             t.child(
                                 div()
                                     .absolute()
-                                    .top_0()
                                     .left_0()
-                                    .size_full()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(gpui::relative(0.4))
+                                    .bg(gpui::linear_gradient(
+                                        180.,
+                                        gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.), 0.),
+                                        gpui::linear_color_stop(gpui::hsla(0., 0., 0., 0.45), 1.),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(5.))
+                                    .bottom(px(4.))
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .size(px(36.))
-                                            .rounded_full()
-                                            .bg(gpui::hsla(0., 0., 0., 0.45))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(div().pl(px(1.)).child(icon(
-                                                "play",
-                                                16.,
-                                                gpui::white(),
-                                            ))),
-                                    ),
+                                    .gap(px(2.))
+                                    .text_style(TextStyle::new(11.).weight(650.))
+                                    .text_color(gpui::white())
+                                    .child(icon("play", 10., gpui::white()))
+                                    .children(length.map(duration_label)),
                             )
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -293,12 +294,7 @@ impl GalleryScreen {
             }
             rows = rows.child(row);
         }
-        div()
-            .id("gallery-grid")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(rows)
+        rows
     }
 }
 
@@ -306,46 +302,96 @@ impl Render for GalleryScreen {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let panels = self.panels.clone();
-        let header = self.header(cx);
+        let filter = self.filter;
+        let shown: Vec<MediaItem> = self
+            .listing
+            .items
+            .iter()
+            .filter(|item| filter.matches(item.kind))
+            .cloned()
+            .collect();
+        let screen = cx.entity().downgrade();
+        let switch = segmented(
+            "gallery-filter",
+            filter,
+            vec![
+                Segment::new(MediaFilter::All, "All"),
+                Segment::new(MediaFilter::Images, "Images"),
+                Segment::new(MediaFilter::Videos, "Videos"),
+            ],
+            move |filter, _, cx| {
+                screen
+                    .update(cx, |this, cx| {
+                        this.filter = filter;
+                        cx.notify();
+                    })
+                    .ok();
+            },
+            cx,
+        )
+        .mx(px(16.));
+        let ready = self.status == Status::Ready;
         let content = match self.status {
             Status::Error => self
                 .center_message("image-off", "Could not load media.", true, cx)
                 .into_any_element(),
-            Status::Ready if self.listing.items.is_empty() => self
+            Status::Ready if shown.is_empty() => self
                 .center_message("images", "No images or videos yet.", false, cx)
                 .into_any_element(),
-            Status::Ready | Status::Loading => self.grid(cx).into_any_element(),
+            Status::Ready | Status::Loading => self.grid(&shown, cx).into_any_element(),
         };
+        let summary = (ready && !shown.is_empty()).then(|| {
+            let refs: Vec<&MediaItem> = shown.iter().collect();
+            gallery::summary(&refs, self.listing.truncated && filter == MediaFilter::All)
+        });
         let this = cx.entity().downgrade();
         div()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
             .bg(p.bg)
-            .child(nav_bar(
-                "Gallery",
-                Some(Box::new(move |_, cx| panels.back(cx))),
-                None,
-                cx,
-            ))
-            .child(header)
-            .when(
-                self.status == Status::Ready && self.listing.truncated,
-                |c| {
-                    c.child(
+            .child(
+                div()
+                    .id("gallery-grid")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .pt(px(floating_bar::HEIGHT + 8.))
+                    .pb(px(24.))
+                    .flex()
+                    .flex_col()
+                    .child(switch)
+                    .children(summary.map(|summary| {
                         div()
                             .px(px(16.))
-                            .pb(px(8.))
-                            .opacity(0.6)
+                            .pt(px(10.))
                             .text_style(TextStyle::new(12.5))
                             .text_color(p.t300)
-                            .child(gallery::truncation_notice()),
-                    )
-                },
+                            .child(summary)
+                    }))
+                    .when(ready && self.listing.truncated, |c| {
+                        c.child(
+                            div()
+                                .px(px(16.))
+                                .pt(px(2.))
+                                .text_style(TextStyle::new(12.5))
+                                .text_color(p.t400)
+                                .child(gallery::truncation_notice()),
+                        )
+                    })
+                    .child(div().pt(px(12.)).child(content)),
             )
-            .child(content)
-            // Measures the screen's width for the grid's columns.
+            .child(floating_bar::top_fade(px(floating_bar::HEIGHT), cx))
+            .child(floating_bar::floating_bar(
+                "gallery-bar",
+                Box::new(move |_, cx| panels.back(cx)),
+                title_block("Gallery", self.place.clone().unwrap_or_default(), cx),
+                Some(
+                    glass_circle("gallery-more", "ellipsis", 19., cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_menu(cx)))
+                        .into_any_element(),
+                ),
+                cx,
+            ))
+            // Measures the screen's width for the tiles.
             .child(
                 canvas(
                     move |bounds: Bounds<Pixels>, _, cx| {
@@ -364,5 +410,30 @@ impl Render for GalleryScreen {
                 .left_0()
                 .size_full(),
             )
+    }
+}
+
+/// The gallery's "…" sheet.
+struct GalleryMenu {
+    screen: WeakEntity<GalleryScreen>,
+    sheets: Entity<Sheets>,
+}
+
+impl Render for GalleryMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = cx.listener(|this, _, _, cx| this.sheets.update(cx, |s, cx| s.dismiss(cx)));
+        let (screen, sheets) = (self.screen.clone(), self.sheets.clone());
+        let refresh = MenuChoice::new("gallery-refresh", "Refresh")
+            .icon("refresh-cw")
+            .on_click(move |_, _, cx| {
+                sheets.update(cx, |s, cx| s.dismiss(cx));
+                screen.update(cx, |screen, cx| screen.reload(cx)).ok();
+            });
+        div()
+            .line_height(gpui::relative(menu::NATURAL_LINE_HEIGHT))
+            .flex()
+            .flex_col()
+            .child(sheet_header("Gallery", close, cx))
+            .child(menu::menu([refresh.into_any_element()]))
     }
 }

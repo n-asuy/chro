@@ -53,19 +53,18 @@ fn glass_shadow(cx: &App) -> Vec<BoxShadow> {
     ]
 }
 
-/// The material of a control that floats over content it lets through: a
-/// translucent fill over the blurred content, a hairline edge and
-/// `glass_shadow`. The corners come from the element.
+/// The material of a control that floats over content: a high-opacity
+/// translucent fill, a hairline edge and `glass_shadow`. Real-time backdrop
+/// blur is skipped so Metal does not copy the framebuffer on every scroll and
+/// transition frame. The corners come from the element.
 pub fn glass<E: Styled>(element: E, cx: &App) -> E {
     let (fill, edge) = if dark(cx) {
-        (rgba(0x2E2F35B8), rgba(0xFFFFFF1A))
+        (rgba(0x2E2F35E8), rgba(0xFFFFFF1A))
     } else {
-        (rgba(0xFFFFFFA8), rgba(0x0000000F))
+        (rgba(0xFFFFFFEC), rgba(0x0000000F))
     };
     element
         .bg(fill)
-        .backdrop_blur(px(18.))
-        .backdrop_saturate(1.8)
         .border(px(0.5))
         .border_color(edge)
         .shadow(glass_shadow(cx))

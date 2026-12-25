@@ -620,6 +620,10 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        if let Some(workspace) = workspace.upgrade() {
+            let connection = workspace.read(cx).connection.clone();
+            cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+        }
         cx.subscribe_in(
             &model,
             window,
@@ -676,6 +680,13 @@ impl ComposerView {
             let sheets = workspace.read(cx).shell.sheets.clone();
             sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
         }
+    }
+
+    /// The desktop does not answer, so nothing can be sent to it.
+    fn is_offline(&self, cx: &App) -> bool {
+        self.workspace
+            .upgrade()
+            .is_some_and(|w| !w.read(cx).connection.read(cx).is_connected())
     }
 
     /// Words being dictated into this composer can be sent before they are in the draft.
@@ -847,7 +858,8 @@ impl ComposerView {
     fn send_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let model = self.model.read(cx);
         let sending = model.is_sending;
-        let can_send = model.can_send(cx) || (!sending && self.dictating_words(cx));
+        let can_send =
+            !self.is_offline(cx) && (model.can_send(cx) || (!sending && self.dictating_words(cx)));
         let face = if sending {
             RoundButton::Busy
         } else if can_send {
@@ -1108,6 +1120,17 @@ impl Render for ComposerView {
                     .when(shows_tray, |card| card.mt(px(-16.)))
                     .child(self.card(parts, shows_tray, cx)),
             )
+            .when(self.is_offline(cx), |column| {
+                column.child(
+                    div()
+                        .debug_selector(|| "composer-offline".into())
+                        .pt(px(6.))
+                        .text_center()
+                        .text_style(TextStyle::new(12.))
+                        .text_color(cx.palette().t400)
+                        .child("You can send when Chro reconnects"),
+                )
+            })
     }
 }
 

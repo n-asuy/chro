@@ -345,3 +345,108 @@ async fn smoke_contained_assets_hide_traversal_and_symlink_rejections_as_not_fou
         );
     }
 }
+
+#[tokio::test]
+async fn native_svg_and_html_previews_share_read_only_asset_scope() {
+    let fixture = Fixture::new().await;
+    let prefix = format!("{}/rpc/projects/{}/asset/", fixture.url, fixture.project.id);
+    let script = "<script>document.title = 'loaded'</script>";
+    for (file, element) in [("index.html", "html"), ("map.svg", "svg")] {
+        std::fs::write(
+            fixture.root.join(file),
+            format!("<{element}>{script}</{element}>"),
+        )
+        .unwrap();
+        let response = fixture
+            .client
+            .get(format!("{prefix}{file}?preview_bridge=native"))
+            .bearer_auth(&fixture.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let grant = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(grant.contains(&format!(
+            "Path=/rpc/projects/{}/asset/;",
+            fixture.project.id
+        )));
+        assert!(grant.contains("HttpOnly"));
+        assert!(response.text().await.unwrap().contains(script));
+        let cookie = grant.split(';').next().unwrap();
+        let sibling = fixture
+            .client
+            .get(format!("{prefix}sibling.txt"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sibling.text().await.unwrap(), "sibling");
+        for url in [
+            format!("{}/rpc/projects", fixture.url),
+            fixture.asset(&fixture.outside, "secret.txt"),
+        ] {
+            let denied = fixture
+                .client
+                .get(url)
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), 401, "{file}");
+        }
+        let denied = fixture
+            .client
+            .post(format!("{}/rpc/preview", fixture.url))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 401);
+    }
+}
+
+#[tokio::test]
+async fn external_svg_preview_does_not_grant_directory_access() {
+    let fixture = Fixture::new().await;
+    let path = fixture.outside.join("external map.svg");
+    let source = r#"<svg viewBox="0 0 9 4"><text>External</text></svg>"#;
+    std::fs::write(&path, source).unwrap();
+    let task = db::models::TaskRecord::new(fixture.project.id, "External SVG", None);
+    task.insert(&fixture.pool).await.unwrap();
+    let mut run = db::models::TaskRun::new_local(task.id, None);
+    run.workspace_path = Some(fixture.root.to_string_lossy().into_owned());
+    run.container_ref = run.workspace_path.clone();
+    run.insert(&fixture.pool).await.unwrap();
+    let cookie = fixture.cookie(&fixture.root).await;
+    for scope in [
+        format!("projects/{}", fixture.project.id),
+        format!("task-runs/{}", run.id),
+    ] {
+        let endpoint = format!("{}/rpc/{scope}/binary-file", fixture.url);
+        let read = || {
+            fixture
+                .client
+                .get(&endpoint)
+                .query(&[("relative_path", path.to_str().unwrap())])
+        };
+        let preview = || read().query(&[("preview_bridge", "native")]);
+        let raw = read().bearer_auth(&fixture.token).send().await.unwrap();
+        assert_eq!(raw.headers()["content-type"], "image/svg+xml");
+        assert_eq!(raw.text().await.unwrap(), source);
+        let doc = preview().bearer_auth(&fixture.token).send().await.unwrap();
+        assert_eq!(doc.status(), 200);
+        assert_eq!(doc.headers()["content-type"], "text/html; charset=utf-8");
+        assert!(doc.headers().get("set-cookie").is_none());
+        let body = doc.text().await.unwrap();
+        assert!(body.starts_with("<!doctype html>") && body.contains(source));
+        let denied = preview().header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(denied.status(), 401);
+    }
+}

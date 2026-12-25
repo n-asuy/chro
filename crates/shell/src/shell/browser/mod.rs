@@ -104,6 +104,13 @@ impl ChroShell {
         };
         match event {
             ui_core::host::SurfaceEvent::Url(url) => {
+                // WKWebView reports an empty URL or `about:blank` before a
+                // navigation commits or when it silently refuses a load.
+                // Never let that erase the requested address or saved tab URL.
+                if url.is_empty() || (url == "about:blank" && session.surface_url != "about:blank")
+                {
+                    return;
+                }
                 session.error = None;
                 let text = address_text(url);
                 session
@@ -145,7 +152,11 @@ impl ChroShell {
         let Some(session) = self.browser_sessions.get_mut(&tab_id) else {
             return;
         };
-        session.native_view.navigate(url.clone());
+        if ui_core::external_url::blocked_browser_port(&url).is_some() {
+            session.native_view.hide();
+        } else {
+            session.native_view.navigate(url.clone());
+        }
         session.surface_url = url.clone();
         session.error = None;
         let address_input = session.address_input.clone();
@@ -226,6 +237,7 @@ impl ChroShell {
         let address_input = session.address_input.clone();
         let native_view = session.native_view.clone();
         let surface_url = session.surface_url.clone();
+        let blocked_port = ui_core::external_url::blocked_browser_port(&surface_url);
         let error = session.error.clone();
         let page_scale = session.page_scale;
 
@@ -312,35 +324,96 @@ impl ChroShell {
                     .flex_1()
                     .min_h_0()
                     .bg(gpui::rgb(0xf7f7f8))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(native_view.clone().element(
-                                ui_core::host::SurfaceSpec {
-                                    kind: ui_core::host::SurfaceKind::Browser,
-                                    resource: surface_url,
-                                    init_script: None,
-                                    scale: page_scale,
-                                    rotation_degrees: 0,
-                                },
-                                self.host.clone(),
-                                self.surface_mount.clone(),
-                            )),
-                    )
-                    .when_some(error, |body, error| {
+                    .when_some(blocked_port, |body, port| {
+                        let open_url = surface_url.clone();
+                        let message = self
+                            .text(T::BrowserBlockedPort)
+                            .replace("{port}", &port.to_string());
+                        let hint = self.text(T::BrowserBlockedPortHint);
+                        let button_label = self.text(T::BrowserOpenInSystem);
+                        body.child(
+                            div()
+                                .id(SharedString::from(format!("browser-blocked-port-{tab_id}")))
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .px(px(24.0))
+                                .bg(p::card_bg())
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p::text())
+                                        .child(message),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(420.0))
+                                        .text_center()
+                                        .text_size(px(12.0))
+                                        .text_color(p::muted())
+                                        .child(hint),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "browser-open-external-{tab_id}"
+                                        )))
+                                        .mt(px(4.0))
+                                        .h(px(30.0))
+                                        .px(px(12.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(p::card_border())
+                                        .bg(p::hover())
+                                        .text_size(px(12.0))
+                                        .text_color(p::text())
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(p::card_bg()))
+                                        .on_click(cx.listener(move |shell, _event, _window, cx| {
+                                            shell.open_external_url(&open_url, cx);
+                                        }))
+                                        .child(button_label),
+                                ),
+                        )
+                    })
+                    .when(blocked_port.is_none(), |body| {
                         body.child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(p::card_bg())
-                                .text_size(px(12.0))
-                                .text_color(p::error_text())
-                                .child(format!("Couldn't load this page: {error}")),
+                                .child(native_view.clone().element(
+                                    ui_core::host::SurfaceSpec {
+                                        kind: ui_core::host::SurfaceKind::Browser,
+                                        resource: surface_url.clone(),
+                                        init_script: None,
+                                        scale: page_scale,
+                                        rotation_degrees: 0,
+                                    },
+                                    self.host.clone(),
+                                    self.surface_mount.clone(),
+                                )),
                         )
+                        .when_some(error, |body, error| {
+                            body.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(p::card_bg())
+                                    .text_size(px(12.0))
+                                    .text_color(p::error_text())
+                                    .child(format!("Couldn't load this page: {error}")),
+                            )
+                        })
                     }),
             )
             .into_any_element()
@@ -515,6 +588,71 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(browser_surfaces, ["http://127.0.0.1:14876/"]);
         assert_eq!(cx.opened_url(), None, "the system browser stays closed");
+    }
+
+    #[gpui::test]
+    fn a_blocked_port_link_keeps_its_url_without_mounting_about_blank(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+
+        let url = "http://127.0.0.1:4190/#diff/0a962246-8b21-4f5d-a5b9-dc1aa0575608";
+        click_conversation_link(
+            &shell,
+            url,
+            crate::external_navigation::LinkOpener::InApp,
+            cx,
+        );
+
+        assert_eq!(browser_tab_urls(&shell, cx), [url]);
+        let tab_id = cx.update(|_, cx| shell.read(cx).active_surface_tab().unwrap().id);
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let session = &shell.browser_sessions[&tab_id];
+            assert_eq!(session.address_input.read(cx).content(), url);
+        });
+        assert!(
+            host.created_surfaces()
+                .iter()
+                .all(|spec| spec.kind != SurfaceKind::Browser),
+            "blocked ports must not mount a silent about:blank webview"
+        );
+    }
+
+    #[gpui::test]
+    fn blank_url_events_do_not_erase_a_loaded_or_requested_address(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = open_window_with_surfaces(clock, cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+
+        let url = "http://127.0.0.1:4186/#diff/1234";
+        click_conversation_link(
+            &shell,
+            url,
+            crate::external_navigation::LinkOpener::InApp,
+            cx,
+        );
+        let index = host
+            .created_surfaces()
+            .iter()
+            .position(|spec| spec.kind == SurfaceKind::Browser)
+            .expect("browser surface created");
+        host.report(index, SurfaceEvent::Url("about:blank".into()));
+        host.report(index, SurfaceEvent::Url(String::new()));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(browser_tab_urls(&shell, cx), [url]);
+        let tab_id = cx.update(|_, cx| shell.read(cx).active_surface_tab().unwrap().id);
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let session = &shell.browser_sessions[&tab_id];
+            assert_eq!(session.address_input.read(cx).content(), url);
+        });
     }
 
     #[gpui::test]

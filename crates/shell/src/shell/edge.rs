@@ -7,6 +7,7 @@ use crate::edge::{
     model::{self, Dot, HitRegion, Panel, Rect, Side, Status, Target},
     option_tap::OptionGesture,
 };
+use crate::relation_connector::{DelegationTree, TreeRow};
 use gpui::{point, FontWeight, PaintOrderedParent};
 
 /// How often the edge steps while a timer or transition is pending.
@@ -263,10 +264,8 @@ impl ChroShell {
         config: &edge::probe::Config,
         cx: &mut Context<Self>,
     ) {
-        let ids = edge::probe::prepare_tasks(
-            std::rc::Rc::make_mut(&mut self.sessions.read(cx).backend_tasks()),
-            config,
-        );
+        let mut tasks = self.sessions.read(cx).backend_tasks().to_vec();
+        let ids = edge::probe::prepare_tasks(&mut tasks, config);
         edge::probe::apply(&mut self.edge, config, &ids);
         if config.surface.starts_with("new-session") {
             self.edge_probe_new_session(config, cx);
@@ -275,20 +274,12 @@ impl ChroShell {
             self.draft_ui_state
                 .remove(crate::session_read_state::STORAGE_KEY);
             let fixture = edge::probe::fixture();
-            let projects = self
-                .sessions
-                .read(cx)
-                .backend_tasks()
-                .iter()
-                .filter(|task| ids.contains(&task.id.to_string()))
-                .map(|task| task.project_id)
-                .collect::<HashSet<_>>();
-            for project in self
-                .sessions
-                .read(cx)
-                .backend_projects()
+            let listed = tasks.clone();
+            tasks.retain(|task| ids.contains(&task.id.to_string()));
+            let mut projects = self.sessions.read(cx).backend_projects().to_vec();
+            for project in projects
                 .iter_mut()
-                .filter(|p| projects.contains(&p.id) && !p.is_general)
+                .filter(|p| !p.is_general && tasks.iter().any(|task| task.project_id == p.id))
             {
                 project.name = fixture.project_name.clone();
                 for tab in self
@@ -300,27 +291,24 @@ impl ChroShell {
                     tab.name = fixture.project_name.clone();
                 }
             }
-            for task in self
-                .sessions
-                .read(cx)
-                .backend_tasks()
+            let mut task_previews = tasks
                 .iter()
-                .filter(|task| ids.contains(&task.id.to_string()))
-            {
-                self.sessions.read(cx).task_previews().insert(
-                    task.id,
-                    crate::services::TaskPreview {
-                        updated_at: task.updated_at.to_rfc3339(),
-                        awaiting_input: task.awaiting_input,
-                        state: TaskPreviewState::Ready(crate::services::TaskPreviewContent {
-                            exchange: fixture.exchange.clone(),
-                            turns: vec![],
-                            pending_question: fixture.pending_question.clone(),
+                .map(|task| {
+                    (
+                        task.id,
+                        Some(crate::services::TaskPreview {
+                            updated_at: task.updated_at.to_rfc3339(),
+                            awaiting_input: task.awaiting_input,
+                            state: TaskPreviewState::Ready(crate::services::TaskPreviewContent {
+                                exchange: fixture.exchange.clone(),
+                                turns: vec![],
+                                pending_question: fixture.pending_question.clone(),
+                            }),
                         }),
-                    },
-                );
-            }
-            let mut entries=self.sessions.read(cx).backend_tasks().iter().filter(|task|ids.contains(&task.id.to_string())).map(|task| {
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            let mut entries = tasks.iter().map(|task| {
                 let entries=backend_protocol::display_entries_from_log_document(
                     backend_protocol::RunId::from_uuid(Uuid::from_u128(0x20)),
                     &[
@@ -338,18 +326,25 @@ impl ChroShell {
                 // apply_feed merges dirty task snapshots. Explicitly empty
                 // the removed synthetic task rather than retaining its feed.
                 entries.insert(appended, Default::default());
-                self.sessions.read(cx).task_previews().remove(&appended);
+                task_previews.insert(appended, None);
             }
-            let streams = self
-                .sessions
-                .read(cx)
-                .backend_tasks()
+            let streams = tasks
                 .iter()
-                .filter(|task| ids.contains(&task.id.to_string()))
-                .map(|task| (task.id, ConversationStreamState::Ready))
+                .map(|task| (task.id, Some(ConversationStreamState::Ready)))
                 .collect();
             self.conversation_model
                 .update(cx, |model, _| model.apply_feed(entries, streams));
+            self.sessions.update(cx, |sessions, cx| {
+                sessions.apply_feed(
+                    crate::services::SessionFeedDelta {
+                        projects: Some(projects),
+                        tasks: Some(listed),
+                        task_previews,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
         }
     }
 
@@ -407,6 +402,12 @@ impl ChroShell {
         #[cfg(feature = "edge-parity")]
         if let Some(config) = self.edge_platform().parity_config() {
             self.edge_apply_probe_config(&config, cx);
+            if config.capture.is_some() {
+                let config = config.clone();
+                window.defer(cx, move |window, cx| {
+                    edge::probe::capture(&config, window, cx)
+                });
+            }
             if config.fixtures {
                 // The browser fixture has its pointer in blank space. Feed
                 // the same neutral input through the ordinary owned window's
@@ -722,12 +723,14 @@ impl ChroShell {
         if !self.is_edge() {
             return;
         }
+        let mut changed = false;
         if let Some(database) = self.api.ui_database() {
             if !self.edge.database_ready || self.edge.database != database {
                 self.edge.database = database;
                 self.edge.database_ready = true;
                 self.edge.slots = None;
                 self.edge.slots_hydrated = false;
+                changed = true;
                 cx.notify();
             }
         }
@@ -743,14 +746,18 @@ impl ChroShell {
                     .and_then(model::Slots::parse);
             }
             self.edge.slots_hydrated = true;
+            changed = true;
         }
-        self.edge_refresh_dots(cx);
-        self.wake_edge();
+        changed |= self.edge_refresh_dots(cx);
+        if changed {
+            self.wake_edge();
+        }
     }
 
     /// Rebuilds the dots from the session list and settles the slots and
-    /// the unread list against them.
-    fn edge_refresh_dots(&mut self, cx: &mut Context<Self>) {
+    /// the unread list against them. Returns whether any edge state changed.
+    fn edge_refresh_dots(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
         let frozen = self.edge_frozen();
         let dots = self.edge_dots(cx);
         let listed = dots.iter().map(|dot| dot.id.clone()).collect::<Vec<_>>();
@@ -761,6 +768,7 @@ impl ChroShell {
                     .set_ui_value(model::slots_key(database), serde_json::to_value(&next).ok());
             }
             self.edge.slots = Some(next);
+            changed = true;
             cx.notify();
         }
         let results = crate::session_preferences::inbox_scope(&self.draft_ui_state)
@@ -775,18 +783,28 @@ impl ChroShell {
             .map(|dot| dot.id.clone())
             .collect::<Vec<_>>();
         if self.edge.panel != Panel::Unread {
-            self.edge.unread = waiting;
-            self.edge.unread_cursor = 0;
+            if self.edge.unread != waiting || self.edge.unread_cursor != 0 {
+                self.edge.unread = waiting;
+                self.edge.unread_cursor = 0;
+                changed = true;
+            }
         } else {
+            let before = self.edge.unread.len();
             self.edge.unread.retain(|id| listed.contains(id));
+            changed |= self.edge.unread.len() != before;
             for id in waiting {
                 if !self.edge.unread.contains(&id) {
                     self.edge.unread.push(id);
+                    changed = true;
                 }
             }
         }
-        self.edge.dots = dots;
-        self.edge.last_frozen = frozen;
+        if self.edge.dots != dots || self.edge.last_frozen != frozen {
+            self.edge.dots = dots;
+            self.edge.last_frozen = frozen;
+            changed = true;
+        }
+        changed
     }
 
     fn edge_request_preview(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -3149,32 +3167,17 @@ impl ChroShell {
                 (group, unfolded, tasks)
             })
             .collect::<Vec<_>>();
-        // The relation line, as on the left panel: one slice per list item
-        // (heading, row, fold), each covering the item from the previous
-        // item's bottom edge to the next one's top edge.
+        // Delegation lines and relation marks, as on the left panel.
         self.sync_relation_refs(cx);
-        let related = self.shown_relation_group(self.edge_hovered_task(), cx);
-        let mut branches = Vec::new();
-        for (group, _, tasks) in &sections {
-            branches.push(None);
-            branches.extend(tasks.iter().map(|task| {
-                related.contains(&task.id).then(|| {
-                    let depth = group
-                        .nesting
-                        .get(&task.id.to_string())
-                        .map_or(0, |n| n.depth);
-                    edge::style::list_lead_x(depth) - super::sidebar::CONNECTOR_MARKER_GAP
-                })
-            }));
-            if group.ids.len() > group.preview.len() {
-                branches.push(None);
-            }
-        }
-        let mut slices = crate::relation_connector::connector_rows(&branches).into_iter();
+        let relations = self.shown_relations(self.edge_hovered_task(), cx);
+        let selected = relations.as_ref().map(|relations| relations.session);
         let running = crate::session_relations::running_delegation_counts(
             self.sessions.read(cx).backend_tasks(),
             |task| self.session_activity(task, cx),
         );
+        self.edge
+            .list_trees
+            .resize_with(sections.len(), Default::default);
         let mut row_index = 0;
         for (group_index, (group, unfolded, tasks)) in sections.into_iter().enumerate() {
             let project = group.project.clone();
@@ -3229,11 +3232,6 @@ impl ChroShell {
                     .h(px(group.header.height()))
                     .flex_none()
                     .mt(px(heading_top))
-                    .children(edge_connector_slice(
-                        slices.next().flatten(),
-                        heading_top,
-                        group.header.height(),
-                    ))
                     .px(px(9.0))
                     .when(group_index == 0, |d| d.pr(px(38.0)))
                     .child(heading)
@@ -3266,6 +3264,23 @@ impl ChroShell {
                         )
                     }),
             );
+            // The list holds its rows while it is open, but one that is
+            // archived meanwhile leaves it, and a session can change hands.
+            let tree = &mut self.edge.list_trees[group_index];
+            DelegationTree::sync(
+                tree,
+                tasks.iter().map(|task| {
+                    Some(TreeRow {
+                        session: task.id,
+                        delegator: task.delegated_from_id,
+                        depth: group
+                            .nesting
+                            .get(&task.id.to_string())
+                            .map_or(0, |nesting| nesting.depth),
+                    })
+                }),
+            );
+            let tree = tree.clone();
             let first_row_offset = group.header.first_row_offset();
             for (in_group, task) in tasks.into_iter().enumerate() {
                 let id = task.id.to_string();
@@ -3414,11 +3429,15 @@ impl ChroShell {
                             .justify_end()
                             .child(trailing),
                     )
-                    .children(edge_connector_slice(
-                        slices.next().flatten(),
-                        row_top,
-                        edge::style::LIST_ROW_HEIGHT,
-                    ));
+                    .children(edge_delegation_lines(&tree, in_group, selected, row_top))
+                    .children(
+                        super::sidebar::relation_mark(
+                            relations.as_ref().and_then(|relations| {
+                                relations.counterparts.get(&task.id).copied()
+                            }),
+                        )
+                        .map(|mark| mark.left(px(edge::style::LIST_RELATION_MARK_X))),
+                    );
                 list =
                     list.child_with_paint_priority(gpui::transformed(row).record_border_box(), 1);
                 row_index += 1;
@@ -3430,11 +3449,6 @@ impl ChroShell {
                     div()
                         .pixel_snap_border()
                         .relative()
-                        .children(edge_connector_slice(
-                            slices.next().flatten(),
-                            0.0,
-                            edge::style::LIST_FOLD_HEIGHT,
-                        ))
                         .id(SharedString::from(format!("edge-unfold-{key}")))
                         .group(SharedString::from(format!("edge-unfold-{key}")))
                         .h(px(edge::style::LIST_FOLD_HEIGHT))
@@ -3485,26 +3499,30 @@ impl ChroShell {
     }
 }
 
-/// An edge-list item's slice of the relation line. The item sits `top` below
-/// the previous item's gap and is `height` tall; the slice spans from there to
-/// the next item's top edge, so neighboring slices meet.
-fn edge_connector_slice(
-    slice: Option<crate::relation_connector::ConnectorRow>,
+/// The delegation lines crossing an edge-list row. The row sits `top` below
+/// the previous item's gap; the slices span from there to the next item's top
+/// edge, so neighboring slices meet.
+fn edge_delegation_lines(
+    tree: &std::rc::Rc<DelegationTree>,
+    index: usize,
+    selected: Option<TaskId>,
     top: f32,
-    height: f32,
 ) -> Option<gpui::Canvas<()>> {
-    let slice = slice?;
+    let lines = super::sidebar::delegation_lines(
+        tree,
+        index,
+        selected,
+        edge::style::LIST_ROW_LEAD,
+        edge::style::list_lead_x,
+        move |_| top + edge::style::LIST_ROW_HEIGHT / 2.0,
+    )?;
     Some(
-        super::sidebar::relation_connector_slice(
-            slice,
-            edge::style::LIST_CONNECTOR_SPINE_X,
-            move |_| top + height / 2.0,
-        )
-        .absolute()
-        .left_0()
-        .right_0()
-        .top(px(-top))
-        .bottom(px(-edge::style::LIST_ROW_GAP)),
+        lines
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(-top))
+            .bottom(px(-edge::style::LIST_ROW_GAP)),
     )
 }
 
@@ -3679,6 +3697,108 @@ mod list_tests {
             })
         });
         assert_eq!(nesting(cx), vec![(delegator_id.to_string(), 0, 2, false)]);
+    }
+
+    /// Both session lists follow the hovered session while it relates to
+    /// another one, otherwise the session open in the window.
+    #[gpui::test]
+    fn the_lists_follow_the_hovered_session_that_has_relations(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        let project = open_fixture_project(&shell, cx);
+        let open = session(project, 31, "open", 1, TaskStatus::Completed);
+        let mut open_child = session(project, 32, "open child", 2, TaskStatus::Completed);
+        open_child.delegated_from_id = Some(open.id);
+        let hovered = session(project, 33, "hovered", 3, TaskStatus::Completed);
+        let mut hovered_child = session(project, 34, "hovered child", 4, TaskStatus::Completed);
+        hovered_child.delegated_from_id = Some(hovered.id);
+        let alone = session(project, 35, "alone", 5, TaskStatus::Completed);
+        let (open_id, hovered_id, alone_id) = (open.id, hovered.id, alone.id);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(vec![open, open_child, hovered, hovered_child, alone], cx)
+                });
+                let followed = |shell: &ChroShell, hovered, cx: &App| {
+                    shell
+                        .shown_relations(hovered, cx)
+                        .map(|relations| relations.session)
+                };
+                assert_eq!(followed(shell, Some(alone_id), cx), None);
+                shell.session_ui.active_task = Some(open_id);
+                assert_eq!(followed(shell, None, cx), Some(open_id));
+                assert_eq!(followed(shell, Some(hovered_id), cx), Some(hovered_id));
+                assert_eq!(followed(shell, Some(alone_id), cx), Some(open_id));
+            })
+        });
+    }
+
+    /// The open list keeps its rows' places. A delegator archived meanwhile
+    /// leaves it, and the session it delegated is not joined to the row that
+    /// is now above.
+    #[gpui::test]
+    fn a_delegator_archived_under_the_open_list_takes_its_line_along(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::relation_connector::RailShape;
+
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_edge_window(clock, cx);
+        let cx = &mut window_cx;
+        let project = open_fixture_project(&shell, cx);
+        let above = session(project, 41, "A", 1, TaskStatus::Completed);
+        let mut delegator = session(project, 42, "B", 2, TaskStatus::Completed);
+        let mut delegated = session(project, 43, "C", 3, TaskStatus::Completed);
+        delegated.delegated_from_id = Some(delegator.id);
+        let list = |tasks: Vec<backend_protocol::Task>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell
+                        .sessions
+                        .update(cx, |sessions, cx| sessions.list_tasks(tasks, cx));
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        let shapes = |rows: usize, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let tree = shell.read(cx).edge.list_trees[0].clone();
+                (0..rows)
+                    .map(|index| {
+                        tree.slices(index, None, usize::MAX)
+                            .into_iter()
+                            .map(|slice| slice.shape)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        list(
+            vec![above.clone(), delegator.clone(), delegated.clone()],
+            cx,
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.edge.held_list = None;
+                shell.edge.open_panel(Panel::List { held: true });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shapes(3, cx),
+            [vec![], vec![RailShape::Start], vec![RailShape::End]]
+        );
+
+        delegator.archived_at = Some(chrono::Utc::now());
+        list(vec![above, delegator, delegated.clone()], cx);
+        cx.update(|_, cx| {
+            let held = shell.read(cx).edge.held_list.as_ref().expect("still open");
+            assert_eq!(held[0].nesting[&delegated.id.to_string()].depth, 1);
+        });
+        assert_eq!(shapes(3, cx), [vec![], vec![], vec![]]);
     }
 
     /// The customize popover floats over the list's rows: a click on one of

@@ -176,7 +176,15 @@ impl Clock for WorkerClock {
         chrono::Utc::now().timestamp_millis()
     }
     fn sleep_until(&self, deadline: Tick) -> HostFuture<()> {
-        self.proxy.run(move |host| host.sleep_until(deadline))
+        // The UI clock can stand still during a capture while the worker
+        // keeps time. Translate the remaining delay when the UI takes the
+        // job, so time in the queue counts towards the deadline too.
+        let (tick, origin) = (self.tick, self.origin);
+        self.proxy.run(move |host| {
+            let worker_now = tick.saturating_add(origin.elapsed());
+            let remaining = deadline.saturating_duration_since(worker_now);
+            host.sleep_until(host.monotonic().saturating_add(remaining))
+        })
     }
     fn environment(&self) -> Environment {
         self.environment.clone()
@@ -281,6 +289,37 @@ fn launch_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_timer_uses_remaining_time_when_the_host_clock_stands_still() {
+        use std::time::Duration;
+
+        let mut runtime = rt::testing::TestRuntime::new();
+        let host = Rc::new(crate::shell::test_host::TestHost::new(
+            runtime.clock.clone(),
+        ));
+        let (jobs, mut requests) = mpsc::channel::<Job>(1);
+        let worker = WorkerClock {
+            proxy: Proxy(jobs),
+            origin: Instant::now() - Duration::from_secs(120),
+            tick: host.monotonic(),
+            environment: host.environment(),
+        };
+        rt::spawn(async move {
+            let job = requests.next().await.unwrap();
+            job(host).await;
+        });
+        let delay = Duration::from_secs(2);
+        let timer = rt::spawn(worker.sleep_until(worker.monotonic().saturating_add(delay)));
+        runtime.settle();
+        assert!(!timer.is_finished());
+        runtime.advance(delay);
+        assert!(
+            timer.is_finished(),
+            "worker uptime must not extend the sleep"
+        );
+        runtime.pool.run_until(timer).unwrap().unwrap();
+    }
 
     #[test]
     fn conversation_projection_finishes_while_the_ui_executor_is_not_polled() {

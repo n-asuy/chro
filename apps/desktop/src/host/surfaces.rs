@@ -159,11 +159,15 @@ fn resolve_resource(kind: SurfaceKind, resource: &str, origin: Option<&str>) -> 
             }
             config.to_string()
         }
-        SurfaceKind::Html
-        | SurfaceKind::Pdf
-        | SurfaceKind::Video
-        | SurfaceKind::Audio
-        | SurfaceKind::Excalidraw => {
+        // Native previews install their own IPC scripts. Ask for a document
+        // without the scripts the server appends for embedded frames.
+        SurfaceKind::Html => absolute(resource, origin)
+            .map(|url| {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                format!("{url}{separator}preview_bridge=native")
+            })
+            .unwrap_or_else(|| resource.to_owned()),
+        SurfaceKind::Pdf | SurfaceKind::Video | SurfaceKind::Audio | SurfaceKind::Excalidraw => {
             absolute(resource, origin).unwrap_or_else(|| resource.to_owned())
         }
     }
@@ -618,7 +622,11 @@ mod tests {
                 "/rpc/assets/a/index.html?_r=2",
                 origin.as_deref()
             ),
-            "http://127.0.0.1:4310/rpc/assets/a/index.html?_r=2"
+            "http://127.0.0.1:4310/rpc/assets/a/index.html?_r=2&preview_bridge=native"
+        );
+        assert_eq!(
+            resolve_resource(SurfaceKind::Html, "/rpc/assets/map.svg", origin.as_deref()),
+            "http://127.0.0.1:4310/rpc/assets/map.svg?preview_bridge=native"
         );
         assert_eq!(
             resolve_resource(

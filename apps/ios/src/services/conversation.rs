@@ -19,7 +19,7 @@ pub mod wire;
 pub use model::*;
 
 use super::checkout::PanelCalls;
-use super::{stream_frame, Client};
+use super::{run_on, stream_frame, Client};
 use crate::api::ApiError;
 use backend_protocol::{PatchDocument, StreamFrame};
 use futures::future::join_all;
@@ -168,17 +168,13 @@ impl ConversationService {
             workspace: (!is_scratch).then_some(ForkWorkspace::Same),
         });
         let calls = self.calls.clone();
-        let task = self
-            .client
-            .runtime()
-            .spawn(async move { calls.json::<Value>(request).await });
+        let fork = run_on(self.client.runtime(), async move {
+            calls.json::<Value>(request).await
+        });
         async move {
             let unreadable =
                 || ApiError::new(ErrorCode::Internal, "Could not continue in a new session");
-            let forked = task
-                .await
-                .expect("link tasks do not panic")
-                .map_err(|_| unreadable())?;
+            let forked = fork.await.map_err(|_| unreadable())?;
             forked["task"]["id"]
                 .as_str()
                 .map(str::to_owned)
@@ -228,11 +224,9 @@ impl ConversationService {
         request: RawRequest,
     ) -> impl Future<Output = Result<(), ApiError>> + 'static {
         let calls = self.calls.clone();
-        let task = self
-            .client
-            .runtime()
-            .spawn(async move { calls.send(request).await.map(|_| ()) });
-        async move { task.await.expect("link tasks do not panic") }
+        run_on(self.client.runtime(), async move {
+            calls.send(request).await.map(|_| ())
+        })
     }
 
     /// Aborts the rebase or merge the run's conflict stopped.

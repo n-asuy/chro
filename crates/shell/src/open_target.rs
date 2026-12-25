@@ -71,11 +71,40 @@ pub fn text_head(bytes: &[u8]) -> bool {
 /// Formats chro has no viewer for. Listed so they are handed to their own
 /// app without first being read as text; anything else unknown is tried as
 /// text. XLSX is absent: the shared file viewer reads workbooks as tables.
-const EXTERNAL_EXTENSIONS: &[&str] = &[
+const EXTERNAL_DOCUMENTS: &[&str] = &[
     "doc", "docx", "xls", "ppt", "pptx", "key", "numbers", "pages", "odt", "ods", "odp", "rtf",
+];
+const EXTERNAL_EXTENSIONS: &[&str] = &[
     "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "dmg", "pkg", "app", "exe", "msi", "psd",
     "ai", "sketch", "fig",
 ];
+
+/// Only these document formats can open without a separate external-open step.
+pub fn is_external_document(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            EXTERNAL_DOCUMENTS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        })
+}
+
+pub(crate) fn external_conversation_document(
+    probe: &backend_protocol::PathProbe,
+) -> Option<ui_core::host::ExternalTarget> {
+    if !probe.exists || probe.kind.as_deref() != Some("file") {
+        return None;
+    }
+    let path = probe.absolute_path.as_deref()?;
+    if !is_external_document(std::path::Path::new(path)) {
+        return None;
+    }
+    Some(ui_core::host::ExternalTarget::WorkspaceDocument {
+        server_path: path.to_owned(),
+        root: probe.root.clone()?,
+    })
+}
 
 /// One way of looking at a file in the side panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +162,9 @@ pub fn panel_kind_for_name(path: &str) -> Option<PanelKind> {
         .to_ascii_lowercase();
     // Known binary containers skip the head read; printable headers do not
     // make them text. XLSX has a shared table viewer, legacy XLS does not.
-    if EXTERNAL_EXTENSIONS.contains(&extension.as_str()) {
+    if EXTERNAL_DOCUMENTS.contains(&extension.as_str())
+        || EXTERNAL_EXTENSIONS.contains(&extension.as_str())
+    {
         return None;
     }
     Some(match editor_view::detect_document_kind(path, false) {
@@ -213,6 +244,7 @@ mod tests {
             ("a.tsv", PanelKind::Table { xlsx: false }),
             ("a.xlsx", PanelKind::Table { xlsx: true }),
             ("a.html", PanelKind::Html),
+            ("map.svg", PanelKind::Html),
             ("a.png", PanelKind::Image),
             ("a.pdf", PanelKind::Pdf),
             ("a.mp4", PanelKind::Media),
@@ -322,6 +354,50 @@ mod tests {
         ] {
             assert_eq!(panel_kind_for_name(path), Some(kind), "{path}");
         }
+    }
+
+    #[test]
+    fn conversation_documents_require_a_verified_workspace_file() {
+        let mut probe = backend_protocol::PathProbe {
+            exists: true,
+            kind: Some("file".into()),
+            absolute_path: Some("/repo/提案.PPTX".into()),
+            root: Some("/repo".into()),
+            relative_path: Some("提案.PPTX".into()),
+            line: None,
+            column: None,
+        };
+        assert_eq!(
+            external_conversation_document(&probe),
+            Some(ui_core::host::ExternalTarget::WorkspaceDocument {
+                server_path: "/repo/提案.PPTX".into(),
+                root: "/repo".into(),
+            })
+        );
+        for path in [
+            "/repo/page.html",
+            "/repo/data.xlsx",
+            "/repo/setup.msi",
+            "/repo/report.PPTX.EXE",
+            "/repo/tool.APP",
+            "/repo/install.PKG",
+            "/repo/run.sh",
+            "/repo/run.command",
+            "/repo/run.ps1",
+            "/repo/run.bat",
+            "/repo/run.js",
+            "/repo/run.py",
+            "/repo/a.zip",
+        ] {
+            probe.absolute_path = Some(path.into());
+            assert_eq!(external_conversation_document(&probe), None);
+        }
+        probe.absolute_path = Some("/repo/提案.pptx".into());
+        probe.kind = Some("directory".into());
+        assert_eq!(external_conversation_document(&probe), None);
+        probe.kind = Some("file".into());
+        probe.root = None;
+        assert_eq!(external_conversation_document(&probe), None);
     }
 
     #[test]

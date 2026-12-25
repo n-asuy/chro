@@ -98,6 +98,8 @@ pub mod paths {
         format!("/rpc/automations/{id}/read")
     }
 
+    pub const PATH_INDEX_EVENTS: &str = "/rpc/path-index-events";
+
     pub fn project_tree(project_id: ProjectId) -> String {
         format!("/rpc/projects/{project_id}/tree")
     }

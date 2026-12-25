@@ -54,6 +54,15 @@ const PREVIEW_BRIDGE_SUFFIX: &str = concat!(
     "</script>\n"
 );
 
+/// Inline the SVG in an HTML document so the preview overlay has an HTML
+/// host and links, text and scripts share the preview's document. Without
+/// explicit dimensions the viewBox fits the viewport at its own aspect ratio.
+const SVG_PREVIEW_PREFIX: &str = r#"<!doctype html><meta charset="utf-8"><style>
+html,body{margin:0;height:100%}
+body>svg{display:block}
+body>svg[viewBox]:not([width]):not([height]){width:100%;height:100%}
+</style><body>"#;
+
 /// Whether a MIME type names an HTML document, ignoring parameters and case
 /// (`text/html; charset=utf-8`).
 fn is_html(mime_type: &str) -> bool {
@@ -160,8 +169,8 @@ pub(super) fn router() -> Router<AppState> {
     )
 }
 
-/// Serve an asset, appending the preview bridge when the request opted in and
-/// the file is an HTML document.
+/// Only a document preview may change the response. Images embedded in
+/// other documents and gallery thumbnails keep the original SVG bytes.
 pub(crate) async fn stream_asset_response(
     binary_file: WorkspaceBinaryFile,
     query: &AssetQuery,
@@ -177,17 +186,45 @@ pub(crate) async fn stream_asset_response(
             ))
             .map_err(|error| ApiError::Internal(error.to_string()));
     }
-    if query.wants_preview_bridge() && is_html(&binary_file.mime_type) {
-        return stream_with_suffix(binary_file, PREVIEW_BRIDGE_SUFFIX).await;
+    if query.wants_preview_bridge() {
+        if binary_file.mime_type == "image/svg+xml" {
+            return stream_svg_document(binary_file, PREVIEW_BRIDGE_SUFFIX).await;
+        }
+        if is_html(&binary_file.mime_type) {
+            return stream_preview(binary_file, "", PREVIEW_BRIDGE_SUFFIX).await;
+        }
     }
-    stream_binary_response(binary_file, ASSET_CACHE_CONTROL, request_headers).await
+    stream_scoped_binary(binary_file, query, ASSET_CACHE_CONTROL, request_headers).await
 }
 
-/// Stream the file followed by `suffix`. The suffix is a fixed-size tail, so
-/// the response keeps an exact `Content-Length` and stays streamed rather than
-/// buffering the document to concatenate it.
-async fn stream_with_suffix(
+/// Absolute paths outside registered roots arrive through a binary read.
+/// Only change the representation of the file already authorized by the
+/// caller. Its directory never becomes an asset root.
+pub(super) async fn stream_scoped_binary(
     binary_file: WorkspaceBinaryFile,
+    query: &AssetQuery,
+    cache_control: &'static str,
+    request_headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    if query.preview_bridge.as_deref() == Some("native") && binary_file.mime_type == "image/svg+xml"
+    {
+        return stream_svg_document(binary_file, "").await;
+    }
+    stream_binary_response(binary_file, cache_control, request_headers).await
+}
+
+async fn stream_svg_document(
+    mut binary_file: WorkspaceBinaryFile,
+    suffix: &'static str,
+) -> Result<Response, ApiError> {
+    binary_file.mime_type = "text/html; charset=utf-8".into();
+    stream_preview(binary_file, SVG_PREVIEW_PREFIX, suffix).await
+}
+
+/// Keep the exact length without buffering the document in memory.
+async fn stream_preview(
+    binary_file: WorkspaceBinaryFile,
+    prefix: &'static str,
     suffix: &'static str,
 ) -> Result<Response, ApiError> {
     let file = File::open(&binary_file.path)
@@ -198,14 +235,22 @@ async fn stream_with_suffix(
         .await
         .map_err(filesystem::FilesystemError::Io)?
         .len();
-    let tail =
-        stream::once(async move { Ok::<_, std::io::Error>(Bytes::from_static(suffix.as_bytes())) });
-    let body = Body::from_stream(ReaderStream::new(file).chain(tail));
+    let chunk = |text: &'static str| {
+        stream::once(async move { Ok::<_, std::io::Error>(Bytes::from_static(text.as_bytes())) })
+    };
+    let body = Body::from_stream(
+        chunk(prefix)
+            .chain(ReaderStream::new(file))
+            .chain(chunk(suffix)),
+    );
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, binary_file.mime_type)
-        .header(header::CONTENT_LENGTH, size + suffix.len() as u64)
+        .header(
+            header::CONTENT_LENGTH,
+            size + (prefix.len() + suffix.len()) as u64,
+        )
         .header(header::CACHE_CONTROL, ASSET_CACHE_CONTROL)
         .body(body)
         .map_err(|error| ApiError::Internal(format!("failed to build asset response: {error}")))
@@ -350,8 +395,43 @@ mod tests {
         assert_eq!(body_string(response).await, source);
     }
 
-    /// Only HTML is instrumented: appending a script to a stylesheet, image, or
-    /// Markdown file would corrupt it.
+    #[tokio::test]
+    async fn svg_is_a_document_only_for_previews_and_only_frames_need_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.svg");
+        let source = r#"<svg viewBox="0 0 8 4"><a href="note.md"><text>Go</text></a></svg>"#;
+        std::fs::write(&path, source).unwrap();
+        for mode in [None, Some("native"), Some("1")] {
+            let mut file = html_file(path.clone(), source.len() as u64);
+            file.relative_path = "map.svg".into();
+            file.mime_type = "image/svg+xml".into();
+            let response = stream_asset_response(file, &query(mode), &HeaderMap::new())
+                .await
+                .unwrap();
+            let (mime, expected) = match mode {
+                None => ("image/svg+xml", source.to_owned()),
+                Some(_) => {
+                    let tail = if mode == Some("1") {
+                        PREVIEW_BRIDGE_SUFFIX
+                    } else {
+                        ""
+                    };
+                    (
+                        "text/html; charset=utf-8",
+                        format!("{SVG_PREVIEW_PREFIX}{source}{tail}"),
+                    )
+                }
+            };
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                expected.len().to_string()
+            );
+            assert_eq!(body_string(response).await, expected);
+        }
+    }
+
+    /// Appending a script to a stylesheet or Markdown file would corrupt it.
     #[tokio::test]
     async fn non_html_is_served_verbatim_even_with_opt_in() {
         let dir = tempfile::tempdir().expect("temp dir");

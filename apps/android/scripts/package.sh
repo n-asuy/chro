@@ -4,7 +4,7 @@ set -euo pipefail
 source_dir=$(cd "$(dirname "$0")/.." && pwd)
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
 tools="$sdk/build-tools/35.0.0"
-jar="$sdk/platforms/android-35/android.jar"
+jar="$sdk/platforms/android-36/android.jar"
 out=$(mktemp -d "${TMPDIR:-/tmp}/chro-apk.XXXXXXXX")
 mkdir -p "$out/lib/arm64-v8a" "$out/classes"
 if [[ "${1:-}" == --test ]]; then

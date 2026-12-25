@@ -133,7 +133,12 @@ impl ImageScreen {
         let Load::Loaded((image, _)) = &self.image else {
             return;
         };
-        if let Some(task) = crate::bridge::image_viewer::present(&image.bytes, false, window, cx) {
+        let shown = crate::bridge::image_viewer::ViewerImage {
+            bytes: image.bytes.clone(),
+            name: Some(file_name(&self.location.path).to_owned()),
+        };
+        if let Some(task) = crate::bridge::image_viewer::present(vec![shown], 0, false, window, cx)
+        {
             task.detach();
             self.viewer_failed = false;
         } else {

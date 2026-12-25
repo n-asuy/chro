@@ -925,6 +925,12 @@ pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     },
     TypedRouteBinding {
         method: HttpMethod::Get,
+        path: "/rpc/path-index-events",
+        request_type: "()",
+        response_type: "NameIndexVersions",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Get,
         path: "/rpc/events",
         request_type: "()",
         response_type: "AppEventStream",
@@ -1080,7 +1086,7 @@ mod tests {
             .map(|route| (route.method, &route.path))
             .collect();
         assert_eq!(unique.len(), catalog.routes.len());
-        assert_eq!(catalog.routes.len(), 234);
+        assert_eq!(catalog.routes.len(), 235);
         assert!(catalog
             .route(HttpMethod::Get, "/health")
             .is_some_and(|route| route.response_body_type.as_deref() == Some("HealthResponse")));

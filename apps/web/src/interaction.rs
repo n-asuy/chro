@@ -285,9 +285,9 @@ impl Interaction for WebInteraction {
                     }),
             ),
             // Launching a native application is outside the browser.
-            ExternalTarget::Workspace { .. } | ExternalTarget::File { .. } => {
-                ready(Err(HostError::Unsupported))
-            }
+            ExternalTarget::Workspace { .. }
+            | ExternalTarget::WorkspaceDocument { .. }
+            | ExternalTarget::File { .. } => ready(Err(HostError::Unsupported)),
         }
     }
 }

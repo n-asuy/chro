@@ -1,7 +1,9 @@
-//! The app's root: pairing, host choice, connecting, or the workspace.
+//! The app's root: pairing, host choice, or the workspace of the active
+//! desktop, which stays on screen while its connection comes and goes.
 use crate::bridge::camera::{camera_access, CameraAccess, CameraPermission, QrScanner};
 use crate::launch::{LaunchOptions, Screen};
 use crate::screens::automations::AutomationsScreen;
+use crate::screens::connecting::{connecting_page, launch_mark, unreachable_page, Unreachable};
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::screens::home::launcher::{LauncherKind, ProjectLauncherScreen};
 use crate::screens::home::pickers::ModelSheet;
@@ -14,6 +16,7 @@ use crate::screens::sessions::palette::SearchPalette;
 use crate::screens::sessions::store::{self, ActiveWorkspace, Workspace};
 use crate::screens::system::SystemContext;
 use crate::services::cloud::KeepFresh;
+use crate::services::connection::Connection;
 use crate::services::conversation::ConversationService;
 use crate::services::pairing::{HostConnection, HostLinks, PairingError, PairingSource};
 use crate::shell::{
@@ -31,6 +34,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, IntoElement, SharedString,
     Task, WeakEntity, Window,
 };
+use mobile_link::client::LinkState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -41,8 +45,7 @@ type OnPaired = Box<dyn Fn(HostRecord, &mut Window, &mut App)>;
 pub enum Phase {
     Pairing,
     HostList,
-    /// The active desktop has not answered yet.
-    Connecting,
+    /// A desktop is active, whether or not it answers.
     Workspace,
 }
 
@@ -56,7 +59,8 @@ pub struct AppRoot {
     panels: Option<Rc<Panels>>,
     /// The `-ChroScreen` state is opened once, on the first connection.
     launch_applied: bool,
-    connection: HostConnection,
+    /// The active desktop's connection, shared with its workspace.
+    connection: Option<Entity<Connection>>,
     /// Pairing another desktop from the host list.
     adding_host: bool,
     pairing: Option<Entity<PairingScreen>>,
@@ -105,7 +109,7 @@ impl AppRoot {
             navigator: None,
             panels: None,
             launch_applied: false,
-            connection: HostConnection::Connecting,
+            connection: None,
             adding_host: false,
             pairing: None,
             link_code: None,
@@ -125,6 +129,9 @@ impl AppRoot {
             window: window.window_handle(),
         };
         root.watch_active(cx);
+        if let Some(connection) = &root.connection {
+            connection.update(cx, |connection, cx| connection.launch(cx));
+        }
         if let (Some(Screen::Session), Some(id)) =
             (options.screen, options.focused_session_id.clone())
         {
@@ -402,19 +409,17 @@ impl AppRoot {
                 Phase::HostList
             };
         }
-        match self.connection {
-            // A refusal shows over the workspace, which it keeps read-only.
-            HostConnection::Connected
-            | HostConnection::AuthFailed
-            | HostConnection::Incompatible => Phase::Workspace,
-            HostConnection::Connecting => Phase::Connecting,
-        }
+        Phase::Workspace
+    }
+
+    /// The active desktop's connection as the screens show it.
+    fn shown_connection(&self, cx: &App) -> Option<HostConnection> {
+        Some(self.connection.as_ref()?.read(cx).shown())
     }
 
     /// Follows the active link's state; on each connection, records the
     /// desktop's machine name on its row.
     fn watch_active(&mut self, cx: &mut Context<Self>) {
-        self.connection = HostConnection::Connecting;
         let root = cx.entity();
         self.panels = self.links.active().map(|active| {
             Panels::new(
@@ -435,15 +440,17 @@ impl AppRoot {
         let scale = self.options.motion_scale;
         let shell = self.shell.clone();
         let system = self.system();
-        self.navigator = self.links.active().map(|active| {
+        let opened = self.links.active().map(|active| {
             let client = active.client.clone();
-            let tabs: AnyView = cx
-                .new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, cx))
-                .into();
-            let navigator = cx.new(|_| Navigator::new(tabs, factory).with_motion_scale(scale));
+            let tabs = cx.new(|cx| WorkspaceRoot::new(root.clone(), client, shell, system, cx));
+            let connection = tabs.read(cx).workspace.read(cx).connection.clone();
+            cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+            let navigator =
+                cx.new(|_| Navigator::new(tabs.into(), factory).with_motion_scale(scale));
             cx.observe(&navigator, |_, _, cx| cx.notify()).detach();
-            navigator
+            (navigator, connection)
         });
+        (self.navigator, self.connection) = opened.unzip();
         *self.navigator_slot.borrow_mut() = self.navigator.as_ref().map(Entity::downgrade);
         if let (Some(panels), Some(navigator)) = (&self.panels, &self.navigator) {
             panels.set_navigator(navigator.downgrade());
@@ -452,9 +459,8 @@ impl AppRoot {
             let client = active.client.clone();
             let mut states = client.link().states();
             cx.spawn(async move |this, cx| loop {
-                let state = states.borrow_and_update().clone();
-                let connection = HostConnection::from_state(&state);
-                if connection == HostConnection::Connected {
+                let connected = *states.borrow_and_update() == LinkState::Connected;
+                if connected {
                     let status = client.request("status.get", serde_json::json!({})).await;
                     let machine = status
                         .ok()
@@ -468,10 +474,8 @@ impl AppRoot {
                 }
                 if this
                     .update(cx, |this, cx| {
-                        this.connection = connection;
                         cx.notify();
-                        if connection == HostConnection::Connected && this.pending_screen.is_some()
-                        {
+                        if connected && this.pending_screen.is_some() {
                             let window = this.window;
                             cx.defer(move |cx| {
                                 window
@@ -581,14 +585,18 @@ impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let insets = window.insets().effective();
-        if self.phase() == Phase::Workspace && self.connection == HostConnection::Connected {
+        let shown = self.shown_connection(cx);
+        if self.phase() == Phase::Workspace && shown == Some(HostConnection::Connected) {
             self.apply_launch_screen(window, cx);
         }
         let content = match (self.phase(), &self.navigator) {
             (Phase::Pairing, _) => self.pairing_screen(window, cx).into_any_element(),
             (Phase::HostList, _) => self.host_list(cx).into_any_element(),
+            (Phase::Workspace, Some(_)) if self.is_launching(cx) => {
+                launch_mark(cx).into_any_element()
+            }
             (Phase::Workspace, Some(navigator)) => navigator.clone().into_any_element(),
-            (Phase::Connecting | Phase::Workspace, _) => self.connecting(cx).into_any_element(),
+            (Phase::Workspace, None) => div().into_any_element(),
         };
         // The workspace's stack pads its own screens at the bottom: the root
         // tabs reach the window's edge, under their bar.
@@ -622,6 +630,12 @@ impl Render for AppRoot {
 }
 
 impl AppRoot {
+    fn is_launching(&self, cx: &App) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.read(cx).is_launching())
+    }
+
     /// The desktops this phone has paired with. Tap one to connect; + pairs another.
     fn host_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
@@ -698,57 +712,6 @@ impl AppRoot {
                     root.show_host_menu(host.clone(), cx);
                 }
             }))
-    }
-
-    /// While the active desktop has not answered: which one the phone is
-    /// trying, a retry that skips the wait, and the way to another desktop.
-    fn connecting(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette().clone();
-        let Some(active) = self.links.active() else {
-            return div();
-        };
-        let name = active.record.name.clone();
-        let endpoint = active.record.endpoint.to_string();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(28.))
-            .child(fluid_ui::spinner::spinner(p.primary, 24.))
-            .child(
-                div()
-                    .pt(px(14.))
-                    .text_style(TextStyle::new(16.).weight(500.))
-                    .child(format!("Connecting to {name}…")),
-            )
-            .child(div().pt(px(6.)).text_style(TextStyle::new(14.)).text_color(p.t300).child(endpoint))
-            .child(
-                div()
-                    .pt(px(12.))
-                    .text_center()
-                    .text_style(TextStyle::new(14.).line_height(1.5))
-                    .text_color(p.t300)
-                    .child("Check that Chro is running on the desktop and that this phone can reach it."),
-            )
-            .child(
-                div()
-                    .pt(px(22.))
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        BigButton::new("retry", "Retry")
-                            .on_click(cx.listener(|root, _, _, cx| root.reconnect(cx))),
-                    )
-                    .child(
-                        BigButton::new("desktops", "Desktops")
-                            .outline()
-                            .on_click(cx.listener(|root, _, _, cx| root.activate(None, cx))),
-                    ),
-            )
     }
 }
 
@@ -1424,6 +1387,8 @@ impl WorkspaceRoot {
         });
         cx.set_global(ActiveWorkspace(workspace.downgrade()));
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        let connection = workspace.read(cx).connection.clone();
+        cx.observe(&connection, |_, _, cx| cx.notify()).detach();
         let list = cx.new(|cx| SessionListScreen::new(workspace.clone(), cx));
         Self {
             root,
@@ -1657,12 +1622,8 @@ impl WorkspaceRoot {
     /// Tells the root which colour is above this screen: the Inbox's
     /// grouped grey, or the page background of the other tabs, onboarding and
     /// the first-launch page.
-    fn report_edge(&self, refused: bool, cx: &mut Context<Self>) {
+    fn report_edge(&self, shows_tabs: bool, cx: &mut Context<Self>) {
         let p = cx.palette();
-        let shows_tabs = match self.onboarding {
-            Onboarding::Complete => true,
-            _ => refused,
-        };
         let workspace = self.workspace.read(cx);
         let has_project = !(workspace.is_loaded() && workspace.projects().open_projects.is_empty());
         let edge = match workspace.tab() {
@@ -1678,6 +1639,30 @@ impl WorkspaceRoot {
                     cx.notify();
                 })
             });
+        }
+    }
+
+    /// The active desktop as its Can't reach page names it, and the ways on.
+    fn unreachable(&self, host: &HostRecord, cx: &mut Context<Self>) -> Unreachable {
+        // The stored row learns the machine's name on connecting.
+        let hosts = self.root.read(cx).links.hosts();
+        let host = hosts.iter().find(|h| h.id == host.id).unwrap_or(host);
+        let connection = self.workspace.read(cx).connection.clone();
+        let (retried, toggled) = (connection.clone(), connection.clone());
+        let root = self.root.downgrade();
+        Unreachable {
+            name: host.display_name().to_owned(),
+            address: format!("{}:{}", host.endpoint.host, host.endpoint.port),
+            details: connection.read(cx).details().cloned(),
+            on_retry: Box::new(move |_, _, cx| {
+                retried.update(cx, |connection, cx| connection.retry(cx))
+            }),
+            on_desktops: Box::new(move |_, _, cx| {
+                root.update(cx, |root, cx| root.activate(None, cx)).ok();
+            }),
+            on_details: Box::new(move |_, _, cx| {
+                toggled.update(cx, |connection, cx| connection.toggle_details(cx))
+            }),
         }
     }
 
@@ -1732,7 +1717,7 @@ impl Render for WorkspaceRoot {
             };
             (
                 active.record.clone(),
-                root.connection,
+                self.workspace.read(cx).connection.read(cx).shown(),
                 root.navigator.as_ref().map(Entity::downgrade),
             )
         };
@@ -1741,16 +1726,30 @@ impl Render for WorkspaceRoot {
         }
         self.check_onboarding(connection, cx);
         let refused = connection.is_refused();
-        self.report_edge(refused, cx);
+        let unreachable = connection == HostConnection::Unreachable;
+        let set_up = matches!(self.onboarding, Onboarding::Complete);
+        let is_loaded = self.workspace.read(cx).is_loaded();
+        // A refusal shows over the workspace, which it keeps read-only.
+        let shows_tabs = refused || (set_up && is_loaded && !unreachable);
+        self.report_edge(shows_tabs, cx);
         // Pages without the tab bar end above the home indicator and the keyboard.
         let bottom = window.insets().effective().bottom;
         let page = |content: AnyElement| div().size_full().pb(bottom).child(content);
         let mut bar = None;
         let body = match &self.onboarding {
+            _ if unreachable => {
+                let tab = self.workspace.read(cx).tab();
+                bar = Some(self.tab_bar(tab, window, cx));
+                let desktop = self.unreachable(&record, cx);
+                div()
+                    .size_full()
+                    .child(unreachable_page(tab, desktop, window, cx))
+            }
             Onboarding::Needed(flow) if !refused => page(flow.clone().into_any_element()),
-            // A refusal shows over the workspace, which it keeps read-only.
-            Onboarding::Unknown | Onboarding::Checking { .. } if !refused => {
-                div().size_full().bg(p.bg)
+            _ if !shows_tabs => {
+                let tab = self.workspace.read(cx).tab();
+                bar = Some(self.tab_bar(tab, window, cx));
+                div().size_full().child(connecting_page(tab, window, cx))
             }
             _ => {
                 self.apply_launch_screen(window, cx);
@@ -2165,5 +2164,131 @@ mod tests {
             assert!(screen.shows_code_field());
             assert!(screen.scanner.is_none());
         });
+    }
+
+    /// The app with one paired desktop, `desk`, launched just now.
+    fn paired_app<'a>(
+        desk: &mobile_link::client::testing::FakeDesk,
+        runtime: &tokio::runtime::Runtime,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut VisualTestContext) {
+        use crate::store::{Defaults, TokenStore};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, true, cx);
+        });
+        let defaults = Arc::new(MemoryDefaults::default());
+        let hosts = Arc::new(crate::store::HostStore::new(defaults.clone()));
+        hosts.upsert(HostRecord {
+            id: "desk".into(),
+            name: "Host 1".into(),
+            endpoint: desk.offer().endpoint.clone(),
+            public_key_b64: STANDARD.encode(desk.public_key()),
+            last_connected: None,
+            machine_name: Some("Studio".into()),
+        });
+        let tokens = Arc::new(MemoryTokenStore::default());
+        tokens
+            .set_token(&desk.offer().device_token, "desk")
+            .expect("the token is kept");
+        defaults.set_string(crate::services::pairing::ACTIVE_HOST_KEY, Some("desk"));
+        let links = HostLinks::new(
+            hosts,
+            tokens,
+            defaults,
+            Arc::new(desk.clone()),
+            LinkTiming::default(),
+            runtime.handle().clone(),
+        );
+        cx.add_window_view(|window, cx| AppRoot::new(links, LaunchOptions::default(), window, cx))
+    }
+
+    #[gpui::test]
+    fn a_launch_shows_the_mark_then_the_outline_and_says_unreachable_only_after_the_grace(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::services::connection::{BLIP, GRACE};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let _entered = runtime.enter();
+        let desk = mobile_link::client::testing::FakeDesk::new();
+        desk.refuse_next(usize::MAX);
+        let (root, cx) = paired_app(&desk, &runtime, cx);
+        let on_screen = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            [
+                "launch-mark",
+                "connecting-label",
+                "placeholder-rows",
+                "unreachable",
+                "unreachable-attempt",
+            ]
+            .into_iter()
+            .filter(|name| cx.debug_bounds(name).is_some())
+            .collect::<Vec<_>>()
+        };
+        root.read_with(cx, |root, _| assert_eq!(root.phase(), Phase::Workspace));
+        assert_eq!(on_screen(cx), ["launch-mark"]);
+
+        cx.executor().advance_clock(BLIP);
+        assert_eq!(on_screen(cx), ["connecting-label", "placeholder-rows"]);
+
+        cx.executor().advance_clock(GRACE);
+        assert_eq!(on_screen(cx), ["connecting-label", "unreachable"]);
+
+        let tap = |name: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(name).expect("it is on screen");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        };
+        tap("unreachable-details", cx);
+        assert_eq!(
+            on_screen(cx),
+            ["connecting-label", "unreachable", "unreachable-attempt"]
+        );
+        tap("unreachable-details", cx);
+        assert_eq!(on_screen(cx), ["connecting-label", "unreachable"]);
+
+        // The desktop is back: the next try connects and the page leaves by itself.
+        desk.refuse_next(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while on_screen(cx).contains(&"unreachable") {
+            assert!(std::time::Instant::now() < deadline, "never reconnected");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.shown_connection(cx), Some(HostConnection::Connected))
+        });
+    }
+
+    #[gpui::test]
+    fn the_unreachable_page_leads_to_the_desktops(cx: &mut TestAppContext) {
+        use crate::services::connection::GRACE;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let _entered = runtime.enter();
+        let desk = mobile_link::client::testing::FakeDesk::new();
+        desk.refuse_next(usize::MAX);
+        let (root, cx) = paired_app(&desk, &runtime, cx);
+        cx.executor().advance_clock(GRACE);
+        cx.run_until_parked();
+        let retry = cx.debug_bounds("unreachable-retry").expect("Try again");
+        cx.simulate_click(retry.center(), gpui::Modifiers::none());
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.shown_connection(cx), Some(HostConnection::Connecting))
+        });
+        cx.executor().advance_clock(GRACE);
+        cx.run_until_parked();
+        let desktops = cx.debug_bounds("unreachable-desktops").expect("Desktops");
+        cx.simulate_click(desktops.center(), gpui::Modifiers::none());
+        root.read_with(cx, |root, _| assert_eq!(root.phase(), Phase::HostList));
     }
 }

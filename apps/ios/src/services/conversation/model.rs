@@ -127,24 +127,7 @@ impl QuestionOption {
     }
 }
 
-/// `label` without the recommendation mark agents append to it, and whether it
-/// carried one. The mark is "Recommended" (or "推奨") in half-width or
-/// full-width parentheses at the end.
-pub fn split_recommended(label: &str) -> (&str, bool) {
-    const MARKS: [&str; 2] = ["recommended", "推奨"];
-    let trimmed = label.trim();
-    let marked = trimmed
-        .strip_suffix([')', '）'])
-        .and_then(|rest| rest.rsplit_once(['(', '（']))
-        .filter(|(text, mark)| {
-            let mark = mark.trim().to_lowercase();
-            !text.trim().is_empty() && MARKS.contains(&mark.as_str())
-        });
-    match marked {
-        Some((text, _)) => (text.trim_end(), true),
-        None => (trimmed, false),
-    }
-}
+pub use backend_protocol::split_recommended;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -450,13 +433,13 @@ pub struct WaitingApproval {
 
 /// The time left before `timeout_at`, in whole minutes.
 pub fn time_left(timeout_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let minutes = (timeout_at - now).num_minutes();
-    match (minutes / 60, minutes % 60) {
-        _ if minutes < 1 => "<1 min left".to_owned(),
-        (0, minutes) => format!("{minutes} min left"),
-        (1, 0) => "60 min left".to_owned(),
-        (hours, 0) => format!("{hours} hr left"),
-        (hours, minutes) => format!("{hours} hr {minutes} min left"),
+    match backend_protocol::TimeLeft::until(timeout_at, now) {
+        backend_protocol::TimeLeft::UnderAMinute => "<1 min left".to_owned(),
+        backend_protocol::TimeLeft::Minutes(minutes) => format!("{minutes} min left"),
+        backend_protocol::TimeLeft::Hours(hours) => format!("{hours} hr left"),
+        backend_protocol::TimeLeft::HoursAndMinutes(hours, minutes) => {
+            format!("{hours} hr {minutes} min left")
+        }
     }
 }
 
@@ -866,45 +849,41 @@ impl SessionConversation {
         for (run, time) in &self.run_times {
             shown.run_times.entry(run.clone()).or_insert(*time);
         }
-        // The placeholders of a turn on its way belong to no run.
-        let kept: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|e| !e.run_id.is_empty())
-            .collect();
-        if shown.history == History::Loaded || kept.is_empty() {
+        if shown.history != History::Loaded && !self.entries.is_empty() {
+            // Only real runs survive a replay. None means still waiting, while
+            // an emptied Some means we already placed this whole replacement.
+            let mut replacements: HashMap<&str, Option<Vec<Entry>>> = self
+                .entries
+                .iter()
+                .filter(|e| !e.run_id.is_empty())
+                .map(|e| (e.run_id.as_str(), None))
+                .collect();
+            let mut new = Vec::new();
+            for entry in shown.entries {
+                if let Some(slot) = replacements.get_mut(entry.run_id.as_str()) {
+                    slot.get_or_insert_with(Vec::new).push(entry);
+                } else {
+                    new.push(entry);
+                }
+            }
+            let mut entries = Vec::with_capacity(self.entries.len() + new.len());
+            for entry in &self.entries {
+                match replacements.get_mut(entry.run_id.as_str()) {
+                    Some(Some(arrived)) => entries.append(arrived),
+                    Some(None) => entries.push(entry.clone()),
+                    None => {} // An old placeholder.
+                }
+            }
+            entries.append(&mut new);
+            shown.entries = entries;
+        }
+        if !shown.earlier_prompts.is_empty() {
+            let loaded: std::collections::HashSet<_> =
+                shown.entries.iter().map(|e| e.run_id.as_str()).collect();
             shown
                 .earlier_prompts
-                .retain(|p| !shown.entries.iter().any(|e| e.run_id == p.run_id));
-            return shown;
+                .retain(|p| !loaded.contains(p.run_id.as_str()));
         }
-        let kept_runs: std::collections::HashSet<&str> =
-            kept.iter().map(|e| e.run_id.as_str()).collect();
-        let mut placed = std::collections::HashSet::new();
-        let mut entries = Vec::new();
-        for entry in kept {
-            let arrived: Vec<&Entry> = shown
-                .entries
-                .iter()
-                .filter(|e| e.run_id == entry.run_id)
-                .collect();
-            if arrived.is_empty() {
-                entries.push(entry.clone());
-            } else if placed.insert(entry.run_id.clone()) {
-                entries.extend(arrived.into_iter().cloned());
-            }
-        }
-        entries.extend(
-            shown
-                .entries
-                .iter()
-                .filter(|e| !kept_runs.contains(e.run_id.as_str()))
-                .cloned(),
-        );
-        shown.entries = entries;
-        shown
-            .earlier_prompts
-            .retain(|p| !shown.entries.iter().any(|e| e.run_id == p.run_id));
         shown
     }
 }
@@ -1078,6 +1057,45 @@ mod tests {
         assert_eq!(ids, ["1", "2b", "3"]);
         incoming.history = History::Loaded;
         assert_eq!(shown.keeping_loaded_turns(incoming).entries.len(), 2);
+    }
+
+    #[test]
+    fn partial_replay_moves_replacements_once_and_keeps_unanswered_entries_in_order() {
+        let mut old = SessionConversation::new("s");
+        old.entries = vec![
+            entry("a", "r1", "old"),
+            entry("b", "r1", "old"),
+            entry("c", "r2", "keep"),
+            entry("d", "r2", "keep"),
+            entry("pending", "", "drop"),
+        ];
+        let mut incoming = SessionConversation::new("s");
+        incoming.entries = vec![
+            entry("x", "r3", "new"),
+            entry("a2", "r1", "replacement"),
+            entry("y", "", "pending"),
+            entry("b2", "r1", "second"),
+        ];
+        incoming.earlier_prompts = ["r1", "r2", "r3", "r4"]
+            .map(|run| EarlierPrompt {
+                run_id: run.into(),
+                prompt: run.into(),
+            })
+            .into();
+        let text = incoming.entries[1]
+            .kind
+            .assistant_content()
+            .unwrap()
+            .as_ptr();
+        let merged = old.keeping_loaded_turns(incoming);
+        let ids: Vec<_> = merged.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "b2", "c", "d", "x", "y"]);
+        assert_eq!(merged.earlier_prompts.len(), 1);
+        assert_eq!(merged.earlier_prompts[0].run_id, "r4");
+        assert_eq!(
+            merged.entries[0].kind.assistant_content().unwrap().as_ptr(),
+            text
+        );
     }
 
     #[test]

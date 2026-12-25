@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    hash::BuildHasher,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
@@ -156,6 +157,7 @@ impl Drop for AbortOnDrop {
 
 pub(crate) struct Root {
     index: Option<Arc<RepoIndex>>,
+    name_revision: u64,
     bytes: usize,
     watch: Watch,
     pub(crate) dirty: Dirty,
@@ -169,6 +171,7 @@ impl Root {
     fn new(listener: Option<AbortOnDrop>) -> Self {
         Self {
             index: None,
+            name_revision: 0,
             bytes: 0,
             watch: Watch::Starting,
             dirty: Dirty::default(),
@@ -222,6 +225,13 @@ pub(crate) struct Roots {
 }
 
 impl Roots {
+    // Opaque for this cache's lifetime, including eviction and re-entry.
+    // Never publish paths or make an unwatched, read-triggered walk feed itself.
+    fn version(&self, path: &Path, root: &Root) -> Option<(u64, u64)> {
+        (root.watch == Watch::Live && root.index.is_some())
+            .then(|| (self.map.hasher().hash_one(path), root.name_revision))
+    }
+
     fn touch(&mut self, repo: &Path) -> Option<&mut Root> {
         self.clock += 1;
         let clock = self.clock;
@@ -371,6 +381,15 @@ impl Shared {
         root.building = false;
         match outcome {
             Ok(Outcome::Built(index)) => {
+                if root
+                    .index
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(&old.names, &index.names))
+                {
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    root.name_revision = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 root.bytes = index.estimated_bytes();
                 root.index = Some(Arc::new(index));
                 roots.evict(self.limits, repo);
@@ -630,6 +649,28 @@ impl FileSearchCache {
         Arc::new(RepoIndex::new(Vec::new(), Arc::new(FileStats::new())))
     }
 
+    /// Pair the exact name lookup snapshot with its notification version.
+    pub async fn probe_index(&self, path: &Path) -> (Arc<RepoIndex>, Option<(u64, u64)>) {
+        let fallback = self.index(path).await;
+        let roots = self.shared.lock();
+        if let Some(root) = roots.map.get(path) {
+            if let Some(index) = &root.index {
+                return (index.clone(), roots.version(path, root));
+            }
+        }
+        (fallback, None)
+    }
+
+    /// Snapshot only resident indexes. Observing never starts or touches a walk.
+    pub fn name_versions(&self) -> HashMap<u64, u64> {
+        let roots = self.shared.lock();
+        roots
+            .map
+            .iter()
+            .filter_map(|(path, root)| roots.version(path, root))
+            .collect()
+    }
+
     /// Build the root's index ahead of its first request.
     pub fn warm(&self, repo_path: &Path) {
         self.shared.lookup(repo_path, true);
@@ -829,6 +870,9 @@ mod tests {
         let cache = cache_with(&feeds, Limits::default());
         assert!(resolves(&cache, dir.path(), "note").await);
 
+        let (_, before) = cache.probe_index(dir.path()).await;
+        let (id, version) = before.unwrap();
+        assert_eq!(cache.name_versions()[&id], version);
         write(dir.path(), "docs/other.md");
         publish(
             &feeds.feed(dir.path()),
@@ -843,6 +887,7 @@ mod tests {
         .expect("a warm root answers without waiting for its rebuild");
         assert!(crate::resolve_name_in_index(&served, "note").is_some());
         eventually_resolves(&cache, dir.path(), "other").await;
+        assert!(cache.name_versions()[&id] > version);
     }
 
     /// The first build of a root starts only once its watcher is live, so
@@ -1121,6 +1166,7 @@ mod tests {
         let feeds = Arc::new(Feeds::default());
         let cache = cache_with(&feeds, Limits::default());
         let generation = warmed(&cache, &dir).await;
+        let names = cache.name_versions();
         let mut updates = cache.subscribe_updates();
         updates.borrow_and_update();
 
@@ -1133,6 +1179,7 @@ mod tests {
 
         updates.changed().await.unwrap();
         assert_eq!(*updates.borrow_and_update(), generation + 1, "one build");
+        assert_eq!(cache.name_versions(), names, "history preserves names");
         let waited = Instant::now() - last_request;
         assert!(
             waited >= HISTORY_QUIET_PERIOD && waited < HISTORY_QUIET_PERIOD + secs(1),

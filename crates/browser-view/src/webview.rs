@@ -599,7 +599,20 @@ impl BrowserNativeView {
     }
 
     pub fn current_url(&self) -> Option<String> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        if let Some(webview) = &self.webview {
+            // Avoid wry 0.55.1's `url()` wrapper: `url_from_webview` calls
+            // `webview.URL().unwrap()` and `url_obj.absoluteString().unwrap()`,
+            // panicking when WKWebView has no URL yet (e.g. right after opening
+            // a browser tab or during a failed provisional load).
+            use wry::WebViewExtMacOS as _;
+            let native = webview.webview();
+            // SAFETY: wry created this WKWebView on the window's main thread.
+            let url = unsafe { native.URL() }?;
+            let absolute = url.absoluteString()?;
+            return Some(absolute.to_string());
+        }
+        #[cfg(target_os = "windows")]
         if let Some(webview) = &self.webview {
             return webview.url().ok();
         }

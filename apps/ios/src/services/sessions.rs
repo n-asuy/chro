@@ -7,7 +7,7 @@ use super::composer::{
 };
 use super::projects::ProjectsService;
 use super::ui_state::{SessionSortMode, UiStateService};
-use super::{decode_json, stream_frame, Client};
+use super::{decode_json, run_on, stream_frame, Client};
 use crate::api::{ApiCode, ApiError};
 use backend_protocol::{PatchDocument, StreamFrame};
 use chrono::{DateTime, Utc};
@@ -540,8 +540,7 @@ impl SessionsService {
         &self,
         future: impl Future<Output = T> + Send + 'static,
     ) -> impl Future<Output = T> + 'static {
-        let task = self.client.runtime().spawn(future);
-        async move { task.await.expect("session tasks do not panic") }
+        run_on(self.client.runtime(), future)
     }
 
     pub fn set_profile_agent(&self, agent: AgentKind) {

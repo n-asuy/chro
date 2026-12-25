@@ -483,6 +483,14 @@ impl Interaction for DesktopInteraction {
                         .map_err(HostError::Io)
                 })
             }
+            ExternalTarget::WorkspaceDocument { server_path, root } => off_thread(move || {
+                open_in::open_workspace_document(
+                    Path::new(&server_path),
+                    Path::new(&root),
+                    open_in::open_file_with_default_app,
+                )
+                .map_err(HostError::Io)
+            }),
             ExternalTarget::File {
                 server_path,
                 application: None,

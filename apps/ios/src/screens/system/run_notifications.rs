@@ -13,11 +13,24 @@
 //! - On iOS, leaving the app asks the system for background time, so the
 //!   desktop's link stays up (and runs ending meanwhile are announced) for as
 //!   long as iOS allows.
-use crate::bridge::notifications::{self, LocalNotification, NotificationPermission};
+//! - A session that waits on a question is announced with the question: its
+//!   title, `Question · N min left` and the question. A single question of
+//!   at most three short choices gets a button per choice and `Reply…`
+//!   (answered as Other) when the notification is pressed and held; the
+//!   answer goes to the desktop with the app in the background, and the
+//!   notification comes back if it could not be delivered.
+use crate::bridge::notifications::{
+    self, Actions, LocalNotification, NotificationPermission, Response,
+};
+use crate::services::conversation::{
+    time_left, AnswerPair, ApprovalResponse, ConversationService, PendingApproval, WaitingApproval,
+};
 use crate::services::sessions::SessionSummary;
 use crate::services::settings::DeviceSettings;
 use crate::shell::Route;
+use chrono::{DateTime, Utc};
 use gpui::{App, AppLifecyclePhase, Context, Global, Subscription};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -59,9 +72,107 @@ impl RunAlert {
             title: self.kind.title().to_owned(),
             body: self.body.clone(),
             thread: Some(self.project_id.clone()),
+            ..Default::default()
         }
     }
+
+    /// The notification of a session waiting on `waiting`: the session's
+    /// title, `Question · N min left`, the question; buttons when the
+    /// question can be answered from the notification. A tool approval keeps
+    /// the plain notification.
+    pub fn question(
+        &self,
+        waiting: &WaitingApproval,
+        now: DateTime<Utc>,
+    ) -> (LocalNotification, Option<AskedQuestion>) {
+        let PendingApproval::Question {
+            approval_id,
+            questions,
+        } = &waiting.approval
+        else {
+            return (self.notification(), None);
+        };
+        let Some(first) = questions.first() else {
+            return (self.notification(), None);
+        };
+        let kind = match questions.len() {
+            1 => "Question".to_owned(),
+            n => format!("{n} questions"),
+        };
+        let subtitle = match waiting.timeout_at {
+            Some(at) => format!("{kind} \u{b7} {}", time_left(at, now)),
+            None => kind,
+        };
+        let answerable = questions.len() == 1
+            && !first.multi_select
+            && (1..=MAX_CHOICES).contains(&first.options.len())
+            && first
+                .options
+                .iter()
+                .all(|o| o.description.chars().count() <= SHORT_DESCRIPTION);
+        let asked = answerable.then(|| AskedQuestion {
+            approval_id: approval_id.clone(),
+            question: first.question.clone(),
+            choices: first.options.iter().map(|o| o.label.clone()).collect(),
+        });
+        let notification = LocalNotification {
+            id: notification_id(&self.session_id),
+            title: self.body.clone(),
+            subtitle: Some(subtitle),
+            body: first.question.clone(),
+            thread: Some(self.project_id.clone()),
+            actions: asked.as_ref().map(|_| Actions {
+                choices: first
+                    .options
+                    .iter()
+                    .map(|o| o.shown().0.to_owned())
+                    .collect(),
+                reply: true,
+            }),
+        };
+        (notification, asked)
+    }
 }
+
+/// At most this many choices become buttons.
+pub const MAX_CHOICES: usize = 3;
+/// A choice whose description is longer needs reading on the screen.
+pub const SHORT_DESCRIPTION: usize = 40;
+
+/// A question a notification asks, kept to turn its buttons into an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskedQuestion {
+    pub approval_id: String,
+    pub question: String,
+    /// The labels as the agent wrote them: the answer sends one back verbatim.
+    pub choices: Vec<String>,
+}
+
+impl AskedQuestion {
+    /// The answer a button gives; Open answers nothing.
+    pub fn response(&self, response: &Response) -> Option<ApprovalResponse> {
+        let answer = match response {
+            Response::Open => return None,
+            Response::Choose(index) => self.choices.get(*index)?.clone(),
+            Response::Reply(text) => text.clone(),
+        };
+        Some(ApprovalResponse::Answered(vec![AnswerPair {
+            question: self.question.clone(),
+            answer,
+        }]))
+    }
+}
+
+/// The questions the shown notifications ask, by session, with what was
+/// posted (posted again when an answer could not be delivered), and how to
+/// answer them.
+#[derive(Clone)]
+struct AskedQuestions {
+    service: ConversationService,
+    asked: Rc<RefCell<HashMap<String, (AskedQuestion, LocalNotification)>>>,
+}
+
+impl Global for AskedQuestions {}
 
 pub fn notification_id(session_id: &str) -> String {
     format!("{ID_PREFIX}{session_id}")
@@ -187,19 +298,27 @@ pub struct RunNotifier {
     in_background: bool,
     asked_permission: bool,
     post: Post,
+    /// Reads what a waiting session asks; without it the plain notification is posted.
+    service: Option<ConversationService>,
     #[cfg(target_os = "ios")]
     background_time: Option<background::BackgroundTime>,
     _lifecycle: Subscription,
 }
 
 impl RunNotifier {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::with_post(
+    pub fn new(service: ConversationService, cx: &mut Context<Self>) -> Self {
+        let mut notifier = Self::with_post(
             Rc::new(|notification, cx: &mut App| {
                 notifications::post(notification, cx).detach();
             }),
             cx,
-        )
+        );
+        cx.set_global(AskedQuestions {
+            service: service.clone(),
+            asked: Rc::default(),
+        });
+        notifier.service = Some(service);
+        notifier
     }
 
     pub fn with_post(post: Post, cx: &mut Context<Self>) -> Self {
@@ -220,6 +339,7 @@ impl RunNotifier {
             in_background: false,
             asked_permission: false,
             post,
+            service: None,
             #[cfg(target_os = "ios")]
             background_time: None,
             _lifecycle: lifecycle,
@@ -248,8 +368,46 @@ impl RunNotifier {
             ask_permission_if_undetermined(cx);
         }
         for alert in self.tracker.observe(sessions, switches, self.in_background) {
-            (self.post)(alert.notification(), cx);
+            match (&self.service, alert.kind) {
+                (Some(service), RunAlertKind::InputNeeded) => {
+                    self.post_question(alert, service.waiting_approvals(), cx)
+                }
+                _ => (self.post)(alert.notification(), cx),
+            }
         }
+    }
+
+    /// Posts what the session asks once it is read; the plain notification
+    /// when it cannot be.
+    fn post_question(
+        &self,
+        alert: RunAlert,
+        approvals: impl std::future::Future<
+                Output = Result<HashMap<String, WaitingApproval>, crate::api::ApiError>,
+            > + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let post = self.post.clone();
+        cx.spawn(async move |_, cx| {
+            let waiting = approvals
+                .await
+                .ok()
+                .and_then(|mut all| all.remove(&alert.session_id));
+            cx.update(|cx| {
+                let Some(waiting) = waiting else {
+                    return post(alert.notification(), cx);
+                };
+                let (notification, asked) = alert.question(&waiting, Utc::now());
+                if let (Some(asked), Some(known)) = (asked, cx.try_global::<AskedQuestions>()) {
+                    known
+                        .asked
+                        .borrow_mut()
+                        .insert(alert.session_id.clone(), (asked, notification.clone()));
+                }
+                post(notification, cx);
+            })
+        })
+        .detach();
     }
 }
 
@@ -276,10 +434,13 @@ fn open_tapped_sessions(cx: &mut App) {
         return;
     }
     cx.set_global(TapsInstalled);
-    notifications::on_open(cx, |id, cx| {
+    notifications::on_open(cx, |id, response, cx| {
         let Some(session_id) = session_of(&id).map(str::to_owned) else {
             return;
         };
+        if response != Response::Open {
+            return answer(session_id, &response, cx);
+        }
         let Some(workspace) = crate::screens::sessions::store::active(cx) else {
             return;
         };
@@ -303,6 +464,36 @@ fn open_tapped_sessions(cx: &mut App) {
             })
             .ok();
     });
+}
+
+/// Sends the answer a notification's button gave; the notification comes
+/// back when it does not reach the desktop.
+fn answer(session_id: String, response: &Response, cx: &mut App) {
+    let Some(known) = cx.try_global::<AskedQuestions>().cloned() else {
+        return;
+    };
+    let Some((asked, notification)) = known.asked.borrow().get(&session_id).cloned() else {
+        return;
+    };
+    let Some(answer) = asked.response(response) else {
+        return;
+    };
+    let sent = known.service.respond(&asked.approval_id, &answer);
+    #[cfg(target_os = "ios")]
+    let background_time = background::BackgroundTime::begin();
+    cx.spawn(async move |cx| {
+        let delivered = sent.await.is_ok();
+        cx.update(|cx| {
+            if delivered {
+                known.asked.borrow_mut().remove(&session_id);
+            } else {
+                notifications::post(notification, cx).detach();
+            }
+        });
+        #[cfg(target_os = "ios")]
+        drop(background_time);
+    })
+    .detach();
 }
 
 #[cfg(target_os = "ios")]
@@ -435,6 +626,7 @@ mod tests {
                 title: "Task complete".into(),
                 body: "Session b".into(),
                 thread: Some("p1".into()),
+                ..Default::default()
             }
         );
     }
@@ -505,6 +697,110 @@ mod tests {
         );
         device.set_switch(DeviceSettings::NOTIFICATIONS_ENABLED, false);
         assert_eq!(AlertSwitches::read(&device), AlertSwitches::OFF);
+    }
+
+    fn waiting(options: &[(&str, &str)], questions: usize, multi: bool) -> WaitingApproval {
+        use crate::services::conversation::{Question, QuestionOption};
+        let question = |n: usize| Question {
+            question: format!("How should the run go on? {n}"),
+            header: "Space".into(),
+            options: options
+                .iter()
+                .map(|(label, description)| QuestionOption {
+                    label: (*label).into(),
+                    description: (*description).into(),
+                })
+                .collect(),
+            multi_select: multi,
+        };
+        WaitingApproval {
+            approval: PendingApproval::Question {
+                approval_id: "ap-1".into(),
+                questions: (1..=questions).map(question).collect(),
+            },
+            timeout_at: Some(Utc.with_ymd_and_hms(2026, 12, 23, 19, 49, 0).unwrap()),
+        }
+    }
+
+    fn waiting_alert() -> RunAlert {
+        RunAlert {
+            kind: RunAlertKind::InputNeeded,
+            session_id: "s1".into(),
+            project_id: "p1".into(),
+            body: "Continue the untested web checks".into(),
+        }
+    }
+
+    #[test]
+    fn a_question_is_announced_with_its_time_left_and_its_choices_as_buttons() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 18, 52, 0).unwrap();
+        let (notification, asked) = waiting_alert().question(
+            &waiting(
+                &[
+                    ("Continue with light evidence (Recommended)", ""),
+                    ("Wait for space", ""),
+                ],
+                1,
+                false,
+            ),
+            now,
+        );
+        assert_eq!(notification.title, "Continue the untested web checks");
+        assert_eq!(
+            notification.subtitle.as_deref(),
+            Some("Question \u{b7} 57 min left")
+        );
+        assert_eq!(notification.body, "How should the run go on? 1");
+        assert_eq!(
+            notification.actions,
+            Some(Actions {
+                choices: vec![
+                    "Continue with light evidence".into(),
+                    "Wait for space".into()
+                ],
+                reply: true,
+            })
+        );
+        let asked = asked.unwrap();
+        assert_eq!(
+            asked.response(&Response::Choose(0)),
+            Some(ApprovalResponse::Answered(vec![AnswerPair {
+                question: "How should the run go on? 1".into(),
+                answer: "Continue with light evidence (Recommended)".into(),
+            }])),
+            "the label goes back as the agent wrote it"
+        );
+        assert_eq!(
+            asked.response(&Response::Reply("Free up space first".into())),
+            Some(ApprovalResponse::Answered(vec![AnswerPair {
+                question: "How should the run go on? 1".into(),
+                answer: "Free up space first".into(),
+            }]))
+        );
+        assert_eq!(asked.response(&Response::Open), None);
+        assert_eq!(asked.response(&Response::Choose(5)), None);
+    }
+
+    #[test]
+    fn questions_that_need_the_screen_are_announced_without_buttons() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 18, 52, 0).unwrap();
+        let long = "Opens a Chrome profile so you sign in yourself; work continues after login.";
+        let cases = [
+            waiting(&[("a", ""), ("b", ""), ("c", ""), ("d", "")], 1, false),
+            waiting(&[("a", long), ("b", "")], 1, false),
+            waiting(&[("a", ""), ("b", "")], 1, true),
+            waiting(&[("a", ""), ("b", "")], 3, false),
+        ];
+        for case in &cases {
+            let (notification, asked) = waiting_alert().question(case, now);
+            assert_eq!(notification.actions, None);
+            assert_eq!(asked, None);
+        }
+        let (several, _) = waiting_alert().question(&cases[3], now);
+        assert_eq!(
+            several.subtitle.as_deref(),
+            Some("3 questions \u{b7} 57 min left")
+        );
     }
 
     #[test]

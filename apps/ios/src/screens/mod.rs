@@ -1,5 +1,6 @@
 //! The app's screens, one module per area of the app.
 pub mod automations;
+pub mod connecting;
 pub mod diff;
 pub mod dock;
 pub mod editor;

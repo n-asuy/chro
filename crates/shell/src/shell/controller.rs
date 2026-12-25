@@ -915,6 +915,7 @@ impl ChroShell {
             sidebar_rows_fingerprint: Cell::new(None),
             sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
             sidebar_row_ancestry: RefCell::default(),
+            sidebar_delegation_tree: RefCell::default(),
             sidebar_visible_tasks: session::TaskListMemo::default(),
             sidebar_sorted_tasks: session::TaskListMemo::default(),
             sessions,
@@ -1243,12 +1244,23 @@ impl ChroShell {
         failed: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let opened = self
-            .host
-            .open_external(ui_core::host::ExternalTarget::File {
+        self.open_external_file(
+            ui_core::host::ExternalTarget::File {
                 server_path: path,
                 application: None,
-            });
+            },
+            failed,
+            cx,
+        );
+    }
+
+    fn open_external_file(
+        &self,
+        target: ui_core::host::ExternalTarget,
+        failed: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self.host.open_external(target);
         cx.spawn(async move |shell, cx| {
             if let Err(error) = opened.await {
                 let _ = shell.update(cx, |shell, cx| failed(shell, error.to_string(), cx));
@@ -3813,7 +3825,6 @@ impl ChroShell {
         }
         let system_path = std::path::Path::new(&path);
         if system_path.is_absolute() {
-            // A folder opens in the file manager; anything else opens as a file.
             let scope = task_run_id
                 .and_then(|run| self.run_by_id(run, cx).map(|run| run.task_id))
                 .map(backend_protocol::PathProbeScope::Task)
@@ -3824,18 +3835,27 @@ impl ChroShell {
             if let (Some(scope), Some(backend)) = (scope, self.backend()) {
                 let probe_path = path.clone();
                 cx.spawn(async move |shell, cx| {
-                    let directory = backend
+                    let probe = backend
                         .probe_workspace_paths(scope, vec![probe_path.clone()])
                         .await
                         .ok()
-                        .and_then(|probes| probes.results.into_iter().next())
-                        .is_some_and(|probe| probe.kind.as_deref() == Some("directory"));
+                        .and_then(|probes| probes.results.into_iter().next());
                     let _ = shell.update(cx, |shell, cx| {
-                        if directory {
+                        if probe.as_ref().and_then(|p| p.kind.as_deref()) == Some("directory") {
                             shell.open_in_application(
                                 probe_path,
                                 crate::open_in::OpenInAppId::FileManager,
                                 |_, _, _| {},
+                                cx,
+                            );
+                        } else if let Some(document) = probe
+                            .as_ref()
+                            .filter(|_| shell.platform() != ui_core::host::Platform::Web)
+                            .and_then(crate::open_target::external_conversation_document)
+                        {
+                            shell.open_external_file(
+                                document,
+                                |shell, error, cx| shell.show_toast(error, true, cx),
                                 cx,
                             );
                         } else {
@@ -9246,6 +9266,45 @@ impl crate::services::rt::Spawner for ForegroundSpawner {
     fn spawn_local(&self, future: futures::future::LocalBoxFuture<'static, ()>) {
         self.0.spawn(future).detach();
     }
+}
+
+#[cfg(all(test, unix))]
+#[gpui::test]
+fn conversation_documents_reach_the_host_with_the_probed_root(cx: &mut gpui::TestAppContext) {
+    use crate::shell::test_host::{open_fixture_project, open_window_holding_requests};
+
+    let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+    let (shell, mut window, host) = open_window_holding_requests(clock.clone(), "/probe-paths", cx);
+    // Deliver the startup feed, including the backend-ready transition.
+    let tick = std::time::Duration::from_millis(50);
+    clock.advance(tick);
+    window.executor().advance_clock(tick);
+    window.run_until_parked();
+    let project = open_fixture_project(&shell, &mut window);
+    let path = "/fixture/docs/星空.pptx";
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(shell.backend_ready());
+            assert_eq!(shell.active_server_project_id(), Some(project));
+            shell.open_conversation_file_path(path.into(), None, cx);
+        });
+    });
+    window.run_until_parked();
+    assert!(host.external_targets.borrow().is_empty());
+    host.answer_held_request(
+        200,
+        serde_json::json!({
+            "results": [{"exists": true, "kind": "file", "root": "/fixture", "absolute_path": path}]
+        }),
+    );
+    window.run_until_parked();
+    assert_eq!(
+        *host.external_targets.borrow(),
+        vec![ui_core::host::ExternalTarget::WorkspaceDocument {
+            server_path: path.into(),
+            root: "/fixture".into(),
+        }]
+    );
 }
 
 #[cfg(test)]

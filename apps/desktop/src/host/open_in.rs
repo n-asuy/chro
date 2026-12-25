@@ -89,6 +89,28 @@ pub fn open_workspace(path: &Path, selected: OpenInAppId) -> Result<(), String> 
     }
 }
 
+/// Check both the displayed name and the actual target on the host that
+/// launches it. Pass the resolved path to the OS, never the original symlink.
+pub(super) fn open_workspace_document(
+    path: &Path,
+    root: &Path,
+    open: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use ::shell::open_target::is_external_document;
+
+    let denied = "The document must be a regular file in the workspace.";
+    if !root.is_absolute() || !path.is_absolute() || !is_external_document(path) {
+        return Err(denied.into());
+    }
+    let root = root.canonicalize().map_err(|_| denied)?;
+    let file = path.canonicalize().map_err(|_| denied)?;
+    if !root.is_dir() || !file.starts_with(&root) || !file.is_file() || !is_external_document(&file)
+    {
+        return Err(denied.into());
+    }
+    open(&file)
+}
+
 /// Open one local file with the platform default application. The path is
 /// passed as a single process argument (never through a shell command string).
 pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
@@ -473,6 +495,65 @@ mod tests {
             obsidian_uri(Path::new("/Users/me/My Vault/資料")),
             "obsidian://open?path=%2FUsers%2Fme%2FMy%20Vault%2F%E8%B3%87%E6%96%99"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_document_rejects_a_symlink_to_an_outside_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        std::fs::create_dir(&root).unwrap();
+        let link = root.join("escape.pptx");
+        let other = dir.path().join("outside.pptx");
+        std::fs::write(&other, b"other").unwrap();
+        std::os::unix::fs::symlink(other, &link).unwrap();
+        assert!(open_workspace_document(&link, &root, |_| panic!("escaped the root")).is_err());
+    }
+
+    #[test]
+    fn workspace_document_opens_only_regular_files_in_the_allowed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("計画.PPTX");
+        std::fs::write(&file, b"slides").unwrap();
+        let mut opened = None;
+        open_workspace_document(&file, &root, |path| {
+            opened = Some(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(opened, Some(file.canonicalize().unwrap()));
+        let folder = root.join("directory.pptx");
+        std::fs::create_dir(&folder).unwrap();
+        let other = dir.path().join("outside.pptx");
+        std::fs::write(&other, b"other").unwrap();
+        let reject = |path: &Path| {
+            assert!(open_workspace_document(path, &root, |_| panic!(
+                "unexpected handoff: {path:?}"
+            ))
+            .is_err());
+        };
+        reject(&folder);
+        reject(&other);
+        reject(&root.join("missing.docx"));
+        for ext in [
+            "EXE", "APP", "PKG", "msi", "bat", "sh", "command", "js", "ps1", "py",
+        ] {
+            let program = root.join(format!("tool.{ext}"));
+            std::fs::write(&program, b"program").unwrap();
+            reject(&program);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let disguised = root.join("disguised.docx");
+            symlink(root.join("tool.EXE"), &disguised).unwrap();
+            reject(&disguised);
+            let socket = root.join("socket.pptx");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            reject(&socket);
+        }
     }
 
     #[test]

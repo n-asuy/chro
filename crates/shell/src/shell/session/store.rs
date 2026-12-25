@@ -1,12 +1,11 @@
 //! The session data a window shows: what the services feed (projects, the
 //! session list, runs, live logs, approvals, previews, references) and the
 //! writes this window has in flight on it (sends, provisional and promoted
-//! rows, renames). The store is an entity: every change advances its
-//! revision and is published as a [`SessionChanges`], which the views that
-//! show sessions subscribe to.
+//! rows, renames). The store is an entity: every change is published as a
+//! [`SessionChanges`], which the views that show sessions subscribe to.
 
 use super::super::*;
-use crate::services::{apply_map_delta, SessionFeedDelta, TaskReferencesState};
+use crate::services::{apply_map_delta, SessionFeedDelta, TaskReferenceLists, TaskReferencesState};
 use crate::session_run_state::{project_session, LocalSend, SessionSignals};
 
 /// A feed and where each of its tasks sits in it.
@@ -14,7 +13,7 @@ type TaskPositions = (Rc<Vec<backend_protocol::Task>>, HashMap<TaskId, usize>);
 
 #[derive(Default)]
 pub(in crate::shell) struct SessionStore {
-    /// Advances with every change; views derived from sessions key on it.
+    /// See [`Self::revision`].
     revision: u64,
     backend_projects: Vec<backend_protocol::Project>,
     project_paths: ProjectPaths,
@@ -86,10 +85,14 @@ pub(in crate::shell) struct SessionChanges {
     pub(in crate::shell) previews: bool,
     /// A turn preview changed.
     pub(in crate::shell) turn_previews: bool,
+    /// Sessions whose references are other ones than before.
+    pub(in crate::shell) references: HashSet<TaskId>,
+    /// Sessions whose references changed or are in another state: asked for,
+    /// here, or failed to arrive. Their conversation shows both.
+    pub(in crate::shell) reference_states: HashSet<TaskId>,
     /// A path probe answer changed; any transcript or file view may show it.
     pub(in crate::shell) path_probes: bool,
-    /// Sessions whose record, runs, live log, approvals, references or
-    /// executor changed.
+    /// Sessions whose record, runs, live log, approvals or executor changed.
     pub(in crate::shell) tasks: HashSet<TaskId>,
     /// Sessions whose newest run reports a new executor profile.
     pub(in crate::shell) executor_profiles: HashSet<TaskId>,
@@ -109,6 +112,16 @@ impl SessionChanges {
     pub(in crate::shell) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Nothing but references changed.
+    fn only_references(&self) -> bool {
+        *self
+            == Self {
+                references: self.references.clone(),
+                reference_states: self.reference_states.clone(),
+                ..Self::default()
+            }
+    }
 }
 
 impl gpui::EventEmitter<SessionChanges> for SessionStore {}
@@ -122,7 +135,8 @@ impl SessionStore {
         }
     }
 
-    /// Advances with every change.
+    /// Advances with every change but one to references alone: what is
+    /// derived from the store and kept by revision reads none.
     pub(in crate::shell) fn revision(&self) -> u64 {
         self.revision
     }
@@ -288,13 +302,19 @@ impl SessionStore {
         changes
             .tasks
             .extend(apply_map_delta(&mut self.approvals, delta.approvals));
-        changes.tasks.extend(apply_map_delta(
+        for (id, state) in &delta.task_references {
+            let held = self.task_references.get(id);
+            if held != state.as_ref() {
+                changes.reference_states.insert(*id);
+            }
+            if held_references(held) != held_references(state.as_ref()) {
+                changes.references.insert(*id);
+            }
+        }
+        apply_map_delta(&mut self.task_references, delta.task_references);
+        changes.reference_states.extend(apply_map_delta(
             &mut self.task_context_refs,
             delta.task_context_refs,
-        ));
-        changes.tasks.extend(apply_map_delta(
-            &mut self.task_references,
-            delta.task_references,
         ));
         let profiles = apply_map_delta(
             &mut self.task_executor_profiles,
@@ -410,7 +430,9 @@ impl SessionStore {
         if changes.is_empty() {
             return;
         }
-        self.revision += 1;
+        if !changes.only_references() {
+            self.revision += 1;
+        }
         cx.emit(changes.clone());
     }
 
@@ -595,6 +617,14 @@ fn changed_records(
     changed
 }
 
+/// The references a session is known to have. One not asked yet has none to
+/// show, the same as one that relates to nothing.
+fn held_references(state: Option<&TaskReferencesState>) -> Option<&TaskReferenceLists> {
+    state
+        .and_then(TaskReferencesState::current)
+        .filter(|lists| !lists.outgoing.is_empty() || !lists.incoming.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,6 +769,81 @@ mod tests {
             4,
             "every change is published, an empty feed is not"
         );
+    }
+
+    #[gpui::test]
+    fn references_are_reported_apart_and_leave_the_revision(cx: &mut gpui::TestAppContext) {
+        let (store, _) = store(cx);
+        let id = task().id;
+        let revision = store.read_with(cx, |store, _| store.revision());
+        let lists = |label: &str| TaskReferenceLists {
+            outgoing: vec![serde_json::from_value(serde_json::json!({
+                "id": Uuid::from_u128(1),
+                "task_id": id,
+                "task_session_id": null,
+                "task_run_id": null,
+                "kind": "session",
+                "target_task_id": Uuid::from_u128(2),
+                "target_session_id": null,
+                "path": null,
+                "branch": null,
+                "mode": "link",
+                "label": label,
+                "metadata_json": null,
+                "sort_order": 0,
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z",
+            }))
+            .unwrap()],
+            incoming: Vec::new(),
+        };
+        let none = TaskReferenceLists {
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        };
+        // (what arrives, whether the state changed, whether the references did)
+        let steps = [
+            (Some(TaskReferencesState::Loading(None)), true, false),
+            (Some(TaskReferencesState::Ready(none)), true, false),
+            (Some(TaskReferencesState::Ready(lists("one"))), true, true),
+            (Some(TaskReferencesState::Ready(lists("one"))), false, false),
+            (
+                Some(TaskReferencesState::Loading(Some(lists("one")))),
+                true,
+                false,
+            ),
+            (
+                Some(TaskReferencesState::Failed {
+                    last_good: Some(lists("one")),
+                    error: "offline".into(),
+                }),
+                true,
+                false,
+            ),
+            (Some(TaskReferencesState::Ready(lists("two"))), true, true),
+            (None, true, true),
+        ];
+        for (step, (state, state_changed, references_changed)) in steps.into_iter().enumerate() {
+            let changes = apply(
+                &store,
+                SessionFeedDelta {
+                    task_references: HashMap::from([(id, state)]),
+                    ..SessionFeedDelta::default()
+                },
+                cx,
+            );
+            let session = |changed: bool| changed.then_some(id).into_iter().collect();
+            assert_eq!(
+                changes,
+                SessionChanges {
+                    reference_states: session(state_changed),
+                    references: session(references_changed),
+                    ..SessionChanges::default()
+                },
+                "step {step}"
+            );
+        }
+        assert_eq!(store.read_with(cx, |store, _| store.revision()), revision);
     }
 
     #[gpui::test]

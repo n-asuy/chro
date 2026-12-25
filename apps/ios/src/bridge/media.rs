@@ -10,15 +10,17 @@
 //! - [`MediaPlayer::new`] plays a video or audio file's bytes with the
 //!   system player (AVKit's controls); it pauses and forgets its copy of the
 //!   bytes when dropped.
-//! - [`first_frame`] reads a video's first frame as JPEG bytes, at most
-//!   480pt on a side.
+//! - [`video_poster`] reads a video's first frame as JPEG bytes, at most
+//!   480pt on a side, and its length.
+//! - [`play_full_screen`] presents the system player over the whole screen,
+//!   playing a video's bytes at once.
 //!
 //! These are not web views: WebKit loads media from an app-answered scheme
 //! with byte-range requests (the web bridge answers whole bodies), and its
 //! PDF view has no zoom steps, rotation or page count to drive a header.
 //!
 //! Elsewhere than iOS the views are [`MediaError::Unavailable`] and
-//! [`first_frame`] reads nothing.
+//! [`video_poster`] reads nothing.
 use super::native::NativeSlot;
 use gpui::{App, IntoElement, Rgba, Task, Window};
 
@@ -128,18 +130,50 @@ impl MediaPlayer {
     }
 }
 
-/// A video's first frame as JPEG bytes; `None` when it cannot be read.
-pub fn first_frame(bytes: Vec<u8>, name: &str, cx: &App) -> Task<Option<Vec<u8>>> {
+/// What stands for a video before it plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoPoster {
+    /// The first frame as JPEG bytes.
+    pub jpeg: Vec<u8>,
+    /// The length, when the file states one.
+    pub seconds: Option<f64>,
+}
+
+/// `m:ss` (or `h:mm:ss`) of a length, rounded down to the second.
+pub fn duration_label(seconds: f64) -> String {
+    let total = seconds.max(0.).floor() as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// A video's first frame and length; `None` when it cannot be read.
+pub fn video_poster(bytes: Vec<u8>, name: &str, cx: &App) -> Task<Option<VideoPoster>> {
     #[cfg(target_os = "ios")]
     {
-        let frame = uikit::first_frame(bytes, name);
+        let poster = uikit::video_poster(bytes, name);
         cx.background_executor()
-            .spawn(async move { frame.await.ok().flatten() })
+            .spawn(async move { poster.await.ok().flatten() })
     }
     #[cfg(not(target_os = "ios"))]
     {
         let _ = (bytes, name, cx);
         Task::ready(None)
+    }
+}
+
+/// Plays a video's bytes in the system player over the whole screen. The
+/// copy it plays from stays until the next video is played this way.
+pub fn play_full_screen(bytes: &[u8], name: &str, window: &Window) -> Result<(), MediaError> {
+    #[cfg(target_os = "ios")]
+    return uikit::play_full_screen(bytes, name, window);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (bytes, name, window);
+        Err(MediaError::Unavailable)
     }
 }
 
@@ -433,9 +467,37 @@ mod uikit {
         }
     }
 
+    thread_local! {
+        /// The copy the full-screen player plays from.
+        static PLAYING: std::cell::RefCell<Option<TemporaryCopy>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn play_full_screen(
+        bytes: &[u8],
+        name: &str,
+        window: &Window,
+    ) -> Result<(), MediaError> {
+        let presenter = presenting_controller(window).ok_or(MediaError::Unavailable)?;
+        let copy = TemporaryCopy::write(bytes, name).map_err(|_| MediaError::Unreadable)?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&copy.file.to_string_lossy()));
+        unsafe {
+            let player: Retained<AnyObject> = msg_send![class(c"AVPlayer")?, playerWithURL: &*url];
+            let controller: Retained<AnyObject> = msg_send![class(c"AVPlayerViewController")?, new];
+            let _: () = msg_send![&controller, setPlayer: &*player];
+            let controller: Retained<UIViewController> = Retained::cast_unchecked(controller);
+            presenter.presentViewController_animated_completion(&controller, true, None);
+            let _: () = msg_send![&player, play];
+        }
+        PLAYING.with(|playing| *playing.borrow_mut() = Some(copy));
+        Ok(())
+    }
+
     /// Reads the first frame on AVFoundation's queue; the copy of the bytes
     /// lives until the frame is read.
-    pub(super) fn first_frame(bytes: Vec<u8>, name: &str) -> oneshot::Receiver<Option<Vec<u8>>> {
+    pub(super) fn video_poster(
+        bytes: Vec<u8>,
+        name: &str,
+    ) -> oneshot::Receiver<Option<super::VideoPoster>> {
         let (sender, receiver) = oneshot::channel();
         let Ok(copy) = TemporaryCopy::write(&bytes, name) else {
             let _ = sender.send(None);
@@ -454,9 +516,12 @@ mod uikit {
             ];
             let _: () = msg_send![&generator, setAppliesPreferredTrackTransform: true];
             let _: () = msg_send![&generator, setMaximumSize: CGSize::new(480., 480.)];
-            Some(generator)
+            let length: CMTime = msg_send![&asset, duration];
+            let seconds = (length.flags.0 & CMTimeFlags::Valid.0 != 0 && length.timescale > 0)
+                .then(|| length.value as f64 / f64::from(length.timescale));
+            Some((generator, seconds))
         })();
-        let Some(generator) = started else {
+        let Some((generator, seconds)) = started else {
             let _ = sender.send(None);
             return receiver;
         };
@@ -473,7 +538,7 @@ mod uikit {
                 Retained::retain_autoreleased(data).map(|data| data.to_vec())
             });
             drop(copy);
-            let _ = sender.send(jpeg);
+            let _ = sender.send(jpeg.map(|jpeg| super::VideoPoster { jpeg, seconds }));
         });
         let zero = CMTime {
             value: 0,
@@ -494,7 +559,15 @@ mod uikit {
 
 #[cfg(test)]
 mod tests {
-    use super::TemporaryCopy;
+    use super::{duration_label, TemporaryCopy};
+
+    #[test]
+    fn lengths_read_as_minutes_and_seconds() {
+        assert_eq!(duration_label(5.4), "0:05");
+        assert_eq!(duration_label(65.), "1:05");
+        assert_eq!(duration_label(3725.9), "1:02:05");
+        assert_eq!(duration_label(-1.), "0:00");
+    }
 
     #[test]
     fn copies_keep_the_file_name_and_vanish_when_dropped() {

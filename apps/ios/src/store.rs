@@ -55,6 +55,19 @@ impl HostRecord {
         bytes.try_into().ok()
     }
 
+    /// What a message calls this desktop: its machine's name in place of a
+    /// generated `Host N`.
+    pub fn display_name(&self) -> &str {
+        let generated = self
+            .name
+            .strip_prefix("Host ")
+            .is_some_and(|n| n.parse::<u32>().is_ok());
+        match &self.machine_name {
+            Some(machine) if generated => machine,
+            _ => &self.name,
+        }
+    }
+
     /// Where and to whom the link connects.
     pub fn link_host(&self) -> Option<LinkHost> {
         Some(LinkHost::direct(self.endpoint.clone(), self.public_key()?))
@@ -469,6 +482,16 @@ mod tests {
         assert_eq!(store.hosts(), [a]);
         let text = String::from_utf8(defaults.data(HOSTS_KEY).unwrap()).unwrap();
         assert!(!text.contains("deviceToken"));
+    }
+
+    #[test]
+    fn a_generated_name_gives_way_to_the_machines_and_a_chosen_one_does_not() {
+        let mut desk = host("host-1", 1, "Host 1");
+        assert_eq!(desk.display_name(), "Host 1");
+        desk.machine_name = Some("MacBook Pro".into());
+        assert_eq!(desk.display_name(), "MacBook Pro");
+        desk.name = "Studio".into();
+        assert_eq!(desk.display_name(), "Studio");
     }
 
     #[test]

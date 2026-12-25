@@ -279,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn embedded_svg_rasterizes_without_running_scripts() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+            <rect id="box" width="10" height="10" fill="red"/>
+            <script>document.getElementById('box').setAttribute('fill', 'blue')</script>
+        </svg>"#;
+        let live = AtomicBool::new(false);
+        for size in [(10, 10), (4, 4)] {
+            let image = decode(svg, size, 0, None, &live).unwrap();
+            // GPUI pixels are BGRA.
+            assert_eq!(&image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
     fn png_downsampling_and_svg_rotation_keep_color_and_alpha() {
         let mut encoded = Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 0, 0, 128]))

@@ -2,12 +2,14 @@
 //! capsule with the artifacts, the right panel and the rest (find, past
 //! messages, rename, icon); and the find bar over the conversation.
 use super::{find, relations, FindState, SessionScreen};
+use crate::screens::connecting::connecting_label;
 use crate::screens::dock::{self, DockContext};
 use crate::screens::sessions::sheets::SessionIconSheet;
 use crate::services::conversation::{Relation, SessionConversation};
 use crate::shell::Sheets;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::elevation::glass;
+use crate::ui::floating_bar::{capsule_button, glass_capsule, glass_circle};
 use crate::ui::menu::{self, MenuChoice};
 use crate::ui::search_field::bare_input;
 use crate::ui::{icon, sheet_header, Action};
@@ -17,7 +19,7 @@ use gpui::{
 };
 
 /// The bar's height; the conversation scrolls under it.
-pub const HEIGHT: f32 = 48.;
+pub const HEIGHT: f32 = crate::ui::floating_bar::HEIGHT;
 
 impl SessionScreen {
     /// The bar floating over the conversation.
@@ -78,28 +80,12 @@ impl SessionScreen {
             .gap(px(10.))
             .px(px(12.))
             .child(
-                glass(div(), cx)
-                    .id("session-back")
-                    .flex_none()
-                    .size(px(40.))
-                    .rounded(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.6))
-                    .child(icon("chevron-left-sw2_2", 22., p.fg))
+                glass_circle("session-back", "chevron-left-sw2_2", 22., cx)
                     .on_click(move |_, window, cx| back(window, cx)),
             )
             .child(title_area)
             .child(
-                glass(div(), cx)
-                    .flex_none()
-                    .h(px(40.))
-                    .rounded(px(20.))
-                    .px(px(4.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                glass_capsule(cx)
                     .child(
                         capsule_button("session-artifacts", "file-text", cx)
                             .on_click(cx.listener(|this, _, _, cx| this.show_artifacts(cx))),
@@ -129,10 +115,14 @@ impl SessionScreen {
             .into_any_element()
     }
 
-    /// Under the title: the session this one continues or was delegated by, else the project.
+    /// Under the title: `Connecting…` while the desktop does not answer, the
+    /// session this one continues or was delegated by, else the project.
     fn origin_line(&self, shown: &SessionConversation, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.palette().clone();
         let small = TextStyle::new(12.).line_height(1.2);
+        if self.is_offline(cx) {
+            return connecting_label(small, 11., 4., p.t300).into_any_element();
+        }
         let Some((relation, source)) = self
             .continued_from(shown, cx)
             .map(|source| (Relation::ContinuedFrom, source))
@@ -278,7 +268,7 @@ impl SessionScreen {
         if value.is_empty() || Some(&value) == current.as_ref() {
             return;
         }
-        if let Some(facts) = &mut self.streamed.facts {
+        if let Some(facts) = &mut std::rc::Rc::make_mut(&mut self.streamed).facts {
             facts.title = value.clone();
         }
         let call = self.service.rename(&self.session_id, &value);
@@ -467,20 +457,6 @@ fn title_line(text: String) -> gpui::Div {
         .overflow_hidden()
         .text_ellipsis()
         .child(text)
-}
-
-fn capsule_button(id: &'static str, glyph: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
-    let p = cx.palette();
-    div()
-        .id(id)
-        .w(px(36.))
-        .h(px(40.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .active(|s| s.opacity(0.5))
-        .child(icon(glyph, 19., p.fg))
 }
 
 /// What the header's "…" offers.

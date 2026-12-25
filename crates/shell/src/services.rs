@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use backend_protocol::{
-    AppearanceConfig, DisplayEntry, ExecutorProfileId, NotificationConfig, PathProbeScope,
-    PreferencesPayload, ProjectId, RunConversationState, RunId, Task, TaskId, TaskSession,
+    AppearanceConfig, DisplayEntry, ExecutorProfileId, NotificationConfig, PreferencesPayload,
+    ProjectId, RunConversationState, RunId, Task, TaskId, TaskSession,
     UpdateAppearanceConfigRequest, UpdateEditorConfigRequest, UpdateExecutorProfileRequest,
     UpdateNotificationConfigRequest, UpdatePreferencesRequest, WorkspaceScope,
 };
@@ -121,7 +121,6 @@ struct CoreApiState {
     /// Complete backend project list, including projects with zero tasks.
     projects: Tracked<Vec<backend_protocol::Project>>,
     pending_project_badge_colors: HashMap<ProjectId, Option<String>>,
-    pending_path_probes: HashMap<PathProbeScope, Vec<String>>,
     path_probes: path_probes::PathProbeCache,
     tasks: Tracked<Vec<Task>>,
     task_stream_epoch: u64,
@@ -427,7 +426,6 @@ impl Default for CoreApiState {
             relative_times_elapsed: false,
             projects: Tracked::default(),
             pending_project_badge_colors: HashMap::new(),
-            pending_path_probes: HashMap::new(),
             path_probes: path_probes::PathProbeCache::default(),
             tasks: Tracked::default(),
             task_stream_epoch: 0,

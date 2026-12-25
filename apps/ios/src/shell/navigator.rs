@@ -13,8 +13,8 @@ use super::motion::Motion;
 use super::route::Route;
 use crate::theme::ThemeExt;
 use gpui::{
-    div, prelude::*, px, AnyView, App, BackGestureEvent, BackGesturePhase, BoxShadow, Context,
-    IntoElement, Pixels, Window,
+    div, linear_color_stop, linear_gradient, prelude::*, px, AnyView, App, BackGestureEvent,
+    BackGesturePhase, Context, IntoElement, Pixels, Window,
 };
 use std::rc::Rc;
 use std::time::Instant;
@@ -76,6 +76,11 @@ impl Navigator {
 
     pub fn routes(&self) -> Vec<Route> {
         self.pages.iter().map(|p| p.route.clone()).collect()
+    }
+
+    /// Keep the root live throughout transitions, including an interactive pop.
+    pub(crate) fn root_is_covered(&self) -> bool {
+        !self.pages.is_empty() && self.transition.is_none()
     }
 
     pub fn top(&self) -> Option<&Route> {
@@ -241,25 +246,32 @@ impl Render for Navigator {
                 .when(pushed, |layer| layer.pb(bottom))
         };
         let covered = if top.is_some() { visible } else { 0. };
+        let show_under = top.is_none() || moving;
+        let edge_shadow = moving && visible > 0. && visible < 1.;
         div()
             .id("navigator")
             .relative()
             .size_full()
             .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .w(width * (1. - covered))
-                    .overflow_hidden()
-                    .child(
-                        layer(under_is_pushed)
-                            .left(width * (-PARALLAX * covered))
-                            .child(under),
-                    ),
-            )
+            .when(show_under, |stack| {
+                stack.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(width * (1. - covered))
+                        .overflow_hidden()
+                        .child(
+                            layer(under_is_pushed)
+                                .left(width * (-PARALLAX * covered))
+                                .child(under),
+                        ),
+                )
+            })
+            .when(!show_under, |stack| {
+                stack.child(crate::bridge::native::sweep_after_draw())
+            })
             .when_some(top, |stack, top| {
                 stack.child(
                     div()
@@ -275,13 +287,26 @@ impl Render for Navigator {
                         .child(
                             layer(true)
                                 .left(width * (1. - visible))
-                                .shadow(vec![BoxShadow {
-                                    color: gpui::hsla(0., 0., 0., 0.12 * visible),
-                                    offset: gpui::point(px(-2.), px(0.)),
-                                    blur_radius: px(8.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
+                                .when(edge_shadow, |page| {
+                                    // A thin gradient avoids rasterizing a full-height
+                                    // blurred shadow on every transition frame.
+                                    page.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(px(-8.))
+                                            .w(px(8.))
+                                            .bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(gpui::hsla(0., 0., 0., 0.), 0.),
+                                                linear_color_stop(
+                                                    gpui::hsla(0., 0., 0., 0.1 * visible),
+                                                    1.,
+                                                ),
+                                            )),
+                                    )
+                                })
                                 .child(top),
                         ),
                 )
@@ -328,6 +353,85 @@ mod tests {
         Route::Home {
             project_id: id.into(),
         }
+    }
+
+    #[gpui::test]
+    fn root_is_only_skipped_behind_a_settled_page(cx: &mut TestAppContext) {
+        let (nav, cx) = navigator(cx);
+        nav.update_in(cx, |nav, window, cx| {
+            assert!(!nav.root_is_covered());
+            nav.push(home("p"), window, cx);
+            assert!(!nav.root_is_covered());
+            nav.visible(Instant::now() + std::time::Duration::from_secs(1));
+            assert!(nav.root_is_covered());
+            nav.pop(cx);
+            assert!(!nav.root_is_covered());
+        });
+    }
+
+    #[gpui::test]
+    fn covered_screens_stop_rendering_once_settled(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        struct CountingScreen(Rc<Cell<usize>>);
+        impl Render for CountingScreen {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        let root_renders = Rc::new(Cell::new(0));
+        let root_for_view = root_renders.clone();
+        let first_renders = Rc::new(Cell::new(0));
+        let first_for_factory = first_renders.clone();
+        let (nav, cx) = cx.add_window_view(move |_, cx| {
+            let root = cx.new(|_| CountingScreen(root_for_view.clone())).into();
+            let factory = ScreenFactory {
+                has: Rc::new(|_, _| true),
+                build: Rc::new(move |route, _, cx| {
+                    let count = if matches!(route, Route::Home { .. }) {
+                        first_for_factory.clone()
+                    } else {
+                        Rc::new(Cell::new(0))
+                    };
+                    Some(cx.new(|_| CountingScreen(count)).into())
+                }),
+            };
+            Navigator::new(root, factory)
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(root_renders.get() > 0);
+
+        nav.update_in(cx, |nav, window, cx| {
+            nav.reset(vec![home("p")], window, cx);
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let root_after_settle = root_renders.get();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(root_renders.get(), root_after_settle);
+
+        nav.update_in(cx, |nav, window, cx| {
+            nav.reset(
+                vec![home("p"), Route::Panel(PanelRoute::ReleaseNotes)],
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let first_after_settle = first_renders.get();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(
+            first_renders.get(),
+            first_after_settle,
+            "a pushed screen covered by another settled page must not re-render"
+        );
     }
 
     #[gpui::test]

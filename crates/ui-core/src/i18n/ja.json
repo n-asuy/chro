@@ -167,6 +167,11 @@
   "commandExitCodeLabel": "終了コード {code}",
   "sessionListLoadError": "セッション一覧の取得に失敗しました。",
   "pendingApprovalMessage": "承認待ち (タイムアウト: {timeout})",
+  "questionRecommended": "推奨",
+  "approvalTimeLeftUnderAMinute": "残り1分未満",
+  "approvalTimeLeftMinutes": "残り{minutes}分",
+  "approvalTimeLeftHours": "残り{hours}時間",
+  "approvalTimeLeftHoursMinutes": "残り{hours}時間{minutes}分",
   "mcpApprovalAllow": "許可",
   "mcpApprovalAllowHint": "この 1 回だけ",
   "mcpApprovalAllowSession": "このセッション中は許可",
@@ -1280,6 +1285,9 @@
   "changeKindTypeChanged": "種類の変更",
   "changeKindChanged": "変更あり",
   "browserReconnect": "再接続",
+  "browserBlockedPort": "ポート {port} は内蔵ブラウザで制限されています。",
+  "browserBlockedPortHint": "Fetch 仕様に基づき WebKit がこのポートをブロックしています。別のポートを使うか、外部ブラウザで開いてください。",
+  "browserOpenInSystem": "外部ブラウザで開く",
   "sourceControlRefresh": "再読み込み",
   "tabModified": "未保存の変更あり"
 }

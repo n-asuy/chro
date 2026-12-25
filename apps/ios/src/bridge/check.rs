@@ -292,9 +292,16 @@ impl Render for DiagramCheck {
                         .on_click({
                             let image = image.clone();
                             move |_, window, cx| {
-                                if let Some(task) =
-                                    super::image_viewer::present(&image.bytes, false, window, cx)
-                                {
+                                if let Some(task) = super::image_viewer::present(
+                                    vec![super::image_viewer::ViewerImage {
+                                        bytes: image.bytes.clone(),
+                                        name: None,
+                                    }],
+                                    0,
+                                    false,
+                                    window,
+                                    cx,
+                                ) {
                                     task.detach();
                                 }
                             }
@@ -524,7 +531,9 @@ struct NotificationCheck {
 
 impl NotificationCheck {
     fn new(sheets: Entity<crate::shell::Sheets>, cx: &mut Context<Self>) -> Self {
-        notifications::on_open(cx, |id, _| tracing::info!(id, "notification opened"));
+        notifications::on_open(cx, |id, response, _| {
+            tracing::info!(id, ?response, "notification opened")
+        });
         let posting = cx.spawn(async move |this, cx| {
             let allowed = cx.update(notifications::request_permission).await;
             let posted = cx.update(|cx| {
@@ -534,6 +543,7 @@ impl NotificationCheck {
                         title: "Chro".into(),
                         body: "Agent finished: Fix the build".into(),
                         thread: Some("bridge-check".into()),
+                        ..Default::default()
                     },
                     cx,
                 )

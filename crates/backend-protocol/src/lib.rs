@@ -9,6 +9,7 @@ pub mod document;
 pub mod frame;
 pub mod identity;
 pub mod nav;
+pub mod questions;
 pub mod repo_events;
 pub mod status;
 pub mod stream;
@@ -28,6 +29,7 @@ pub use conversation_model::{
 pub use diff_stream::{run_diffs_from_document, MAX_INLINE_DIFF_BYTES};
 pub use document::PatchDocument;
 pub use nav::relative_time;
+pub use questions::{split_recommended, TimeLeft};
 pub use repo_events::{
     is_remote_tracking_ref, ref_names_branch, repo_event_matches, RepoEventFilter,
     RepoEventStreamEvent, WORKING_TREE_GIT_KINDS,

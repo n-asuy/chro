@@ -10,6 +10,7 @@ use crate::services::ui_state::{
     SidebarFilters, StatusFilter,
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -677,8 +678,8 @@ pub fn build_rows(
 
 /// A section folded to its first rows.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SessionPreview {
-    pub visible: Vec<SessionListRow>,
+pub struct SessionPreview<'a> {
+    pub visible: Cow<'a, [SessionListRow]>,
     /// Rows folded away; 0 means the section is shown in full.
     pub hidden_count: usize,
 }
@@ -688,7 +689,18 @@ pub struct SessionPreview {
 /// Folding applies only when it hides at least two rows. `unheld` sessions
 /// belong to the section but the host has not sent them yet: they always
 /// count as hidden.
-pub fn preview(rows: &[SessionListRow], focused: Option<&str>, unheld: usize) -> SessionPreview {
+pub fn preview<'a>(
+    rows: &'a [SessionListRow],
+    focused: Option<&str>,
+    unheld: usize,
+) -> SessionPreview<'a> {
+    let full = SessionPreview {
+        visible: Cow::Borrowed(rows),
+        hidden_count: unheld,
+    };
+    if rows.len() <= PREVIEW_LIMIT + 1 {
+        return full;
+    }
     let parent_of: HashMap<&str, Option<&str>> = rows
         .iter()
         .map(|r| (r.id(), r.parent_id.as_deref()))
@@ -710,20 +722,17 @@ pub fn preview(rows: &[SessionListRow], focused: Option<&str>, unheld: usize) ->
             id = parent_of.get(current).copied().flatten();
         }
     }
-    let visible: Vec<SessionListRow> = rows
+    let hidden = rows.iter().filter(|r| !kept.contains(r.id())).count();
+    if hidden < 2 {
+        return full;
+    }
+    let visible = rows
         .iter()
         .filter(|r| kept.contains(r.id()))
         .cloned()
         .collect();
-    let hidden = rows.len() - visible.len();
-    if hidden < 2 {
-        return SessionPreview {
-            visible: rows.to_vec(),
-            hidden_count: unheld,
-        };
-    }
     SessionPreview {
-        visible,
+        visible: Cow::Owned(visible),
         hidden_count: hidden + unheld,
     }
 }
@@ -1296,6 +1305,7 @@ pub(crate) mod tests {
         // Hiding a single row does not fold, but unheld rows still count.
         let six = &rows[..6];
         let shown = preview(six, None, 4);
+        assert!(matches!(shown.visible, Cow::Borrowed(_)));
         assert_eq!(shown.visible.len(), 6);
         assert_eq!(shown.hidden_count, 4);
     }

@@ -23,7 +23,17 @@ impl ChroShell {
         match key {
             Region::TopBar => changes.lists() || changes.relative_times || activity,
             Region::Sidebar => {
-                changes.lists() || changes.relative_times || changes.previews || activity
+                changes.lists()
+                    || changes.relative_times
+                    || changes.previews
+                    || [
+                        self.session_ui.active_task,
+                        self.sidebar_relation_hovered_session,
+                    ]
+                    .iter()
+                    .flatten()
+                    .any(|task| changes.references.contains(task))
+                    || activity
             }
             Region::RightDock => changes.path_probes,
             // Non-conversation panes resolve paths through the probes too.
@@ -38,7 +48,9 @@ impl ChroShell {
                 changes.path_probes
                     || changes.local
                     || self.task_id_for_tab(tab).is_some_and(|task| {
-                        changes.tasks.contains(&task) || changes.activity.contains(&task)
+                        changes.tasks.contains(&task)
+                            || changes.activity.contains(&task)
+                            || changes.reference_states.contains(&task)
                     })
             }
             Region::Edge => self.is_edge(),
@@ -315,6 +327,7 @@ mod window_tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::services::TaskReferencesState;
     use crate::shell::test_host::{open_fixture_project, open_window};
 
     struct Fixture {
@@ -502,6 +515,210 @@ mod window_tests {
             .chain(conversation(tab))
             .collect::<HashSet<_>>();
         assert_eq!(change.regions, expected, "{change:?}");
+    }
+
+    /// What `task` references: `target`, as a mention does.
+    fn references_to(task: TaskId, target: TaskId) -> crate::services::TaskReferenceLists {
+        crate::services::TaskReferenceLists {
+            outgoing: vec![serde_json::from_value(serde_json::json!({
+                "id": Uuid::from_u128(1),
+                "task_id": task,
+                "task_session_id": null,
+                "task_run_id": null,
+                "kind": "session",
+                "target_task_id": target,
+                "target_session_id": null,
+                "path": null,
+                "branch": null,
+                "mode": "link",
+                "label": null,
+                "metadata_json": null,
+                "sort_order": 0,
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z",
+            }))
+            .unwrap()],
+            incoming: Vec::new(),
+        }
+    }
+
+    /// Two open sessions, the second one selected. Opening them asked for
+    /// their references; here neither has been asked for yet.
+    fn selected_and_other(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<ChroShell>, TaskId, TaskId, gpui::VisualTestContext) {
+        let (fixture, mut cx) = two_open_sessions(cx);
+        let (other, selected) = (fixture.first.0, fixture.second.0);
+        cx.update(|_, cx| {
+            fixture.shell.update(cx, |shell, _| {
+                shell.session_ui.active_task = Some(selected);
+                shell.sidebar_relation_hovered_session = None;
+            })
+        });
+        for task in [selected, other] {
+            references_arrive(&fixture.shell, task, None, &mut cx);
+        }
+        (fixture.shell, selected, other, cx)
+    }
+
+    /// The regions that redraw when the references of `task` become `state`.
+    fn references_arrive(
+        shell: &Entity<ChroShell>,
+        task: TaskId,
+        state: Option<TaskReferencesState>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> RegionInvalidation {
+        let change = redraws(shell, cx, |shell, cx| {
+            shell.sessions.update(cx, |sessions, cx| {
+                sessions.apply_feed(
+                    crate::services::SessionFeedDelta {
+                        task_references: HashMap::from([(task, state)]),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        assert!(!change.all, "{change:?}");
+        assert!(!change.regions.contains(&Region::TopBar), "{change:?}");
+        change
+    }
+
+    /// The sessions the lists mark, and how.
+    fn marks(
+        shell: &Entity<ChroShell>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> HashMap<TaskId, crate::session_relations::ListRelation> {
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            shell
+                .shown_relations(shell.sidebar_relation_hovered_session, cx)
+                .map(|relations| relations.counterparts)
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui::test]
+    fn asking_for_references_leaves_the_session_list(cx: &mut gpui::TestAppContext) {
+        let (shell, selected, _, mut cx) = selected_and_other(cx);
+        let loading = Some(TaskReferencesState::Loading(None));
+        let change = references_arrive(&shell, selected, loading, &mut cx);
+        assert!(!change.regions.contains(&Region::Sidebar), "{change:?}");
+        // The composer counts them, so it shows that they are on the way.
+        assert!(
+            change
+                .regions
+                .iter()
+                .any(|region| matches!(region, Region::Composer(_))),
+            "{change:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn arriving_references_of_the_selected_session_mark_its_counterparts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, selected, other, mut cx) = selected_and_other(cx);
+        assert!(marks(&shell, &mut cx).is_empty());
+        let ready = Some(TaskReferencesState::Ready(references_to(selected, other)));
+        let change = references_arrive(&shell, selected, ready, &mut cx);
+        assert!(change.regions.contains(&Region::Sidebar), "{change:?}");
+        assert_eq!(
+            marks(&shell, &mut cx),
+            HashMap::from([(other, crate::session_relations::ListRelation::Reference)])
+        );
+    }
+
+    #[gpui::test]
+    fn fetching_the_same_references_again_leaves_the_session_list(cx: &mut gpui::TestAppContext) {
+        let (shell, selected, other, mut cx) = selected_and_other(cx);
+        let lists = references_to(selected, other);
+        let ready = Some(TaskReferencesState::Ready(lists.clone()));
+        references_arrive(&shell, selected, ready.clone(), &mut cx);
+        for state in [
+            Some(TaskReferencesState::Loading(Some(lists.clone()))),
+            ready,
+            Some(TaskReferencesState::Failed {
+                last_good: Some(lists),
+                error: "offline".into(),
+            }),
+        ] {
+            let change = references_arrive(&shell, selected, state, &mut cx);
+            assert!(!change.regions.contains(&Region::Sidebar), "{change:?}");
+            assert_eq!(marks(&shell, &mut cx).len(), 1, "the mark stays");
+        }
+    }
+
+    #[gpui::test]
+    fn references_of_a_session_the_list_does_not_follow_leave_it(cx: &mut gpui::TestAppContext) {
+        let (shell, selected, other, mut cx) = selected_and_other(cx);
+        let ready = || Some(TaskReferencesState::Ready(references_to(other, selected)));
+        let change = references_arrive(&shell, other, ready(), &mut cx);
+        assert!(!change.regions.contains(&Region::Sidebar), "{change:?}");
+
+        // The same news counts once the pointer is on that session.
+        references_arrive(&shell, other, None, &mut cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, _| {
+                shell.sidebar_relation_hovered_session = Some(other)
+            })
+        });
+        let change = references_arrive(&shell, other, ready(), &mut cx);
+        assert!(change.regions.contains(&Region::Sidebar), "{change:?}");
+    }
+
+    #[gpui::test]
+    fn removing_the_shown_references_clears_their_marks(cx: &mut gpui::TestAppContext) {
+        let (shell, selected, other, mut cx) = selected_and_other(cx);
+        let ready = Some(TaskReferencesState::Ready(references_to(selected, other)));
+        references_arrive(&shell, selected, ready, &mut cx);
+        let change = references_arrive(&shell, selected, None, &mut cx);
+        assert!(change.regions.contains(&Region::Sidebar), "{change:?}");
+        assert!(marks(&shell, &mut cx).is_empty());
+    }
+
+    /// References, the pointer and the open session change which lines and
+    /// marks stand out, never what the lines join.
+    #[gpui::test]
+    fn the_lists_structure_outlives_references_hover_and_selection(cx: &mut gpui::TestAppContext) {
+        let (shell, selected, other, mut cx) = selected_and_other(cx);
+        let held = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let shell = shell.read(cx);
+                let rows = shell.sidebar_rows_cached(cx);
+                (rows, shell.sidebar_delegation_tree.borrow().clone())
+            })
+        };
+        let (rows, tree) = held(&mut cx);
+        let lists = references_to(selected, other);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.apply_feed(
+                        crate::services::SessionFeedDelta {
+                            task_context_refs: HashMap::from([(
+                                selected,
+                                Some(lists.outgoing.clone()),
+                            )]),
+                            task_references: HashMap::from([(
+                                selected,
+                                Some(TaskReferencesState::Ready(lists)),
+                            )]),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                shell.sidebar_relation_hovered_session = Some(other);
+            })
+        });
+        let (after_rows, after_tree) = held(&mut cx);
+        assert!(Rc::ptr_eq(&rows, &after_rows), "the rows are kept");
+        assert!(Rc::ptr_eq(&tree, &after_tree));
+
+        cx.update(|_, cx| shell.update(cx, |shell, _| shell.session_ui.active_task = Some(other)));
+        let (_, after_tree) = held(&mut cx);
+        assert!(Rc::ptr_eq(&tree, &after_tree), "selection keeps the tree");
     }
 
     /// A relative-time label crossing a boundary changes how the session

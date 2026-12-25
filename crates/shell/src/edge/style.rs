@@ -77,9 +77,9 @@ pub const LIST_ROW_LEAD_GAP: f32 = 6.0;
 /// delegated it: its leading slot sits under its delegator's title, as on the
 /// left panel.
 pub const LIST_NEST_STEP: f32 = LIST_ROW_LEAD + LIST_ROW_LEAD_GAP;
-/// The relation line's spine, from a row's left edge: in the list's gutter,
-/// as far from the panel's inner edge as on the left panel.
-pub const LIST_CONNECTOR_SPINE_X: f32 = -4.0;
+/// Where a related session's mark starts, from a row's left edge: in the
+/// list's gutter, as on the left panel.
+pub const LIST_RELATION_MARK_X: f32 = -4.0;
 
 /// Where the leading slot of a row nested `depth` levels starts, from the
 /// row's own left edge.

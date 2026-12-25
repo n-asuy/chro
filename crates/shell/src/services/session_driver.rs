@@ -106,6 +106,8 @@ async fn drive_session_list_tracked(
             }
         });
     }
+    let mut watching_indexes = false;
+    let mut probes: Vec<rt::JoinHandle<()>> = Vec::new();
     let mut task_draft_followers: HashMap<ProjectId, rt::JoinHandle<()>> = HashMap::new();
     let mut followers: HashMap<TaskId, rt::ScopeHandle> = HashMap::new();
     let mut review_followers: HashMap<backend_protocol::GitScope, ReviewEventFollower> =
@@ -126,13 +128,13 @@ async fn drive_session_list_tracked(
     // lag; the created task then arrives back over the stream.
     let mut drain = rt::time::interval(Duration::from_millis(200));
     drain.set_missed_tick_behavior(rt::time::MissedTickBehavior::Delay);
-    let ui_flush_notify = api.command_flush_notify.clone();
+    let command_flush_notify = api.command_flush_notify.clone();
 
     loop {
         futures::select! {
-            // A flush request also starts queued file saves at once instead
-            // of on the next drain tick: a closing window waits on both.
-            () = ui_flush_notify.notified().fuse() => {
+            // Cloud actions and file saves wake the driver between ticks.
+            () = command_flush_notify.notified().fuse() => {
+                super::cloud::drain(&client, &api);
                 let wanted_panel = api.panel_diff_scope();
                 if panel_diff_follower.as_ref().map(|(key,_)| *key) != wanted_panel {
                     if let Some((_,handle)) = panel_diff_follower.take() { handle.abort(); }
@@ -162,22 +164,6 @@ async fn drive_session_list_tracked(
                             ),
                         }
                     });
-                }
-                for (scope, paths) in api.drain_path_probes(rt::time::now()) {
-                    for paths in paths.chunks(256) {
-                        let paths = paths.to_vec();
-                        let client = client.clone();
-                        let api = api.clone();
-                        rt::spawn(async move {
-                            match client.probe_workspace_paths(scope, paths.clone()).await {
-                                Ok(response) => api.publish_path_probes(scope, paths, response.results, rt::time::now()),
-                                Err(error) => {
-                                    api.fail_path_probes(scope, &paths, rt::time::now());
-                                    tracing::warn!(target: "backend", %error, "conversation path probe failed");
-                                }
-                            }
-                        });
-                    }
                 }
                 if let Some(desired) = api.take_gallery_subscription_change() {
                     gallery_event_followers.retain(|scope, follower| {
@@ -668,11 +654,42 @@ async fn drive_session_list_tracked(
 
                 // Composer submissions: a follow-up when a session is open,
                 // otherwise a new task.
-                for queued in api.drain_prompts() {
+                let prompts = api.drain_prompts();
+                let sending = !prompts.is_empty();
+                for queued in prompts {
                     if let Some(task_id) = queued.task_id {
                         ensure_task_follower(&mut followers, task_id, client.clone(), api.clone());
                     }
                     rt::spawn(dispatch_prompt(client.clone(), api.clone(), queued));
+                }
+                // Never start a probe alongside a submission. Leave excess
+                // work in the cache, including while two HTTP calls are stuck.
+                probes.retain(|probe| !probe.is_finished());
+                if sending || probes.len() >= 2 {
+                    continue;
+                }
+                if let Some((scope, paths)) = api.drain_path_probes(rt::time::now()) {
+                    if !watching_indexes {
+                        watching_indexes = true;
+                        let mut updates = client.subscribe_path_indexes();
+                        let api = api.clone();
+                        rt::spawn(async move {
+                            while let Some(versions) = updates.recv().await {
+                                api.update_path_indexes(versions);
+                            }
+                        });
+                    }
+                    let client = client.clone();
+                    let api = api.clone();
+                    probes.push(rt::spawn(async move {
+                        match client.probe_workspace_paths(scope, paths.clone()).await {
+                            Ok(response) => api.publish_path_probes(scope, paths, response.results, response.name_index, rt::time::now()),
+                            Err(error) => {
+                                api.fail_path_probes(scope, &paths, rt::time::now());
+                                tracing::warn!(target: "backend", %error, "conversation path probe failed");
+                            }
+                        }
+                    }));
                 }
             }
         }

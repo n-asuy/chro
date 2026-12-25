@@ -4,11 +4,12 @@
 use super::checkout::{FileChange, PanelCalls};
 use super::editor::extension;
 use domain_rules::line_diff::{
-    diff_lines, ChangeBase, ChangedFile, DiffLine, DiffLineKind, MAX_DIFF_BYTES,
+    diff_lines, pair_diff_rows, ChangeBase, ChangedFile, DiffLine, DiffLineKind, MAX_DIFF_BYTES,
 };
 use mobile_link::{client::RawRequest, routes::BINARY_FILE, wire::MAX_BINARY_REPLY_BYTES};
 use server_contract::DiffChangeKind;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Whether `old` and `new` are small enough to diff line by line.
 pub fn is_inline(old: &str, new: &str) -> bool {
@@ -128,9 +129,113 @@ pub fn stats(old: &str, new: &str) -> Option<Stats> {
     )
 }
 
+/// The words that changed between a deleted line and the added line that
+/// replaced it, by each line's number on its own side.
+#[derive(Debug, Default)]
+pub struct WordChanges {
+    old: HashMap<usize, Range<usize>>,
+    new: HashMap<usize, Range<usize>>,
+}
+
+impl WordChanges {
+    /// Pairs a hunk's deletions with its additions row by row, as Split shows them.
+    pub fn of(lines: &[DiffLine]) -> Self {
+        let mut changes = Self::default();
+        for pair in pair_diff_rows(lines) {
+            let (Some(old), Some(new)) = pair else {
+                continue;
+            };
+            if old.kind != DiffLineKind::Deletion || new.kind != DiffLineKind::Addition {
+                continue;
+            }
+            let (Some(old_line), Some(new_line), Some((before, after))) = (
+                old.old_line,
+                new.new_line,
+                changed_spans(&old.text, &new.text),
+            ) else {
+                continue;
+            };
+            changes.old.insert(old_line, before);
+            changes.new.insert(new_line, after);
+        }
+        changes
+    }
+
+    /// The bytes of `line`'s text to mark, if any.
+    pub fn span(&self, line: &DiffLine) -> Option<Range<usize>> {
+        let span = match line.kind {
+            DiffLineKind::Deletion => self.old.get(&line.old_line?),
+            DiffLineKind::Addition => self.new.get(&line.new_line?),
+            DiffLineKind::Context => None,
+        }?;
+        (!span.is_empty()).then(|| span.clone())
+    }
+}
+
+/// The byte ranges of `old` and `new` between their common start and common
+/// end, widened to whole words. None when the lines share neither, since the
+/// whole line is then the change, or when they are equal.
+pub fn changed_spans(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    if old == new {
+        return None;
+    }
+    // Code's words; other scripts are compared character by character.
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(old.len().min(new.len()), |((i, _), _)| i);
+    // A word cut in two counts as changed from its start.
+    let cut = |text: &str, at: usize| {
+        let before = text[..at].chars().next_back().is_some_and(is_word);
+        let after = text[at..].chars().next().is_some_and(is_word);
+        before && after
+    };
+    while prefix > 0 && (cut(old, prefix) || cut(new, prefix)) {
+        prefix -= old[..prefix].chars().next_back().map_or(1, char::len_utf8);
+    }
+    let (old_rest, new_rest) = (&old[prefix..], &new[prefix..]);
+    let mut suffix = old_rest
+        .chars()
+        .rev()
+        .zip(new_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    while suffix > 0 && (cut(old, old.len() - suffix) || cut(new, new.len() - suffix)) {
+        suffix -= old[old.len() - suffix..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+    }
+    if prefix == 0 && suffix == 0 {
+        return None;
+    }
+    Some((prefix..old.len() - suffix, prefix..new.len() - suffix))
+}
+
+/// What git writes after a hunk's range: the last line above the hunk that
+/// starts with a letter, `_` or `$` (its default function header), at most
+/// 80 bytes.
+fn enclosing<'a>(old_lines: &[&'a str], first: usize) -> Option<&'a str> {
+    let above = old_lines.get(..first.saturating_sub(1))?;
+    let line = above
+        .iter()
+        .rev()
+        .find(|line| line.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$'))?
+        .trim_end();
+    let mut end = line.len().min(80);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(&line[..end])
+}
+
 /// A unified diff's hunks with three lines of context; None past the size cap.
 pub fn hunks(old: &str, new: &str) -> Option<Vec<Hunk>> {
     let all = diff_lines(old, new)?;
+    let old_lines: Vec<&str> = old.lines().collect();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for (index, line) in all.iter().enumerate() {
         if line.kind == DiffLineKind::Context {
@@ -171,10 +276,18 @@ pub fn hunks(old: &str, new: &str) -> Option<Vec<Hunk>> {
                 } else {
                     lines.iter().find_map(|l| l.new_line).unwrap_or(0)
                 };
-                Hunk {
-                    header: format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@"),
-                    lines,
-                }
+                let range = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+                // An empty side's start is the line before the hunk.
+                let first = if old_count == 0 {
+                    old_start + 1
+                } else {
+                    old_start
+                };
+                let header = match enclosing(&old_lines, first) {
+                    Some(context) => format!("{range} {context}"),
+                    None => range,
+                };
+                Hunk { header, lines }
             })
             .collect(),
     )
@@ -402,6 +515,55 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn an_inserted_argument_is_the_only_change_marked() {
+        let old = "    fn visible(&self, cx: &App) -> bool {";
+        let new = "    fn visible(&self, id: gpui::EntityId, cx: &App) -> bool {";
+        let (before, after) = changed_spans(old, new).unwrap();
+        assert!(before.is_empty());
+        assert_eq!(&new[after], "id: gpui::EntityId, ");
+    }
+
+    #[test]
+    fn a_narrowed_import_marks_what_each_side_lost_and_kept() {
+        let old = "use crate::shell::{PanelRoute, Route};";
+        let new = "use crate::shell::PanelRoute;";
+        let (before, after) = changed_spans(old, new).unwrap();
+        assert_eq!(&old[before], "{PanelRoute, Route}");
+        assert_eq!(&new[after], "PanelRoute");
+    }
+
+    #[test]
+    fn a_renamed_word_is_marked_whole() {
+        let (before, after) = changed_spans("let count = 1;", "let counter = 1;").unwrap();
+        assert_eq!(&"let count = 1;"[before], "count");
+        assert_eq!(&"let counter = 1;"[after], "counter");
+    }
+
+    #[test]
+    fn lines_with_nothing_in_common_are_not_marked_within() {
+        assert_eq!(changed_spans("alpha", "omega"), None);
+        assert_eq!(changed_spans("same", "same"), None);
+        let (before, after) = changed_spans("名前を変える", "名前を直す").unwrap();
+        assert_eq!(&"名前を変える"[before], "変える");
+        assert_eq!(&"名前を直す"[after], "直す");
+    }
+
+    #[test]
+    fn only_a_deletion_replaced_by_an_addition_gets_word_marks() {
+        let hunk = hunks("a\nuse x::{A, B};\nc\n", "a\nuse x::A;\nc\nd\n").unwrap();
+        let changes = WordChanges::of(&hunk[0].lines);
+        let marked: Vec<_> = hunk[0]
+            .lines
+            .iter()
+            .map(|line| changes.span(line).map(|span| line.text[span].to_owned()))
+            .collect();
+        assert_eq!(
+            marked,
+            [None, Some("{A, B}".into()), Some("A".into()), None, None]
+        );
+    }
+
+    #[test]
     fn image_revisions_follow_change_kind_and_original_paths() {
         use ImageSource::*;
         use Side::*;
@@ -514,7 +676,7 @@ mod tests {
         let found = hunks(&old, &new).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].header, "@@ -1,5 +1,5 @@");
-        assert_eq!(found[1].header, "@@ -8,5 +8,4 @@");
+        assert_eq!(found[1].header, "@@ -8,5 +8,4 @@ l7");
         let kinds: Vec<DiffLineKind> = found[0].lines.iter().map(|l| l.kind).collect();
         use DiffLineKind::{Addition, Context, Deletion};
         assert_eq!(
@@ -530,6 +692,19 @@ mod tests {
         );
         assert_eq!(hunks("", "a\n").unwrap()[0].header, "@@ -0,0 +1,1 @@");
         assert!(hunks("same\n", "same\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hunk_names_the_declaration_it_is_in_as_git_does() {
+        let old = "use a;\n\nenum Source {\n    One,\n}\n\nimpl Source {\n    fn one() {\n        call();\n        more();\n        last();\n    }\n}\n";
+        let new = old.replace("        last();", "        changed();");
+        let found = hunks(old, &new).unwrap();
+        assert_eq!(found[0].header, "@@ -8,6 +8,6 @@ impl Source {");
+        let top = hunks("fn a() {}\n", "fn b() {}\n").unwrap();
+        assert_eq!(
+            top[0].header, "@@ -1,1 +1,1 @@",
+            "nothing above the first line"
+        );
     }
 
     #[test]

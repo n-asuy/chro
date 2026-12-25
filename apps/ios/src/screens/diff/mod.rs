@@ -1,6 +1,7 @@
-//! The diff tab of a session's run as a pushed screen (diff-viewer-panel.tsx):
-//! totals, Unified / Split, Collapse All, and a card per file. Cards start
-//! collapsed; the file the dock asked for opens and scrolls into view.
+//! A session's changes as a pushed screen: the totals under the title,
+//! Unified / Split, and each file under a header that stays below the bar
+//! while its body scrolls. Files start closed; the file the dock asked for
+//! opens and scrolls into view.
 mod bodies;
 mod images;
 
@@ -9,13 +10,16 @@ pub use bodies::{code_diff, prose_diff, DiffLayout};
 use crate::screens::dock::Panels;
 use crate::services::checkout::{CheckoutScope, FileChange};
 use crate::services::diff;
-use crate::shell::{FileLocation, PanelRoute};
+use crate::shell::{FileLocation, PanelRoute, Sheets};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::code_palette::CodePalette;
-use crate::ui::{icon, icon_button, nav_bar};
+use crate::ui::floating_bar::{self, capsule_button, glass_capsule, title_block};
+use crate::ui::menu::{self, MenuChoice};
+use crate::ui::segmented::{segmented, Segment};
+use crate::ui::{icon, sheet_header};
 use gpui::{
-    div, prelude::*, px, App, Context, Image, ImageFormat, IntoElement, ScrollHandle, SharedString,
-    Task, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, Context, ElementId, Entity, Image, ImageFormat,
+    IntoElement, ScrollHandle, SharedString, Task, WeakEntity, Window,
 };
 use images::Preview;
 use server_contract::DiffChangeKind;
@@ -23,8 +27,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Opening more than this many cards at once is left to the user (DIFF_EXPAND_BATCH_SIZE).
+/// Opening more than this many files at once is left to the user (DIFF_EXPAND_BATCH_SIZE).
 const EXPAND_BATCH: usize = 20;
+/// A file header's height (`.dfh`: 10pt above and below a 12.5pt line).
+const FILE_HEADER: f32 = 36.;
 
 pub struct DiffScreen {
     panels: Rc<Panels>,
@@ -38,6 +44,8 @@ pub struct DiffScreen {
     failure: Option<String>,
     previews: HashMap<String, Preview>,
     scroll: ScrollHandle,
+    /// A file to bring under the bar once the list has been laid out.
+    pending_focus: Option<usize>,
     _follow: Task<()>,
 }
 
@@ -61,6 +69,7 @@ impl DiffScreen {
             failure: None,
             previews: HashMap::new(),
             scroll: ScrollHandle::new(),
+            pending_focus: None,
             _follow: follow,
         }
     }
@@ -99,9 +108,7 @@ impl DiffScreen {
                                 .filter(|f| first && paths.contains(f))
                             {
                                 this.expanded.insert(focus.clone());
-                                if let Some(index) = loaded.iter().position(|c| c.path() == focus) {
-                                    this.scroll.scroll_to_top_of_item(index);
-                                }
+                                this.pending_focus = loaded.iter().position(|c| c.path() == focus);
                             }
                             this.changes = Some(Rc::new(loaded));
                         }
@@ -138,191 +145,150 @@ impl DiffScreen {
         );
     }
 
-    /// `.dhead`: totals and the layout and expansion buttons.
-    fn header(&mut self, changes: &[FileChange], cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette().clone();
-        let code = CodePalette::current(cx);
-        let additions: usize = changes.iter().map(|c| c.diff.additions.unwrap_or(0)).sum();
-        let deletions: usize = changes.iter().map(|c| c.diff.deletions.unwrap_or(0)).sum();
-        let all_collapsed = self.expanded.is_empty();
-        let expand_title = if !all_collapsed {
-            "Collapse All".to_owned()
-        } else if changes.len() > EXPAND_BATCH {
-            format!("Expand First {EXPAND_BATCH}")
+    /// Opens every file (the first `EXPAND_BATCH` of many), or closes them all.
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        if self.expanded.is_empty() {
+            if let Some(changes) = &self.changes {
+                self.expanded = changes
+                    .iter()
+                    .take(EXPAND_BATCH)
+                    .map(|c| c.path().to_owned())
+                    .collect();
+            }
         } else {
-            "Expand All".to_owned()
-        };
-        let first: Vec<String> = changes
-            .iter()
-            .take(EXPAND_BATCH)
-            .map(|c| c.path().to_owned())
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .pl(px(16.))
-            .pr(px(12.))
-            .pt(px(2.))
-            .pb(px(8.))
-            .border_b_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.))
-                    .text_style(TextStyle::new(13.))
-                    .whitespace_nowrap()
-                    .child(div().text_color(p.t300).child(format!(
-                        "{} {} changed",
-                        changes.len(),
-                        if changes.len() == 1 { "file" } else { "files" }
-                    )))
-                    .child(
-                        div()
-                            .text_color(code.addition_text)
-                            .child(format!("+{additions}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(code.deletion_text)
-                            .child(format!("-{deletions}")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(layout_button(
-                        "unified",
-                        "Unified",
-                        self.layout == DiffLayout::Unified,
-                        cx,
-                        cx.listener(|this, _, _, cx| {
-                            this.layout = DiffLayout::Unified;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(layout_button(
-                        "split",
-                        "Split",
-                        self.layout == DiffLayout::Split,
-                        cx,
-                        cx.listener(|this, _, _, cx| {
-                            this.layout = DiffLayout::Split;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(div().w(px(1.)).h(px(16.)).bg(p.border))
-                    .child(layout_button(
-                        "expansion",
-                        &expand_title,
-                        false,
-                        cx,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.expanded.is_empty() {
-                                this.expanded = first.iter().cloned().collect();
-                            } else {
-                                this.expanded.clear();
-                                this.previews.clear();
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
+            self.expanded.clear();
+            self.previews.clear();
+        }
+        cx.notify();
     }
 
-    /// `.dcard`: one file's header and, when open, its body.
-    fn card(
-        &mut self,
-        index: usize,
+    /// The "…" sheet: open or close every file, or open one in its editor.
+    fn show_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(changes) = self.changes.clone() else {
+            return;
+        };
+        let sheets = self.panels.shell.sheets.clone();
+        let screen = cx.entity().downgrade();
+        let view: AnyView = cx
+            .new(|_| ChangesMenu {
+                screen,
+                sheets: sheets.clone(),
+                changes,
+                any_open: !self.expanded.is_empty(),
+            })
+            .into();
+        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+    }
+
+    /// `.dsum`: Unified / Split across the screen.
+    fn layout_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let screen = cx.entity().downgrade();
+        div().px(px(16.)).pb(px(10.)).child(segmented(
+            "diff-layout",
+            self.layout,
+            vec![
+                Segment::new(DiffLayout::Unified, "Unified"),
+                Segment::new(DiffLayout::Split, "Split"),
+            ],
+            move |layout, _, cx| {
+                screen
+                    .update(cx, |this, cx| {
+                        this.layout = layout;
+                        cx.notify();
+                    })
+                    .ok();
+            },
+            cx,
+        ))
+    }
+
+    /// `.dfh`: a file's path and counts; a tap opens or closes it.
+    fn file_header(
+        &self,
+        id: &str,
         change: &FileChange,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let p = cx.palette().clone();
         let code = CodePalette::current(cx);
         let path = change.path().to_owned();
-        let image = diff::is_image(&path);
-        let (old, new) = (change.old_content(), change.new_content());
-        let builds = should_build(change);
-        let stats = builds.then(|| diff::stats(old, new)).flatten();
-        let additions = stats.map_or(change.diff.additions.unwrap_or(0), |s| s.additions);
-        let deletions = stats.map_or(change.diff.deletions.unwrap_or(0), |s| s.deletions);
         let expanded = self.expanded.contains(&path);
-        let toggled = path.clone();
-        let opened = path.clone();
-        let header = div()
+        let counts = if diff::is_image(&path) {
+            div()
+                .text_style(TextStyle::new(12.))
+                .text_color(p.t300)
+                .child(match change.diff.change {
+                    DiffChangeKind::Added => "Added",
+                    DiffChangeKind::Deleted => "Deleted",
+                    DiffChangeKind::Renamed => "Renamed",
+                    DiffChangeKind::Copied => "Copied",
+                    _ => "Image",
+                })
+        } else {
+            let stats = counts_of(change);
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .text_style(TextStyle::new(12.).mono())
+                .when(stats.additions > 0, |row| {
+                    row.child(
+                        div()
+                            .text_color(code.addition_text)
+                            .child(format!("+{}", stats.additions)),
+                    )
+                })
+                .when(stats.deletions > 0, |row| {
+                    row.child(
+                        div()
+                            .text_color(code.deletion_text)
+                            .child(format!("\u{2212}{}", stats.deletions)),
+                    )
+                })
+        };
+        div()
+            .id(SharedString::from(format!("{id}-{path}")))
             .flex()
             .flex_row()
             .items_center()
-            .px(px(4.))
-            .py(px(2.))
-            .min_h(px(48.))
-            .child(icon_button(
-                SharedString::from(format!("toggle-{index}")),
+            .gap(px(8.))
+            .px(px(16.))
+            .h(px(FILE_HEADER))
+            .bg(p.bg.opacity(0.92))
+            .active(|s| s.bg(p.pressed))
+            .child(icon(
                 if expanded {
-                    "chevron-up"
+                    "chevron-down"
                 } else {
                     "chevron-right"
                 },
-                cx,
-                cx.listener(move |this, _, _, cx| this.toggle(&toggled, cx)),
+                14.,
+                p.t300,
             ))
             .child(
                 div()
-                    .id(SharedString::from(format!("path-{index}")))
                     .flex_1()
                     .min_w_0()
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_style(TextStyle::new(12.5).mono())
-                            .text_color(p.t300)
-                            .child(icon(if image { "image" } else { "file-text" }, 13., p.t300))
-                            .child(path.clone())
-                            .map(|row| {
-                                if image {
-                                    row.child(match change.diff.change {
-                                        DiffChangeKind::Added => "Added",
-                                        DiffChangeKind::Deleted => "Deleted",
-                                        DiffChangeKind::Renamed => "Renamed",
-                                        DiffChangeKind::Copied => "Copied",
-                                        _ => "Image",
-                                    })
-                                } else {
-                                    row.child(
-                                        div()
-                                            .text_color(code.addition_text)
-                                            .child(format!("+{additions}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(code.deletion_text)
-                                            .child(format!("-{deletions}")),
-                                    )
-                                }
-                            }),
-                    ),
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_style(TextStyle::new(12.5).weight(500.).mono())
+                    .text_color(p.fg)
+                    .child(path.clone()),
             )
-            .when(change.diff.change != DiffChangeKind::Deleted, |row| {
-                row.child(icon_button(
-                    SharedString::from(format!("open-{index}")),
-                    "external-link",
-                    cx,
-                    cx.listener(move |this, _, window, cx| this.open(&opened, window, cx)),
-                ))
-            });
-        let body = expanded.then(|| {
-            let content = if image {
+            .child(counts)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&path, cx)))
+    }
+
+    /// `.dfile`: a file's header and, when open, its body.
+    fn file(&mut self, change: &FileChange, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let path = change.path().to_owned();
+        let header = self.file_header("file", change, cx);
+        let body = self.expanded.contains(&path).then(|| {
+            let (old, new) = (change.old_content(), change.new_content());
+            let builds = should_build(change);
+            if diff::is_image(&path) {
                 let preview = self
                     .previews
                     .entry(path.clone())
@@ -334,100 +300,227 @@ impl DiffScreen {
                 code_diff(&path, old, new, self.layout, cx).into_any_element()
             } else {
                 note(&fallback_text(change), false, cx).into_any_element()
-            };
-            div().border_t_1().border_color(p.border).child(content)
+            }
         });
         div()
             .flex()
             .flex_col()
-            .bg(p.bg)
-            .border_1()
+            .border_t(px(0.5))
             .border_color(p.border)
             .child(header)
             .children(body)
     }
+
+    /// The header of the open file whose body runs under the bar, pinned
+    /// below it until the file's end pushes it up.
+    fn pinned_header(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let changes = self.changes.clone()?;
+        let viewport = self.scroll.bounds();
+        // Children are laid out before the scroll moves them.
+        let line = viewport.top() + px(floating_bar::HEIGHT) - self.scroll.offset().y;
+        let (index, bounds) = changes.iter().enumerate().find_map(|(index, change)| {
+            let bounds = self.scroll.bounds_for_item(index + 1)?;
+            (self.expanded.contains(change.path()) && bounds.top() < line && bounds.bottom() > line)
+                .then_some((index, bounds))
+        })?;
+        let bottom = bounds.bottom() + self.scroll.offset().y - viewport.top();
+        let top = (bottom - px(FILE_HEADER)).min(px(floating_bar::HEIGHT));
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(top)
+                .child(self.file_header("pinned", &changes[index], cx))
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for DiffScreen {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(index) = self.pending_focus {
+            // The layout switch is the list's first child.
+            if let Some(file) = self.scroll.bounds_for_item(index + 1) {
+                let under_bar = self.scroll.bounds().top() + px(floating_bar::HEIGHT) - file.top();
+                self.scroll
+                    .set_offset(gpui::point(px(0.), under_bar.min(px(0.))));
+                self.pending_focus = None;
+            }
+            window.request_animation_frame();
+        }
         let p = cx.palette().clone();
-        let panels = self.panels.clone();
-        let close = {
-            let panels = panels.clone();
-            icon_button("close-diff", "x", cx, move |_, _, cx| panels.back(cx))
-        };
-        let bar = nav_bar(
-            "Diff",
-            Some(Box::new(move |_, cx| panels.back(cx))),
-            Some(close.into_any_element()),
-            cx,
-        );
-        let body = match (self.changes.clone(), self.failure.clone()) {
-            (_, Some(failure)) => div()
-                .flex_1()
+        let code = CodePalette::current(cx);
+        let below_bar = px(floating_bar::HEIGHT + 8.);
+        let centered = |child: AnyElement| {
+            div()
+                .size_full()
+                .pt(below_bar)
+                .px(px(24.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .px(px(24.))
                 .text_center()
                 .text_style(TextStyle::new(14.))
-                .text_color(p.destructive)
-                .child(failure)
-                .into_any_element(),
-            (None, None) => div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(fluid_ui::spinner::spinner(p.t300, 20.))
-                .into_any_element(),
-            (Some(changes), None) => {
-                let header = self.header(&changes, cx);
-                let content = if changes.is_empty() {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_style(TextStyle::new(14.))
-                        .text_color(p.t300)
-                        .child("No file changes yet.")
-                        .into_any_element()
-                } else {
-                    let mut list = div()
-                        .id("diff-cards")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .px(px(12.))
-                        .pt(px(8.))
-                        .pb(px(40.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.));
-                    for (index, change) in changes.iter().enumerate() {
-                        list = list.child(self.card(index, change, cx));
-                    }
-                    list.into_any_element()
-                };
+                .child(child)
+                .into_any_element()
+        };
+        let body = match (self.changes.clone(), self.failure.clone()) {
+            (_, Some(failure)) => centered(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .text_color(p.destructive)
+                    .child(failure)
+                    .into_any_element(),
+            ),
+            (None, None) => centered(fluid_ui::spinner::spinner(p.t300, 20.).into_any_element()),
+            (Some(changes), None) if changes.is_empty() => centered(
+                div()
+                    .text_color(p.t300)
+                    .child("No file changes yet.")
+                    .into_any_element(),
+            ),
+            (Some(changes), None) => {
+                let mut list = div()
+                    .id("diff-files")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                    .pt(below_bar)
+                    .pb(px(40.))
                     .flex()
                     .flex_col()
-                    .child(header)
-                    .child(content)
-                    .into_any_element()
+                    .child(self.layout_switch(cx));
+                for change in changes.iter() {
+                    list = list.child(self.file(change, cx));
+                }
+                list.into_any_element()
             }
         };
+        let subtitle = match &self.changes {
+            Some(changes) => {
+                let (additions, deletions) = changes.iter().fold((0, 0), |(a, d), change| {
+                    let stats = counts_of(change);
+                    (a + stats.additions, d + stats.deletions)
+                });
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(format!(
+                        "{} {} · ",
+                        changes.len(),
+                        if changes.len() == 1 { "file" } else { "files" }
+                    ))
+                    .child(
+                        div()
+                            .text_color(code.addition_text)
+                            .child(format!("+{additions}")),
+                    )
+                    .child("\u{a0}")
+                    .child(
+                        div()
+                            .text_color(code.deletion_text)
+                            .child(format!("\u{2212}{deletions}")),
+                    )
+            }
+            None => div(),
+        };
+        let panels = self.panels.clone();
+        let tools = glass_capsule(cx)
+            .child(
+                capsule_button("diff-toggle-all", "chevrons-down-up", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
+            )
+            .child(
+                capsule_button("diff-more", "ellipsis", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_menu(cx))),
+            );
+        let pinned = self.pinned_header(cx);
         div()
+            .relative()
             .size_full()
+            .bg(p.bg)
+            .child(body)
+            .children(pinned)
+            .child(floating_bar::top_fade(px(floating_bar::HEIGHT), cx))
+            .child(floating_bar::floating_bar(
+                "diff-bar",
+                Box::new(move |_, cx| panels.back(cx)),
+                title_block("Changes", subtitle, cx),
+                Some(tools.into_any_element()),
+                cx,
+            ))
+    }
+}
+
+/// A file's added and removed lines: counted from its contents when the
+/// phone diffs them, else as the server counted them.
+fn counts_of(change: &FileChange) -> diff::Stats {
+    let counted = should_build(change)
+        .then(|| diff::stats(change.old_content(), change.new_content()))
+        .flatten();
+    counted.unwrap_or(diff::Stats {
+        additions: change.diff.additions.unwrap_or(0),
+        deletions: change.diff.deletions.unwrap_or(0),
+    })
+}
+
+/// The "…" sheet of the changes screen.
+struct ChangesMenu {
+    screen: WeakEntity<DiffScreen>,
+    sheets: Entity<Sheets>,
+    changes: Rc<Vec<FileChange>>,
+    any_open: bool,
+}
+
+impl Render for ChangesMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = cx.listener(|this, _, _, cx| this.sheets.update(cx, |s, cx| s.dismiss(cx)));
+        let toggle_title = if self.any_open {
+            "Collapse All".to_owned()
+        } else if self.changes.len() > EXPAND_BATCH {
+            format!("Expand First {EXPAND_BATCH}")
+        } else {
+            "Expand All".to_owned()
+        };
+        let toggle = {
+            let (screen, sheets) = (self.screen.clone(), self.sheets.clone());
+            MenuChoice::new("changes-toggle-all", toggle_title)
+                .icon("chevrons-down-up")
+                .on_click(move |_, _, cx| {
+                    sheets.update(cx, |s, cx| s.dismiss(cx));
+                    screen.update(cx, |screen, cx| screen.toggle_all(cx)).ok();
+                })
+                .into_any_element()
+        };
+        let opens = self
+            .changes
+            .iter()
+            .filter(|change| change.diff.change != DiffChangeKind::Deleted)
+            .enumerate()
+            .map(|(index, change)| {
+                let (screen, sheets) = (self.screen.clone(), self.sheets.clone());
+                let path = change.path().to_owned();
+                MenuChoice::new(
+                    ElementId::from(("changes-open", index)),
+                    format!("Open {}", crate::services::files::file_name(&path)),
+                )
+                .icon("external-link")
+                .on_click(move |_, window, cx| {
+                    sheets.update(cx, |s, cx| s.dismiss(cx));
+                    screen
+                        .update(cx, |screen, cx| screen.open(&path, window, cx))
+                        .ok();
+                })
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        div()
+            .line_height(gpui::relative(menu::NATURAL_LINE_HEIGHT))
             .flex()
             .flex_col()
-            .bg(p.bg)
-            .child(bar)
-            .child(body)
+            .child(sheet_header("Changes", close, cx))
+            .child(menu::menu(std::iter::once(toggle).chain(opens)))
     }
 }
 
@@ -484,29 +577,6 @@ fn note(text: &str, centered: bool, cx: &App) -> impl IntoElement {
         .when(!centered, |n| n.text_style(TextStyle::new(12.).mono()))
         .text_color(p.t300)
         .child(text.to_owned())
-}
-
-/// `.dbtn`: Unified, Split, Collapse All.
-fn layout_button(
-    id: &'static str,
-    title: &str,
-    on: bool,
-    cx: &App,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let p = cx.palette();
-    div()
-        .id(id)
-        .px(px(10.))
-        .h(px(36.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .when(on, |b| b.bg(p.muted))
-        .text_style(TextStyle::new(13.).weight(500.))
-        .text_color(p.t200)
-        .child(title.to_owned())
-        .on_click(on_click)
 }
 
 /// An image file's bytes as a GPUI image, by extension (SVG included).

@@ -23,6 +23,7 @@ pub(crate) struct TestHost {
     surfaces: Option<RefCell<TestSurfaces>>,
     file_writes: Option<RefCell<TestFileWrites>>,
     held_requests: Option<HeldRequests>,
+    pub(super) external_targets: RefCell<Vec<ExternalTarget>>,
 }
 
 /// Requests whose path ends with `suffix`, waiting for the test to answer
@@ -59,6 +60,7 @@ impl TestHost {
             surfaces: None,
             file_writes: None,
             held_requests: None,
+            external_targets: RefCell::default(),
         }
     }
 
@@ -307,7 +309,8 @@ impl Interaction for TestHost {
     fn dialog(&self, _dialog: Dialog) -> HostFuture<Option<usize>> {
         unsupported()
     }
-    fn open_external(&self, _target: ExternalTarget) -> HostFuture<()> {
+    fn open_external(&self, target: ExternalTarget) -> HostFuture<()> {
+        self.external_targets.borrow_mut().push(target);
         unsupported()
     }
     fn grant_paths(&self, _paths: Vec<String>) -> HostFuture<Vec<FileEntry>> {

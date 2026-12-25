@@ -165,6 +165,21 @@ mod tests {
     }
 
     #[test]
+    fn conversation_svg_uses_the_image_endpoint_and_attachment_decoder() {
+        let path = "/tmp/shots/diagram.svg";
+        let target = absolute_image_target(path).unwrap();
+        assert_eq!(
+            local_image_source(&target).as_deref(),
+            Some("/rpc/filesystem/workspace-binary-file?abs_path=%2Ftmp%2Fshots&relative_path=diagram.svg")
+        );
+        let mime = crate::shell::image_mime_type(std::path::Path::new(path)).unwrap();
+        assert!(matches!(
+            crate::shell::image_format_for_mime(mime),
+            gpui::ImageFormat::Svg
+        ));
+    }
+
+    #[test]
     fn a_resolved_file_is_served_through_the_workspace_binary_endpoint() {
         let path = local_image_source(&probe("file", "/tmp/shots/a.png")).unwrap();
         assert_eq!(

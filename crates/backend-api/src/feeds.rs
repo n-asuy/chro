@@ -153,6 +153,19 @@ impl<A: HttpAdapter> Backend<A> {
         rx
     }
 
+    pub fn subscribe_path_indexes(
+        &self,
+    ) -> mpsc::UnboundedReceiver<backend_protocol::NameIndexVersions> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        rt::spawn(run_notifications(
+            self.transport().clone(),
+            paths::PATH_INDEX_EVENTS.to_owned(),
+            tx,
+            IndexNotifications,
+        ));
+        rx
+    }
+
     /// `()` each time the project's file tree changed.
     pub fn subscribe_project_tree(&self, project_id: ProjectId) -> mpsc::UnboundedReceiver<()> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -776,6 +789,22 @@ trait Notifications {
     /// Whether a delivered notification resets the backoff.
     const EVENT_RESETS_BACKOFF: bool;
     const CONNECT_RESETS_BACKOFF: bool;
+}
+
+struct IndexNotifications;
+
+impl Notifications for IndexNotifications {
+    type Event = backend_protocol::NameIndexVersions;
+    const EVENT_RESETS_BACKOFF: bool = true;
+    const CONNECT_RESETS_BACKOFF: bool = false;
+
+    fn on_connect(&self) -> Option<Self::Event> {
+        None
+    }
+
+    fn decode(&self, text: &str) -> Option<Self::Event> {
+        serde_json::from_str(text).ok()
+    }
 }
 
 struct TreeNotifications;

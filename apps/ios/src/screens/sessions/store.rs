@@ -11,6 +11,7 @@ use crate::screens::home::composer::ComposerModel;
 use crate::screens::system::run_notifications::{AlertSwitches, RunNotifier};
 use crate::services::automations::AutomationsModel;
 use crate::services::composer::ComposerService;
+use crate::services::connection::Connection;
 use crate::services::model::notify_on_change;
 use crate::services::onboarding::OnboardingService;
 use crate::services::projects::{ProjectRow, ProjectSummary, ProjectsService, ProjectsState};
@@ -75,6 +76,8 @@ pub struct Screens {
 
 pub struct Workspace {
     pub services: WorkspaceServices,
+    /// Whether the desktop answers, as the screens show it.
+    pub connection: Entity<Connection>,
     pub shell: Shell,
     /// Settings, agent status, feedback and release notes for the title bar.
     pub system: Option<crate::screens::system::SystemContext>,
@@ -110,6 +113,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(client: Client, shell: Shell, cx: &mut Context<Self>) -> Self {
         let automations = AutomationsModel::new(client.clone());
+        let connection = cx.new(|cx| Connection::new(client.clone(), cx));
+        let conversation = crate::services::conversation::ConversationService::new(client.clone());
         let services = WorkspaceServices::new(client);
         services.sessions.start();
         let mut watches = Vec::new();
@@ -175,10 +180,11 @@ impl Workspace {
             projects: ProjectsState::default(),
             preferences: services.ui.snapshot().preferences(),
             services,
+            connection,
             shell,
             system: None,
             automations,
-            run_notifier: cx.new(RunNotifier::new),
+            run_notifier: cx.new(|cx| RunNotifier::new(conversation, cx)),
             navigator: None,
             tab: Tab::default(),
             screens: None,
@@ -193,6 +199,21 @@ impl Workspace {
             still_counted: HashMap::new(),
             _watches: watches,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_list_fixture(
+        &mut self,
+        projects: Vec<ProjectSummary>,
+        sessions: Vec<SessionSummary>,
+    ) {
+        // Keep the fake desktop's empty snapshots from replacing the fixture.
+        self._watches.clear();
+        self.projects.open_projects = projects;
+        self.projects.is_loaded = true;
+        self.sessions.sessions = Arc::new(sessions);
+        self.sessions.received = true;
+        self.preferences.nest_delegations = true;
     }
 
     fn receive_sessions(&mut self, snapshot: SessionsSnapshot, cx: &mut Context<Self>) {

@@ -7,8 +7,12 @@ use gpui::{rgb, App, Hsla};
 #[derive(Clone, Debug)]
 pub struct CodePalette {
     pub added_line: Hsla,
-    pub added_number: Hsla,
     pub removed_line: Hsla,
+    /// The words that changed within a replaced line.
+    pub added_word: Hsla,
+    pub removed_word: Hsla,
+    /// Line numbers beside changed lines.
+    pub added_number: Hsla,
     pub removed_number: Hsla,
     /// The `+N` / `-N` counts.
     pub addition_text: Hsla,
@@ -38,12 +42,18 @@ impl CodePalette {
             })
             .into()
         };
+        let tint = |light: f32, dark: f32| match appearance {
+            Appearance::Light => light,
+            Appearance::Dark => dark,
+        };
         Self {
-            // green-600 and rose-600 tints behind changed lines.
-            added_line: with_alpha(0x16A34A, 0.15),
-            added_number: with_alpha(0x16A34A, 0.2),
-            removed_line: with_alpha(0xE11D48, 0.15),
-            removed_number: with_alpha(0xE11D48, 0.2),
+            // green-600 and rose-600 tints behind changed lines and words.
+            added_line: with_alpha(0x16A34A, tint(0.09, 0.15)),
+            removed_line: with_alpha(0xE11D48, tint(0.085, 0.15)),
+            added_word: with_alpha(0x16A34A, tint(0.24, 0.35)),
+            removed_word: with_alpha(0xE11D48, tint(0.25, 0.35)),
+            added_number: pick(0x4F9D69, 0x34D399),
+            removed_number: pick(0xC4505E, 0xFB7185),
             addition_text: pick(0x059669, 0x34D399),
             deletion_text: pick(0xE11D48, 0xFB7185),
             amber700: rgb(0xB45309).into(),

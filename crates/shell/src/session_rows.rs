@@ -269,19 +269,28 @@ pub enum SessionSubline<'a> {
     Project(&'a str),
 }
 
-/// One sub-line, one fact. While a turn runs, the agent's own note wins: it
-/// says what is happening now. Otherwise the run outcome wins: it says what the
-/// session actually did, which no other row element carries; a note set before
-/// any run finished comes next. Provenance follows (a forked row is only
-/// legible if you can see what it continues; also the only signal before the
-/// first run), then the project name for pinned rows. A row nested under the
-/// session that delegated it skips the delegation: its position says it.
+/// One sub-line, one fact. The relation comes first and shows whatever the
+/// list displays: a list is where related sessions are told apart, and a
+/// continued row is only legible if you can see what it continues. A row
+/// nested under the session that delegated it skips the delegation: its
+/// position says it. The rest shows only with the summary line turned on.
+/// While a turn runs, the agent's own note wins: it says what is happening
+/// now. Otherwise the run outcome wins: it says what the session actually
+/// did, which no other row element carries; a note set before any run
+/// finished comes next, then the project name for pinned rows.
 pub fn session_subline<'a>(
     task: &'a Task,
     activity: SessionActivity,
     project_label: Option<&'a str>,
     nested_under_delegator: bool,
+    show_summary: bool,
 ) -> Option<SessionSubline<'a>> {
+    if let Some(relation) = relation_subline(task, nested_under_delegator) {
+        return Some(relation);
+    }
+    if !show_summary {
+        return None;
+    }
     let note = task.note.as_deref().map(SessionSubline::Note);
     if activity.is_busy() && note.is_some() {
         return note;
@@ -289,20 +298,19 @@ pub fn session_subline<'a>(
     if let Some(summary) = &task.last_summary {
         return Some(SessionSubline::Summary(summary));
     }
-    if note.is_some() {
-        return note;
-    }
+    note.or_else(|| project_label.map(SessionSubline::Project))
+}
+
+/// The session a row continues or, away from its delegator, was delegated
+/// by: the sub-line every list shows, summary line or not.
+pub fn relation_subline(task: &Task, nested_under_delegator: bool) -> Option<SessionSubline<'_>> {
     if let Some(title) = &task.forked_from_title {
         return Some(SessionSubline::Forked(title));
     }
-    if let Some(title) = task
-        .delegated_from_title
-        .as_ref()
+    task.delegated_from_title
+        .as_deref()
         .filter(|_| !nested_under_delegator)
-    {
-        return Some(SessionSubline::Delegated(title));
-    }
-    project_label.map(SessionSubline::Project)
+        .map(SessionSubline::Delegated)
 }
 
 #[cfg(test)]
@@ -650,6 +658,15 @@ mod tests {
         assert_eq!(hidden[0].nesting.shown_running_children, 0);
     }
 
+    /// What a row not nested under its delegator says under its title.
+    fn shown<'a>(
+        task: &'a Task,
+        project: Option<&'a str>,
+        summary_line: bool,
+    ) -> Option<SessionSubline<'a>> {
+        session_subline(task, task_activity(task), project, false, summary_line)
+    }
+
     #[test]
     fn a_running_session_shows_its_note_even_over_a_summary() {
         let running = Task {
@@ -659,7 +676,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&running, task_activity(&running), None, false),
+            shown(&running, None, true),
             Some(SessionSubline::Note("running tests"))
         );
     }
@@ -672,7 +689,7 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&idle, task_activity(&idle), None, false),
+            shown(&idle, None, true),
             Some(SessionSubline::Summary("fixed it"))
         );
     }
@@ -681,33 +698,60 @@ mod tests {
     fn the_note_stands_in_until_a_run_finishes() {
         let noted = Task {
             note: Some("waiting on review".into()),
-            forked_from_title: Some("Parent".into()),
             ..task("a")
         };
         assert_eq!(
-            session_subline(&noted, task_activity(&noted), Some("repo"), false),
+            shown(&noted, Some("repo"), true),
             Some(SessionSubline::Note("waiting on review"))
         );
     }
 
     #[test]
-    fn subline_prefers_the_summary_then_provenance_then_the_project() {
-        let summarized = Task {
-            last_summary: Some("Done".into()),
-            forked_from_title: Some("Parent".into()),
-            ..task("a")
-        };
-        assert_eq!(
-            session_subline(&summarized, task_activity(&summarized), Some("repo"), false),
-            Some(SessionSubline::Summary("Done"))
-        );
+    fn the_relation_comes_first_then_the_summary_then_the_project() {
         let forked = Task {
+            last_summary: Some("Done".into()),
+            note: Some("waiting on review".into()),
             forked_from_title: Some("Parent".into()),
             delegated_from_title: Some("Lead".into()),
             ..task("a")
         };
         assert_eq!(
-            session_subline(&forked, task_activity(&forked), Some("repo"), false),
+            shown(&forked, Some("repo"), true),
+            Some(SessionSubline::Forked("Parent"))
+        );
+        let delegated = Task {
+            last_summary: Some("Done".into()),
+            delegated_from_title: Some("Lead".into()),
+            ..task("a")
+        };
+        assert_eq!(
+            shown(&delegated, Some("repo"), true),
+            Some(SessionSubline::Delegated("Lead"))
+        );
+        let summarized = Task {
+            last_summary: Some("Done".into()),
+            ..task("a")
+        };
+        assert_eq!(
+            shown(&summarized, Some("repo"), true),
+            Some(SessionSubline::Summary("Done"))
+        );
+        assert_eq!(
+            shown(&task("a"), Some("repo"), true),
+            Some(SessionSubline::Project("repo"))
+        );
+        assert_eq!(shown(&task("a"), None, true), None);
+    }
+
+    #[test]
+    fn without_the_summary_line_only_the_relation_shows() {
+        let forked = Task {
+            last_summary: Some("Done".into()),
+            forked_from_title: Some("Parent".into()),
+            ..task("a")
+        };
+        assert_eq!(
+            shown(&forked, Some("repo"), false),
             Some(SessionSubline::Forked("Parent"))
         );
         let delegated = Task {
@@ -715,17 +759,15 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&delegated, task_activity(&delegated), Some("repo"), false),
+            shown(&delegated, Some("repo"), false),
             Some(SessionSubline::Delegated("Lead"))
         );
-        assert_eq!(
-            session_subline(&task("a"), task_activity(&task("a")), Some("repo"), false),
-            Some(SessionSubline::Project("repo"))
-        );
-        assert_eq!(
-            session_subline(&task("a"), task_activity(&task("a")), None, false),
-            None
-        );
+        let summarized = Task {
+            last_summary: Some("Done".into()),
+            note: Some("waiting on review".into()),
+            ..task("a")
+        };
+        assert_eq!(shown(&summarized, Some("repo"), false), None);
     }
 
     #[test]
@@ -735,15 +777,16 @@ mod tests {
             ..task("a")
         };
         assert_eq!(
-            session_subline(&delegated, task_activity(&delegated), None, true),
+            session_subline(&delegated, task_activity(&delegated), None, true, true),
             None
         );
+        assert_eq!(relation_subline(&delegated, true), None);
         let forked = Task {
             forked_from_title: Some("Parent".into()),
             ..delegated
         };
         assert_eq!(
-            session_subline(&forked, task_activity(&forked), None, true),
+            session_subline(&forked, task_activity(&forked), None, true, false),
             Some(SessionSubline::Forked("Parent"))
         );
     }

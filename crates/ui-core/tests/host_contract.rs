@@ -331,9 +331,9 @@ impl Interaction for ReferenceHost {
     fn open_external(&self, target: ExternalTarget) -> HostFuture<()> {
         ready(match target {
             ExternalTarget::Url(_) => Ok(()),
-            ExternalTarget::Workspace { .. } | ExternalTarget::File { .. } => {
-                self.require(Capability::ExternalApp)
-            }
+            ExternalTarget::Workspace { .. }
+            | ExternalTarget::WorkspaceDocument { .. }
+            | ExternalTarget::File { .. } => self.require(Capability::ExternalApp),
         })
     }
     /// The reference host receives no platform paths.

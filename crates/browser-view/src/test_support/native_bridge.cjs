@@ -33,11 +33,15 @@ if (scenario === 'audio') {
   if (scenario === 'links') {
     for (const [name, href, button, prevented, expected] of [
       ['same origin', '/note', 0, false, true], ['external', 'https://else.test/n', 0, false, false], ['mail', 'mailto:hi@else.test', 0, false, false],
+      ['svg external', 'https://else.test/map', 0, false, false], ['svg relative', 'map.svg', 0, false, true],
+      ['svg fragment', '#section', 0, false, null],
       ['fragment', '#part', 0, false, null], ['blank', '', 0, false, null], ['unsafe scheme', 'javascript:alert(1)', 0, false, null],
       ['malformed', 'http://[', 0, false, null], ['right click', '/note', 2, false, null], ['already handled', '/note', 0, true, null], ['no anchor', null, 0, false, null],
     ]) {
       messages.length = 0; let intercepted = false;
-      const event = {button, defaultPrevented: prevented, target: {closest: () => href === null ? null : {getAttribute: () => href, href}}, preventDefault() {intercepted = true;}};
+      // SVGAElement.href is an SVGAnimatedString, not a resolved URL.
+      const anchor = {getAttribute: () => href, href: name.startsWith('svg ') ? {baseVal: href} : href};
+      const event = {button, defaultPrevented: prevented, target: {closest: () => href === null ? null : anchor}, preventDefault() {intercepted = true;}};
       handlers.click[0](event);
       assert.equal(intercepted, expected !== null, name);
       assert.equal(messages.length, expected === null ? 0 : 1, name);

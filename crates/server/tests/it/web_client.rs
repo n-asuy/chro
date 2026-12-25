@@ -784,6 +784,87 @@ fetch('/rpc/preview', {{
         ),
     )
     .unwrap();
+    assert_preview_ready(&browser).await;
+}
+
+#[tokio::test]
+async fn svg_preview_is_confined_and_embedded_images_are_inert() {
+    let browser = Browser::new().await;
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+<rect id="box" width="10" height="10" fill="red"/>
+<a href="note.md"><text>note</text></a>
+<script><![CDATA[
+document.getElementById('box').setAttribute('fill', 'blue');
+(async () => {
+  const sibling = await (await fetch('note.md')).text();
+  const api = await fetch('/rpc/projects').catch(() => null);
+  const outside = await fetch('outside.txt');
+  const ok = document.getElementById('box').getAttribute('fill') === 'blue' &&
+    sibling.trim() === 'project' && !api?.ok && outside.status === 404;
+  parent.postMessage(ok ? 'confined' : 'failed scope', '*');
+})().catch(() => parent.postMessage('failed document', '*'));
+]]></script></svg>"#;
+    std::fs::write(browser.checkout.join("map.svg"), svg).unwrap();
+    std::fs::write(browser._directory.path().join("outside.txt"), "outside").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        browser._directory.path().join("outside.txt"),
+        browser.checkout.join("outside.txt"),
+    )
+    .unwrap();
+    let page = r#"<!doctype html><title>pending</title><body><script>
+(async () => {
+  const grant = await fetch('/rpc/preview', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({asset_path: ASSET_PATH})
+  });
+  const {prefix} = await grant.json();
+  const frame = document.createElement('iframe');
+  frame.sandbox = 'allow-scripts';
+  const confined = new Promise((resolve, reject) => {
+    addEventListener('message', event => {
+      if (event.source !== frame.contentWindow || typeof event.data !== 'string') return;
+      if (event.origin === 'null' && event.data === 'confined') resolve();
+      else reject(Error(event.data));
+    });
+  });
+  frame.src = prefix + 'map.svg?preview_bridge=1';
+  document.body.append(frame);
+  await confined;
+  for (const url of IMAGE_PATHS) {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    if (ctx.getImageData(5, 5, 1, 1).data.join() !== '255,0,0,255') throw Error('image');
+  }
+  document.title = 'preview-ready';
+})().catch(error => { document.title = 'failed ' + error; });
+</script>"#;
+    let conversation = format!(
+        "/rpc/filesystem/workspace-binary-file?abs_path={}&relative_path=map.svg",
+        form_urlencoded::byte_serialize(browser.checkout.to_str().unwrap().as_bytes())
+            .collect::<String>()
+    );
+    let thumbnail = format!(
+        "/rpc/projects/{}/binary-file?relative_path=map.svg",
+        browser.project.id
+    );
+    let page = page
+        .replace(
+            "ASSET_PATH",
+            &serde_json::json!(browser.project_assets()).to_string(),
+        )
+        .replace(
+            "IMAGE_PATHS",
+            &serde_json::json!([conversation, thumbnail]).to_string(),
+        );
+    std::fs::write(browser._directory.path().join("web/index.html"), page).unwrap();
+    assert_preview_ready(&browser).await;
+}
+
+async fn assert_preview_ready(browser: &Browser) {
     let handoff = format!(
         "{}/auth/handoff?token={}",
         browser.url,

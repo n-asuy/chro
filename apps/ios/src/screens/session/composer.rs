@@ -28,14 +28,10 @@ pub enum SendControls {
 }
 
 impl SendControls {
-    /// Nothing is sent while the prompt is empty or its photos still upload.
-    pub fn resolve(
-        is_running: bool,
-        is_stopping: bool,
-        is_empty: bool,
-        is_uploading: bool,
-    ) -> Self {
-        let ready = !is_empty && !is_uploading;
+    /// Nothing is sent while the prompt is empty or held: its photos still
+    /// upload, or the desktop does not answer.
+    pub fn resolve(is_running: bool, is_stopping: bool, is_empty: bool, is_held: bool) -> Self {
+        let ready = !is_empty && !is_held;
         if is_stopping {
             Self::Stopping
         } else if is_running {
@@ -65,7 +61,7 @@ pub fn parts(
         shown.is_running(),
         screen.is_stopping,
         is_empty,
-        composer.is_uploading(),
+        composer.is_uploading() || screen.is_offline(cx),
     );
     ComposerParts {
         header: super::queue::composer_header(screen, &shown, ime_open, cx)

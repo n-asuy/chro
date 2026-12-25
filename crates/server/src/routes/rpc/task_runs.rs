@@ -34,12 +34,10 @@ use local_runtime::{
 
 use uuid::Uuid;
 
-use super::asset_response::{read_asset, AssetQuery};
+use super::asset_response::{read_asset, stream_scoped_binary, AssetQuery};
 use super::context_refs::resolve_context_refs;
 use super::images::ImageListResponse;
-use super::path_resolve::{
-    read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
-};
+use super::path_resolve::{read_binary_resolving, read_text_resolving, require_internal};
 use super::workspace::handle_file_events_ws;
 use crate::asset_roots::AssetRoot;
 use crate::routes::stream_sources::StreamSource;
@@ -1102,6 +1100,7 @@ async fn read_task_run_binary_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<TaskRunBinaryFileQuery>,
+    Query(preview): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let id = resolve_task_run_id(state.pool(), &id).await?;
@@ -1112,7 +1111,7 @@ async fn read_task_run_binary_file(
             let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let service = ProjectFileService::new(state.runtime(), PathBuf::from(&worktree));
             let binary_file = read_binary_resolving(&service, &path, &candidate_refs).await?;
-            stream_binary_response(binary_file, "no-cache", &headers).await
+            stream_scoped_binary(binary_file, &preview, "no-cache", &headers).await
         }
         (None, Some(path))
             if !path.trim().is_empty()

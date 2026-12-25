@@ -1504,3 +1504,60 @@ fn pinned_prompt_renders_over_tall_replies_and_message_nav_jumps_to_unloaded_ear
 
     desk.client.link().stop();
 }
+
+#[gpui::test]
+fn a_dropped_connection_keeps_the_conversation_and_the_draft_and_holds_the_send(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::connection::{BLIP, GRACE};
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    desk.push(RUNS, task.clone(), patch("/task_runs", json!({"r1": {"id": "r1", "status": "completed", "created_at": "2026-12-04T10:00:00Z"}})));
+    desk.push(
+        SESSIONS,
+        task,
+        patch(
+            "/task_sessions",
+            json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "Hello"}}),
+        ),
+    );
+    wait_for(cx, &screen, "the prompt", |s| !s.rows.is_empty());
+    let rows = screen.read_with(cx, |s, _| keys(s));
+    let shows = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        ["connecting-label", "composer-offline"].map(|name| cx.debug_bounds(name).is_some())
+    };
+    assert_eq!(shows(cx), [false, false]);
+
+    desk.desk.hang_next(1000);
+    desk.desk.push(Push::Close(1001));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while desk.client.link().state() == mobile_link::client::LinkState::Connected {
+        assert!(Instant::now() < deadline, "never dropped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shows(cx), [false, false], "a blip is not shown");
+    for wait in [BLIP, GRACE] {
+        cx.executor().advance_clock(wait);
+        assert_eq!(shows(cx), [true, true]);
+        screen.read_with(cx, |s, _| assert_eq!(keys(s), rows));
+    }
+    screen.update_in(cx, |screen, window, cx| {
+        type_draft(screen, "Thanks", cx);
+        screen.submit(window, cx);
+        assert!(!screen.is_submitting);
+        assert!(screen.pending.is_none());
+        assert_eq!(draft(screen, cx), "Thanks");
+    });
+
+    desk.desk.hang_next(0);
+    desk.client.link().stop();
+}
+
+mod performance;

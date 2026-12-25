@@ -56,7 +56,8 @@ pub struct InlineImage {
 }
 
 impl Inline {
-    /// The text and its images in reading order: text pieces as byte ranges.
+    /// The text and its images in reading order: text pieces as byte ranges,
+    /// images that follow one another with only space between them together.
     pub fn pieces(&self) -> Vec<Piece<'_>> {
         let mut pieces = Vec::new();
         let mut start = 0;
@@ -64,7 +65,10 @@ impl Inline {
             if image.at > start && !self.text[start..image.at].trim().is_empty() {
                 pieces.push(Piece::Text(start..image.at));
             }
-            pieces.push(Piece::Image(image));
+            match pieces.last_mut() {
+                Some(Piece::Images(run)) => run.push(image),
+                _ => pieces.push(Piece::Images(vec![image])),
+            }
             start = start.max(image.at);
         }
         if start < self.text.len() && !self.text[start..].trim().is_empty() {
@@ -76,7 +80,8 @@ impl Inline {
 
 pub enum Piece<'a> {
     Text(Range<usize>),
-    Image(&'a InlineImage),
+    /// One image, or several in a row.
+    Images(Vec<&'a InlineImage>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -540,8 +545,8 @@ pub trait ReplyHost {
     /// What `text` opens, once the desktop confirmed it exists.
     fn path_target(&self, text: &str) -> Option<PathTarget>;
     fn open_path(&self, target: PathTarget, window: &mut Window, cx: &mut App);
-    /// `![alt](source)`, on a line of its own.
-    fn image(&self, id: &str, alt: &str, source: &str, cx: &App) -> AnyElement;
+    /// `![alt](source)`, or several in a row, on lines of their own.
+    fn media(&self, id: &str, images: &[&InlineImage], cx: &App) -> AnyElement;
     /// A diagram (None for Mermaid) or an isolated static artifact.
     fn preview(
         &self,
@@ -982,14 +987,12 @@ impl Render<'_> {
                         uppercase,
                         cx,
                     ),
-                    Piece::Image(image) => match &self.extras.host {
-                        Some(host) => {
-                            host.image(&format!("{id}.{n}"), &image.alt, &image.source, cx)
-                        }
+                    Piece::Images(images) => match &self.extras.host {
+                        Some(host) => host.media(&format!("{id}.{n}"), &images, cx),
                         None => div()
                             .text_style(TextStyle::new(size))
                             .text_color(alpha(color, 0.8))
-                            .child(image.alt.clone())
+                            .children(images.iter().map(|image| div().child(image.alt.clone())))
                             .into_any_element(),
                     },
                 }
@@ -1399,9 +1402,29 @@ mod tests {
         assert_eq!(image_sources(&blocks), ["out/shot.png"]);
         assert!(matches!(
             second.pieces()[..],
-            [Piece::Image(_), Piece::Text(_)]
+            [Piece::Images(_), Piece::Text(_)]
         ));
         assert_eq!(text_nodes(&blocks).len(), 2, "the image is no text node");
+    }
+
+    #[test]
+    fn images_in_a_row_stay_together_and_text_parts_them() {
+        let blocks = parse("![a](a.png) ![b](b.png)\n![c](c.mp4)\nthen\n![d](d.png)");
+        let Block::Paragraph(text) = &blocks[0] else {
+            panic!("{blocks:#?}")
+        };
+        let shape: Vec<Vec<&str>> = text
+            .pieces()
+            .iter()
+            .map(|piece| match piece {
+                Piece::Images(run) => run.iter().map(|i| i.source.as_str()).collect(),
+                Piece::Text(range) => vec![text.text[range.clone()].trim()],
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [vec!["a.png", "b.png", "c.mp4"], vec!["then"], vec!["d.png"]]
+        );
     }
 
     #[test]

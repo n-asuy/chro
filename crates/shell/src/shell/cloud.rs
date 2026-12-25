@@ -131,6 +131,11 @@ impl ChroShell {
     }
 
     pub(super) fn sync_cloud(&mut self, cx: &mut Context<Self>) {
+        // The edge toolbar never shows cloud sign-in or per-tab cloud state;
+        // polling from it wastes requests and wakes the idle edge window.
+        if self.is_edge() {
+            return;
+        }
         if !self.cloud.started {
             self.cloud.started = true;
             self.cloud_request(0, CloudOperation::Access(AccessAction::Poll));
@@ -206,7 +211,20 @@ impl ChroShell {
                         _ => continue,
                     };
                     let received_status = result.is_ok();
+                    let before = (
+                        self.cloud.access.configured,
+                        self.cloud.access.pending,
+                        self.cloud.access.error,
+                        self.cloud.access.status.clone(),
+                    );
                     if self.cloud.access.apply(revision, result) {
+                        let changed = before
+                            != (
+                                self.cloud.access.configured,
+                                self.cloud.access.pending,
+                                self.cloud.access.error,
+                                self.cloud.access.status.clone(),
+                            );
                         let signed_in = self.cloud.access.enabled();
                         if received_status && self.beta.enabled("cloud_sessions", true) != signed_in
                         {
@@ -222,7 +240,9 @@ impl ChroShell {
                             },
                             cx,
                         );
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     }
                 }
                 CloudOperation::Location(task) => {

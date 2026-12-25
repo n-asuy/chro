@@ -33,10 +33,8 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::asset_response::{read_asset, AssetQuery};
-use super::path_resolve::{
-    read_binary_resolving, read_text_resolving, require_internal, stream_binary_response,
-};
+use super::asset_response::{read_asset, stream_scoped_binary, AssetQuery};
+use super::path_resolve::{read_binary_resolving, read_text_resolving, require_internal};
 use crate::asset_roots::AssetRoot;
 use crate::{format_system_time, ApiError, AppState};
 
@@ -384,6 +382,7 @@ async fn read_project_binary_file(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<ProjectFileQuery>,
+    Query(preview): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if query.relative_path.trim().is_empty() {
@@ -397,7 +396,7 @@ async fn read_project_binary_file(
     let binary_file =
         read_binary_resolving(&service, &query.relative_path, &[project_root.as_str()]).await?;
 
-    stream_binary_response(binary_file, "private, max-age=3600", &headers).await
+    stream_scoped_binary(binary_file, &preview, "private, max-age=3600", &headers).await
 }
 
 async fn write_project_binary_file(

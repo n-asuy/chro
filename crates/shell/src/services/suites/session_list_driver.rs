@@ -467,6 +467,177 @@ fn restored_database_files_request_their_own_run_project() {
     assert_eq!(api.drain_run_lookups(), vec![run]);
 }
 
+fn probe_response(name: &str, exists: bool, revision: u64) -> ui_core::host::Response {
+    ui_core::host::Response {
+        status: 200,
+        content_type: Some("application/json".into()),
+        revision: None,
+        body: serde_json::to_vec(&serde_json::json!({
+            "name_index": [17, revision],
+            "results": [{
+                "exists": exists, "kind": "file", "root": "/work",
+                "absolute_path": format!("/work/docs/{name}"), "relative_path": format!("docs/{name}")
+            }]
+        })).unwrap(),
+    }
+}
+
+#[test]
+fn path_probe_waits_for_its_own_slow_index_without_another_render() {
+    use super::scripted_transport::ScriptedTransport;
+    use crate::services::rt::testing::TestRuntime;
+    let mut runtime = TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    let (api, mut feeds) = SharedApiState::new();
+    let scope = PathProbeScope::Task(TaskId(Uuid::from_u128(83)));
+    let name = "20261224_星空観測_報告資料.pptx";
+    let tick = Duration::from_millis(200);
+    let driver = rt::spawn(session_driver::drive_session_list(
+        backend::Backend::new(transport.clone()),
+        unused_host(),
+        api.clone(),
+    ));
+    runtime.settle();
+    let updates = transport.accept();
+    let count = || {
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .filter(|r| r.path_and_query == scope.probe_path())
+            .count()
+    };
+    transport
+        .reply
+        .replace(Some(probe_response(name, false, 1)));
+    api.request_path_probes(scope, vec![name.into()], rt::time::now());
+    runtime.advance(tick);
+    assert!(transport
+        .opened
+        .borrow()
+        .iter()
+        .any(|path| path == backend_protocol::paths::PATH_INDEX_EVENTS));
+    assert_eq!(
+        feeds.take().unwrap().session.path_probes[&(scope, name.into())],
+        Some(None)
+    );
+    updates.json(serde_json::json!({"17": 1, "99": 7}));
+    runtime.settle();
+    for _ in 0..15 {
+        runtime.advance(tick);
+    }
+    assert_eq!(count(), 1, "no retry on time or another checkout's update");
+    transport.reply.replace(Some(probe_response(name, true, 2)));
+    updates.json(serde_json::json!({"17": 2, "99": 7}));
+    runtime.settle();
+    runtime.advance(tick);
+    assert_eq!(count(), 2);
+    let feed = feeds.take().unwrap();
+    let hit = feed.session.path_probes[&(scope, name.into())]
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    assert_eq!(hit.absolute_path, Some(format!("/work/docs/{name}")));
+    updates.json(serde_json::json!({"17": 3}));
+    runtime.settle();
+    runtime.advance(tick);
+    assert_eq!(count(), 2, "resolved links are left alone");
+    driver.abort();
+}
+
+#[test]
+fn path_probe_backlog_yields_to_the_next_message_and_bounds_http() {
+    use super::scripted_transport::ScriptedTransport;
+    use crate::services::rt::testing::TestRuntime;
+    let mut runtime = TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    let (api, _feeds) = SharedApiState::new();
+    let task = TaskId(Uuid::from_u128(84));
+    let scope = PathProbeScope::Task(task);
+    let tick = Duration::from_millis(200);
+    let driver = rt::spawn(session_driver::drive_session_list(
+        backend::Backend::new(transport.clone()),
+        unused_host(),
+        api.clone(),
+    ));
+    runtime.settle();
+    let paths = (0..2048)
+        .map(|i| format!("report-{i}.html"))
+        .collect::<Vec<_>>();
+    api.request_path_probes(scope, paths.clone(), rt::time::now());
+    let miss = serde_json::from_value(serde_json::json!({"exists":false})).unwrap();
+    api.publish_path_probes(
+        scope,
+        paths,
+        vec![miss; 2048],
+        Some((17, 1)),
+        rt::time::now(),
+    );
+    // An old row scrolled into view after the most recent reply.
+    api.request_path_probes(scope, vec!["report-0.html".into()], rt::time::now());
+    api.update_path_indexes([(17, 2)].into());
+    let send = || {
+        api.enqueue_prompt(QueuedPrompt {
+            origin_tab: Some(Uuid::new_v4()),
+            task_id: Some(task),
+            create_task_id: None,
+            project_id: None,
+            project_path: None,
+            title: "Next".into(),
+            prompt: "Next".into(),
+            context_refs: vec![],
+            selected_skill_ids: vec![],
+            image_ids: None,
+            mode: backend_protocol::TaskMessageMode::New,
+            executor_profile_id: None,
+            use_worktree: None,
+            target_branch: None,
+            execution_location: None,
+        })
+    };
+    let messages = || {
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .filter(|r| r.path_and_query == backend_protocol::paths::task_messages(task))
+            .count()
+    };
+    let batches = || {
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .filter(|r| r.path_and_query == scope.probe_path())
+            .map(|r| {
+                serde_json::from_slice::<backend_protocol::PathProbeRequest>(&r.body)
+                    .unwrap()
+                    .paths
+            })
+            .collect::<Vec<_>>()
+    };
+    send();
+    runtime.advance(tick);
+    assert_eq!(messages(), 1, "dispatch starts on the very first tick");
+    assert!(batches().is_empty());
+    runtime.advance(tick);
+    let first = batches();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].len(), 64);
+    assert_eq!(&first[0][..2], ["report-0.html", "report-2047.html"]);
+    for _ in 0..8 {
+        runtime.advance(tick);
+    }
+    let blocked = batches();
+    assert_eq!(blocked.len(), 2, "both HTTP responses are still pending");
+    assert!(!blocked[1].iter().any(|path| blocked[0].contains(path)));
+    send();
+    runtime.advance(tick);
+    assert_eq!(messages(), 2, "two blocked probes cannot delay a send");
+    driver.abort();
+}
+
 #[test]
 fn slow_ui_state_does_not_block_stop_or_task_subscription() {
     use super::scripted_transport::ScriptedTransport;
@@ -662,4 +833,42 @@ fn a_project_change_announced_during_a_load_is_read_after_it() {
     runtime.settle();
     assert_eq!(api.projects().len(), 2);
     assert_eq!(transport.requests.borrow().len(), 2);
+}
+
+#[test]
+fn cloud_dispatch_does_not_need_a_timer_tick() {
+    use super::scripted_transport::ScriptedTransport;
+    use crate::services::rt::testing::TestRuntime;
+
+    let mut runtime = TestRuntime::new();
+    let transport = ScriptedTransport::new();
+    let (api, _feeds) = SharedApiState::new();
+    let driver = rt::spawn(session_driver::drive_session_list(
+        backend::Backend::new(transport.clone()),
+        unused_host(),
+        api.clone(),
+    ));
+    // Consume the interval's immediate first tick before opening the menu.
+    runtime.settle();
+    let task = TaskId::from_uuid(Uuid::from_u128(101));
+    let path = format!("/rpc/cloud/sessions/{task}/agent-sign-in");
+    let sent = || {
+        transport
+            .requests
+            .borrow()
+            .iter()
+            .filter(|request| request.path_and_query == path)
+            .count()
+    };
+    for revision in 1..=2 {
+        api.request_cloud(CloudRequest {
+            revision,
+            operation: CloudOperation::Agents(task),
+        });
+        runtime.settle();
+        assert_eq!(sent(), revision as usize);
+    }
+    runtime.advance(Duration::from_millis(200));
+    assert_eq!(sent(), 2, "the next tick must not resend a request");
+    driver.abort();
 }

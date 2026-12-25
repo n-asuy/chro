@@ -1,7 +1,7 @@
 //! Pairing with desktops and choosing which one the app talks to. Holds one
 //! link for the active host, built from its stored row and token, and
 //! replaces it when another host is activated.
-use super::Client;
+use super::{run_on, Client};
 use crate::store::{save_pairing, Defaults, HostRecord, HostStore, TokenProposals, TokenStore};
 use mobile_link::client::{
     Connector, Link, LinkLimits, LinkState, LinkTiming, PairingCoordinator, PairingFailure,
@@ -104,6 +104,8 @@ pub fn decode_offer(text: &str, source: PairingSource) -> Result<Offer, PairingE
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostConnection {
     Connecting,
+    /// Unanswered for so long that the screens say so; the link still tries.
+    Unreachable,
     Connected,
     /// Refused three times in a row: revoked on the desktop, or its pairing reset.
     AuthFailed,
@@ -293,7 +295,7 @@ impl Pairing {
     ) -> Result<HostRecord, PairingError> {
         let offer = decode_offer(&code, source)?;
         let this = self.clone();
-        let task = self.runtime.spawn(async move {
+        let paired = run_on(&self.runtime, async move {
             this.coordinator
                 .pair(
                     &offer,
@@ -310,8 +312,8 @@ impl Pairing {
                 )
                 .await
         });
-        task.await
-            .expect("pairing does not panic")
+        paired
+            .await
             .map_err(|failure| PairingError::from_failure(failure, source))
     }
 }

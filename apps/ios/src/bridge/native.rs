@@ -136,6 +136,14 @@ fn placed(
     schedule_sweep(cx);
 }
 
+/// Ensures `sweep()` runs after a draw that removed a screen without painting
+/// any replacement slots or cover marker, so its UIKit views are hidden.
+pub fn sweep_after_draw() -> impl IntoElement {
+    canvas(|_, _, _| {}, |_, _, _, cx| schedule_sweep(cx))
+        .absolute()
+        .size_0()
+}
+
 /// Marks where the app's sheets begin in the paint order. With `covering`,
 /// slots painted before it are hidden for this draw.
 pub fn cover_marker(covering: bool) -> impl IntoElement {

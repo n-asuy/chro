@@ -59,7 +59,7 @@ pub type OnBack = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 /// Rows the list draws beyond the viewport, so a fling does not outrun layout.
 const OVERDRAW: f32 = 800.;
 /// How far the page's fade reaches below the header and above the composer.
-const FADE: f32 = 24.;
+const FADE: f32 = crate::ui::floating_bar::FADE;
 /// How long the rail of past prompts stays once scrolling stops.
 const RAIL_LINGER: Duration = Duration::from_millis(1200);
 
@@ -325,7 +325,7 @@ struct SessionMemory {
     position: Option<ReadingPosition>,
     /// The turn another session's screen asks the next visit to open at.
     open_at: Option<String>,
-    last: Option<SessionConversation>,
+    last: Option<Rc<SessionConversation>>,
 }
 
 #[derive(Default)]
@@ -352,6 +352,23 @@ struct FindState {
     index: usize,
 }
 
+/// Only these two decisions affect the conversation when the desktop
+/// refreshes its flags and sign-in status.
+#[derive(Default, PartialEq)]
+struct SessionFeatures {
+    references: bool,
+    cloud: bool,
+}
+
+impl SessionFeatures {
+    fn read(system: &SystemContext) -> Self {
+        Self {
+            references: system.flags.is_enabled(Flag::SessionReferencesPopover),
+            cloud: system.cloud.is_available(),
+        }
+    }
+}
+
 pub struct SessionScreen {
     session_id: String,
     service: ConversationService,
@@ -359,10 +376,11 @@ pub struct SessionScreen {
     /// Takes the screen off the navigation stack (Back).
     on_back: OnBack,
     panels: Option<Rc<Panels>>,
-    system: Option<SystemContext>,
+    features: SessionFeatures,
+    _feature_watch: Option<gpui::Task<()>>,
     feed: Option<ConversationFeed>,
     /// What the streams say; `shown()` is what the screen shows.
-    streamed: SessionConversation,
+    streamed: Rc<SessionConversation>,
     pending: Option<PendingFollowUp>,
     /// The related sessions as they stand now.
     relatives: Vec<Relative>,
@@ -503,7 +521,7 @@ impl SessionScreen {
         let feed = service.open(&session_id);
         let initial_feed = feed.current();
         let runs_synced_on_visit = initial_feed.is_loaded;
-        let streamed = memory.last.take().unwrap_or(initial_feed);
+        let streamed = memory.last.take().unwrap_or_else(|| Rc::new(initial_feed));
         let pending = memory
             .pending
             .take()
@@ -540,15 +558,40 @@ impl SessionScreen {
         });
         cx.on_release(|this: &mut Self, cx| this.remember(cx))
             .detach();
-        if let Some(system) = &system {
-            crate::services::model::notify_on_change(system.flags.changes(), cx);
-            crate::services::model::notify_on_change(system.cloud.changes(), cx);
-        }
+        let (features, feature_watch) = system.map_or_else(Default::default, |system| {
+            let mut flags = system.flags.changes();
+            let mut cloud = system.cloud.changes();
+            let initial = SessionFeatures::read(&system);
+            let watch = cx.spawn(async move |this, cx| loop {
+                let changed = tokio::select! {
+                    change = flags.changed() => change,
+                    change = cloud.changed() => change,
+                };
+                if changed.is_err() {
+                    break;
+                }
+                let features = SessionFeatures::read(&system);
+                if this
+                    .update(cx, |this, cx| {
+                        if this.features != features {
+                            this.features = features;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            });
+            (initial, Some(watch))
+        });
         cx.observe(&workspace, |this, _, cx| {
             this.on_workspace_changed(cx);
             cx.notify();
         })
         .detach();
+        let connection = workspace.read(cx).connection.clone();
+        cx.observe(&connection, |_, _, cx| cx.notify()).detach();
 
         let mut screen = Self {
             session_id,
@@ -556,7 +599,8 @@ impl SessionScreen {
             shell,
             on_back,
             panels,
-            system,
+            features,
+            _feature_watch: feature_watch,
             feed: Some(feed),
             streamed,
             pending,
@@ -690,8 +734,14 @@ impl SessionScreen {
 
     /// The conversation as shown: the streams', with a sent follow-up at its end.
     pub fn shown(&self) -> SessionConversation {
+        Rc::unwrap_or_clone(self.shared_shown())
+    }
+
+    // Rendering the screen, composer and individual replies can all read the
+    // same snapshot. Only local additions need their own copy.
+    fn shared_shown(&self) -> Rc<SessionConversation> {
         match &self.pending {
-            Some(pending) => pending.shown_in(&self.streamed),
+            Some(pending) => Rc::new(pending.shown_in(&self.streamed)),
             None => self.streamed.clone(),
         }
     }
@@ -700,33 +750,27 @@ impl SessionScreen {
     /// is still hydrating with live running state from the workspace session
     /// list and a fallback working sentinel whenever a turn runs over loaded
     /// history without a live trailing step yet.
-    pub(super) fn effective_shown(&self, cx: &App) -> SessionConversation {
-        let mut shown = self.shown();
-        let summary = (!self.runs_synced_on_visit)
+    pub(super) fn effective_shown(&self, cx: &App) -> Rc<SessionConversation> {
+        let mut shown = self.shared_shown();
+        if let Some(summary) = (!self.runs_synced_on_visit)
             .then(|| self.summary(cx))
-            .flatten();
-        if let Some(summary) = &summary {
-            match &mut shown.facts {
-                Some(facts) => {
-                    if summary.is_running {
-                        facts.is_running = true;
-                    }
-                    if summary.awaiting_input {
-                        facts.awaiting_input = true;
-                    }
-                }
-                None if summary.is_running || summary.awaiting_input => {
-                    shown.facts = Some(SessionFacts {
-                        title: summary.title.clone().unwrap_or_default(),
-                        project_id: summary.project_id.clone(),
-                        branch: summary.branch.clone(),
-                        worktree: None,
-                        is_running: summary.is_running,
-                        awaiting_input: summary.awaiting_input,
-                        status: summary.status.clone(),
-                    });
-                }
-                None => {}
+            .flatten()
+            .filter(|s| s.is_running || s.awaiting_input)
+        {
+            let shown = Rc::make_mut(&mut shown);
+            if let Some(facts) = &mut shown.facts {
+                facts.is_running |= summary.is_running;
+                facts.awaiting_input |= summary.awaiting_input;
+            } else {
+                shown.facts = Some(SessionFacts {
+                    title: summary.title.unwrap_or_default(),
+                    project_id: summary.project_id,
+                    branch: summary.branch,
+                    worktree: None,
+                    is_running: summary.is_running,
+                    awaiting_input: summary.awaiting_input,
+                    status: summary.status,
+                });
             }
         }
         let awaiting_input = shown.facts.as_ref().is_some_and(|f| f.awaiting_input)
@@ -743,6 +787,7 @@ impl SessionScreen {
             && !has_tail_live_step
         {
             let note = self.summary(cx).and_then(|s| s.note).unwrap_or_default();
+            let shown = Rc::make_mut(&mut shown);
             shown.entries.push(Entry {
                 id: format!("{}:live-working", shown.session_id),
                 run_id: shown.active_run.clone().unwrap_or_default(),
@@ -803,7 +848,7 @@ impl SessionScreen {
         if incoming.references != self.streamed.references {
             self.follow_delegated(&incoming.references, cx);
         }
-        self.streamed = incoming;
+        self.streamed = Rc::new(incoming);
         let shown = self.effective_shown(cx);
         let is_running = shown.is_running() || self.pending.is_some();
         if !self.was_running && is_running {
@@ -858,6 +903,14 @@ impl SessionScreen {
         self.workspace.upgrade()?.read(cx).session(&self.session_id)
     }
 
+    /// The desktop does not answer: what the screen holds stays, and nothing
+    /// can be sent. The workspace is gone only while the app switches desktops.
+    fn is_offline(&self, cx: &App) -> bool {
+        self.workspace
+            .upgrade()
+            .is_some_and(|w| !w.read(cx).connection.read(cx).is_connected())
+    }
+
     /// A General chat: no branch, no dock, no cloud result.
     fn is_scratch(&self, cx: &App) -> bool {
         let Some(project) = self.project_id(cx) else {
@@ -887,14 +940,12 @@ impl SessionScreen {
 
     /// The Refs button follows the desktop's `session_references_popover` flag.
     fn offers_references(&self) -> bool {
-        self.system
-            .as_ref()
-            .is_some_and(|s| s.flags.is_enabled(Flag::SessionReferencesPopover))
+        self.features.references
     }
 
     /// single-agent-session.tsx: the cloud result shows while Cloud is on, outside chats.
     fn shows_cloud_result(&self, cx: &App) -> bool {
-        self.system.as_ref().is_some_and(|s| s.cloud.is_available()) && !self.is_scratch(cx)
+        self.features.cloud && !self.is_scratch(cx)
     }
 
     /// Opens another session (a fork's source, a referenced or continued session).
@@ -1107,7 +1158,11 @@ impl SessionScreen {
     /// given back if the desktop refuses it.
     fn send_draft(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.read(cx);
-        if composer.is_empty(cx) || composer.is_uploading() || self.is_submitting {
+        if composer.is_empty(cx)
+            || composer.is_uploading()
+            || self.is_submitting
+            || self.is_offline(cx)
+        {
             return;
         }
         let message = composer.message(
@@ -1199,7 +1254,7 @@ impl SessionScreen {
     /// Retry on an error that stopped a turn: prompts the agent to take it up
     /// again with the composer's runtime, leaving the draft as it is.
     fn retry(&mut self, prompt: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_submitting {
+        if self.is_submitting || self.is_offline(cx) {
             return;
         }
         let message = ComposedMessage {
@@ -1614,7 +1669,10 @@ impl SessionScreen {
             .min_h_0()
             .child(rows)
             .child(sync_probe)
-            .child(top_fade(self.covered_top() + pinned_height, cx))
+            .child(crate::ui::floating_bar::top_fade(
+                self.covered_top() + pinned_height,
+                cx,
+            ))
             .children(pinned.map(|(pinned, _)| pinned))
             .children(rail)
             .when_some(jump_to_latest, |area, pill| area.child(pill))
@@ -2171,19 +2229,6 @@ impl SessionScreen {
             _ => None,
         })
     }
-}
-
-/// The page's colour behind the header and the pinned prompt, `solid` tall,
-/// fading out over what scrolls under them.
-fn top_fade(solid: Pixels, cx: &App) -> impl IntoElement {
-    use crate::ui::elevation::page_fade;
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .child(div().h(solid).bg(page_fade(1., 0.98, cx)))
-        .child(div().h(px(FADE)).bg(page_fade(0.98, 0., cx)))
 }
 
 /// `EntryKind` helpers the rows use.

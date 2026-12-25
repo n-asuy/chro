@@ -302,6 +302,11 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         "/projects/:project_id/tree-events",
         Leaf,
     ),
+    (
+        "routes/rpc/directory_map.rs",
+        "/path-index-events",
+        Internal,
+    ),
     ("routes/rpc/events.rs", "/events", Internal),
     ("routes/rpc/events.rs", "/events/ui", Internal),
     ("routes/rpc/filesystem.rs", "/filesystem/directory", Leaf),

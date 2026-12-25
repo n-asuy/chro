@@ -341,6 +341,22 @@ pub fn pr_merged() -> Rgba {
         hex(0x8250DF)
     }
 }
+/// Mark and text of a session continued from another one.
+pub fn continuation() -> Rgba {
+    if is_dark() {
+        hex(0xA78BFA)
+    } else {
+        hex(0x7C3AED)
+    }
+}
+/// Line from a delegating session to the sessions nested under it.
+pub fn delegation_line() -> Rgba {
+    rgba(colors().border_strong)
+}
+/// The same line while its delegating session is the selected one.
+pub fn delegation_line_selected() -> Rgba {
+    rgba(colors().caption)
+}
 /// Readable text/icon color for controls filled with the active primary.
 pub fn primary_foreground() -> Rgba {
     rgba(colors().primary_foreground)

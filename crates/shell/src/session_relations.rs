@@ -4,7 +4,7 @@
 //! the references popover and the left panel show for them: one row per
 //! counterpart, named by its live title and read from this session's side.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use backend_protocol::{Task, TaskContextRef, TaskId};
 
@@ -262,46 +262,63 @@ pub fn session_relations(
     rows
 }
 
-/// The session together with every session it relates to, in either direction,
-/// so the left panel can mark them as one group. Empty when the session relates
-/// to no other session: a group of one marks nothing.
-pub fn related_session_group(
-    task_id: TaskId,
+/// How a session list tells a counterpart of the selected session apart.
+/// Declared strongest first, as [`SessionRelationKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ListRelation {
+    /// Either end of a delegation. The tree's own lines show it.
+    Delegation,
+    Continuation,
+    Reference,
+}
+
+/// A session and every other session it relates to, in either direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRelations {
+    pub session: TaskId,
+    pub counterparts: HashMap<TaskId, ListRelation>,
+}
+
+/// What a session list shows for the session it follows. `None` when the
+/// session relates to no other session.
+pub fn list_relations(
+    session: TaskId,
     outgoing: &[TaskContextRef],
     incoming: &[TaskContextRef],
     tasks: &[Task],
-) -> HashSet<TaskId> {
-    let non_delegation = |r: &&TaskContextRef| !matches!(r.kind.as_str(), "delegate" | "handoff");
-    let mut group = outgoing
+) -> Option<ListRelations> {
+    let relation = |kind: &str| match kind {
+        // Delegations come from the live tasks below: a cached edge may
+        // outlive a transfer to another delegator.
+        "delegate" | "handoff" => None,
+        "fork" => Some(ListRelation::Continuation),
+        _ => Some(ListRelation::Reference),
+    };
+    let recorded = outgoing
         .iter()
-        .filter(non_delegation)
-        .filter_map(|reference| reference.target_task_id)
+        .filter_map(|edge| Some((edge.target_task_id?, relation(&edge.kind)?)))
         .chain(
             incoming
                 .iter()
-                .filter(non_delegation)
-                .map(|reference| reference.task_id),
-        )
-        .chain(
-            tasks
-                .iter()
-                .filter_map(|task| live_delegation(task_id, task).map(|edge| edge.task_id)),
-        )
-        .collect::<HashSet<_>>();
-    group.remove(&task_id);
-    if !group.is_empty() {
-        group.insert(task_id);
+                .filter_map(|edge| Some((edge.task_id, relation(&edge.kind)?))),
+        );
+    let delegated = tasks
+        .iter()
+        .filter_map(|task| live_delegation(session, task))
+        .map(|edge| (edge.task_id, ListRelation::Delegation));
+    let mut counterparts = HashMap::new();
+    for (task, relation) in recorded.chain(delegated) {
+        if task != session {
+            counterparts
+                .entry(task)
+                .and_modify(|known: &mut ListRelation| *known = relation.min(*known))
+                .or_insert(relation);
+        }
     }
-    group
-}
-
-/// The hovered session's group while it has one, otherwise the focused
-/// session's group. Missing or empty hover references preserve the focus line.
-pub fn shown_relation_group<'a>(
-    hovered: Option<&'a HashSet<TaskId>>,
-    focused: &'a HashSet<TaskId>,
-) -> &'a HashSet<TaskId> {
-    hovered.filter(|group| !group.is_empty()).unwrap_or(focused)
+    (!counterparts.is_empty()).then_some(ListRelations {
+        session,
+        counterparts,
+    })
 }
 
 /// For each task, how many of the sessions it delegated are running right now.
@@ -694,19 +711,34 @@ mod tests {
         assert!(!counts.contains_key(&id("a")));
     }
 
+    fn counterparts(
+        session: TaskId,
+        outgoing: &[TaskContextRef],
+        incoming: &[TaskContextRef],
+        tasks: &[Task],
+    ) -> HashMap<TaskId, ListRelation> {
+        list_relations(session, outgoing, incoming, tasks)
+            .map(|relations| {
+                assert_eq!(relations.session, session);
+                relations.counterparts
+            })
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn group_holds_the_session_and_every_session_it_relates_to_in_either_direction() {
+    fn list_relations_hold_every_related_session_in_either_direction() {
         let outgoing = [
             outgoing_to("handoff", "child"),
+            outgoing_to("fork", "origin"),
             outgoing_to("session", "used"),
             outgoing_path("file", "README.md"),
         ];
-        let incoming = [TaskContextRef {
-            task_id: id("reader"),
-            ..reference("session")
-        }];
+        let incoming = [
+            incoming_from("fork", "continued"),
+            incoming_from("session", "reader"),
+        ];
         assert_eq!(
-            related_session_group(
+            counterparts(
                 me(),
                 &outgoing,
                 &incoming,
@@ -715,12 +747,43 @@ mod tests {
                     ..task("child")
                 }]
             ),
-            HashSet::from([me(), id("child"), id("used"), id("reader")])
+            HashMap::from([
+                (id("child"), ListRelation::Delegation),
+                (id("origin"), ListRelation::Continuation),
+                (id("continued"), ListRelation::Continuation),
+                (id("used"), ListRelation::Reference),
+                (id("reader"), ListRelation::Reference),
+            ])
         );
     }
 
     #[test]
-    fn reparent_switches_the_connector_even_with_cached_delegate_and_handoff() {
+    fn a_counterpart_related_twice_keeps_its_strongest_relation() {
+        let tasks = [Task {
+            delegated_from_id: Some(me()),
+            ..task("child")
+        }];
+        let outgoing = [
+            outgoing_to("session", "child"),
+            outgoing_to("session", "origin"),
+            outgoing_to("fork", "origin"),
+        ];
+        assert_eq!(
+            counterparts(
+                me(),
+                &outgoing,
+                &[incoming_from("session", "origin")],
+                &tasks
+            ),
+            HashMap::from([
+                (id("child"), ListRelation::Delegation),
+                (id("origin"), ListRelation::Continuation),
+            ])
+        );
+    }
+
+    #[test]
+    fn reparent_switches_the_delegator_even_with_cached_delegate_and_handoff() {
         let tasks = [Task {
             delegated_from_id: Some(id("new")),
             ..task("me")
@@ -728,50 +791,25 @@ mod tests {
         let outgoing = [outgoing_to("delegate", "old")];
         let incoming = [incoming_from("handoff", "old")];
         assert_eq!(
-            related_session_group(me(), &outgoing, &incoming, &tasks),
-            HashSet::from([me(), id("new")])
+            counterparts(me(), &outgoing, &incoming, &tasks),
+            HashMap::from([(id("new"), ListRelation::Delegation)])
         );
         assert_eq!(
-            related_session_group(id("new"), &[], &[], &tasks),
-            HashSet::from([me(), id("new")])
+            counterparts(id("new"), &[], &[], &tasks),
+            HashMap::from([(me(), ListRelation::Delegation)])
         );
-        assert!(
-            related_session_group(id("old"), &[outgoing_to("handoff", "me")], &[], &tasks)
-                .is_empty()
-        );
+        assert!(counterparts(id("old"), &[outgoing_to("handoff", "me")], &[], &tasks).is_empty());
         let rows = session_relations(me(), &outgoing, &incoming, &by_id(&tasks), task_activity);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].target, RelationTarget::Task(id("new")));
     }
 
     #[test]
-    fn group_is_empty_when_the_session_relates_to_no_other_session() {
+    fn a_session_related_to_no_other_session_has_no_list_relations() {
         let outgoing = [
             outgoing_path("file", "README.md"),
             outgoing_to("session", "me"),
         ];
-        assert!(related_session_group(me(), &outgoing, &[], &[]).is_empty());
-    }
-
-    #[test]
-    fn shown_group_prefers_the_hovered_sessions_relations() {
-        let focused = HashSet::from([id("focused"), id("focused-child")]);
-        let hovered = HashSet::from([id("hovered"), id("hovered-child")]);
-        assert_eq!(shown_relation_group(Some(&hovered), &focused), &hovered);
-    }
-
-    #[test]
-    fn shown_group_falls_back_to_focus_when_no_row_is_hovered() {
-        let focused = HashSet::from([id("focused"), id("focused-child")]);
-        assert_eq!(shown_relation_group(None, &focused), &focused);
-    }
-
-    #[test]
-    fn shown_group_falls_back_to_focus_when_hovered_session_has_no_relations() {
-        let focused = HashSet::from([id("focused"), id("focused-child")]);
-        assert_eq!(
-            shown_relation_group(Some(&HashSet::new()), &focused),
-            &focused
-        );
+        assert_eq!(list_relations(me(), &outgoing, &[], &[]), None);
     }
 }

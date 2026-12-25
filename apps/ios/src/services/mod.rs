@@ -5,6 +5,7 @@ pub mod automations;
 pub mod checkout;
 pub mod cloud;
 pub mod composer;
+pub mod connection;
 pub mod conversation;
 pub mod diff;
 pub mod editor;
@@ -60,8 +61,7 @@ impl Client {
         &self,
         future: impl Future<Output = T> + Send + 'static,
     ) -> impl Future<Output = T> + 'static {
-        let task = self.runtime.spawn(future);
-        async move { task.await.expect("link tasks do not panic") }
+        run_on(&self.runtime, future)
     }
 
     /// One device RPC (`status.get`, `pairing.exchangeTicket`, ...).
@@ -158,6 +158,26 @@ impl Client {
     }
 }
 
+/// Starts `future` on `runtime` at once; its value may be awaited on any
+/// executor. A panic in it goes on in the caller. Only the runtime's shutdown
+/// cancels it, when the app or a test is being torn down: the caller then
+/// waits, to be dropped with the rest, instead of failing.
+pub(crate) fn run_on<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    future: impl Future<Output = T> + Send + 'static,
+) -> impl Future<Output = T> + 'static {
+    let task = runtime.spawn(future);
+    async move {
+        match task.await {
+            Ok(value) => value,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_cancelled) => std::future::pending().await,
+            },
+        }
+    }
+}
+
 fn method(method: server_contract::operator::routes::Method) -> mobile_link::client::HttpMethod {
     use mobile_link::client::HttpMethod;
     use server_contract::operator::routes::Method;
@@ -206,6 +226,27 @@ mod tests {
         let link = desk.link(&desk.offer().device_token);
         link.start();
         Client::new(link, tokio::runtime::Handle::current())
+    }
+
+    #[test]
+    fn work_cut_off_by_the_runtimes_shutdown_never_settles_and_a_panic_goes_on() {
+        use futures::FutureExt;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let done = run_on(runtime.handle(), async { 7 });
+        assert_eq!(futures::executor::block_on(done), 7);
+
+        let failing = run_on::<()>(runtime.handle(), async { panic!("broken") });
+        let panic = catch_unwind(AssertUnwindSafe(|| futures::executor::block_on(failing)))
+            .expect_err("the panic reaches the caller");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"broken"));
+
+        let cut_off = run_on(runtime.handle(), std::future::pending::<()>());
+        drop(runtime);
+        assert_eq!(cut_off.now_or_never(), None);
     }
 
     #[tokio::test(start_paused = true)]

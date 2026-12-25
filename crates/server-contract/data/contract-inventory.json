@@ -751,6 +751,18 @@
     },
     {
       "method": "GET",
+      "path": "/rpc/path-index-events",
+      "transport": "websocket",
+      "handler": "path_index_events",
+      "source": "crates/server/src/routes/rpc/directory_map.rs",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": null,
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
       "path": "/rpc/projects",
       "transport": "http",
       "handler": "list_projects",

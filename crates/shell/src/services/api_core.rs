@@ -309,33 +309,26 @@ impl SharedApiState {
     ) {
         let mut inner = self.inner.lock().unwrap();
         for path in paths {
-            let key = (scope, path.clone());
-            if !inner.core.path_probes.reserve(key, now) {
-                continue;
-            }
-            inner
-                .core
-                .pending_path_probes
-                .entry(scope)
-                .or_default()
-                .push(path);
+            inner.core.path_probes.reserve((scope, path), now);
         }
+    }
+
+    pub(super) fn update_path_indexes(&self, versions: backend_protocol::NameIndexVersions) {
+        self.inner
+            .lock()
+            .unwrap()
+            .core
+            .path_probes
+            .update_versions(versions);
     }
 
     pub fn drain_path_probes(
         &self,
         now: Tick,
-    ) -> HashMap<backend_protocol::PathProbeScope, Vec<String>> {
-        let mut inner = self.inner.lock().unwrap();
-        for (scope, path) in inner.core.path_probes.ready_retries(now) {
-            inner
-                .core
-                .pending_path_probes
-                .entry(scope)
-                .or_default()
-                .push(path);
-        }
-        std::mem::take(&mut inner.core.pending_path_probes)
+    ) -> Option<(backend_protocol::PathProbeScope, Vec<String>)> {
+        let keys = self.inner.lock().unwrap().core.path_probes.drain(now);
+        let scope = keys.first()?.0;
+        Some((scope, keys.into_iter().map(|(_, path)| path).collect()))
     }
 
     pub fn publish_path_probes(
@@ -343,13 +336,20 @@ impl SharedApiState {
         scope: backend_protocol::PathProbeScope,
         paths: Vec<String>,
         results: Vec<backend_protocol::PathProbe>,
+        name_index: Option<(u64, u64)>,
         now: Tick,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        let mut changed = false;
         for (path, result) in paths.into_iter().zip(results) {
-            inner.core.path_probes.publish((scope, path), result, now);
+            changed |= inner
+                .core
+                .path_probes
+                .publish((scope, path), result, name_index, now);
         }
-        self.bump_ui_revision(&mut inner);
+        if changed {
+            self.bump_ui_revision(&mut inner);
+        }
     }
 
     pub fn fail_path_probes(

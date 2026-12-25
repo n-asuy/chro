@@ -55,6 +55,7 @@ pub(super) struct CloudBridge {
 impl SharedApiState {
     pub fn request_cloud(&self, request: CloudRequest) {
         self.inner.lock().unwrap().cloud.pending.push(request);
+        self.command_flush_notify.notify_one();
     }
     pub fn take_cloud_results(&self) -> Vec<CloudResult> {
         std::mem::take(&mut self.inner.lock().unwrap().cloud.results)

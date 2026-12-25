@@ -184,15 +184,6 @@ impl IntegrationState {
         }
     }
 
-    pub fn rebase_badge(&self) -> Option<String> {
-        (self.commits_behind > 0).then(|| format!("{} behind", self.commits_behind))
-    }
-
-    pub fn merge_badge(&self) -> Option<String> {
-        self.has_work_to_land()
-            .then(|| format!("{} ahead", self.commits_ahead))
-    }
-
     pub fn rebase_hint(&self) -> String {
         if self.is_blocked() {
             return "Resolve the in-progress rebase first".into();
@@ -370,13 +361,14 @@ pub mod change_tree {
         total.min(PAGE_SIZE * pages.max(1))
     }
 
-    /// "Show N more (M remaining)", or `None` when everything is visible.
+    /// "N more files" (a tap shows the next page), or `None` when everything
+    /// is visible.
     pub fn more_label(total: usize, visible: usize) -> Option<String> {
         let remaining = total.saturating_sub(visible);
         (remaining > 0).then(|| {
             format!(
-                "Show {} more ({remaining} remaining)",
-                remaining.min(PAGE_SIZE)
+                "{remaining} more {}",
+                if remaining == 1 { "file" } else { "files" }
             )
         })
     }
@@ -739,11 +731,8 @@ mod tests {
             state.merge_hint(),
             "Replay this branch on top of main, then merge it"
         );
-        assert_eq!(state.rebase_badge().as_deref(), Some("1 behind"));
-        assert_eq!(state.merge_badge().as_deref(), Some("2 ahead"));
         state.has_changes_to_merge = Some(false);
         assert!(!state.can_merge());
-        assert_eq!(state.merge_badge(), None);
         assert_eq!(state.merge_hint(), "These commits add no changes to main");
         state.conflicted_file_count = 1;
         assert_eq!(
@@ -843,8 +832,9 @@ mod tests {
         assert_eq!(collapsed.len(), 4);
         assert_eq!(
             more_label(650, visible_count(650, 1)).as_deref(),
-            Some("Show 300 more (350 remaining)")
+            Some("350 more files")
         );
+        assert_eq!(more_label(301, 300).as_deref(), Some("1 more file"));
         assert_eq!(more_label(10, 10), None);
         assert_eq!(file_name("a/b.md"), "b.md");
         assert_eq!(file_name(" "), "(unknown)");

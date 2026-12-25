@@ -1,13 +1,15 @@
 //! A changed file's body: code as hunks, unified or side by side, scrolling
 //! sideways instead of wrapping; prose as the whole document with additions and
 //! deletions tinted in place.
-use crate::services::diff;
+use crate::services::diff::{self, WordChanges};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::code_palette::CodePalette;
 use domain_rules::line_diff::{diff_lines, pair_diff_rows, DiffLine, DiffLineKind};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, HighlightStyle, IntoElement, SharedString, StyledText,
+    div, prelude::*, px, AnyElement, App, HighlightStyle, Hsla, IntoElement, SharedString,
+    StyledText,
 };
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffLayout {
@@ -15,15 +17,16 @@ pub enum DiffLayout {
     Split,
 }
 
-/// The code face (`.dl`): 12pt on a 1.6 line, a 34pt line-number column.
-const CODE_SIZE: f32 = 12.;
-const LINE_HEIGHT: f32 = 19.;
+/// The code face (`.code`): 11.5pt on a 1.75 line, a 34pt line-number column.
+const CODE_SIZE: f32 = 11.5;
+const LINE_HEIGHT: f32 = 20.;
 const NUMBER_COLUMN: f32 = 34.;
 
 /// What a body says in place of a diff past the size cap.
 const TOO_LARGE: &str = "Content omitted due to file size.";
 
-/// `.dtable`: a code file's hunks with line numbers on the left.
+/// `.code`: a code file's hunks, one line number per row (the old one for a
+/// deletion), the words that changed within a replaced line marked.
 pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App) -> AnyElement {
     let Some(hunks) = diff::hunks(old, new) else {
         return super::note(TOO_LARGE, false, cx).into_any_element();
@@ -35,16 +38,14 @@ pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App)
         DiffLayout::Unified => {
             let mut column = div().flex().flex_col().min_w_full();
             for hunk in &hunks {
-                column = column.child(hunk_header(&hunk.header, 2, cx));
+                let words = WordChanges::of(&hunk.lines);
+                column = column.child(hunk_header(&hunk.header, cx));
                 for line in &hunk.lines {
-                    column = column.child(code_row(
-                        path,
-                        line,
-                        &[line.old_line, line.new_line],
-                        false,
-                        &code,
-                        cx,
-                    ));
+                    let number = match line.kind {
+                        DiffLineKind::Deletion => line.old_line,
+                        _ => line.new_line,
+                    };
+                    column = column.child(code_row(path, line, number, &words, &code, cx));
                 }
             }
             div()
@@ -58,7 +59,8 @@ pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App)
             let side = |old_side: bool, suffix: &str| {
                 let mut column = div().flex().flex_col().min_w_full();
                 for hunk in &hunks {
-                    column = column.child(hunk_header(&hunk.header, 1, cx));
+                    let words = WordChanges::of(&hunk.lines);
+                    column = column.child(hunk_header(&hunk.header, cx));
                     for (old, new) in pair_diff_rows(&hunk.lines) {
                         let line = if old_side { old } else { new };
                         column = column.child(match line {
@@ -68,7 +70,7 @@ pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App)
                                 } else {
                                     line.new_line
                                 };
-                                code_row(path, &line, &[number], true, &code, cx).into_any_element()
+                                code_row(path, &line, number, &words, &code, cx).into_any_element()
                             }
                             // The other side changed this row: blank, so both sides line up.
                             None => div()
@@ -99,7 +101,8 @@ pub fn code_diff(path: &str, old: &str, new: &str, layout: DiffLayout, cx: &App)
     }
 }
 
-fn hunk_header(header: &str, number_columns: usize, cx: &App) -> impl IntoElement {
+/// `.hunk`: the range line, set in past the numbers.
+fn hunk_header(header: &str, cx: &App) -> impl IntoElement {
     let p = cx.palette();
     div()
         .flex()
@@ -108,105 +111,127 @@ fn hunk_header(header: &str, number_columns: usize, cx: &App) -> impl IntoElemen
         .w_full()
         .h(px(LINE_HEIGHT))
         .bg(p.bg90)
+        .pl(px(NUMBER_COLUMN + 8.))
+        .pr(px(10.))
+        .whitespace_nowrap()
         .text_style(TextStyle::new(CODE_SIZE).mono())
-        .text_color(p.t300)
-        .child(
-            div()
-                .flex_none()
-                .w(px(NUMBER_COLUMN * number_columns as f32)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .pl(px(4.))
-                .pr(px(10.))
-                .whitespace_nowrap()
-                .child(header.to_owned()),
-        )
+        .text_color(p.t400)
+        .child(header.to_owned())
 }
 
-/// `.dl`: line numbers, the +/- marker and the highlighted text.
+/// A row of `.code`: the line number, the +/- marker and the highlighted text.
 fn code_row(
     path: &str,
     line: &DiffLine,
-    numbers: &[Option<usize>],
-    dims_context_number: bool,
+    number: Option<usize>,
+    words: &WordChanges,
     code: &CodePalette,
     cx: &App,
 ) -> impl IntoElement {
     let p = cx.palette();
-    let (line_tint, number_tint) = match line.kind {
-        DiffLineKind::Addition => (Some(code.added_line), Some(code.added_number)),
-        DiffLineKind::Deletion => (Some(code.removed_line), Some(code.removed_number)),
-        DiffLineKind::Context => (None, None),
+    let (tint, number_color, word) = match line.kind {
+        DiffLineKind::Addition => (code.added_line, code.added_number, code.added_word),
+        DiffLineKind::Deletion => (code.removed_line, code.removed_number, code.removed_word),
+        DiffLineKind::Context => (p.bg, p.t400, p.bg),
     };
     let marker = match line.kind {
         DiffLineKind::Addition => "+",
         DiffLineKind::Deletion => "-",
         DiffLineKind::Context => " ",
     };
-    let mut row = div()
+    let mut text = highlighted_code(marker, &line.text, path, code);
+    if let Some(span) = words.span(line) {
+        text = text.with_background(span.start + marker.len()..span.end + marker.len(), word);
+    }
+    div()
         .flex()
         .flex_row()
+        .items_center()
         .w_full()
         .h(px(LINE_HEIGHT))
-        .bg(if line.kind == DiffLineKind::Context {
-            p.bg90
-        } else {
-            p.bg
-        })
-        .text_style(TextStyle::new(CODE_SIZE).mono());
-    for number in numbers {
-        row = row.child(
+        .bg(tint)
+        .whitespace_nowrap()
+        .text_style(TextStyle::new(CODE_SIZE).mono())
+        .child(
             div()
                 .flex_none()
                 .w(px(NUMBER_COLUMN))
-                .h_full()
-                .pr(px(6.))
+                .pr(px(8.))
                 .flex()
-                .items_center()
                 .justify_end()
-                .when_some(number_tint, |n, tint| n.bg(tint))
-                .text_color(p.t300)
-                .when(
-                    dims_context_number && line.kind == DiffLineKind::Context,
-                    |n| n.opacity(0.5),
-                )
+                .text_color(number_color)
                 .child(number.map(|n| n.to_string()).unwrap_or_default()),
+        )
+        .child(div().pr(px(10.)).text_color(p.fg).child(text.into_styled()))
+}
+
+/// A line's text with its tokens coloured and, optionally, one range marked.
+struct CodeLine {
+    content: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+impl CodeLine {
+    /// Marks `range` with `color` behind the tokens it covers.
+    fn with_background(mut self, range: Range<usize>, color: Hsla) -> Self {
+        let mut split = Vec::with_capacity(self.highlights.len() + 2);
+        let mut cursor = 0;
+        let marked = HighlightStyle {
+            background_color: Some(color),
+            ..Default::default()
+        };
+        // StyledText wants sorted, disjoint runs: cut each token at the range's edges.
+        let push = |r: Range<usize>, style: HighlightStyle, split: &mut Vec<_>| {
+            if r.is_empty() {
+                return;
+            }
+            let inside = r.start.max(range.start)..r.end.min(range.end);
+            if inside.is_empty() {
+                split.push((r, style));
+                return;
+            }
+            split.push((r.start..inside.start, style));
+            split.push((inside.clone(), style.highlight(marked)));
+            split.push((inside.end..r.end, style));
+        };
+        for (r, style) in std::mem::take(&mut self.highlights) {
+            push(cursor..r.start, HighlightStyle::default(), &mut split);
+            cursor = r.end;
+            push(r, style, &mut split);
+        }
+        push(
+            cursor..self.content.len(),
+            HighlightStyle::default(),
+            &mut split,
         );
+        split.retain(|(r, style)| !r.is_empty() && *style != HighlightStyle::default());
+        self.highlights = split;
+        self
     }
-    row.child(
-        div()
-            .flex_1()
-            .h_full()
-            .pl(px(4.))
-            .pr(px(10.))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .when_some(line_tint, |t, tint| t.bg(tint))
-            .text_color(p.fg)
-            .child(highlighted_code(marker, &line.text, path, code)),
-    )
+
+    fn into_styled(self) -> StyledText {
+        StyledText::new(self.content).with_highlights(self.highlights)
+    }
 }
 
 /// The marker in the foreground colour, then the line's tokens in theirs.
-pub fn highlighted_code(marker: &str, text: &str, path: &str, code: &CodePalette) -> StyledText {
-    let content = format!("{marker}{text}");
+fn highlighted_code(marker: &str, text: &str, path: &str, code: &CodePalette) -> CodeLine {
     let offset = marker.len();
-    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = diff::tokenize(text, path)
-        .into_iter()
-        .map(|token| {
-            (
-                token.range.start + offset..token.range.end + offset,
-                HighlightStyle {
-                    color: Some(code.syntax(token.kind)),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-    StyledText::new(SharedString::from(content)).with_highlights(highlights)
+    CodeLine {
+        content: SharedString::from(format!("{marker}{text}")),
+        highlights: diff::tokenize(text, path)
+            .into_iter()
+            .map(|token| {
+                (
+                    token.range.start + offset..token.range.end + offset,
+                    HighlightStyle {
+                        color: Some(code.syntax(token.kind)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
 /// The document diff of prose files: every line, numbered, additions and
@@ -294,5 +319,41 @@ pub fn prose_diff(old: &str, new: &str, layout: DiffLayout, cx: &App) -> AnyElem
                 )
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn color(hue: f32) -> Hsla {
+        gpui::hsla(hue, 0.5, 0.5, 1.)
+    }
+
+    #[test]
+    fn a_marked_range_splits_the_tokens_it_crosses_and_marks_plain_text_too() {
+        let keyword = HighlightStyle {
+            color: Some(color(0.1)),
+            ..Default::default()
+        };
+        let line = CodeLine {
+            content: "-let x = y".into(),
+            highlights: vec![(1..4, keyword)],
+        };
+        let marked = line.with_background(2..6, color(0.5));
+        let background = |style: HighlightStyle| style.background_color;
+        let runs: Vec<_> = marked
+            .highlights
+            .iter()
+            .map(|(range, style)| (range.clone(), style.color, background(*style)))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (1..2, Some(color(0.1)), None),
+                (2..4, Some(color(0.1)), Some(color(0.5))),
+                (4..6, None, Some(color(0.5))),
+            ]
+        );
     }
 }

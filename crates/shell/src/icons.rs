@@ -46,7 +46,7 @@ bundled_icons! {
     "pencil", "scan", "fold", "folder-tree", "list", "list-filter", "layout-list", "list-tree", "link", "loader", "file-text", "copy", "minus",
     "asterisk", "shrink", "loading-dot", "book-open", "arrow-left", "arrow-right", "maximize-2", "minimize-2", "eye", "code", "openai", "claude", "grok", "hermes", "pi",
     "chevron-left", "trash-2", "type", "calendar-check", "play",
-    "sliders-horizontal", "mic", "audio-lines", "hourglass", "grip-vertical", "list-plus", "send-horizontal",
+    "sliders-horizontal", "mic", "audio-lines", "hourglass", "grip-vertical", "list-plus", "send", "send-horizontal",
     // file-type fallbacks for formats without a published logo
     "file", "database", "lock",
 }

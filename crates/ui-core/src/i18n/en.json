@@ -167,6 +167,11 @@
   "commandExitCodeLabel": "Exit Code {code}",
   "sessionListLoadError": "Failed to load the session list.",
   "pendingApprovalMessage": "Pending approval (timeout: {timeout})",
+  "questionRecommended": "Recommended",
+  "approvalTimeLeftUnderAMinute": "<1 min left",
+  "approvalTimeLeftMinutes": "{minutes} min left",
+  "approvalTimeLeftHours": "{hours} hr left",
+  "approvalTimeLeftHoursMinutes": "{hours} hr {minutes} min left",
   "mcpApprovalAllow": "Allow",
   "mcpApprovalAllowHint": "Just this once",
   "mcpApprovalAllowSession": "Allow for this session",
@@ -1280,6 +1285,9 @@
   "changeKindTypeChanged": "Type changed",
   "changeKindChanged": "Changed",
   "browserReconnect": "Reconnect",
+  "browserBlockedPort": "Port {port} is blocked by the built-in browser.",
+  "browserBlockedPortHint": "WebKit blocks this port under the Fetch specification. Use a different port or open it in your system browser.",
+  "browserOpenInSystem": "Open in system browser",
   "sourceControlRefresh": "Refresh",
   "tabModified": "Modified"
 }

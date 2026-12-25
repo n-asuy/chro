@@ -2,24 +2,32 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use super::*;
-use crate::relation_connector::{connector_path, connector_rows, ConnectorOp, ConnectorRow};
+use crate::relation_connector::{
+    connector_path, ConnectorOp, DelegationTree, RailGeometry, TreeRow,
+};
 use crate::session_preferences::{ProjectSortMode, SidebarSection};
+use crate::session_relations::{list_relations, ListRelation, ListRelations};
 use crate::session_rows::{
     build_session_rows, SessionListRow, SessionNesting, SessionRowsOptions, SessionTreeRank,
 };
 use crate::shell::render::{
-    sidebar_empty_label, sidebar_lead_x, sidebar_loading_row, SIDEBAR_INSET_X, SIDEBAR_ROW_GAP,
+    sidebar_empty_label, sidebar_lead_x, sidebar_loading_row, SIDEBAR_INSET_X, SIDEBAR_LEAD,
+    SIDEBAR_ROW_GAP,
 };
 
 pub(super) const SIDEBAR_LIST_OVERDRAW: f32 = 256.0;
 
-/// The relation line's spine, in the left gutter of the panel's rows: this far
-/// from the panel's inner edge.
-pub(super) const CONNECTOR_SPINE_X: f32 = 2.0;
 const CONNECTOR_BEND_RADIUS: f32 = 6.0;
-const CONNECTOR_STROKE: f32 = 1.25;
-/// Space left between a branch's end and the row's status marker.
-pub(super) const CONNECTOR_MARKER_GAP: f32 = 3.0;
+const CONNECTOR_STROKE: f32 = 1.5;
+/// Space left between a delegation line and the 16px marker it leaves or
+/// reaches.
+const CONNECTOR_MARKER_GAP: f32 = 3.0;
+const CONNECTOR_MARKER_HALF: f32 = 8.0;
+const RELATION_MARK_WIDTH: f32 = 3.0;
+const RELATION_MARK_HEIGHT: f32 = 12.0;
+/// Where a related session's mark starts, in the left gutter of the panel's
+/// rows.
+const RELATION_MARK_X: f32 = 1.5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SidebarTaskOrigin {
@@ -89,9 +97,9 @@ pub(super) enum SidebarRow {
         task: Box<backend_protocol::Task>,
         origin: Option<SidebarTaskOrigin>,
         pinned: bool,
-        /// The row shows its summary line under the title. It changes the
-        /// row's height, so it is part of the row's identity.
-        summary_line: bool,
+        /// The row shows a line under its title. It changes the row's
+        /// height, so it is part of the row's identity.
+        subline: bool,
         nesting: SessionNesting,
         /// How many sessions this one delegated are running right now.
         running_delegations: usize,
@@ -131,7 +139,7 @@ impl PartialEq for SidebarRow {
                     origin: a_origin,
                     pinned: a_pinned,
                     nesting: a_nesting,
-                    summary_line: a_summary,
+                    subline: a_subline,
                     ..
                 },
                 Self::Session {
@@ -139,7 +147,7 @@ impl PartialEq for SidebarRow {
                     origin: b_origin,
                     pinned: b_pinned,
                     nesting: b_nesting,
-                    summary_line: b_summary,
+                    subline: b_subline,
                     ..
                 },
             ) => {
@@ -147,7 +155,7 @@ impl PartialEq for SidebarRow {
                     && a_origin == b_origin
                     && a_pinned == b_pinned
                     && a_nesting.depth == b_nesting.depth
-                    && a_summary == b_summary
+                    && a_subline == b_subline
             }
             (Self::Empty(a), Self::Empty(b)) => a == b,
             (
@@ -215,33 +223,100 @@ fn relation_refs_due(
     requested.insert(task, updated_at) != Some(updated_at)
 }
 
-/// A list item's slice of the relation line, in the item's own coordinates:
-/// the spine at `spine_x`, a branch at `marker_y(height)`. It fills its
-/// parent, so it must cover the item down to the next item's top edge for the
-/// slices to meet.
-pub(super) fn relation_connector_slice(
-    slice: ConnectorRow,
-    spine_x: f32,
+/// The delegation lines crossing the list item at `index`, in the item's own
+/// coordinates: a session nested `depth` levels has its leading slot, `lead`
+/// wide, at `lead_x(depth)` and its marker centered at `marker_y(height)`. It
+/// fills its parent, so it must cover the item down to the next item's top
+/// edge for the slices to meet. The slices are made when it is painted, for
+/// an item in view and the nesting levels its width has room for.
+pub(super) fn delegation_lines(
+    tree: &Rc<DelegationTree>,
+    index: usize,
+    selected: Option<TaskId>,
+    lead: f32,
+    lead_x: impl Fn(usize) -> f32 + 'static,
     marker_y: impl Fn(f32) -> f32 + 'static,
-) -> gpui::Canvas<()> {
-    canvas(
+) -> Option<gpui::Canvas<()>> {
+    if !tree.spans(index) {
+        return None;
+    }
+    let tree = tree.clone();
+    Some(canvas(
         |_, _, _| (),
         move |bounds, (), window, _cx| {
+            if !window.content_mask().bounds.intersects(&bounds) {
+                return;
+            }
             let height = f32::from(bounds.size.height);
+            let width = f32::from(bounds.size.width);
+            let rail_x = |depth| lead_x(depth) + lead / 2.0;
+            let rails = (0..).take_while(|&depth| rail_x(depth) < width).count();
             let marker_y = marker_y(height);
             let at = |(x, y): (f32, f32)| bounds.origin + gpui::point(px(x), px(y));
-            let mut line = gpui::PathBuilder::stroke(px(CONNECTOR_STROKE));
-            for op in connector_path(slice, height, marker_y, spine_x, CONNECTOR_BEND_RADIUS) {
-                match op {
-                    ConnectorOp::Move(x, y) => line.move_to(at((x, y))),
-                    ConnectorOp::Line(x, y) => line.line_to(at((x, y))),
-                    ConnectorOp::Curve { control, to } => line.curve_to(at(to), at(control)),
+            for slice in tree.slices(index, selected, rails) {
+                let geometry = RailGeometry {
+                    height,
+                    marker_y,
+                    start_y: marker_y + CONNECTOR_MARKER_HALF + CONNECTOR_MARKER_GAP,
+                    rail_x: rail_x(slice.depth),
+                    branch_x: lead_x(slice.depth + 1) - CONNECTOR_MARKER_GAP,
+                    radius: CONNECTOR_BEND_RADIUS,
+                };
+                let mut line = gpui::PathBuilder::stroke(px(CONNECTOR_STROKE));
+                for op in connector_path(slice.shape, geometry) {
+                    match op {
+                        ConnectorOp::Move(x, y) => line.move_to(at((x, y))),
+                        ConnectorOp::Line(x, y) => line.line_to(at((x, y))),
+                        ConnectorOp::Curve { control, to } => line.curve_to(at(to), at(control)),
+                    }
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(
+                        path,
+                        if slice.emphasized {
+                            p::delegation_line_selected()
+                        } else {
+                            p::delegation_line()
+                        },
+                    );
                 }
             }
-            if let Ok(path) = line.build() {
-                window.paint_path(path, p::primary_alpha(0.6));
-            }
         },
+    ))
+}
+
+/// Whether a session row may show a line under its title: always for the
+/// session it continues or was delegated by away from its delegator, and
+/// for everything else only with the summary line turned on.
+fn row_has_subline(row: &SessionListRow, show_summary: bool) -> bool {
+    show_summary
+        || crate::session_rows::relation_subline(&row.task, row.nesting.depth > 0).is_some()
+}
+
+/// The mark at the left edge of a session the selected one continues, is
+/// continued in, uses or is referenced by. It is as tall as its parent; a
+/// delegation has none, since the tree's lines show it.
+pub(super) fn relation_mark(relation: Option<ListRelation>) -> Option<gpui::Div> {
+    let color = match relation? {
+        ListRelation::Delegation => return None,
+        ListRelation::Continuation => p::continuation(),
+        ListRelation::Reference => p::quiet_text(),
+    };
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(RELATION_MARK_WIDTH))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(RELATION_MARK_HEIGHT))
+                    .rounded_full()
+                    .bg(color),
+            ),
     )
 }
 
@@ -264,7 +339,15 @@ pub(super) struct SidebarSessionRowPlacement {
     pub(super) pinned: bool,
     pub(super) nesting: SessionNesting,
     pub(super) running_delegations: usize,
-    pub(super) summary_line: bool,
+}
+
+/// See [`ChroShell::sidebar_relations`].
+pub(super) struct SidebarRelations {
+    /// The delegations between the panel's rows.
+    tree: Rc<DelegationTree>,
+    /// The session whose relations the panel shows.
+    selected: Option<TaskId>,
+    counterparts: HashMap<TaskId, ListRelation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -523,6 +606,19 @@ impl ChroShell {
                     }
                     _ => RowGroupBoundary::Other,
                 })));
+            // Opening a session makes the rows anew, for the fold keeps it in
+            // view; the tree stays unless that changed which rows are listed.
+            DelegationTree::sync(
+                &mut self.sidebar_delegation_tree.borrow_mut(),
+                rows.iter().map(|row| match row {
+                    SidebarRow::Session { task, nesting, .. } => Some(TreeRow {
+                        session: task.id,
+                        delegator: task.delegated_from_id,
+                        depth: nesting.depth,
+                    }),
+                    _ => None,
+                }),
+            );
             *self.sidebar_rows_snapshot.borrow_mut() = Rc::new(rows);
             self.sidebar_rows_fingerprint.set(Some(fingerprint));
         }
@@ -649,14 +745,14 @@ impl ChroShell {
             self.sessions.read(cx).backend_tasks(),
             |task| self.session_activity(task, cx),
         );
-        let summary_line = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
+        let show_summary = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
         let session_row = |row: SessionListRow, origin, pinned| SidebarRow::Session {
             running_delegations: running_delegations.get(&row.task.id).copied().unwrap_or(0),
+            subline: row_has_subline(&row, show_summary),
             nesting: row.nesting,
             task: Box::new(row.task),
             origin,
             pinned,
-            summary_line,
         };
 
         let mut rows = Vec::new();
@@ -840,7 +936,7 @@ impl ChroShell {
         } else {
             session_rows
         };
-        let summary_line = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
+        let show_summary = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
         let running = crate::session_relations::running_delegation_counts(
             self.sessions.read(cx).backend_tasks(),
             |task| self.session_activity(task, cx),
@@ -848,7 +944,7 @@ impl ChroShell {
         let mut rows = shown
             .into_iter()
             .map(|row| SidebarRow::Session {
-                summary_line,
+                subline: row_has_subline(&row, show_summary),
                 running_delegations: running.get(&row.task.id).copied().unwrap_or(0),
                 nesting: row.nesting,
                 task: Box::new(row.task),
@@ -954,50 +1050,40 @@ impl ChroShell {
         }
     }
 
-    /// The session group the relation line joins: the hovered session's, or
-    /// the focused session's while no hovered session has relations.
-    pub(super) fn shown_relation_group(
+    /// The relations a session list shows: the hovered session's, or the
+    /// focused session's while no hovered session has any.
+    pub(super) fn shown_relations(
         &self,
         hovered: Option<TaskId>,
         cx: &App,
-    ) -> HashSet<TaskId> {
-        let group = |task_id: Option<TaskId>| {
-            task_id.map(|task_id| {
-                let sessions = self.sessions.read(cx);
+    ) -> Option<ListRelations> {
+        let sessions = self.sessions.read(cx);
+        [hovered, self.session_ui.active_task]
+            .into_iter()
+            .flatten()
+            .find_map(|task_id| {
                 let refs = sessions
                     .task_references()
                     .get(&task_id)
                     .and_then(|r| r.current());
-                crate::session_relations::related_session_group(
+                list_relations(
                     task_id,
                     refs.map_or(&[], |r| r.outgoing.as_slice()),
                     refs.map_or(&[], |r| r.incoming.as_slice()),
                     sessions.backend_tasks(),
                 )
             })
-        };
-        let focused = group(self.session_ui.active_task).unwrap_or_default();
-        let hovered = group(hovered);
-        crate::session_relations::shown_relation_group(hovered.as_ref(), &focused).clone()
     }
 
-    /// The shown session group, as each list row's slice of the joining line.
-    pub(super) fn sidebar_relation_connector(
-        &self,
-        rows: &[SidebarRow],
-        cx: &App,
-    ) -> Vec<Option<ConnectorRow>> {
-        let related = self.shown_relation_group(self.sidebar_relation_hovered_session, cx);
-        let branches = rows
-            .iter()
-            .map(|row| match row {
-                SidebarRow::Session { task, nesting, .. } if related.contains(&task.id) => {
-                    Some(SIDEBAR_INSET_X + sidebar_lead_x(nesting.depth) - CONNECTOR_MARKER_GAP)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        connector_rows(&branches)
+    /// How the panel's rows show delegations and the selected session's
+    /// other relations.
+    pub(super) fn sidebar_relations(&self, cx: &App) -> SidebarRelations {
+        let shown = self.shown_relations(self.sidebar_relation_hovered_session, cx);
+        SidebarRelations {
+            tree: self.sidebar_delegation_tree.borrow().clone(),
+            selected: shown.as_ref().map(|shown| shown.session),
+            counterparts: shown.map(|shown| shown.counterparts).unwrap_or_default(),
+        }
     }
 
     /// The session shown in the active tab, which the sidebar follows.
@@ -1336,7 +1422,7 @@ impl ChroShell {
         &self,
         index: usize,
         rows: &[SidebarRow],
-        connector: &[Option<ConnectorRow>],
+        relations: &SidebarRelations,
         ancestry: &[Vec<SidebarGroupKey>],
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1363,16 +1449,15 @@ impl ChroShell {
                 task,
                 origin,
                 pinned,
-                summary_line,
                 nesting,
                 running_delegations,
+                ..
             } => self.sidebar_session_row(
                 task,
                 SidebarSessionRowPlacement {
                     pinned: *pinned,
                     nesting: *nesting,
                     running_delegations: *running_delegations,
-                    summary_line: *summary_line,
                 },
                 origin
                     .as_ref()
@@ -1417,8 +1502,12 @@ impl ChroShell {
             })
             .flatten();
         use crate::motion::RevealExt as _;
-        // The inset is the content's, not the item's: the relation line is
-        // drawn in the item's own coordinates, its spine in the inset.
+        let relation = match row {
+            SidebarRow::Session { task, .. } => relations.counterparts.get(&task.id).copied(),
+            _ => None,
+        };
+        // The inset is the content's, not the item's: the delegation lines are
+        // drawn in the item's own coordinates, the relation marks in the inset.
         div()
             .relative()
             .child(div().px(px(SIDEBAR_INSET_X)).child(element).reveal_at(
@@ -1426,15 +1515,21 @@ impl ChroShell {
                 4.0,
                 Duration::from_millis(300),
             ))
-            .when_some(connector.get(index).copied().flatten(), |item, slice| {
-                item.child(
-                    relation_connector_slice(slice, CONNECTOR_SPINE_X, |height| {
-                        (height - SIDEBAR_ROW_GAP) / 2.0
-                    })
-                    .absolute()
-                    .inset_0(),
+            .children(
+                delegation_lines(
+                    &relations.tree,
+                    index,
+                    relations.selected,
+                    SIDEBAR_LEAD,
+                    |depth| SIDEBAR_INSET_X + sidebar_lead_x(depth),
+                    |height| (height - SIDEBAR_ROW_GAP) / 2.0,
                 )
-            })
+                .map(|lines| lines.absolute().inset_0()),
+            )
+            .children(
+                relation_mark(relation)
+                    .map(|mark| mark.left(px(RELATION_MARK_X)).bottom(px(SIDEBAR_ROW_GAP))),
+            )
             .into_any_element()
     }
 }
@@ -1576,7 +1671,7 @@ mod tests {
             task: Box::new(task.clone()),
             origin: None,
             pinned: false,
-            summary_line: false,
+            subline: false,
             nesting: SessionNesting::default(),
             running_delegations: 0,
         }
@@ -1666,11 +1761,37 @@ mod tests {
                 ..SessionNesting::default()
             },
             running_delegations: 0,
-            summary_line: false,
+            subline: false,
         };
         // Nesting drops the delegation subline, so the row's height changes
         // with its depth and the list has to measure it again.
         assert_ne!(row(0), row(1));
+    }
+
+    #[test]
+    fn a_continued_row_has_its_subline_without_the_summary_line() {
+        let tab_id = TabId(Uuid::from_u128(95));
+        let project_id = backend_protocol::ProjectId::from_uuid(Uuid::from_u128(96));
+        let plain = optimistic_new_task_row(tab_id, project_id, "Task".into(), chrono::Utc::now());
+        let row = |task: &backend_protocol::Task, depth| SessionListRow {
+            task: task.clone(),
+            nesting: SessionNesting {
+                depth,
+                ..SessionNesting::default()
+            },
+        };
+        let mut continued = plain.clone();
+        continued.forked_from_title = Some("Parent".into());
+        let mut delegated = plain.clone();
+        delegated.delegated_from_title = Some("Lead".into());
+
+        assert!(row_has_subline(&row(&continued, 0), false));
+        assert!(row_has_subline(&row(&continued, 1), false));
+        assert!(row_has_subline(&row(&delegated, 0), false));
+        // Under its delegator the row's position says it.
+        assert!(!row_has_subline(&row(&delegated, 1), false));
+        assert!(!row_has_subline(&row(&plain, 0), false));
+        assert!(row_has_subline(&row(&plain, 0), true));
     }
 
     #[test]
@@ -1701,7 +1822,7 @@ mod tests {
                 task: Box::new(before),
                 origin: None,
                 pinned: false,
-                summary_line: false,
+                subline: false,
                 nesting: SessionNesting::default(),
                 running_delegations: 0,
             },
@@ -1709,7 +1830,7 @@ mod tests {
                 task: Box::new(after),
                 origin: None,
                 pinned: false,
-                summary_line: false,
+                subline: false,
                 nesting: SessionNesting::default(),
                 running_delegations: 2,
             }

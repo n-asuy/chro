@@ -351,6 +351,11 @@ pub enum ExternalTarget {
         server_path: String,
         application: String,
     },
+    /// An automatic document handoff requires a local file inside this root.
+    WorkspaceDocument {
+        server_path: String,
+        root: String,
+    },
     File {
         server_path: String,
         application: Option<String>,

@@ -14,7 +14,7 @@
 //!   report, its runs are marked read, once per set of runs.
 //! - A desktop without automations (an older host) answers nothing to show.
 use super::model::{outcome_unknown, Observed};
-use super::Client;
+use super::{run_on, Client};
 use crate::api::ApiError;
 use chrono::{DateTime, Utc};
 use futures::channel::mpsc;
@@ -373,8 +373,7 @@ impl AutomationsModel {
         &self,
         work: impl Future<Output = T> + Send + 'static,
     ) -> impl Future<Output = T> + 'static {
-        let task = self.inner.runtime.spawn(work);
-        async move { task.await.expect("automation work does not panic") }
+        run_on(&self.inner.runtime, work)
     }
 
     // Reading

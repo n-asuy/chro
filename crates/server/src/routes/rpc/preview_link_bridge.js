@@ -44,7 +44,7 @@
 
       var resolved;
       try {
-        resolved = new URL(anchor.href, document.baseURI);
+        resolved = new URL(href, anchor.baseURI || document.baseURI);
       } catch (error) {
         return;
       }

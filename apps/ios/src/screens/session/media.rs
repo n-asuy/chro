@@ -1,14 +1,20 @@
 //! What a reply's text names, on the session screen: path links that open the
-//! file or the dock, the images a reply shows, its Mermaid diagrams, and the
-//! full-screen viewers of an image and a diagram.
+//! file or the dock, the images a reply shows (side by side when several
+//! follow one another), its videos as their first frame and length, its
+//! Mermaid diagrams, and the full-screen viewers of an image and a diagram.
 use super::artifact::{self, Kind};
 use super::colors::alpha;
+use super::markdown::InlineImage;
 use super::markdown::ReplyHost;
 use super::SessionScreen;
 use crate::bridge::diagram::{DiagramAppearance, DiagramRenderer, DiagramRequest};
+use crate::bridge::image_viewer::ViewerImage;
+use crate::bridge::media::{duration_label, play_full_screen, video_poster};
 use crate::screens::dock::{self, DockContext, DockPanel, Panels};
 use crate::services::conversation::images::{fitted_size, image_size, ReplyImage, ReplyImages};
 use crate::services::conversation::links::{Answer, ImageSource, PathLinks, PathTarget};
+use crate::services::editor::ViewerKind;
+use crate::services::files::file_name;
 use crate::services::skills::{self, SkillCatalog, SkillsService};
 use crate::shell::{FileLocation, PanelRoute};
 use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
@@ -60,7 +66,22 @@ struct MediaState {
     raw: HashSet<String>,
     /// Images decoded for drawing, by source, with the bytes they came from.
     decoded: HashMap<String, (Arc<Vec<u8>>, Arc<Image>)>,
+    /// Videos whose first frame is wanted, with their bytes.
+    wanted_posters: Vec<(String, Arc<Vec<u8>>)>,
+    /// Each video's first frame and length, by source; None while reading.
+    posters: HashMap<String, Option<Poster>>,
 }
+
+/// A video's first frame, decoded, and its length; no frame when it cannot be read.
+#[derive(Clone)]
+struct Poster {
+    frame: Option<Arc<Image>>,
+    seconds: Option<f64>,
+}
+
+/// `.media2`: tiles of 4:5, side by side up to three, 6pt apart.
+const TILE_COLUMNS: usize = 3;
+const TILE_GAP: f32 = 6.;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum PreviewRequest {
@@ -236,7 +257,7 @@ impl SessionMedia {
     /// Starts what the rows drawn since the last call asked for: path probes
     /// and image loads after the settle delay, diagrams at once.
     pub fn flush(&self, cx: &mut Context<SessionScreen>) {
-        let (paths, attached, wants_skills, images, diagrams) = {
+        let (paths, attached, wants_skills, images, diagrams, posters) = {
             let mut state = self.state.borrow_mut();
             let mut paths: Vec<String> = std::mem::take(&mut state.wanted_paths)
                 .into_iter()
@@ -265,7 +286,14 @@ impl SessionMedia {
                     diagrams.push(request);
                 }
             }
-            (paths, attached, wants_skills, images, diagrams)
+            let mut posters = Vec::new();
+            for (source, bytes) in std::mem::take(&mut state.wanted_posters) {
+                if !state.posters.contains_key(&source) {
+                    state.posters.insert(source.clone(), None);
+                    posters.push((source, bytes));
+                }
+            }
+            (paths, attached, wants_skills, images, diagrams, posters)
         };
         if !paths.is_empty() || !attached.is_empty() || wants_skills || !images.is_empty() {
             let media = self.rc();
@@ -307,6 +335,28 @@ impl SessionMedia {
                 if let Some(loaded) = loaded {
                     loaded.await;
                 }
+                this.update(cx, |this, cx| this.media_arrived(cx)).ok();
+            })
+            .detach();
+        }
+        for (source, bytes) in posters {
+            let media = self.rc();
+            cx.spawn(async move |this, cx| {
+                let Ok(reading) = this.update(cx, |_, cx| {
+                    video_poster(bytes.to_vec(), file_name(&source), cx)
+                }) else {
+                    return;
+                };
+                let poster = reading.await;
+                let poster = Poster {
+                    seconds: poster.as_ref().and_then(|p| p.seconds),
+                    frame: poster.map(|p| Arc::new(Image::from_bytes(ImageFormat::Jpeg, p.jpeg))),
+                };
+                media
+                    .state
+                    .borrow_mut()
+                    .posters
+                    .insert(source, Some(poster));
                 this.update(cx, |this, cx| this.media_arrived(cx)).ok();
             })
             .detach();
@@ -368,6 +418,7 @@ impl SessionMedia {
         self.images.forget();
         let mut state = self.state.borrow_mut();
         state.decoded.clear();
+        state.posters.clear();
         state
             .diagrams
             .retain(|key, _| matches!(key, PreviewRequest::Mermaid(_)));
@@ -378,6 +429,240 @@ impl SessionMedia {
             Appearance::Light => DiagramAppearance::Light,
             Appearance::Dark => DiagramAppearance::Dark,
         }
+    }
+
+    /// An image an agent wrote into its reply (markdown.tsx `MarkdownImage`):
+    /// shown at reading size, since it is the content rather than a reference to it.
+    fn image(&self, id: &str, alt: &str, source: &str, cx: &App) -> AnyElement {
+        let parsed = ImageSource::of(source);
+        let label = ImageSource::chip_label(alt, source);
+        let answer = self.images.image(&parsed);
+        if let ImageSource::Relative(path) = &parsed {
+            self.state.borrow_mut().wanted_paths.push(path.clone());
+        }
+        match answer {
+            Answer::Unknown => {
+                self.state.borrow_mut().wanted_images.push(parsed);
+                chip(ChipThumb::Loading, &label, None, cx)
+            }
+            Answer::Missing => chip(ChipThumb::Missing, &label, None, cx),
+            Answer::Found(image) => {
+                let Some(decoded) = self.decoded(source, &image) else {
+                    return chip(ChipThumb::Missing, &label, None, cx);
+                };
+                if matches!(parsed, ImageSource::Attached(_)) {
+                    let name = image
+                        .file_name
+                        .as_deref()
+                        .map(|n| ImageSource::chip_label("", n))
+                        .unwrap_or(label);
+                    let format = image.format.as_deref().map(str::to_uppercase);
+                    let screen = self.screen.clone();
+                    return div()
+                        .id(SharedString::from(format!("reply-attachment-{id}")))
+                        .child(chip(ChipThumb::Image(decoded.clone()), &name, format, cx))
+                        .on_click(move |_, window, cx| {
+                            review_images(
+                                &screen,
+                                vec![viewed(&decoded, Some(name.clone()))],
+                                0,
+                                window,
+                                cx,
+                            );
+                        })
+                        .into_any_element();
+                }
+                let Some(size) = image_size(&image.data) else {
+                    return chip(ChipThumb::Missing, &label, None, cx);
+                };
+                let (width, height) = fitted_size(size, self.column.get());
+                let p = cx.palette();
+                let picture = div()
+                    .id(SharedString::from(format!("reply-image-{id}")))
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(alpha(p.border, 0.5))
+                    .child(
+                        img(decoded.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    );
+                let media = self.rc();
+                let target = image.target.filter(|_| self.panels.is_some());
+                let name = file_name(source).to_owned();
+                picture
+                    .on_click(move |_, window, cx| {
+                        let shown = vec![viewed(&decoded, Some(name.clone()))];
+                        if !review_images(&media.screen, shown, 0, window, cx) {
+                            if let Some(target) = &target {
+                                media.open(target.clone(), window, cx);
+                            }
+                        }
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// `.media2`: several images as 4:5 tiles, three across at most. A tap
+    /// opens them all in the viewer, from the one tapped.
+    fn tiles(&self, id: &str, images: &[&InlineImage], cx: &App) -> AnyElement {
+        let p = cx.palette().clone();
+        let columns = images.len().min(TILE_COLUMNS);
+        let width =
+            ((self.column.get() - TILE_GAP * (columns as f32 - 1.)) / columns as f32).max(1.);
+        let loaded: Vec<Option<(Arc<Image>, String)>> = images
+            .iter()
+            .map(|image| {
+                let parsed = ImageSource::of(&image.source);
+                if let ImageSource::Relative(path) = &parsed {
+                    self.state.borrow_mut().wanted_paths.push(path.clone());
+                }
+                match self.images.image(&parsed) {
+                    Answer::Found(found) => self
+                        .decoded(&image.source, &found)
+                        .map(|decoded| (decoded, file_name(&image.source).to_owned())),
+                    Answer::Unknown => {
+                        self.state.borrow_mut().wanted_images.push(parsed);
+                        None
+                    }
+                    Answer::Missing => None,
+                }
+            })
+            .collect();
+        let shown: Vec<(Arc<Image>, String)> = loaded.iter().flatten().cloned().collect();
+        let mut rows = div().flex().flex_col().gap(px(TILE_GAP));
+        for (row, chunk) in loaded.chunks(columns).enumerate() {
+            let mut line = div().flex().flex_row().gap(px(TILE_GAP));
+            for (column, tile) in chunk.iter().enumerate() {
+                let n = row * columns + column;
+                let mut cell = div()
+                    .id(SharedString::from(format!("reply-tile-{id}.{n}")))
+                    .w(px(width))
+                    .h(px(width * 1.25))
+                    .flex_none()
+                    .rounded(px(14.))
+                    .overflow_hidden()
+                    .bg(p.muted)
+                    .border(px(0.5))
+                    .border_color(alpha(p.fg, 0.08));
+                if let Some((image, _)) = tile {
+                    // The viewer starts at this image among those that arrived.
+                    let start = loaded[..n].iter().flatten().count();
+                    let screen = self.screen.clone();
+                    let all = shown.clone();
+                    cell = cell
+                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+                        .on_click(move |_, window, cx| {
+                            let images = all
+                                .iter()
+                                .map(|(image, name)| viewed(image, Some(name.clone())))
+                                .collect();
+                            review_images(&screen, images, start, window, cx);
+                        });
+                }
+                line = line.child(cell);
+            }
+            rows = rows.child(line);
+        }
+        rows.into_any_element()
+    }
+
+    /// `.vtile`: a video as its first frame with a play button and its
+    /// length, its file name under it. A tap plays it in the system player.
+    fn video(&self, id: &str, video: &InlineImage, cx: &App) -> AnyElement {
+        let p = cx.palette().clone();
+        let parsed = ImageSource::of(&video.source);
+        if let ImageSource::Relative(path) = &parsed {
+            self.state.borrow_mut().wanted_paths.push(path.clone());
+        }
+        let name = file_name(&video.source).to_owned();
+        let bytes = match self.images.image(&parsed) {
+            Answer::Found(found) => Some(found.data),
+            Answer::Unknown => {
+                self.state.borrow_mut().wanted_images.push(parsed);
+                None
+            }
+            Answer::Missing => {
+                return chip(ChipThumb::Missing, &name, None, cx);
+            }
+        };
+        let poster = bytes.as_ref().and_then(|bytes| {
+            let mut state = self.state.borrow_mut();
+            match state.posters.get(&video.source) {
+                Some(poster) => poster.clone(),
+                None => {
+                    state
+                        .wanted_posters
+                        .push((video.source.clone(), bytes.clone()));
+                    None
+                }
+            }
+        });
+        let width = self.column.get() * 0.46;
+        let (frame, seconds) = poster.map_or((None, None), |p| (p.frame, p.seconds));
+        let tile = div()
+            .id(SharedString::from(format!("reply-video-{id}")))
+            .relative()
+            .w(px(width))
+            .h(px(width * 16. / 9.))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .bg(p.muted)
+            .border(px(0.5))
+            .border_color(alpha(p.fg, 0.08))
+            .children(frame.map(|frame| img(frame).size_full().object_fit(ObjectFit::Cover)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        crate::ui::elevation::glass(div(), cx)
+                            .size(px(52.))
+                            .rounded(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("play", 22., p.fg)),
+                    ),
+            )
+            .children(seconds.map(|seconds| {
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(8.))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded(px(8.))
+                    .bg(gpui::hsla(0., 0., 0., 0.45))
+                    .text_style(TextStyle::new(12.).weight(600.))
+                    .text_color(gpui::white())
+                    .child(duration_label(seconds))
+            }))
+            .when_some(bytes, |tile, bytes| {
+                let name = name.clone();
+                tile.on_click(move |_, window, _| {
+                    play_full_screen(&bytes, &name, window).ok();
+                })
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(tile)
+            .child(
+                div()
+                    .text_style(TextStyle::new(12.5))
+                    .text_color(p.t300)
+                    .child(name),
+            )
+            .into_any_element()
     }
 
     fn decoded(&self, source: &str, image: &ReplyImage) -> Option<Arc<Image>> {
@@ -436,7 +721,7 @@ impl SessionMedia {
                         .object_fit(ObjectFit::Cover),
                 )
                 .on_click(move |_, window, cx| {
-                    review_image(&screen, &decoded, window, cx);
+                    review_images(&screen, vec![viewed(&decoded, None)], 0, window, cx);
                 })
                 .into_any_element(),
         )
@@ -484,15 +769,25 @@ impl SessionMedia {
     }
 }
 
-/// Keep the originating conversation as the destination even if the user
-/// changes screens while UIKit owns the viewer. Only Attach returns a photo.
-fn review_image(
+/// An image as the viewer takes it.
+fn viewed(image: &Image, name: Option<String>) -> ViewerImage {
+    ViewerImage {
+        bytes: image.bytes.clone(),
+        name,
+    }
+}
+
+/// Opens `images` on the whole screen from the one at `start`. Keep the
+/// originating conversation as the destination even if the user changes
+/// screens while UIKit owns the viewer. Only Attach returns a photo.
+fn review_images(
     screen: &WeakEntity<SessionScreen>,
-    image: &Image,
+    images: Vec<ViewerImage>,
+    start: usize,
     window: &Window,
     cx: &mut App,
 ) -> bool {
-    let Some(task) = crate::bridge::image_viewer::present(&image.bytes, true, window, cx) else {
+    let Some(task) = crate::bridge::image_viewer::present(images, start, true, window, cx) else {
         return false;
     };
     let screen = screen.clone();
@@ -539,72 +834,30 @@ impl ReplyHost for SessionMedia {
         self.open(target, window, cx);
     }
 
-    /// An image an agent wrote into its reply (markdown.tsx `MarkdownImage`):
-    /// shown at reading size, since it is the content rather than a reference to it.
-    fn image(&self, id: &str, alt: &str, source: &str, cx: &App) -> AnyElement {
-        let parsed = ImageSource::of(source);
-        let label = ImageSource::chip_label(alt, source);
-        let answer = self.images.image(&parsed);
-        if let ImageSource::Relative(path) = &parsed {
-            self.state.borrow_mut().wanted_paths.push(path.clone());
-        }
-        match answer {
-            Answer::Unknown => {
-                self.state.borrow_mut().wanted_images.push(parsed);
-                chip(ChipThumb::Loading, &label, None, cx)
-            }
-            Answer::Missing => chip(ChipThumb::Missing, &label, None, cx),
-            Answer::Found(image) => {
-                let Some(decoded) = self.decoded(source, &image) else {
-                    return chip(ChipThumb::Missing, &label, None, cx);
-                };
-                if matches!(parsed, ImageSource::Attached(_)) {
-                    let name = image
-                        .file_name
-                        .as_deref()
-                        .map(|n| ImageSource::chip_label("", n))
-                        .unwrap_or(label);
-                    let format = image.format.as_deref().map(str::to_uppercase);
-                    let screen = self.screen.clone();
-                    return div()
-                        .id(SharedString::from(format!("reply-attachment-{id}")))
-                        .child(chip(ChipThumb::Image(decoded.clone()), &name, format, cx))
-                        .on_click(move |_, window, cx| {
-                            review_image(&screen, &decoded, window, cx);
-                        })
-                        .into_any_element();
-                }
-                let Some(size) = image_size(&image.data) else {
-                    return chip(ChipThumb::Missing, &label, None, cx);
-                };
-                let (width, height) = fitted_size(size, self.column.get());
-                let p = cx.palette();
-                let picture = div()
-                    .id(SharedString::from(format!("reply-image-{id}")))
-                    .w(px(width))
-                    .h(px(height))
-                    .rounded(px(6.))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(alpha(p.border, 0.5))
-                    .child(
-                        img(decoded.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    );
-                let media = self.rc();
-                let target = image.target.filter(|_| self.panels.is_some());
-                picture
-                    .on_click(move |_, window, cx| {
-                        if !review_image(&media.screen, &decoded, window, cx) {
-                            if let Some(target) = &target {
-                                media.open(target.clone(), window, cx);
-                            }
-                        }
-                    })
-                    .into_any_element()
-            }
-        }
+    /// Images an agent wrote into its reply: one at reading size, several
+    /// side by side, each video as its first frame with its length.
+    fn media(&self, id: &str, images: &[&InlineImage], cx: &App) -> AnyElement {
+        let (videos, stills): (Vec<&InlineImage>, Vec<&InlineImage>) = images
+            .iter()
+            .partition(|image| ViewerKind::of(&image.source) == ViewerKind::Video);
+        let shown = match stills.as_slice() {
+            [] => None,
+            [image] => Some(self.image(id, &image.alt, &image.source, cx)),
+            stills => Some(self.tiles(id, stills, cx)),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .children(shown)
+            .children(
+                videos
+                    .iter()
+                    .enumerate()
+                    .map(|(n, video)| self.video(&format!("{id}.v{n}"), video, cx)),
+            )
+            .into_any_element()
     }
 
     /// A diagram in a reply (markdown.tsx `MermaidCodeBlock`): drawn or as its
@@ -975,7 +1228,13 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
                                     .items_center()
                                     .child("Markup")
                                     .on_click(move |_, window, cx| {
-                                        review_image(&screen, &image, window, cx);
+                                        review_images(
+                                            &screen,
+                                            vec![viewed(&image, None)],
+                                            0,
+                                            window,
+                                            cx,
+                                        );
                                     })
                             }),
                     )
@@ -1099,7 +1358,13 @@ pub fn viewer(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option
                             let screen = cx.weak_entity();
                             bar.child(control("diagram-markup", "pencil", true).on_click(
                                 move |_, window, cx| {
-                                    review_image(&screen, &image, window, cx);
+                                    review_images(
+                                        &screen,
+                                        vec![viewed(&image, None)],
+                                        0,
+                                        window,
+                                        cx,
+                                    );
                                 },
                             ))
                         })

@@ -212,8 +212,8 @@ pub enum MediaViewer {
     Pdf,
 }
 
-/// The single answer to which extensions are media. `None` means the file is
-/// edited as text.
+/// Dedicated binary viewers for open files. SVG opens as a previewable
+/// document, even though it remains an image in messages and galleries.
 pub fn media_viewer_for(path: &str) -> Option<MediaViewer> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let (stem, extension) = name.rsplit_once('.')?;
@@ -221,8 +221,9 @@ pub fn media_viewer_for(path: &str) -> Option<MediaViewer> {
         return None;
     }
     match extension.to_ascii_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "tiff"
-        | "tif" => Some(MediaViewer::Image),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "ico" | "tiff" | "tif" => {
+            Some(MediaViewer::Image)
+        }
         "mp4" | "webm" | "mov" | "avi" | "mkv" | "m4v" => Some(MediaViewer::Video),
         "mp3" | "wav" | "ogg" | "m4a" | "flac" | "aac" => Some(MediaViewer::Audio),
         "pdf" => Some(MediaViewer::Pdf),
@@ -283,7 +284,7 @@ pub fn detect_document_kind(path: &str, binary: bool) -> DocumentKind {
         "md" | "markdown" | "mdx" => DocumentKind::Prose,
         "csv" => DocumentKind::Csv { delimiter: ',' },
         "tsv" => DocumentKind::Csv { delimiter: '\t' },
-        "html" | "htm" => DocumentKind::Html,
+        "html" | "htm" | "svg" => DocumentKind::Html,
         "excalidraw" => DocumentKind::Excalidraw,
         "cbase" => DocumentKind::Cbase,
         _ if binary => DocumentKind::UnsupportedBinary,
@@ -1313,6 +1314,20 @@ mod tests {
         assert!(html_raw.show_html_toolbar);
         assert!(!html_raw.show_html_fullscreen);
         assert!(html_raw.show_safe_mode_notice);
+    }
+
+    #[test]
+    fn svg_files_open_as_preview_documents_including_read_only_scopes() {
+        for path in ["diagram.svg", r"docs\map.SVG"] {
+            assert_eq!(media_viewer_for(path), None);
+            let kind = detect_document_kind(path, false);
+            assert_eq!(kind, DocumentKind::Html);
+            assert!(renders_editor_surface(kind, false));
+        }
+        assert_eq!(
+            detect_document_kind("photo.png", false),
+            DocumentKind::Image
+        );
     }
 
     #[test]

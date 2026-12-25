@@ -16,7 +16,7 @@ pub enum Status {
     Idle,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dot {
     pub id: String,
     pub status: Status,

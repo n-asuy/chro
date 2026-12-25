@@ -8,7 +8,7 @@
 //! as failed, so the pane shows what the computer actually has.
 use super::model::{outcome_unknown, Observed};
 use super::ui_state::nests_delegations;
-use super::Client;
+use super::{run_on, Client};
 use crate::api::ApiError;
 use crate::store::Defaults;
 use mobile_link::client::RawRequest;
@@ -957,8 +957,7 @@ impl SettingsModel {
         &self,
         work: impl FnOnce(Self) -> futures::future::BoxFuture<'static, T>,
     ) -> impl Future<Output = T> + 'static {
-        let task = self.runtime.spawn(work(self.clone()));
-        async move { task.await.expect("settings work does not panic") }
+        run_on(&self.runtime, work(self.clone()))
     }
 
     /// After a save whose answer was lost, the value the computer actually has;

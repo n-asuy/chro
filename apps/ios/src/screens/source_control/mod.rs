@@ -1,8 +1,9 @@
-//! The dock's Source Control panel (source-control-panel.tsx,
-//! use-git-status.ts): toolbar, All changes / Uncommitted, branch → target, the
-//! change lists, and in a session's worktree the Rebase onto / Merge into
-//! buttons. Git failures surface as toasts; a status that cannot be read leaves
-//! the panel empty with "No branch".
+//! The dock's Source Control panel: branch → target, the changed files with
+//! their status marks and counts, and in a session's worktree the Rebase onto
+//! / Merge into buttons. Uncommitted adds the commit message and the staging
+//! tools; switching to it, Push, Pull, Refresh and the tree view are in the
+//! dock's "…" (`SourceControlPanel::menu`). Git failures surface as toasts; a
+//! status that cannot be read leaves the panel empty with "No branch".
 mod model;
 
 pub use model::{ChangeScope, SourceControlModel};
@@ -14,9 +15,8 @@ use crate::services::source_control::GitFileStatus;
 use crate::shell::{FileLocation, PanelRoute};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::code_palette::CodePalette;
-use crate::ui::elevation::hairline_shadow;
+use crate::ui::elevation::control_fill;
 use crate::ui::long_press::long_press_target;
-use crate::ui::scope_switch::{scope_switch, ScopeOption};
 use crate::ui::text_input::TextInput;
 use crate::ui::{icon, sheet_menu, MenuItem};
 use gpui::{
@@ -131,6 +131,7 @@ impl SourceControlPanel {
         );
     }
 
+    /// Uncommitted's tools: commit, and stage or unstage every file.
     fn toolbar(
         &mut self,
         model: &Entity<SourceControlModel>,
@@ -138,96 +139,87 @@ impl SourceControlPanel {
     ) -> impl IntoElement {
         let m = model.read(cx);
         let idle = !m.is_loading;
-        let uncommitted = m.scope == ChangeScope::Uncommitted;
-        let (push, pull) = (m.push_count(), m.pull_count());
-        let tree = m.view_mode == Mode::Tree;
-        let can_view = m.can_view_all_changes() && m.session_id().is_some();
         let can_commit = idle && !m.is_committing && m.can_commit();
         let can_stage = idle && m.changes_count() > 0;
         let can_unstage = idle && m.staged_count() > 0;
-        let spinning = m.is_loading;
         let run = |f: fn(&mut SourceControlModel, &mut Context<SourceControlModel>)| {
             let model = model.clone();
             move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| model.update(cx, f)
         };
-        let mut bar = div()
+        div()
             .flex()
             .flex_row()
             .items_center()
             .px(px(6.))
             .h(px(48.))
             .child(tool_button(
-                "view-all-changes",
-                "file-diff",
+                "commit",
+                "check",
                 18.,
-                can_view,
+                can_commit,
                 cx,
-                cx.listener(|this, _, window, cx| this.open_diff(None, window, cx)),
-            ));
-        if uncommitted {
-            bar = bar
-                .child(tool_button(
-                    "commit",
-                    "check",
-                    18.,
-                    can_commit,
-                    cx,
-                    run(SourceControlModel::commit),
-                ))
-                .child(tool_button(
-                    "stage-all",
-                    "plus",
-                    18.,
-                    can_stage,
-                    cx,
-                    run(SourceControlModel::stage_all),
-                ))
-                .child(tool_button(
-                    "unstage-all",
-                    "minus",
-                    18.,
-                    can_unstage,
-                    cx,
-                    run(SourceControlModel::unstage_all),
-                ));
+                run(SourceControlModel::commit),
+            ))
+            .child(tool_button(
+                "stage-all",
+                "plus",
+                18.,
+                can_stage,
+                cx,
+                run(SourceControlModel::stage_all),
+            ))
+            .child(tool_button(
+                "unstage-all",
+                "minus",
+                18.,
+                can_unstage,
+                cx,
+                run(SourceControlModel::unstage_all),
+            ))
+    }
+
+    /// What the dock's "…" offers while this panel shows: the scope, the
+    /// whole diff, Push and Pull with their counts, Refresh and the view.
+    pub fn menu(&self, cx: &App) -> Vec<PanelAction> {
+        let Some(model) = &self.model else {
+            return Vec::new();
+        };
+        let m = model.read(cx);
+        let idle = !m.is_loading;
+        let mut actions = vec![
+            PanelAction::Scope(ChangeScope::All, m.scope == ChangeScope::All),
+            PanelAction::Scope(
+                ChangeScope::Uncommitted,
+                m.scope == ChangeScope::Uncommitted,
+            ),
+        ];
+        if m.session_id().is_some() {
+            actions.push(PanelAction::ViewAll(m.can_view_all_changes()));
         }
-        bar.child(count_button(
-            "push",
-            "upload",
-            push,
-            idle,
-            cx,
-            run(SourceControlModel::push),
-        ))
-        .child(count_button(
-            "pull",
-            "download",
-            pull,
-            idle,
-            cx,
-            run(SourceControlModel::pull),
-        ))
-        .child(tool_button(
-            "refresh",
-            if spinning {
-                "loader-circle"
-            } else {
-                "refresh-cw"
-            },
-            18.,
-            idle,
-            cx,
-            run(SourceControlModel::reload),
-        ))
-        .child(div().flex_1())
-        .child(tool_button(
-            "view-mode",
-            if tree { "list-tree" } else { "list" },
-            18.,
-            true,
-            cx,
-            run(SourceControlModel::toggle_view_mode),
-        ))
+        actions.extend([
+            PanelAction::Push(m.push_count(), idle),
+            PanelAction::Pull(m.pull_count(), idle),
+            PanelAction::Refresh(idle),
+            PanelAction::ViewMode(m.view_mode),
+        ]);
+        actions
+    }
+
+    /// Runs one of `menu`'s actions on `panel`.
+    pub fn act(panel: &Entity<Self>, action: PanelAction, window: &mut Window, cx: &mut App) {
+        let Some(model) = panel.read(cx).model.clone() else {
+            return;
+        };
+        match action {
+            PanelAction::Scope(scope, _) => model.update(cx, |m, cx| m.set_scope(scope, cx)),
+            PanelAction::ViewAll(_) => {
+                panel.update(cx, |panel, cx| panel.open_diff(None, window, cx))
+            }
+            PanelAction::Push(..) => model.update(cx, SourceControlModel::push),
+            PanelAction::Pull(..) => model.update(cx, SourceControlModel::pull),
+            PanelAction::Refresh(_) => model.update(cx, SourceControlModel::reload),
+            PanelAction::ViewMode(_) => model.update(cx, SourceControlModel::toggle_view_mode),
+        }
     }
 
     /// `.sc-branch`: the branch, and in All changes the base it compares with.
@@ -240,11 +232,13 @@ impl SourceControlPanel {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .px(px(14.))
-            .py(px(10.))
-            .text_style(TextStyle::new(15.))
-            .child(icon("git-branch", 15., p.t300))
+            .gap(px(6.))
+            .mx(px(18.))
+            .mt(px(2.))
+            .mb(px(10.))
+            .text_style(TextStyle::new(13.5).mono())
+            .text_color(p.t200)
+            .child(icon("git-branch", 14., p.t200))
             .child(
                 div()
                     .min_w_0()
@@ -261,7 +255,7 @@ impl SourceControlPanel {
                     ),
             )
             .when_some(base, |line, base| {
-                line.child(div().flex_none().text_color(p.t300).child("→"))
+                line.child(div().flex_none().text_color(p.t400).child("→"))
                     .child(
                         div()
                             .flex_none()
@@ -278,44 +272,33 @@ impl SourceControlPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let m = model.read(cx).clone_view();
-        let mut column = div().flex().flex_col().px(px(8.));
+        let mut column = div().flex().flex_col();
         match m.scope {
             ChangeScope::All => {
-                let collapsed = m.collapsed_sections.contains("changes");
-                column = column.child(section_header(
-                    model,
-                    "changes",
-                    "Changes",
-                    m.changes.len(),
-                    collapsed,
-                    vec![],
-                    cx,
-                ));
-                if !collapsed {
-                    let entries: Vec<Entry> = m
-                        .changes
-                        .iter()
-                        .map(|c| Entry {
-                            path: c.path().to_owned(),
-                            status: GitFileStatus::from(&c.diff.change),
-                            untracked: false,
-                        })
-                        .collect();
-                    column = column.children(self.rows(model, "all", entries, false, cx));
-                    if m.changes.is_empty() {
-                        if let Some(base) = m.base_ref() {
-                            column = column.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .justify_center()
-                                    .py(px(16.))
-                                    .px(px(8.))
-                                    .text_style(TextStyle::new(13.))
-                                    .text_color(cx.palette().t300)
-                                    .child(format!("Up to date with {base}")),
-                            );
-                        }
+                column = column.child(all_changes_header(&m, cx));
+                let entries: Vec<Entry> = m
+                    .changes
+                    .iter()
+                    .map(|c| Entry {
+                        path: c.path().to_owned(),
+                        status: GitFileStatus::from(&c.diff.change),
+                        untracked: false,
+                    })
+                    .collect();
+                column = column.children(self.rows(model, "all", entries, false, cx));
+                if m.changes.is_empty() {
+                    if let Some(base) = m.base_ref() {
+                        column = column.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .py(px(16.))
+                                .px(px(18.))
+                                .text_style(TextStyle::new(13.))
+                                .text_color(cx.palette().t300)
+                                .child(format!("Up to date with {base}")),
+                        );
                     }
                 }
             }
@@ -434,11 +417,10 @@ impl SourceControlPanel {
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .pl(px(8. + depth as f32 * 12.))
-                            .pr(px(8.))
-                            .min_h(px(44.))
-                            .rounded(px(4.))
-                            .text_style(TextStyle::new(15.))
+                            .pl(px(18. + depth as f32 * 12.))
+                            .pr(px(18.))
+                            .min_h(px(40.))
+                            .text_style(TextStyle::new(13.).mono())
                             .text_color(p.t200)
                             .active(|s| s.bg(p.bg80))
                             .child(icon(
@@ -486,12 +468,11 @@ impl SourceControlPanel {
                 div()
                     .id(SharedString::from(format!("{list}-more")))
                     .w_full()
-                    .min_h(px(44.))
+                    .min_h(px(40.))
+                    .px(px(18.))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .text_style(TextStyle::new(12.))
+                    .text_style(TextStyle::new(13.))
                     .text_color(p.t300)
                     .active(|s| s.bg(p.bg80))
                     .child(more)
@@ -505,7 +486,9 @@ impl SourceControlPanel {
         elements
     }
 
-    /// `.frow`: one changed file. The desktop's hover actions are the row's long-press menu.
+    /// `.scrow`: one changed file: its status mark, its name over its folder
+    /// (the folder is the tree's own rows in the tree view), and its counts.
+    /// The desktop's hover actions are the row's long-press menu.
     fn change_row(
         &mut self,
         model: &Entity<SourceControlModel>,
@@ -517,8 +500,11 @@ impl SourceControlPanel {
     ) -> impl IntoElement {
         let p = cx.palette().clone();
         let code = CodePalette::current(cx);
-        let (additions, deletions) = model.read(cx).counts(&entry.path);
-        let (letter, color) = status_letter(entry.status, entry.untracked, &code, cx);
+        let m = model.read(cx);
+        let (additions, deletions) = m.counts(&entry.path);
+        let folder = (m.view_mode == Mode::List)
+            .then(|| entry.path.rsplit_once('/').map(|(dir, _)| dir.to_owned()))
+            .flatten();
         let path = entry.path.clone();
         let menu_entry = entry.clone();
         let this = cx.entity().downgrade();
@@ -530,48 +516,57 @@ impl SourceControlPanel {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .pl(px(8. + depth as f32 * 12.))
-            .pr(px(8.))
-            .min_h(px(44.))
-            .rounded(px(4.))
-            .text_style(TextStyle::new(15.))
+            .pl(px(18. + depth as f32 * 12.))
+            .pr(px(18.))
+            .py(px(9.))
             .active(|s| s.bg(p.bg80))
-            .child(status_glyph(entry.status, entry.untracked, &code, cx))
-            .child(crate::ui::file_type_icons::render(&path, 15., p.fg, p.t300))
+            .child(status_mark(entry.status, entry.untracked, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(p.fg)
-                    .child(change_tree::file_name(&path)),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_style(TextStyle::new(13.).weight(500.).mono().line_height(1.3))
+                            .text_color(p.fg)
+                            .child(change_tree::file_name(&path)),
+                    )
+                    .children(folder.map(|folder| {
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_style(TextStyle::new(12.).mono().line_height(1.3))
+                            .text_color(p.t400)
+                            .child(folder)
+                    })),
             )
-            .when(additions > 0, |row| {
-                row.child(
-                    div()
-                        .text_style(TextStyle::new(12.).weight(500.))
-                        .text_color(code.addition_text)
-                        .child(format!("+{additions}")),
-                )
-            })
-            .when(deletions > 0, |row| {
-                row.child(
-                    div()
-                        .text_style(TextStyle::new(12.).weight(500.))
-                        .text_color(code.deletion_text)
-                        .child(format!("-{deletions}")),
-                )
-            })
             .child(
                 div()
-                    .w(px(18.))
                     .flex()
-                    .justify_center()
-                    .text_style(TextStyle::new(13.).weight(500.))
-                    .text_color(color)
-                    .child(letter),
+                    .flex_row()
+                    .gap(px(4.))
+                    .whitespace_nowrap()
+                    .text_style(TextStyle::new(12.).mono())
+                    .when(additions > 0, |n| {
+                        n.child(
+                            div()
+                                .text_color(code.addition_text)
+                                .child(format!("+{additions}")),
+                        )
+                    })
+                    .when(deletions > 0, |n| {
+                        n.child(
+                            div()
+                                .text_color(code.deletion_text)
+                                .child(format!("\u{2212}{deletions}")),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 // A run's change opens its diff; the main checkout's rows open the file.
@@ -614,7 +609,7 @@ impl SourceControlPanel {
         self.panels.present(view, false, cx);
     }
 
-    /// `.sc-int`: the blocked notice and the Rebase onto / Merge into buttons.
+    /// `.sbtns`: the blocked notice, then Rebase onto and Merge into side by side.
     fn integration(
         &self,
         model: &Entity<SourceControlModel>,
@@ -624,7 +619,6 @@ impl SourceControlPanel {
         let code = CodePalette::current(cx);
         let m = model.read(cx);
         let state = m.integration();
-        let (rebasing, merging) = (m.is_rebasing, m.is_merging);
         let mut amber = p.amber;
         amber.a = 0.1;
         let rebase_model = model.clone();
@@ -633,42 +627,56 @@ impl SourceControlPanel {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .px(px(14.))
-            .pt(px(10.))
+            .px(px(18.))
+            .pt(px(14.))
             .when_some(state.blocked_notice(), |column, notice| {
                 column.child(
                     div()
                         .w_full()
-                        .px(px(10.))
+                        .px(px(12.))
                         .py(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(12.))
                         .bg(amber)
                         .text_style(TextStyle::new(13.).line_height(1.4))
                         .text_color(code.amber700)
                         .child(notice),
                 )
             })
-            .child(integration_button(
-                "rebase",
-                state.rebase_label(),
-                state.rebase_badge(),
-                false,
-                state.can_rebase(),
-                rebasing,
-                cx,
-                move |cx| rebase_model.update(cx, SourceControlModel::rebase),
-            ))
-            .child(integration_button(
-                "merge",
-                state.merge_label(),
-                state.merge_badge(),
-                true,
-                state.can_merge(),
-                merging,
-                cx,
-                move |cx| merge_model.update(cx, SourceControlModel::merge),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(integration_button(
+                        "rebase",
+                        state.rebase_label(),
+                        false,
+                        state.can_rebase(),
+                        cx,
+                        move |cx| rebase_model.update(cx, SourceControlModel::rebase),
+                    ))
+                    .child(integration_button(
+                        "merge",
+                        state.merge_label(),
+                        true,
+                        state.can_merge(),
+                        cx,
+                        move |cx| merge_model.update(cx, SourceControlModel::merge),
+                    )),
+            )
     }
+}
+
+/// One of the panel's actions in the dock's "…", with what the menu shows:
+/// whether a scope is chosen, whether an action can run, a count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelAction {
+    Scope(ChangeScope, bool),
+    ViewAll(bool),
+    Push(usize, bool),
+    Pull(usize, bool),
+    Refresh(bool),
+    ViewMode(Mode),
 }
 
 impl Render for SourceControlPanel {
@@ -679,28 +687,10 @@ impl Render for SourceControlPanel {
         let p = cx.palette().clone();
         let scope = model.read(cx).scope;
         let is_run = model.read(cx).checkout.is_run();
-        let selector = {
-            let model = model.clone();
-            scope_switch(
-                "change-scope",
-                scope,
-                vec![
-                    ScopeOption {
-                        value: ChangeScope::All,
-                        title: "All changes".into(),
-                    },
-                    ScopeOption {
-                        value: ChangeScope::Uncommitted,
-                        title: "Uncommitted".into(),
-                    },
-                ],
-                move |value, _, cx| model.update(cx, |m, cx| m.set_scope(value, cx)),
-                cx,
-            )
-        };
-        let toolbar = self.toolbar(&model, cx);
+        let uncommitted = scope == ChangeScope::Uncommitted;
+        let toolbar = uncommitted.then(|| self.toolbar(&model, cx));
         let branch = self.branch_line(&model.read(cx).clone_view(), cx);
-        let message = (scope == ChangeScope::Uncommitted).then(|| {
+        let message = uncommitted.then(|| {
             let input = self.message_input(&model, cx);
             div()
                 .px(px(14.))
@@ -716,15 +706,7 @@ impl Render for SourceControlPanel {
             .size_full()
             .flex()
             .flex_col()
-            .child(toolbar)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .px(px(14.))
-                    .pt(px(2.))
-                    .child(selector),
-            )
+            .children(toolbar)
             .child(branch)
             .children(message)
             .child(
@@ -737,6 +719,49 @@ impl Render for SourceControlPanel {
             )
             .when(is_run, |panel| panel.child(self.integration(&model, cx)))
     }
+}
+
+/// `.sec`: "All changes · N files" and the totals.
+fn all_changes_header(m: &model::GitView, cx: &App) -> impl IntoElement {
+    let p = cx.palette();
+    let code = CodePalette::current(cx);
+    let (additions, deletions) = m.changes.iter().fold((0, 0), |(a, d), change| {
+        (
+            a + change.diff.additions.unwrap_or(0),
+            d + change.diff.deletions.unwrap_or(0),
+        )
+    });
+    let count = m.changes.len();
+    div()
+        .flex()
+        .flex_row()
+        .justify_between()
+        .px(px(18.))
+        .pt(px(4.))
+        .pb(px(6.))
+        .text_style(TextStyle::new(13.).weight(600.))
+        .text_color(p.t300)
+        .child(format!(
+            "All changes · {count} {}",
+            if count == 1 { "file" } else { "files" }
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(4.))
+                .text_style(TextStyle::new(13.).weight(600.).mono())
+                .child(
+                    div()
+                        .text_color(code.addition_text)
+                        .child(format!("+{additions}")),
+                )
+                .child(
+                    div()
+                        .text_color(code.deletion_text)
+                        .child(format!("\u{2212}{deletions}")),
+                ),
+        )
 }
 
 /// A row of one of the lists.
@@ -819,159 +844,82 @@ fn section_action(
         .into_any_element()
 }
 
-/// `.ib` with a count, as the toolbar draws Push and Pull.
-fn count_button(
-    id: &'static str,
-    name: &'static str,
-    count: usize,
-    enabled: bool,
-    cx: &App,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let p = cx.palette();
-    div()
-        .id(id)
-        .min_w(px(44.))
-        .h(px(44.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(3.))
-        .rounded(px(6.))
-        .when(!enabled, |b| b.opacity(0.4))
-        .when(enabled, |b| {
-            b.active(|s| s.bg(p.pressed)).on_click(on_click)
-        })
-        .child(icon(name, 18., p.t300))
-        .child(
-            div()
-                .text_style(TextStyle::new(11.))
-                .text_color(p.t300)
-                .child(count.to_string()),
-        )
-}
-
-/// `.intb`: Rebase onto (outlined) and Merge into (primary), with a count badge.
-#[allow(clippy::too_many_arguments)]
+/// `.btn`: Rebase onto (grey) and Merge into (dark), sharing the row.
 fn integration_button(
     id: &'static str,
     title: String,
-    badge: Option<String>,
     is_merge: bool,
     enabled: bool,
-    busy: bool,
     cx: &App,
     action: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     let p = cx.palette();
-    // Busy keeps the enabled colours (the button shows its own progress).
-    let active = enabled || busy;
-    let foreground = if !active {
-        p.disabled_foreground
-    } else if is_merge {
-        p.primary_foreground
-    } else {
-        p.fg
-    };
-    let mut badge_fill = p.primary_foreground;
-    badge_fill.a = 0.2;
     div()
         .id(id)
-        .w_full()
-        .min_h(px(44.))
+        .flex_1()
+        .min_w_0()
+        .h(px(44.))
         .px(px(12.))
-        .py(px(8.))
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(8.))
-        .rounded(px(6.))
-        .text_color(foreground)
+        .justify_center()
+        .rounded(px(22.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_style(TextStyle::new(15.).weight(600.))
         .map(|b| {
             if is_merge {
-                b.bg(if active { p.primary } else { p.disabled_fill })
+                b.bg(p.fg).text_color(p.bg)
             } else {
-                b.bg(p.bg80)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(hairline_shadow(cx))
+                b.bg(control_fill(cx)).text_color(p.fg)
             }
         })
-        .child(
-            div()
-                .flex_1()
-                .text_style(TextStyle::new(14.).weight(if is_merge { 500. } else { 400. }))
-                .child(title),
-        )
-        .when_some(badge, |b, badge| {
-            b.child(
-                div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .bg(if is_merge && active {
-                        badge_fill
-                    } else {
-                        p.bg80
-                    })
-                    .text_style(TextStyle::new(11.))
-                    .text_color(if is_merge && active {
-                        p.primary_foreground
-                    } else {
-                        p.t300
-                    })
-                    .child(badge),
-            )
+        .when(!enabled, |b| b.opacity(0.4))
+        .when(enabled, |b| {
+            b.active(|s| s.opacity(0.85))
+                .on_click(move |_, _, cx| action(cx))
         })
-        .when(enabled, |b| b.on_click(move |_, _, cx| action(cx)))
+        .child(title)
 }
 
-const GREEN: u32 = 0x22C55E;
-const YELLOW: u32 = 0xEAB308;
-const BLUE: u32 = 0x3B82F6;
-
-/// getStatusLabel, `U` for untracked.
-fn status_letter(
-    status: GitFileStatus,
-    untracked: bool,
-    code: &CodePalette,
-    cx: &App,
-) -> (&'static str, Hsla) {
-    let t300 = cx.palette().t300;
-    if untracked {
-        return ("U", rgb(GREEN).into());
-    }
-    match status {
-        GitFileStatus::Added => ("A", rgb(GREEN).into()),
-        GitFileStatus::Deleted => ("D", code.red500),
-        GitFileStatus::Modified => ("M", rgb(YELLOW).into()),
-        GitFileStatus::Renamed => ("R", rgb(BLUE).into()),
-        GitFileStatus::Copied => ("C", t300),
-        GitFileStatus::TypeChange => ("T", t300),
-    }
-}
-
-/// The status icon of a changed file (getStatusIcon).
-fn status_glyph(
-    status: GitFileStatus,
-    untracked: bool,
-    code: &CodePalette,
-    cx: &App,
-) -> impl IntoElement {
-    let t300 = cx.palette().t300;
-    let (name, color): (&'static str, Hsla) = if untracked {
-        ("file-plus", rgb(GREEN).into())
-    } else {
-        match status {
-            GitFileStatus::Added => ("file-plus", rgb(GREEN).into()),
-            GitFileStatus::Deleted => ("file-x", code.red500),
-            GitFileStatus::Modified => ("file-pen", rgb(YELLOW).into()),
-            GitFileStatus::Renamed => ("file", rgb(BLUE).into()),
-            GitFileStatus::Copied | GitFileStatus::TypeChange => ("file", t300),
+/// `.mark`: a changed file's status letter on its tint (`U` for untracked).
+fn status_mark(status: GitFileStatus, untracked: bool, cx: &App) -> impl IntoElement {
+    let p = cx.palette();
+    let dark = cx.global::<crate::theme::Theme>().appearance == crate::theme::Appearance::Dark;
+    // Tailwind 100 / 700 in light; the 400 on its own 20% tint in dark.
+    let tint = |light: (u32, u32), dark_text: u32| -> (Hsla, Hsla) {
+        if dark {
+            let text: Hsla = rgb(dark_text).into();
+            (text.opacity(0.2), text)
+        } else {
+            (rgb(light.0).into(), rgb(light.1).into())
         }
     };
-    icon(name, 18., color)
+    let green = tint((0xDCFCE7, 0x15803D), 0x4ADE80);
+    let (letter, (fill, text)) = if untracked {
+        ("U", green)
+    } else {
+        match status {
+            GitFileStatus::Added => ("A", green),
+            GitFileStatus::Modified => ("M", tint((0xFEF3C7, 0xB45309), 0xFBBF24)),
+            GitFileStatus::Deleted => ("D", tint((0xFFE4E6, 0xBE123C), 0xFB7185)),
+            GitFileStatus::Renamed => ("R", tint((0xDBEAFE, 0x1D4ED8), 0x60A5FA)),
+            GitFileStatus::Copied => ("C", (p.muted, p.t300)),
+            GitFileStatus::TypeChange => ("T", (p.muted, p.t300)),
+        }
+    };
+    div()
+        .flex_none()
+        .size(px(18.))
+        .rounded(px(5.))
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_style(TextStyle::new(11.).weight(700.))
+        .text_color(text)
+        .child(letter)
 }
 
 /// A changed file's menu.

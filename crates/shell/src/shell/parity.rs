@@ -914,7 +914,11 @@ mod tests {
         .expect("a task");
         cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
-                Rc::make_mut(&mut shell.sessions.read(cx).backend_tasks()).push(task)
+                shell.sessions.update(cx, |sessions, cx| {
+                    let mut tasks = sessions.backend_tasks().to_vec();
+                    tasks.push(task);
+                    sessions.list_tasks(tasks, cx);
+                });
             })
         });
     }

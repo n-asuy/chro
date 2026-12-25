@@ -134,7 +134,7 @@ document.addEventListener('click', function(event) {
   const href = (anchor.getAttribute('href') || '').trim();
   if (!href || href.charAt(0) === '#') return;
   let resolved;
-  try { resolved = new URL(anchor.href, document.baseURI); } catch (_error) { return; }
+  try { resolved = new URL(href, anchor.baseURI || document.baseURI); } catch (_error) { return; }
   if (!['http:', 'https:', 'mailto:'].includes(resolved.protocol)) return;
   event.preventDefault();
   chroPreviewPost({

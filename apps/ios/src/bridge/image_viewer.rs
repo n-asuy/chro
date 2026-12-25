@@ -1,24 +1,32 @@
-//! Full-screen review and markup. No files are created by the viewer.
+//! Full-screen review and markup of one image or of a reply's images, paged
+//! side to side. No files are created by the viewer.
 use super::photos::PickedPhoto;
 use gpui::{App, Task, Window};
 
 #[cfg(target_os = "ios")]
 mod uikit;
 
-/// Show encoded image bytes. Pass true from a composer to offer Attach.
-/// The outer None means presentation failed. Closing without attaching
-/// resolves the task to None. Share / Save never attaches automatically.
+/// One image the viewer shows: its encoded bytes and, when known, its file name.
+pub struct ViewerImage {
+    pub bytes: Vec<u8>,
+    pub name: Option<String>,
+}
+
+/// Show `images` from the one at `start`. Pass true from a composer to offer
+/// Attach. The outer None means presentation failed. Closing without
+/// attaching resolves the task to None. Share and Save never attach.
 pub fn present(
-    bytes: &[u8],
+    images: Vec<ViewerImage>,
+    start: usize,
     allow_attach: bool,
     window: &Window,
     cx: &mut App,
 ) -> Option<Task<Option<PickedPhoto>>> {
     #[cfg(target_os = "ios")]
-    return uikit::present(bytes, allow_attach, window, cx);
+    return uikit::present(images, start, allow_attach, window, cx);
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = (bytes, allow_attach, window, cx);
+        let _ = (images, start, allow_attach, window, cx);
         None
     }
 }
@@ -34,6 +42,16 @@ mod markup {
             name: "feedback.png".into(),
             image_type: ImageType::Png,
             identifier: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    /// The line under the name: the pixel size and, among several, which one.
+    pub fn caption((width, height): (f64, f64), index: usize, count: usize) -> String {
+        let size = format!("{} \u{d7} {}", width.round(), height.round());
+        if count > 1 {
+            format!("{size} \u{b7} {} / {count}", index + 1)
+        } else {
+            size
         }
     }
 
@@ -66,6 +84,15 @@ mod markup {
         pub fn undo(&mut self) {
             self.strokes.pop();
         }
+    }
+
+    #[test]
+    fn the_caption_gives_the_size_and_the_place_among_several() {
+        assert_eq!(
+            caption((1080., 1350.), 1, 3),
+            "1080 \u{d7} 1350 \u{b7} 2 / 3"
+        );
+        assert_eq!(caption((640.4, 480.), 0, 1), "640 \u{d7} 480");
     }
 
     #[test]

@@ -4734,7 +4734,7 @@ impl ChroShell {
         self.sync_sidebar_rows(&rows, cx);
         self.sync_sidebar_reveals(&rows, cx);
         self.sync_relation_refs(cx);
-        let connector = self.sidebar_relation_connector(&rows, cx);
+        let relations = self.sidebar_relations(cx);
         let shell = cx.entity().downgrade();
         let document = DocumentScope::current().unwrap_or_else(|| self.document_selection.clone());
 
@@ -4780,7 +4780,7 @@ impl ChroShell {
                                             shell.update(cx, |shell, cx| {
                                                 let _scope = DocumentScope::enter(document.clone());
                                                 shell.render_sidebar_virtual_row(
-                                                    index, &rows, &connector, &ancestry, cx,
+                                                    index, &rows, &relations, &ancestry, cx,
                                                 )
                                             })
                                         })
@@ -5359,7 +5359,6 @@ impl ChroShell {
             pinned,
             nesting,
             running_delegations,
-            summary_line,
         } = placement;
         let show = crate::sidebar_view::read_show(&self.draft_ui_state);
         let unread = self.sidebar_task_unread(task, cx);
@@ -5405,27 +5404,32 @@ impl ChroShell {
                     self.active_surface_tab().map(|tab| tab.id) == Some(tab_id)
                 });
         let marker = self.session_leading_marker(task, cx);
-        let subline = summary_line
-            .then(|| {
-                crate::session_rows::session_subline(
-                    task,
-                    activity,
-                    project_label.as_deref(),
-                    nesting.depth > 0,
-                )
-            })
-            .flatten()
-            .map(|subline| match subline {
-                crate::session_rows::SessionSubline::Note(text)
-                | crate::session_rows::SessionSubline::Summary(text)
-                | crate::session_rows::SessionSubline::Project(text) => text.to_string(),
-                crate::session_rows::SessionSubline::Forked(title) => {
-                    self.text_with(T::ForkedFrom, &[("title", title)])
-                }
-                crate::session_rows::SessionSubline::Delegated(title) => {
-                    self.text_with(T::DelegatedFrom, &[("title", title)])
-                }
-            });
+        let subline = crate::session_rows::session_subline(
+            task,
+            activity,
+            project_label.as_deref(),
+            nesting.depth > 0,
+            show.summary,
+        )
+        .map(|subline| match subline {
+            crate::session_rows::SessionSubline::Note(text)
+            | crate::session_rows::SessionSubline::Summary(text)
+            | crate::session_rows::SessionSubline::Project(text) => {
+                sidebar_row_subline(text.to_string())
+            }
+            crate::session_rows::SessionSubline::Forked(title) => sidebar_row_relation(
+                "git-fork",
+                p::continuation(),
+                p::continuation(),
+                self.text_with(T::ForkedFrom, &[("title", title)]),
+            ),
+            crate::session_rows::SessionSubline::Delegated(title) => sidebar_row_relation(
+                "send",
+                p::blue(),
+                p::quiet_text(),
+                self.text_with(T::DelegatedFrom, &[("title", title)]),
+            ),
+        });
         let host_name = show
             .environment
             .then(|| self.session_host_name(task.id))
@@ -5587,16 +5591,7 @@ impl ChroShell {
                                         line.document_child(sidebar_row_meta("git-branch", branch))
                                     }),
                             )
-                            .when_some(subline, |column, subline| {
-                                column.document_child(
-                                    div()
-                                        .ellipsize()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
-                                        .text_color(p::quiet_text())
-                                        .document_child(subline),
-                                )
-                            }),
+                            .when_some(subline, |column, subline| column.document_child(subline)),
                     )
                     // Beside the text column, not inside it: a flex line nested
                     // in that column goes through a zero-width sizing pass and
@@ -5614,8 +5609,9 @@ impl ChroShell {
     }
 
     /// A delegating session's controls, as on the left panel and in the edge
-    /// list: how many of its delegated sessions run out of view, and its
-    /// direct child count, which folds and unfolds the whole subtree.
+    /// list: how many of its delegated sessions run out of view, and the
+    /// delegation mark with its direct child count, which folds and unfolds
+    /// the whole subtree.
     pub(super) fn session_delegation_controls(
         &self,
         task_id: TaskId,
@@ -5687,8 +5683,8 @@ impl ChroShell {
                             .gap(px(1.0))
                             .rounded_full()
                             .text_size(px(12.0))
-                            .text_color(p::quiet_text())
-                            .hover(|style| style.bg(p::row_action_hover()).text_color(p::text()))
+                            .text_color(p::blue())
+                            .hover(|style| style.bg(p::row_action_hover()))
                             .tooltip_text(cx, nested_toggle_label, ui_core::MOTION.tooltip_delay)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.surface_listener(
@@ -5699,7 +5695,12 @@ impl ChroShell {
                                     }
                                 },
                             ))
-                            .document_child(nesting.direct_child_count.to_string())
+                            .document_child(icon("send", 11.0, p::blue()))
+                            .document_child(
+                                div()
+                                    .pl(px(2.0))
+                                    .document_child(nesting.direct_child_count.to_string()),
+                            )
                             .document_child(icon(
                                 if nesting.expanded {
                                     "chevron-down"
@@ -7925,6 +7926,34 @@ impl ChroShell {
             )
             .popup_motion(PopupSide::Bottom)
     }
+}
+
+/// The line under a session row's title.
+fn sidebar_row_subline(text: String) -> gpui::Div {
+    div()
+        .ellipsize()
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+        .text_color(p::quiet_text())
+        .document_child(text)
+}
+
+/// The line under a related session's title: the session it continues
+/// (the purple fork, its text purple too) or was delegated by (the blue
+/// paper plane), behind the relation's mark.
+fn sidebar_row_relation(
+    glyph: &'static str,
+    mark: gpui::Rgba,
+    text_color: gpui::Rgba,
+    text: String,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .min_w_0()
+        .document_child(icon(glyph, 11.0, mark).flex_none())
+        .document_child(sidebar_row_subline(text).min_w_0().text_color(text_color))
 }
 
 /// A muted icon and label beside a session row's title: the host it runs on,

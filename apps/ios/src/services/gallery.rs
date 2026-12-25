@@ -38,29 +38,68 @@ pub struct MediaListing {
 
 /// The server-side cap the gallery asks for.
 pub const LIMIT: usize = 2000;
-/// Smallest tile edge; columns follow the width.
-pub const MINIMUM_TILE: f32 = 160.;
-pub const GAP: f32 = 12.;
+/// The grid: three square tiles across, 2pt apart (the photo library's grid).
+pub const COLUMNS: usize = 3;
+pub const GAP: f32 = 2.;
 
 pub fn truncation_notice() -> String {
     format!("Showing the {LIMIT} most recent items. More exist on disk.")
 }
 
-/// The header count: `N`, or `N+` when the listing was capped.
-pub fn count_label(listing: &MediaListing) -> String {
-    format!(
-        "{}{}",
-        listing.items.len(),
-        if listing.truncated { "+" } else { "" }
-    )
+/// What the grid shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Images,
+    Videos,
 }
 
-/// Columns that fit `width` with tiles of at least `MINIMUM_TILE`.
-pub fn columns(width: f32) -> usize {
-    if width <= 0. {
-        return 1;
+impl MediaFilter {
+    pub fn matches(self, kind: MediaKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Images => kind == MediaKind::Image,
+            Self::Videos => kind == MediaKind::Video,
+        }
     }
-    (((width + GAP) / (MINIMUM_TILE + GAP)).floor() as usize).max(1)
+}
+
+/// The line over the grid: the folder every shown item is in, if they share
+/// one, and how many there are (`N+` when the listing was capped).
+pub fn summary(items: &[&MediaItem], truncated: bool) -> String {
+    let count = format!(
+        "{}{} {}",
+        items.len(),
+        if truncated { "+" } else { "" },
+        if items.len() == 1 && !truncated {
+            "item"
+        } else {
+            "items"
+        }
+    );
+    let folder = items
+        .iter()
+        .map(|item| {
+            item.relative_path
+                .rsplit_once('/')
+                .map_or("", |(dir, _)| dir)
+        })
+        .reduce(|shared, dir| {
+            let mut end = 0;
+            for (a, b) in shared.split('/').zip(dir.split('/')) {
+                if a != b {
+                    break;
+                }
+                end += a.len() + 1;
+            }
+            &shared[..end.saturating_sub(1).min(shared.len())]
+        })
+        .filter(|folder| !folder.is_empty());
+    match folder {
+        Some(folder) => format!("{folder} · {count}"),
+        None => count,
+    }
 }
 
 #[derive(Clone)]
@@ -125,20 +164,38 @@ mod tests {
     use crate::services::checkout::testing::*;
     use serde_json::json;
 
+    fn item(path: &str, kind: MediaKind) -> MediaItem {
+        MediaItem {
+            relative_path: path.into(),
+            kind,
+            size: None,
+            modified_at: None,
+        }
+    }
+
     #[test]
-    fn the_grid_fits_the_width() {
-        assert_eq!(columns(361.), 2);
-        assert_eq!(columns(100.), 1);
-        assert_eq!(columns(0.), 1);
-        let listing = MediaListing {
-            items: vec![],
-            truncated: true,
-        };
-        assert_eq!(count_label(&listing), "0+");
+    fn the_summary_names_the_shared_folder_and_the_count() {
+        let a = item("docs/brand/a.jpg", MediaKind::Image);
+        let b = item("docs/brand/b.mp4", MediaKind::Video);
+        let c = item("docs/other/c.png", MediaKind::Image);
+        let top = item("cover.png", MediaKind::Image);
+        assert_eq!(summary(&[&a, &b], false), "docs/brand · 2 items");
+        assert_eq!(summary(&[&a, &c], false), "docs · 2 items");
+        assert_eq!(summary(&[&a], false), "docs/brand · 1 item");
+        assert_eq!(summary(&[&a, &top], true), "2+ items");
+        assert_eq!(summary(&[], false), "0 items");
         assert_eq!(
             truncation_notice(),
             "Showing the 2000 most recent items. More exist on disk."
         );
+    }
+
+    #[test]
+    fn the_filter_keeps_its_kind() {
+        assert!(MediaFilter::All.matches(MediaKind::Video));
+        assert!(MediaFilter::Images.matches(MediaKind::Image));
+        assert!(!MediaFilter::Images.matches(MediaKind::Video));
+        assert!(MediaFilter::Videos.matches(MediaKind::Video));
     }
 
     #[tokio::test(start_paused = true)]

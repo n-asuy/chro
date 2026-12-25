@@ -99,8 +99,14 @@ pub struct PathProbeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PathProbeBatchResponse {
+    /// Opaque primary root and the name revision consulted by this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_index: Option<(u64, u64)>,
     pub results: Vec<PathProbe>,
 }
+
+/// Current name revisions keyed by server-local root identifiers.
+pub type NameIndexVersions = std::collections::HashMap<u64, u64>;
 
 /// Result of checking a path-like conversation reference against a project or
 /// task-run scope. Missing references intentionally carry no target fields.

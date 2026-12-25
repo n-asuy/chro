@@ -446,6 +446,7 @@ icon_names! {
     Hourglass => "hourglass",
     GripVertical => "grip-vertical",
     ListPlus => "list-plus",
+    Send => "send",
     SendHorizontal => "send-horizontal",
     Sparkles => "sparkles",
     Square => "square",

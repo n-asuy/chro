@@ -1,5 +1,7 @@
 //! Approval cards above the composer.
 use super::*;
+use crate::approval_ui::time_left_text;
+use backend_protocol::TimeLeft;
 
 /// Window height the question card may not grow past: the title bar and a
 /// margin stay visible above it, and the question scrolls inside.
@@ -90,6 +92,11 @@ impl ChroShell {
         let error = self.session_ui.approval_errors.get(&approval_id).cloned();
         let shell = cx.weak_entity();
 
+        let time_left = TimeLeftLabel {
+            approval_id: approval_id.clone(),
+            timeout_at: prompt.timeout_at(),
+            locale,
+        };
         let content = match prompt {
             ApprovalPrompt::Questions { questions, .. } => {
                 let flow = self.session_ui.approval_flows.get(&approval_id)?;
@@ -250,12 +257,24 @@ impl ChroShell {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(
+                                    .child({
+                                        let (label, recommended) =
+                                            backend_protocol::split_recommended(&option.label);
                                         div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
                                             .text_size(px(13.0))
                                             .text_color(p::text())
-                                            .child(option.label.clone()),
-                                    )
+                                            .child(label.to_owned())
+                                            .when(recommended, |line| {
+                                                line.child(
+                                                    Badge::new(self.text(T::QuestionRecommended))
+                                                        .color(BadgeColor::Green),
+                                                )
+                                            })
+                                    })
                                     .when(!option.description.is_empty(), |column| {
                                         column.child(
                                             div()
@@ -610,6 +629,7 @@ impl ChroShell {
                     .child(self.question_header(
                         &approval_id,
                         &question.header,
+                        time_left,
                         index,
                         questions.len(),
                         action,
@@ -774,7 +794,9 @@ impl ChroShell {
                                             ),
                                     )
                                 },
-                            ),
+                            )
+                            .child(div().flex_1())
+                            .child(time_left),
                     )
                     .child(
                         div()
@@ -821,9 +843,19 @@ impl ChroShell {
                             .px(px(16.0))
                             .pt(px(14.0))
                             .pb(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
                             .text_size(px(11.5))
                             .text_color(p::muted())
-                            .child(locale.text(M::ApprovalRequired)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(locale.text(M::ApprovalRequired)),
+                            )
+                            .child(time_left),
                     )
                     .child(
                         div()
@@ -983,13 +1015,15 @@ impl ChroShell {
         )
     }
 
-    /// The question's own header on the left; with several questions, a
-    /// back arrow, the position, and a forward arrow on the right.
+    /// The question's own header on the left; the time left, and with
+    /// several questions a back arrow, the position, and a forward arrow on
+    /// the right.
     #[allow(clippy::too_many_arguments)]
     fn question_header(
         &self,
         approval_id: &str,
         header: &str,
+        time_left: TimeLeftLabel,
         index: usize,
         count: usize,
         action: QuestionAction,
@@ -1042,6 +1076,7 @@ impl ChroShell {
             .text_size(px(11.5))
             .text_color(p::muted())
             .child(div().flex_1().min_w_0().truncate().child(header.to_owned()))
+            .child(time_left)
             .when(count > 1, |row| {
                 row.child(
                     div()
@@ -1167,5 +1202,63 @@ impl ChroShell {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// How long the agent still waits for the answer. It keeps itself current,
+/// redrawing its view only when the minute it reads changes.
+#[derive(IntoElement)]
+struct TimeLeftLabel {
+    approval_id: String,
+    timeout_at: chrono::DateTime<chrono::Utc>,
+    locale: Locale,
+}
+
+/// Notifies the view around a [`TimeLeftLabel`] each time its reading
+/// changes, and stops once it no longer does.
+struct TimeLeftTicker {
+    _task: Task<()>,
+}
+
+impl TimeLeftTicker {
+    fn new(timeout_at: chrono::DateTime<chrono::Utc>, cx: &mut Context<Self>) -> Self {
+        let clock = ShellHost::clock(cx);
+        Self {
+            _task: cx.spawn(async move |this, cx| {
+                while let Some(wait) =
+                    TimeLeft::next_change(timeout_at, crate::shell::host::utc_now(&*clock))
+                {
+                    cx.background_executor().timer(wait).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            }),
+        }
+    }
+}
+
+impl RenderOnce for TimeLeftLabel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let timeout_at = self.timeout_at;
+        window.use_keyed_state(
+            SharedString::from(format!("approval-time-left-{}", self.approval_id)),
+            cx,
+            |_, cx| TimeLeftTicker::new(timeout_at, cx),
+        );
+        let now = crate::shell::host::utc_now(&*ShellHost::clock(cx));
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(p::muted())
+            .child(icon("clock", 11.0, p::muted()))
+            .child(time_left_text(
+                self.locale,
+                TimeLeft::until(timeout_at, now),
+            ))
     }
 }

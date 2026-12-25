@@ -1,29 +1,36 @@
 # Chro Lab for Android
 
-This offline ARM64 experiment loads a Rust cdylib in a single Android activity.
-It has its own application ID, `ai.chro.lab`, and requests no permissions.
-The conversation is synthetic. Drafts have no send action. Pairing, persistent
-credentials, notifications, real histories and release signing are outside this build.
+The phone companion's screens in Material 3, drawn with GPUI on an Android
+surface. This ARM64 build has its own application ID, `ai.chro.lab`, and
+opens a synthetic workspace: it does not pair with a desktop, and nothing
+typed or answered leaves the device. Release signing is outside this build.
 
 ## What runs
 
-* Android owns the SurfaceView, lifecycle, keyboard and EditText. Changes in
-  composing spans reach Rust even when the text itself stays the same.
-* Choreographer pumps the foreground queue and GPUI frame requests. Touch
-  coordinates are converted from physical pixels to logical pixels. The
-  activity preserves the language and scroll offset across surface replacement.
-* The phone library supplies Markdown replies, the theme, bundled fonts and
-  assets. Its default `launcher` feature still selects the existing iOS binary.
-  Android disables that feature and supplies its own GPUI platform. Keep
-  `gpui_wgpu` pinned to the same Vorpal commit as the workspace GPUI.
-* This platform implements just the services used by the preview. Many desktop
-  services are unavailable. The native EditText is separate from the GPUI
-  editor. Selection, clipboard and accessibility for GPUI content need further work.
+* Four destinations in a navigation bar: Sessions, Inbox, Automations and
+  Search. Sessions lists every session by day with delegations nested and
+  finished ones folded. Inbox answers questions in place and lists unread
+  results. Automations and Search show their app bar only.
+* A conversation with its delegation steps, the delegation chips and the
+  composer. A session waiting on a question opens on a bottom sheet of its
+  questions. The overflow menu opens References as a bottom sheet.
+* System notifications: one ongoing update per session with delegated work
+  in progress (promoted to a Live Update on Android 16), one per question
+  with its options as replies, one per unread result. A reply answers the
+  question in the app.
+* The rules come from the iPhone app's library (`ios`, without its launcher):
+  the session list layout, the Inbox, the question flow, relation marks and
+  colours, agent marks and Markdown. This crate adds the Material components,
+  the synthetic workspace and the Android platform.
+* Android owns the SurfaceView, lifecycle, system bars, Back, notifications
+  and an invisible EditText. Rust asks for the keyboard when a field is
+  tapped and draws the text, composing spans included, in that field. The
+  workspace and navigation survive surface replacement within the process.
 
 ## Build on Spark
 
 Use the repository's installed macos-cross driver, a cached checkout of the
-locked Vorpal revision, JDK 17, SDK platform 35, build tools 35.0.0, NDK
+locked Vorpal revision, JDK 17, SDK platform 36, build tools 35.0.0, NDK
 28.2.13676358 and an existing standard Android debug keystore. Set
 `ANDROID_HOME` and put the JDK on PATH. Commit first. Run from the repository root.
 
@@ -33,6 +40,7 @@ opdev apps/android/scripts/spark.sh build
 opdev apps/android/scripts/spark.sh clippy
 opdev apps/android/scripts/spark.sh link-check
 opdev apps/android/scripts/spark.sh fmt
+opdev ~/.claude/skills/macos-cross/build.sh linux test -p chro-android --locked
 ```
 
 Setup syncs the ARM64 API 26 sysroot subset and runtime libraries into the
@@ -40,15 +48,17 @@ Spark cache. The driver uses the macos-cross image's Clang and the Rust
 toolchain's LLD. Rust compilation stays on Spark. A PATH guard checks cached
 SSH dependency revisions with Git and refuses other local Cargo invocations.
 The build prints a temporary debug APK path after signing and verification.
-The link check compiles the client library without contacting a desktop.
+The screens and their state build for every target, so their tests run on
+Spark's Linux host.
 
-## Check on a disposable emulator
+## Check on an emulator
 
-Use a fresh AVD named `ChroLab` with API 32 Google APIs ARM64, 800 by 1640
-pixels, 320 dpi and host GPU acceleration. Use a dedicated AVD directory.
-The checks install the debug app and a separate test APK, restart only the
-lab app and enter synthetic text. They require ImageMagick and an unlocked
-emulator with its software keyboard enabled.
+Use an API 32 Google APIs ARM64 image with host GPU acceleration and a
+display of 800 by 1640 pixels at 320 dpi. A fresh AVD named `ChroLab` in a
+dedicated AVD directory needs about 7.4 GB free for its data partition. With
+less space, start an existing API 32 AVD with `-read-only`, which discards
+every change on exit, and set the display with `wm size 800x1640` and
+`wm density 320`. The checks require ImageMagick.
 
 ```sh
 opdev "$ANDROID_HOME/emulator/emulator" -avd ChroLab -port 5590 -no-snapshot -gpu host -no-audio
@@ -56,6 +66,9 @@ opdev "$ANDROID_HOME/emulator/emulator" -avd ChroLab -port 5590 -no-snapshot -gp
 opdev apps/android/scripts/smoke.sh emulator-5590 "$APK"
 ```
 
-Review the captured PNGs in the directory printed by the test. See the
-[API 32 verification record](../../docs/e2e/20261223_android-gpui.md) for
-GPU limitations, the exact checks and the evidence.
+The check installs the app and a separate test APK, walks the destinations,
+the question sheet, the conversation and References, counts the posted
+notifications, confirms that the view survives Home and return, and types
+composing text into the composer through a test input connection. Review the
+captures in the directory it prints. See the
+[verification record](../../docs/e2e/20261225_android-material-screens.md).

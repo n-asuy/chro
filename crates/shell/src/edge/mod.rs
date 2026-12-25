@@ -204,6 +204,8 @@ pub struct State {
     pub preview_rect: Option<model::Rect>,
     pub aim: preview::Aim,
     pub held_list: Option<Vec<model::ListSection>>,
+    /// The delegations between the rows each list section shows.
+    pub list_trees: Vec<std::rc::Rc<crate::relation_connector::DelegationTree>>,
     pub unfolded: std::collections::BTreeSet<String>,
     pub chime: Option<model::AttentionKind>,
     pub dots: Vec<model::Dot>,
@@ -284,6 +286,7 @@ impl State {
             preview_rect: None,
             aim: preview::Aim::default(),
             held_list: None,
+            list_trees: Vec::new(),
             unfolded: Default::default(),
             chime: None,
             dots: Vec::new(),

@@ -168,7 +168,7 @@ pub fn scoped_asset_file_url(
     scope: GitScope,
     relative_path: &str,
 ) -> Result<String> {
-    if relative_path.starts_with('/') {
+    if relative_path.starts_with('/') || std::path::Path::new(relative_path).is_absolute() {
         return scoped_binary_file_url(base_url, scope, relative_path);
     }
     let mut url = url::Url::parse(base_url).context("parse asset base URL")?;

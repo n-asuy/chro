@@ -13,7 +13,7 @@ use crate::services::files::{naming, FileTree, FileTreeEntry, TreeRow};
 use crate::shell::{FileLocation, PanelRoute};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::long_press::long_press_target;
-use crate::ui::scope_switch::{scope_switch, ScopeOption};
+use crate::ui::segmented::{segmented, Segment};
 use crate::ui::text_input::TextInput;
 use crate::ui::{icon, BigButton};
 use gpui::{
@@ -425,18 +425,12 @@ impl FilesPanel {
         if self.is_run() {
             let memory = self.panels.memory.clone();
             let view = memory.read(cx).tree_view;
-            let toggle = scope_switch(
+            let toggle = segmented(
                 "tree-view",
                 view,
                 vec![
-                    ScopeOption {
-                        value: TreeView::Changed,
-                        title: "Changed".into(),
-                    },
-                    ScopeOption {
-                        value: TreeView::All,
-                        title: "All files".into(),
-                    },
+                    Segment::new(TreeView::Changed, "Changed"),
+                    Segment::new(TreeView::All, "All files"),
                 ],
                 move |value, _, cx| {
                     memory.update(cx, |memory, cx| {

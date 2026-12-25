@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 /// The spring's response (iOS's default for sheets and navigation).
 const RESPONSE: f32 = 0.3;
-/// The residual below which the motion counts as finished.
-const SETTLED: f32 = 0.001;
+/// The residual below which the motion counts as finished (about 317 ms for
+/// `RESPONSE = 0.3`, avoiding ~124 ms of sub-1% tail redraws on both screens).
+const SETTLED: f32 = 0.01;
 
 /// How far a critically damped spring has travelled after `t` seconds, 0..=1.
 fn travelled(t: f32) -> f32 {

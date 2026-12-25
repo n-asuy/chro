@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.79
+
+- Fixed a macOS crash that could happen when opening a browser tab before the page URL is ready
+- URLs on ports blocked by WebKit (such as `4190`) now keep their address and offer **Open in system browser** instead of showing a blank tab
+- Files created during a turn become clickable links in conversations automatically once the workspace index refreshes, and inline SVG previews are supported for workspace documents
+- The sidebar shows **Continued from** and **Delegated from** links even with Summary turned off, draws delegation branch lines, shows **Recommended** as a badge on question options, and shows time remaining on question and approval cards
+- Active `AskUserQuestion` rows no longer show as Interrupted while waiting for your answer
+- The next iPhone app adds diff views, the image/video gallery and viewer, Source Control status views, and replying to pending questions directly from notifications, with smoother screen transitions and lower GPU usage during scrolling
+
 ## 0.1.78
 
 - Share your Mac screen with a paired iPhone for 15 minutes from Settings → Mobile with **Share screen for 15 min**. The iPhone can view the screen but cannot control it, and **Stop sharing** in the banner or in Settings ends access at once. Sharing is off when Chro restarts
