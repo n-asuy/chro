@@ -23,6 +23,7 @@ pub(crate) mod open_in;
 #[cfg(feature = "parity-probe")]
 pub(crate) mod parity;
 pub(crate) mod perf_reports;
+pub(crate) mod privacy_guide;
 pub(crate) mod runtime;
 pub(crate) mod services;
 pub(crate) mod storage;

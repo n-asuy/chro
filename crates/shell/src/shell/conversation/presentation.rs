@@ -9,6 +9,7 @@ use gpui::{
 };
 use ui_core::i18n::{Locale, TranslationKey as T};
 
+use super::plan;
 use crate::motion::{framer_ease_out, framer_spring_no_bounce_progress};
 use crate::palette as p;
 use crate::shell::conversation::markdown::{looks_like_conversation_file_path, safe_external_url};
@@ -771,6 +772,31 @@ pub(in crate::shell) fn activity_group_summary(
         return None;
     }
 
+    if counts.iter().all(|(kind, _)| {
+        matches!(
+            kind,
+            ActivitySummaryKind::FileRead | ActivitySummaryKind::Search
+        )
+    }) {
+        let ja = locale == Locale::Ja;
+        counts.sort_by_key(|(kind, _)| *kind == ActivitySummaryKind::Search);
+        let detail = counts
+            .into_iter()
+            .map(
+                |(kind, n)| match (ja, kind == ActivitySummaryKind::FileRead) {
+                    (true, true) => format!("{n} ファイル"),
+                    (true, false) => format!("{n} 件の検索"),
+                    (false, true) => format!("{n} file{}", if n == 1 { "" } else { "s" }),
+                    (false, false) => format!("{n} search{}", if n == 1 { "" } else { "es" }),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(if ja { "・" } else { ", " });
+        return Some(ActivityLabel {
+            verb: if ja { "を確認" } else { "Explored" }.into(),
+            detail,
+        });
+    }
     let activities = counts
         .into_iter()
         .map(|(kind, count)| {
@@ -831,7 +857,9 @@ pub(in crate::shell) fn tool_action_label(
     };
     match action {
         backend_protocol::ActionType::FileRead { .. } => standard("Read", "読み込み"),
-        backend_protocol::ActionType::FileEdit { .. } => standard("Edit", "編集"),
+        backend_protocol::ActionType::FileEdit { .. } => {
+            standard(if settled { "Edited" } else { "Edit" }, "編集")
+        }
         backend_protocol::ActionType::CommandRun { .. } => {
             if locale == Locale::Ja {
                 if settled { "実行" } else { "実行中" }.to_string()
@@ -1092,6 +1120,34 @@ pub(in crate::shell) fn file_change_detail(
     }
 }
 
+/// Header markers only have special meaning before a hunk. A line of
+/// source beginning with ++ or -- still contributes to the hunk.
+pub(super) fn edit_counts(changes: &[backend_protocol::FileChange]) -> (usize, usize) {
+    use backend_protocol::FileChange;
+    let (mut added, mut deleted) = (0, 0);
+    for change in changes {
+        match change {
+            FileChange::Write { content } => added += content.lines().count(),
+            FileChange::Edit { unified_diff, .. } => {
+                let mut in_hunk = false;
+                for line in unified_diff.lines() {
+                    if line.starts_with("@@") {
+                        in_hunk = true;
+                    } else if line.starts_with("diff --git ") {
+                        in_hunk = false;
+                    } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
+                        added += 1;
+                    } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
+                        deleted += 1;
+                    }
+                }
+            }
+            FileChange::Rename { .. } | FileChange::Delete => {}
+        }
+    }
+    (added, deleted)
+}
+
 pub(in crate::shell) fn tool_action_summary(
     action: &backend_protocol::ActionType,
     tool_name: &str,
@@ -1178,25 +1234,11 @@ pub(in crate::shell) fn tool_action_summary(
         ActionType::PlanPresentation { plan } => {
             (locale.original_text(T::PlanLabel).into(), plan.clone())
         }
-        ActionType::TodoManagement { todos, operation } => (
-            format!(
-                "{operation} · {} todo{}",
-                todos.len(),
-                if todos.len() == 1 { "" } else { "s" }
-            ),
+        ActionType::TodoManagement { todos, .. } => (
+            plan::summary(todos, locale),
             todos
                 .iter()
-                .map(|todo| {
-                    format!(
-                        "[{}] {}{}",
-                        todo.status,
-                        todo.content,
-                        todo.priority
-                            .as_deref()
-                            .map(|priority| format!(" · {priority}"))
-                            .unwrap_or_default()
-                    )
-                })
+                .map(|todo| todo.content.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
@@ -1233,6 +1275,23 @@ pub(in crate::shell) fn tool_should_default_expand(
                 | backend_protocol::NormalizedToolStatus::Denied { .. }
                 | backend_protocol::NormalizedToolStatus::TimedOut
         )
+}
+
+/// Search providers can leave a successful query at Created for the
+/// entire turn. Do not show a stale running badge beside the query.
+pub(super) fn show_tool_status(
+    action: &backend_protocol::ActionType,
+    status: &backend_protocol::NormalizedToolStatus,
+) -> bool {
+    use backend_protocol::{ActionType, NormalizedToolStatus};
+    !matches!(
+        (action, status),
+        (_, NormalizedToolStatus::Success)
+            | (
+                ActionType::Search { .. } | ActionType::WebFetch { .. },
+                NormalizedToolStatus::Created
+            )
+    )
 }
 
 pub(in crate::shell) fn tool_status_detail(
@@ -1298,6 +1357,9 @@ pub(in crate::shell) fn tool_status_presentation(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum ActivityRunKind {
     Thought,
+    Browser,
+    Standalone,
+    Exploration,
     Tools,
 }
 
@@ -1306,6 +1368,22 @@ pub(in crate::shell) struct ActivityRun {
     pub(in crate::shell) kind: ActivityRunKind,
     pub(in crate::shell) start: usize,
     pub(in crate::shell) end: usize,
+}
+
+impl ActivityRun {
+    pub(super) fn grouped(&self) -> bool {
+        self.kind == ActivityRunKind::Exploration
+            || (self.kind == ActivityRunKind::Tools && self.end - self.start > 1)
+    }
+
+    pub(super) fn key(&self, section: &str) -> String {
+        let kind = if self.kind == ActivityRunKind::Exploration {
+            "explore"
+        } else {
+            "tools"
+        };
+        format!("{section}:{kind}:{}", self.start)
+    }
 }
 
 pub(in crate::shell) fn activity_runs(
@@ -1317,10 +1395,30 @@ pub(in crate::shell) fn activity_runs(
     for (index, entry) in entries.iter().enumerate() {
         let kind = match entry.normalized().map(|entry| &entry.entry_type) {
             Some(NormalizedEntryType::Thinking) => ActivityRunKind::Thought,
+            _ if super::captures::is_browser(entry) => ActivityRunKind::Browser,
+            Some(NormalizedEntryType::ToolUse {
+                action_type,
+                tool_name,
+                ..
+            }) => {
+                use backend_protocol::ActionType;
+                match action_type.as_ref() {
+                    ActionType::FileRead { .. }
+                    | ActionType::Search { .. }
+                    | ActionType::WebFetch { .. } => ActivityRunKind::Exploration,
+                    ActionType::FileEdit { .. }
+                    | ActionType::TodoManagement { .. }
+                    | ActionType::PlanPresentation { .. } => ActivityRunKind::Standalone,
+                    _ if tool_name == "AskUserQuestion" => ActivityRunKind::Standalone,
+                    _ => ActivityRunKind::Tools,
+                }
+            }
             _ => ActivityRunKind::Tools,
         };
         match runs.last_mut() {
-            Some(run) if run.kind == kind && kind == ActivityRunKind::Tools => run.end = index + 1,
+            Some(run) if run.kind == kind && kind != ActivityRunKind::Thought => {
+                run.end = index + 1
+            }
             _ => runs.push(ActivityRun {
                 kind,
                 start: index,

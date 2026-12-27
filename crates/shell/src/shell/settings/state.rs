@@ -1029,6 +1029,7 @@ impl ChroShell {
         if skill_is_workspace(&skill.source) && (!hidden || hidden_visible) {
             if let (Some(tree_path), Some(scope)) = (tree_path, scope) {
                 self.pane_maximized = false;
+                self.capture_panel_open = false;
                 self.workspace
                     .chrome
                     .right_dock

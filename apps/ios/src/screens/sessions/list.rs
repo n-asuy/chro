@@ -6,6 +6,7 @@ use super::layout::{
     preview, recent_time, Badge, DelegationTail, ProjectGroup, RunState, SessionGroup,
     SessionListLayout, SessionListRow, Subline,
 };
+use super::search::{self, Row, Scope};
 use super::sheets::{ArchiveSheet, CustomizeSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu};
 use super::store::{self, Workspace};
 use crate::screens::automations::future_relative_time;
@@ -13,12 +14,14 @@ use crate::screens::connecting::connecting_bar;
 use crate::screens::inbox::pr_badge;
 use crate::services::conversation::Relation;
 use crate::services::projects::ProjectBadgeColor;
+use crate::services::sessions::search_pattern;
 use crate::services::ui_state::{SessionGroupMode, SessionListSection};
 use crate::shell::tabs::covered_bottom;
 use crate::shell::Route;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::{glyphs, icon};
+use crate::ui::{menu, search_field::bare_input, text_input::TextInput};
 use chrono::{DateTime, Local, Utc};
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, AnyElement,
@@ -72,6 +75,10 @@ pub struct SessionListScreen {
     /// Kept while the tab is covered or another page stands in for the list,
     /// so the list comes back where it was.
     scroll: ScrollHandle,
+    filter: Entity<TextInput>,
+    pattern: Option<regex::Regex>,
+    filter_scroll: ScrollHandle,
+    watching_focus: bool,
     sections: Option<Rc<Sections>>,
     workspace: Entity<Workspace>,
     /// The marker of each row a line joins.
@@ -84,6 +91,16 @@ impl SessionListScreen {
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         cx.observe(&workspace, |this, _, cx| {
             this.sections = None;
+            cx.notify();
+        })
+        .detach();
+        let filter = bare_input("Search sessions", cx);
+        filter.update(cx, |input, _| {
+            input.set_on_submit(|_, window, cx| window.blur(cx))
+        });
+        cx.observe(&filter, |this, input, cx| {
+            this.pattern = search_pattern(input.read(cx).content());
+            this.filter_scroll.set_offset(Default::default());
             cx.notify();
         })
         .detach();
@@ -121,6 +138,10 @@ impl SessionListScreen {
         Self {
             workspace,
             scroll: ScrollHandle::new(),
+            filter,
+            pattern: None,
+            filter_scroll: ScrollHandle::new(),
+            watching_focus: false,
             drawn_at: Utc::now(),
             times: Vec::new(),
             sections: None,
@@ -128,6 +149,58 @@ impl SessionListScreen {
             loading_more: HashSet::new(),
             _ticker: ticker,
         }
+    }
+
+    fn filtered(&self, pattern: &regex::Regex, cx: &Context<Self>) -> gpui::Div {
+        let workspace = self.workspace.read(cx);
+        let hits = search::ranked(
+            workspace.held().filter(|s| {
+                workspace.is_scratch(&s.project_id)
+                    || workspace
+                        .projects()
+                        .open_projects
+                        .iter()
+                        .any(|p| p.id == s.project_id)
+            }),
+            |id| workspace.search_project(id),
+            &workspace.preferences().viewed_at,
+            Some(pattern),
+            Scope::Sessions,
+            None,
+        );
+        let n = hits.len();
+        let query = self.filter.read(cx).content().trim().to_owned();
+        let mut rows = div().flex().flex_col().child(menu::label(
+            format!("{n} session{} in your list", if n == 1 { "" } else { "s" }),
+            cx,
+        ));
+        for hit in hits {
+            let id = hit.session.id.clone();
+            rows = rows.child(
+                search::session_row(&hit, Row::Compact, Some(pattern), workspace, cx).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        window.blur(cx);
+                        this.workspace
+                            .update(cx, |w, cx| w.open_session(&id, window, cx));
+                    }),
+                ),
+            );
+        }
+        rows.child(
+            search::action(
+                "search-everywhere",
+                "search",
+                format!("Search everywhere for “{query}”"),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.blur(cx);
+                this.workspace.update(cx, |w, cx| {
+                    w.pending_search = Some(query.clone());
+                    w.select_tab(crate::shell::Tab::Search, cx);
+                });
+            })),
+        )
     }
 
     fn covered(&self, cx: &App) -> bool {
@@ -1294,6 +1367,12 @@ impl Render for SessionListScreen {
         if self.covered(cx) {
             return div().size_full();
         }
+        let focus = self.filter.read(cx).focus_handle();
+        if !self.watching_focus {
+            cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+            self.watching_focus = true;
+        }
         self.times.clear();
         self.drawn_at = Utc::now();
         // Which screens of other modules exist is read once, with the window at hand.
@@ -1311,19 +1390,38 @@ impl Render for SessionListScreen {
             .flex_col()
             .bg(p.bg)
             .child(bar)
+            .child(div().px(px(8.)).child(page_title("Sessions", cx)))
+            .child(search::field(&self.filter, true, window, cx))
             .child(
                 div()
                     .id("session-sections")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .track_scroll(if self.pattern.is_some() {
+                        &self.filter_scroll
+                    } else {
+                        &self.scroll
+                    })
+                    .on_scroll(move |_, window, cx| {
+                        if focus.is_focused(window) {
+                            window.blur(cx)
+                        }
+                    })
                     .px(px(8.))
-                    // The last rows scroll clear of the tab bar.
-                    .pb(covered_bottom(&window.insets()) + px(24.))
-                    .child(page_title("Sessions", cx))
-                    .child(self.new_chat(cx))
-                    .child(self.sections(window, cx)),
+                    .when(self.pattern.is_some(), |d| {
+                        d.mb(covered_bottom(&window.insets()))
+                    })
+                    .when(self.pattern.is_none(), |d| {
+                        d.pb(covered_bottom(&window.insets()) + px(24.))
+                    })
+                    .child(if let Some(pattern) = &self.pattern {
+                        self.filtered(pattern, cx)
+                    } else {
+                        div()
+                            .child(self.new_chat(cx))
+                            .child(self.sections(window, cx))
+                    }),
             )
     }
 }

@@ -2,7 +2,7 @@
 //! and how each tool call reads (desktop: conversation-view.tsx).
 use crate::services::conversation::{question, Entry, EntryKind, McpPrompt, Question, ToolUse};
 use chrono::{DateTime, TimeDelta, Utc};
-use log_types::{ActionType, CommandExitStatus, FileChange, TodoItem, ToolStatus};
+use log_types::{ActionType, CommandExitStatus, FileChange, ToolStatus};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -58,6 +58,10 @@ impl Segment {
 pub struct Steps {
     pub id: String,
     pub entries: Vec<Entry>,
+    /// The latest snapshot across all timelines of the turn, if it is here.
+    pub latest_plan: Option<usize>,
+    /// Includes earlier timelines of the running turn, even before prose.
+    pub running: bool,
     /// The agent is still working inside this run: it ends in loading, or a tool waits for approval.
     pub is_live: bool,
     /// A tool waits for approval: the timeline opens by itself.
@@ -150,6 +154,8 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
         segments.push(Segment::Steps(Steps {
             id: format!("steps:{}", first.id),
             entries: std::mem::take(run),
+            latest_plan: None,
+            running: false,
             is_live: is_loading || awaiting_approval,
             awaiting_approval,
             label: thinking_summary
@@ -182,6 +188,17 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
         segments.push(Segment::Entry((*entry).clone()));
     }
     flush(&mut run, &mut run_has_card_approval, &mut segments);
+    for segment in segments.iter_mut().rev() {
+        if let Segment::Steps(steps) = segment {
+            steps.latest_plan = steps
+                .entries
+                .iter()
+                .rposition(|entry| super::activity::todos(entry).is_some());
+            if steps.latest_plan.is_some() {
+                break;
+            }
+        }
+    }
     segments
 }
 
@@ -203,6 +220,10 @@ pub fn step_summary(kind: &EntryKind) -> Option<String> {
                 ActionType::FileRead { path } | ActionType::FileEdit { path, .. } => {
                     non_empty(path).or(fallback)
                 }
+                ActionType::TodoManagement { todos, .. } => Some(format!(
+                    "Updated plan · {} done",
+                    super::activity::done(todos)
+                )),
                 ActionType::Search { query } => non_empty(query).or(fallback),
                 ActionType::WebFetch { url } => non_empty(url).or(fallback),
                 _ => fallback,
@@ -384,7 +405,6 @@ pub enum Detail {
         arguments: Option<Value>,
         result: Option<Value>,
     },
-    Todos(Vec<TodoItem>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,6 +508,8 @@ impl<'a> ToolRow<'a> {
                 ))
             }
             ActionType::FileRead { path } | ActionType::FileEdit { path, .. } => non_empty(path),
+            ActionType::Search { query } => non_empty(query),
+            ActionType::WebFetch { url } => non_empty(url),
             _ => {
                 let raw = self.tool.content.trim();
                 if raw.is_empty() || raw.contains('\n') {
@@ -532,7 +554,6 @@ impl<'a> ToolRow<'a> {
                 arguments, result, ..
             } => arguments.is_some() || result.is_some(),
             ActionType::FileEdit { changes, .. } => !changes.is_empty(),
-            ActionType::TodoManagement { .. } => true,
             _ => false,
         }
     }
@@ -596,7 +617,6 @@ impl<'a> ToolRow<'a> {
                     result,
                 })
             }
-            ActionType::TodoManagement { todos, .. } => Some(Detail::Todos(todos.clone())),
             _ => None,
         }
     }
@@ -630,16 +650,46 @@ pub enum DiffLineKind {
     Context,
 }
 
-pub fn diff_line_kind(line: &str) -> DiffLineKind {
-    if line.starts_with('+') && !line.starts_with("+++") {
-        DiffLineKind::Added
-    } else if line.starts_with('-') && !line.starts_with("---") {
-        DiffLineKind::Removed
-    } else if line.starts_with("@@") {
-        DiffLineKind::Hunk
-    } else {
-        DiffLineKind::Context
+/// A line beginning with +++ or --- inside a hunk is content, not a file header.
+pub fn diff_lines(diff: &str) -> impl Iterator<Item = (&str, DiffLineKind)> {
+    let mut in_hunk = false;
+    diff.split('\n').map(move |line| {
+        let line = line.trim_end_matches('\r');
+        let kind = if line.starts_with("@@") {
+            in_hunk = true;
+            DiffLineKind::Hunk
+        } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
+            DiffLineKind::Added
+        } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
+            DiffLineKind::Removed
+        } else {
+            if line.starts_with("diff --git ") {
+                in_hunk = false;
+            }
+            DiffLineKind::Context
+        };
+        (line, kind)
+    })
+}
+
+pub fn edit_counts(changes: &[FileChange]) -> (usize, usize) {
+    let (mut added, mut removed) = (0, 0);
+    for change in changes {
+        match change {
+            FileChange::Write { content } => added += content.lines().count(),
+            FileChange::Edit { unified_diff, .. } => {
+                for (_, kind) in diff_lines(unified_diff) {
+                    match kind {
+                        DiffLineKind::Added => added += 1,
+                        DiffLineKind::Removed => removed += 1,
+                        _ => {}
+                    }
+                }
+            }
+            FileChange::Delete | FileChange::Rename { .. } => {}
+        }
     }
+    (added, removed)
 }
 
 /// renderStructuredValue: keys in small caps, scalars in mono.
@@ -1144,8 +1194,11 @@ mod tests {
             "Plan x now"
         );
         assert_eq!(loading_step_text(""), "In Progress...");
-        assert_eq!(diff_line_kind("+++ b/a"), DiffLineKind::Context);
-        assert_eq!(diff_line_kind("+a"), DiffLineKind::Added);
+        assert_eq!(
+            diff_lines("+++ b/a").next().unwrap().1,
+            DiffLineKind::Context
+        );
+        assert_eq!(diff_lines("+a").next().unwrap().1, DiffLineKind::Added);
         let notice = CollapsibleNotice { text: "one\ntwo" };
         assert_eq!(notice.shown(false), "one");
         assert_eq!(notice.shown(true), "one\ntwo");

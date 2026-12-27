@@ -111,15 +111,22 @@ impl ChroShell {
         tab_id: TabId,
         cx: &App,
     ) -> Vec<String> {
-        let rows = self
-            .rich_conversation_rows(
-                &self.projected_conversation_entries(tab_id, cx),
-                true,
-                self.conversation_timeline(tab_id).as_ref(),
-                cx,
-            )
-            .into_iter()
-            .map(|row| join_row_segments(&self.row_selectable_segments(&row, cx)))
+        let rows = self.rich_conversation_rows(
+            &self.projected_conversation_entries(tab_id, cx),
+            true,
+            self.conversation_timeline(tab_id).as_ref(),
+            cx,
+        );
+        let rows = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                join_row_segments(&self.row_selectable_segments(
+                    row,
+                    plan::latest_in_row(&rows, i),
+                    cx,
+                ))
+            })
             .collect();
         self.with_conversation_search_prefix(tab_id, rows, cx)
     }
@@ -168,6 +175,7 @@ impl ChroShell {
     pub(in crate::shell) fn row_selectable_segments(
         &self,
         row: &RichConversationRow,
+        latest_plan: Option<usize>,
         cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
         match &row.kind {
@@ -198,6 +206,7 @@ impl ChroShell {
                     entries,
                     *live,
                     *awaiting_approval,
+                    latest_plan,
                     cx,
                 );
                 if *live {
@@ -207,7 +216,7 @@ impl ChroShell {
                     };
                     let label = work_section_heading(
                         true,
-                        self.work_section_expanded(key, *awaiting_approval),
+                        self.work_section_expanded(key, *awaiting_approval, false),
                         latest_step,
                         self.work_section_elapsed(entries, cx),
                         self.locale(),
@@ -247,7 +256,7 @@ impl ChroShell {
                 new_line(conversation_markdown_plain_text(&normalized.content).trim())
             }
             NormalizedEntryType::ToolUse { .. } | NormalizedEntryType::Thinking => {
-                self.activity_step_selectable_segments(entry)
+                self.activity_step_selectable_segments(entry, true)
             }
             NormalizedEntryType::SystemMessage
             | NormalizedEntryType::ErrorMessage { .. }
@@ -276,11 +285,14 @@ impl ChroShell {
         &self,
         key: &str,
         awaiting_approval: bool,
+        pinned: bool,
     ) -> bool {
-        self.conversation_views
-            .work_disclosure
-            .borrow_mut()
-            .expanded(key, awaiting_approval)
+        let mut state = self.conversation_views.work_disclosure.borrow_mut();
+        if pinned {
+            state.pinned_open(key)
+        } else {
+            state.expanded(key, awaiting_approval)
+        }
     }
 
     pub(in crate::shell) fn transcript_control_focus(
@@ -321,6 +333,7 @@ impl ChroShell {
         entries: &[backend_protocol::DisplayEntry],
         live: bool,
         awaiting_approval: bool,
+        latest_plan: Option<usize>,
         cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
         let locale = self.locale();
@@ -331,35 +344,50 @@ impl ChroShell {
                 work_section_summary(live, self.work_section_elapsed(entries, cx), locale);
             segments.extend(new_line(&label_text));
         }
-        let expanded = self.work_section_expanded(key, awaiting_approval);
-        if entries.is_empty() || !expanded {
+        let expanded =
+            self.work_section_expanded(key, awaiting_approval, !live && latest_plan.is_some());
+        if !expanded {
+            if let Some(index) = latest_plan.filter(|_| !live) {
+                segments.extend(self.activity_step_selectable_segments(&entries[index], false));
+            }
             return segments;
         }
         for run in activity_runs(entries) {
-            match run.kind {
-                ActivityRunKind::Thought => {
-                    for entry in &entries[run.start..run.end] {
-                        segments.extend(self.activity_step_selectable_segments(entry));
+            let group = &entries[run.start..run.end];
+            if run.kind == ActivityRunKind::Browser {
+                continue;
+            }
+            if run.grouped() {
+                let exploration = run.kind == ActivityRunKind::Exploration;
+                let Some(summary) = activity_group_summary(group, live, locale) else {
+                    continue;
+                };
+                let (first, second) = if exploration && locale == Locale::Ja {
+                    (summary.detail, summary.verb)
+                } else {
+                    (summary.verb, summary.detail)
+                };
+                segments.extend(new_line(&first));
+                segments.push((second, SegmentJoin::SameLine));
+                if !self.activity_step_expanded(&run.key(key), !exploration) {
+                    continue;
+                }
+            }
+            for (index, entry) in group.iter().enumerate() {
+                if latest_plan != Some(run.start + index) {
+                    if let Some(items) = plan::todos(entry) {
+                        segments.extend(new_line(plan::title(locale)));
+                        segments.push((plan::summary(items, locale), SegmentJoin::SameLine));
+                        if self.activity_step_expanded(&entry.key, false) {
+                            segments.extend(new_line(plan::title(locale)));
+                            for item in items {
+                                segments.extend(new_line(&item.content));
+                            }
+                        }
+                        continue;
                     }
                 }
-                ActivityRunKind::Tools => {
-                    let group = &entries[run.start..run.end];
-                    let Some(summary) = activity_group_summary(group, live, locale) else {
-                        continue;
-                    };
-                    segments.extend(new_line(&summary.verb));
-                    segments.push((summary.detail, SegmentJoin::SameLine));
-                    if self
-                        .conversation_views
-                        .collapsed_activity_groups
-                        .contains(&format!("{key}:tools:{}", run.start))
-                    {
-                        continue;
-                    }
-                    for entry in group {
-                        segments.extend(self.activity_step_selectable_segments(entry));
-                    }
-                }
+                segments.extend(self.activity_step_selectable_segments(entry, live));
             }
         }
         segments
@@ -369,6 +397,7 @@ impl ChroShell {
     pub(in crate::shell) fn activity_step_selectable_segments(
         &self,
         display: &backend_protocol::DisplayEntry,
+        live: bool,
     ) -> Vec<(String, SegmentJoin)> {
         let locale = self.locale();
         let Some(entry) = display.normalized() else {
@@ -389,11 +418,18 @@ impl ChroShell {
             } => (tool_name, action_type, status),
             _ => return Vec::new(),
         };
+        let status = &tool_status_in_turn(status, live);
         // The question tool renders as its own control, with no claimed text.
         if tool_name == "AskUserQuestion"
             && matches!(**action, backend_protocol::ActionType::Tool { .. })
         {
             return Vec::new();
+        }
+        if let backend_protocol::ActionType::TodoManagement { .. } = action.as_ref() {
+            if self.activity_step_expanded(&format!("plan:{}", display.key), true) {
+                return tool_detail_card_segments(action, "", locale);
+            }
+            return new_line(plan::title(locale));
         }
         if let backend_protocol::ActionType::PlanPresentation { plan } = action.as_ref() {
             let mut segments = new_line(locale.original_text(T::PlanLabel));
@@ -410,7 +446,7 @@ impl ChroShell {
         }
         let mut segments = new_line(&tool_action_label(action, tool_name, status, locale));
         segments.push((summary, SegmentJoin::SameLine));
-        if !matches!(status, backend_protocol::NormalizedToolStatus::Success) {
+        if show_tool_status(action, status) {
             segments.push((
                 tool_status_presentation(status, locale).0.to_string(),
                 SegmentJoin::SameLine,

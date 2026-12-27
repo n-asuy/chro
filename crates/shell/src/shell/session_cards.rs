@@ -1285,6 +1285,7 @@ impl ChroShell {
                         if let Some(task) = s.sessions.read(cx).display_task(task_id) {
                             s.open_session(task_id, task.title, cx);
                         }
+                        s.capture_panel_open = false;
                         s.workspace.chrome.right_dock.active_panel =
                             Some(RightDockPanel::SourceControl);
                         s.workspace.chrome.right_dock.collapsed = false;

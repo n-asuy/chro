@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use super::render::{EllipsizeExt, TooltipExt};
 use super::*;
 use crate::relation_connector::{
     connector_path, ConnectorOp, DelegationTree, RailGeometry, TreeRow,
@@ -14,6 +15,62 @@ use crate::shell::render::{
     sidebar_empty_label, sidebar_lead_x, sidebar_loading_row, SIDEBAR_INSET_X, SIDEBAR_LEAD,
     SIDEBAR_ROW_GAP,
 };
+use crate::sidebar_view::SidebarMatches;
+
+pub(super) struct SidebarSearch {
+    pub(super) input: Entity<TextInput>,
+    pub(super) open: bool,
+    opened_at: Option<Tick>,
+    selected: Option<TaskId>,
+    reveal: Cell<bool>,
+    results: RefCell<Option<SidebarMatches>>,
+}
+
+impl SidebarSearch {
+    pub(super) fn new(cx: &mut Context<ChroShell>) -> Self {
+        let input =
+            crate::input_chrome::build_text_input(cx, Locale::En.original_text(T::SidebarSearch));
+        let shell = cx.weak_entity();
+        let submit = shell.clone();
+        input.update(cx, |input, _| {
+            input.set_on_change(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.sidebar_search.selected = None;
+                    shell.sidebar_search.reveal.set(true);
+                    shell.notify_region(regions::Region::Sidebar, cx);
+                });
+            });
+            input.set_on_submit(move |_, _, cx| {
+                // Opening a tab can synchronously reconcile the sidebar.
+                // Release TextInput's update lease before changing routes.
+                let submit = submit.clone();
+                cx.defer(move |cx| {
+                    let _ = submit.update(cx, |shell, cx| {
+                        let rows = shell.sidebar_rows_cached(cx);
+                        let targets = shell.sidebar_search_targets();
+                        let selected = targets
+                            .iter()
+                            .find(|(_, id)| shell.sidebar_search.selected == Some(*id))
+                            .or(targets.first());
+                        if let Some(SidebarRow::Session { task, .. }) =
+                            selected.and_then(|(index, _)| rows.get(*index))
+                        {
+                            shell.open_session(task.id, task.title.clone(), cx);
+                        }
+                    });
+                });
+            });
+        });
+        Self {
+            input,
+            open: false,
+            opened_at: None,
+            selected: None,
+            reveal: Cell::default(),
+            results: RefCell::default(),
+        }
+    }
+}
 
 pub(super) const SIDEBAR_LIST_OVERDRAW: f32 = 256.0;
 
@@ -115,6 +172,7 @@ pub(super) enum SidebarRow {
         project_id: backend_protocol::ProjectId,
         row: directory_map::MapRow,
     },
+    Search,
     Loading,
     SectionEnd(SidebarSection),
 }
@@ -170,7 +228,7 @@ impl PartialEq for SidebarRow {
             ) => a == b && ar == br,
             // The label flips between its folded and unfolded wording in place.
             (Self::SessionFold { key: a, .. }, Self::SessionFold { key: b, .. }) => a == b,
-            (Self::Loading, Self::Loading) => true,
+            (Self::Search, Self::Search) | (Self::Loading, Self::Loading) => true,
             _ => false,
         }
     }
@@ -485,6 +543,23 @@ pub(super) enum SidebarFollow {
     AwaitLayout,
 }
 
+fn highlighted_label(text: &str, results: &SidebarMatches, context: bool) -> StyledText {
+    let label = StyledText::new(text.to_owned());
+    if context {
+        return label;
+    }
+    let color = p::alpha(0xfacc15, if p::is_dark() { 0.28 } else { 0.38 });
+    label.with_highlights(results.ranges(text).into_iter().map(|range| {
+        (
+            range,
+            HighlightStyle {
+                background_color: Some(color.into()),
+                ..Default::default()
+            },
+        )
+    }))
+}
+
 impl ChroShell {
     /// Allocation-light fingerprint of every input that can affect sidebar
     /// membership, ordering, grouping, or visible row content.
@@ -592,7 +667,14 @@ impl ChroShell {
     }
 
     pub(super) fn sidebar_rows_cached(&self, cx: &App) -> Rc<Vec<SidebarRow>> {
-        let fingerprint = self.sidebar_rows_fingerprint(cx);
+        // Directory subscriptions share the base fingerprint. Typing must
+        // invalidate only the row projection, never those subscriptions.
+        let base = self.sidebar_rows_fingerprint(cx);
+        let fingerprint = if self.sidebar_search.open {
+            hash_value(&(base, self.sidebar_search.input.read(cx).content()))
+        } else {
+            base
+        };
         if self.sidebar_rows_fingerprint.get() != Some(fingerprint) {
             let rows = self.sidebar_rows(cx);
             *self.sidebar_row_ancestry.borrow_mut() =
@@ -629,12 +711,17 @@ impl ChroShell {
     /// customize menu's filters keep, pinned ones first, then the rest grouped
     /// as the menu says. The left panel and the edge list both read it.
     pub(super) fn session_list(&self, cx: &App) -> SessionList {
+        self.session_list_for(&self.sidebar_listed_tasks(cx), cx)
+    }
+
+    fn session_list_for(&self, listed: &[backend_protocol::Task], cx: &App) -> SessionList {
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
-        let listed = self.sidebar_listed_tasks(cx);
+        let mut pinned_tasks = HashMap::new();
         let mut pinned_keys = listed
             .iter()
-            .filter(|task| pins.contains_key(&task.id.to_string()))
+            .filter(|task| !pins.is_empty() && pins.contains_key(&task.id.to_string()))
             .map(|task| {
+                pinned_tasks.insert(task.id.to_string(), task);
                 let activity = self.session_activity(task, cx);
                 crate::session_preferences::PinnedSessionKey {
                     id: task.id.to_string(),
@@ -645,13 +732,8 @@ impl ChroShell {
             .collect::<Vec<_>>();
         crate::session_preferences::sort_pinned(&mut pinned_keys, &pins);
         let pinned = pinned_keys
-            .iter()
-            .filter_map(|key| {
-                listed
-                    .iter()
-                    .find(|task| task.id.to_string() == key.id)
-                    .cloned()
-            })
+            .into_iter()
+            .map(|key| pinned_tasks[&key.id].clone())
             .collect();
         let body = if crate::session_grouping::read_group_mode(&self.draft_ui_state)
             == crate::session_grouping::SessionGroupMode::Project
@@ -665,7 +747,7 @@ impl ChroShell {
                 .map(|project| project.id)
                 .collect::<HashSet<_>>();
             SessionListBody::Projects {
-                projects: self.sidebar_project_groups(cx),
+                projects: self.sidebar_project_groups_for(listed, cx),
                 chats: listed
                     .iter()
                     .filter(|task| {
@@ -676,7 +758,7 @@ impl ChroShell {
                     .collect(),
             }
         } else {
-            SessionListBody::Groups(self.sidebar_session_groups(cx))
+            SessionListBody::Groups(self.sidebar_session_groups_for(listed, cx))
         };
         SessionList { pinned, body }
     }
@@ -689,6 +771,16 @@ impl ChroShell {
         pinned: bool,
         cx: &App,
     ) -> Vec<SessionListRow> {
+        self.session_rows_with_collapse(tasks, pinned, false, cx)
+    }
+
+    fn session_rows_with_collapse(
+        &self,
+        tasks: &[backend_protocol::Task],
+        pinned: bool,
+        searching: bool,
+        cx: &App,
+    ) -> Vec<SessionListRow> {
         // A tree sits with its newest member in a recency-sorted list, so one
         // whose delegated work is active does not sink. Name sorts, and the
         // urgency order of Pinned, keep the delegating session's own position.
@@ -697,11 +789,17 @@ impl ChroShell {
             ProjectSortMode::Recent => SessionTreeRank::Subtree,
             ProjectSortMode::NameAsc | ProjectSortMode::NameDesc => SessionTreeRank::Root,
         };
+        let expanded = HashSet::new();
         build_session_rows(
             tasks,
             &SessionRowsOptions {
-                nest: crate::session_preferences::nest_delegations(&self.draft_ui_state),
-                collapsed: &self.collapsed_delegations,
+                nest: searching
+                    || crate::session_preferences::nest_delegations(&self.draft_ui_state),
+                collapsed: if searching {
+                    &expanded
+                } else {
+                    &self.collapsed_delegations
+                },
                 rank,
                 activity: &|task| self.session_activity(task, cx),
             },
@@ -722,9 +820,476 @@ impl ChroShell {
         )
     }
 
+    fn sidebar_search_targets(&self) -> Vec<(usize, TaskId)> {
+        let results = self.sidebar_search.results.borrow();
+        self.sidebar_rows_snapshot
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let SidebarRow::Session { task, .. } = row else {
+                    return None;
+                };
+                results
+                    .as_ref()
+                    .is_none_or(|r| r.hits.contains(&task.id))
+                    .then_some((index, task.id))
+            })
+            .collect()
+    }
+
+    fn set_sidebar_search(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let search = &mut self.sidebar_search;
+        search.opened_at = (open && !search.open).then(|| ShellHost::now(cx));
+        search.open = open;
+        search.selected = None;
+        search.reveal.set(open);
+        search
+            .input
+            .update(cx, |input, cx| input.set_content("", cx));
+        let focus = search.input.read(cx).focus_handle();
+        if open {
+            focus.focus(window, cx);
+        } else if focus.is_focused(window) {
+            self.restore_focus(window, cx);
+        }
+        self.notify_region(regions::Region::Sidebar, cx);
+    }
+
+    pub(super) fn handle_sidebar_search_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key {
+            "escape" => {
+                let clear = !self.sidebar_search.input.read(cx).content().is_empty();
+                self.set_sidebar_search(clear, window, cx);
+            }
+            "down" | "up" | "arrowdown" | "arrowup" => {
+                let targets = self.sidebar_search_targets();
+                let n = targets.len();
+                if n != 0 {
+                    let current = targets
+                        .iter()
+                        .position(|(_, id)| Some(*id) == self.sidebar_search.selected);
+                    let next = if key.ends_with("down") {
+                        current.map_or(0, |i| (i + 1) % n)
+                    } else {
+                        current.map_or(n - 1, |i| (i + n - 1) % n)
+                    };
+                    let (index, id) = targets[next];
+                    self.sidebar_search.selected = Some(id);
+                    reveal_sidebar_row(&self.sidebar_list_state, index);
+                    self.notify_region(regions::Region::Sidebar, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn sidebar_search_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.sidebar_search.open;
+        let label = self.text(T::SidebarSearch);
+        self.accessible(
+            "sidebar-search-toggle".to_owned(),
+            super::accessibility::painted::PaintedNode::button(
+                label.to_owned(),
+                move |shell, window, cx| {
+                    shell.set_sidebar_search(!open, window, cx);
+                },
+            ),
+            div()
+                .id("sidebar-search-toggle")
+                .absolute()
+                // The two existing 24px actions have a 4px gap and 2px inset.
+                .right(px(58.0))
+                .bottom(px(2.0))
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(open, |button| button.bg(p::primary_alpha(0.10)))
+                .hover(|style| style.bg(p::row_action_hover()))
+                .tooltip_text(cx, label, ui_core::MOTION.tooltip_delay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.set_sidebar_search(!open, window, cx);
+                    }),
+                )
+                .child(icon(
+                    "search",
+                    15.0,
+                    if open { p::blue() } else { p::muted() },
+                )),
+        )
+    }
+
+    fn sidebar_search_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::motion::RevealExt as _;
+        use crate::sidebar_view::StatusFilter;
+        let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
+        let input = &self.sidebar_search.input;
+        let count = self
+            .sidebar_search
+            .results
+            .borrow()
+            .as_ref()
+            .map(|r| r.hits.len());
+        let dark = p::is_dark();
+        let status = filters.status.first().copied();
+        let field = search_header(input, cx)
+            .flex()
+            .items_center()
+            .h(px(30.0))
+            .gap(px(6.0))
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .rounded(px(7.0))
+            .bg(if dark {
+                p::alpha(0xffffff, 0.06)
+            } else {
+                p::alpha(0x141416, 0.05)
+            })
+            .border_1()
+            .border_color(p::primary_alpha(0.0))
+            .in_focus(|style| {
+                style
+                    .bg(p::hex(if dark { 0x202126 } else { 0xffffff }))
+                    .border_color(p::primary_alpha(0.55))
+                    .shadow(vec![gpui::BoxShadow {
+                        color: p::primary_alpha(0.12).into(),
+                        offset: Point::default(),
+                        blur_radius: px(0.0),
+                        spread_radius: px(3.0),
+                        inset: false,
+                    }])
+            })
+            .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
+                if shell.sidebar_search.input.read(cx).content().is_empty() {
+                    shell.set_sidebar_search(false, window, cx);
+                }
+            }))
+            .child(icon("search", 15.0, p::muted()))
+            .when_some(status, |field, status| {
+                let name = self.text(match status {
+                    StatusFilter::NeedsInput => T::StateNeedsInput,
+                    StatusFilter::Running => T::StateRunning,
+                    StatusFilter::Unread => T::SidebarFilterUnread,
+                    StatusFilter::Failed => T::StateFailed,
+                    StatusFilter::Pending => T::StatePending,
+                    StatusFilter::Completed => T::StateCompleted,
+                });
+                let extra = filters.status.len() - 1;
+                let label = if extra == 0 {
+                    name.to_owned()
+                } else {
+                    format!("{name} +{extra}")
+                };
+                field.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .h(px(20.0))
+                        .pl(px(7.0))
+                        .pr(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(p::primary_alpha(0.12))
+                        .text_color(p::blue())
+                        .text_size(px(11.5))
+                        .child(label)
+                        .child(
+                            div()
+                                .id("sidebar-search-remove-status")
+                                .size(px(14.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.0))
+                                .hover(|style| style.bg(p::primary_alpha(0.18)))
+                                .on_click(cx.listener(move |shell, _, window, cx| {
+                                    shell.apply_customize_action(
+                                        sidebar_customize::CustomizeAction::Status(status),
+                                        cx,
+                                    );
+                                    shell
+                                        .sidebar_search
+                                        .input
+                                        .read(cx)
+                                        .focus_handle()
+                                        .focus(window, cx);
+                                }))
+                                .child(icon("x", 10.0, p::blue())),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(input.clone()),
+            )
+            .when_some(count, |field, n| {
+                field.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(p::quiet_text())
+                        .text_size(px(11.5))
+                        .child(
+                            self.text_with(T::SidebarMatchCount, &[("matches", &n.to_string())]),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("sidebar-search-clear")
+                    .size(px(20.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(p::row_action_hover()))
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.handle_sidebar_search_key("escape", window, cx);
+                    }))
+                    .child(icon("x", 12.0, p::quiet_text())),
+            );
+        div()
+            .px(px(1.0))
+            .pt(px(2.0))
+            .pb(px(4.0))
+            .child(field)
+            .reveal_at(
+                self.sidebar_search.opened_at,
+                4.0,
+                Duration::from_millis(160),
+            )
+            .into_any_element()
+    }
+
+    fn sidebar_search_result(
+        &self,
+        task: &backend_protocol::Task,
+        placement: SidebarSessionRowPlacement,
+        index: usize,
+        results: &SidebarMatches,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = task.id;
+        let context = !results.hits.contains(&id);
+        let nesting = placement.nesting;
+        let active = self.session_ui.active_task == Some(id);
+        let focus = self
+            .conversation_views
+            .sidebar_session_focus_handles
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let activity = self.session_activity(task, cx);
+        let trailing = if activity.is_busy() {
+            self.session_activity_indicator(activity.needs_input())
+        } else {
+            self.session_row_detail(task, index, cx)
+        };
+        let mut labels = div().flex_1().min_w_0().flex().flex_col().child(
+            div()
+                .ellipsize()
+                .text_size(px(13.5))
+                .line_height(px(20.0))
+                .text_color(if context { p::quiet_text() } else { p::text() })
+                .when(!context && self.sidebar_task_unread(task, cx), |d| {
+                    d.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .child(highlighted_label(
+                    if task.title.is_empty() {
+                        self.text(T::SessionUnresolved)
+                    } else {
+                        &task.title
+                    },
+                    results,
+                    context,
+                )),
+        );
+        if let Some(title) = &task.forked_from_title {
+            let label = self.text_with(T::ForkedFrom, &[("title", title)]);
+            labels = labels.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .child(icon("git-branch", 12.0, p::continuation()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .ellipsize()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(p::continuation())
+                            .child(highlighted_label(&label, results, context)),
+                    ),
+            );
+        }
+        let title = task.title.clone();
+        let keyboard_title = title.clone();
+        let shown = nesting.direct_child_count;
+        let total = results.children.get(&id).copied().unwrap_or(0);
+        let mut other = nesting;
+        other.direct_child_count = 0;
+        let marker = self.session_leading_marker(task, cx);
+        let row = render::sidebar_row(nesting.depth, marker)
+            .py(px(6.0))
+            .track_focus(&focus)
+            .focus_visible(p::focus_ring_style)
+            .when(active, |row| row.bg(p::pressed()))
+            .when(self.sidebar_search.selected == Some(id), |row| {
+                row.shadow(vec![gpui::BoxShadow {
+                    color: p::primary_alpha(0.55).into(),
+                    offset: Point::default(),
+                    blur_radius: px(0.0),
+                    spread_radius: px(1.0),
+                    inset: true,
+                }])
+            })
+            .hover(|style| style.bg(p::hover()))
+            .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    shell.open_session(id, keyboard_title.clone(), cx);
+                }
+            }))
+            .child(labels)
+            .children(self.session_delegation_controls(
+                id,
+                other,
+                placement.running_delegations,
+                index,
+                cx,
+            ))
+            .when(total > 0, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.0))
+                        .h(px(20.0))
+                        .px(px(5.0))
+                        .rounded_full()
+                        .bg(p::primary_alpha(0.12))
+                        .text_color(p::unread_marker())
+                        .text_size(px(12.5))
+                        .child(icon("send", 13.0, p::unread_marker()))
+                        .child(format!("{shown}/{total}")),
+                )
+            })
+            .child(render::session_row_trailing_slot(trailing));
+        render::session_row_target(
+            div()
+                .id(SharedString::from(format!("sidebar-session-{id}")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |shell, event: &ClickEvent, _, cx| {
+                    if event.standard_click() {
+                        shell.open_session(id, title.clone(), cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                        shell.open_session_menu(
+                            id,
+                            SessionMenuAnchor::Pointer(event.position),
+                            window,
+                            cx,
+                        );
+                    }),
+                ),
+            row,
+        )
+    }
+
+    fn narrow_sidebar_list(&self, list: &mut SessionList, cx: &App) -> SidebarMatches {
+        let mut results = SidebarMatches::new(self.sidebar_search.input.read(cx).content());
+        let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
+        let projects = self
+            .sessions
+            .read(cx)
+            .backend_projects()
+            .iter()
+            .filter(|p| results.contains(&p.name))
+            .map(|p| p.id)
+            .chain(
+                self.session_ui
+                    .open_project_tabs
+                    .iter()
+                    .filter(|tab| results.contains(&tab.name))
+                    .filter_map(|tab| tab.id.parse().ok()),
+            )
+            .collect();
+        let accepts = |task: &backend_protocol::Task| {
+            !filters.is_active() || filters.matches(&self.sidebar_filter_facts(task, cx))
+        };
+        results.narrow(&mut list.pinned, &projects, accepts);
+        match &mut list.body {
+            SessionListBody::Projects {
+                projects: groups,
+                chats,
+            } => {
+                for group in groups {
+                    let total = group.tasks.len();
+                    let before = results.hits.len();
+                    results.narrow(&mut group.tasks, &projects, accepts);
+                    results
+                        .projects
+                        .insert(group.id, (results.hits.len() - before, total));
+                }
+                results.narrow(chats, &projects, accepts);
+            }
+            SessionListBody::Groups(groups) => {
+                for group in groups.iter_mut() {
+                    results.narrow(&mut group.tasks, &projects, accepts);
+                }
+                groups.retain(|group| !group.tasks.is_empty());
+            }
+        }
+        results
+    }
+
     fn sidebar_rows(&self, cx: &App) -> Vec<SidebarRow> {
-        let visible_tasks = self.sidebar_listed_tasks(cx);
-        if visible_tasks.is_empty() && !self.hydration.is_ready() {
+        let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
+        let searching = self.sidebar_search.open
+            && (!self
+                .sidebar_search
+                .input
+                .read(cx)
+                .content()
+                .trim()
+                .is_empty()
+                || filters.is_active());
+        // Apply menu filters together with text, after grouping, so a parent
+        // that fails a status filter can still explain a matching child.
+        let visible_tasks = if searching {
+            self.sidebar_ordered_tasks(&Default::default(), cx)
+        } else {
+            self.sidebar_ordered_tasks(&filters, cx)
+        };
+        if visible_tasks.is_empty() && !self.hydration.is_ready() && !self.sidebar_search.open {
+            self.sidebar_search.results.replace(None);
             return vec![match self.hydration {
                 HydrationState::Degraded(_) => {
                     SidebarRow::Empty(SidebarEmptyKey::SessionsUnavailable)
@@ -732,12 +1297,21 @@ impl ChroShell {
                 _ => SidebarRow::Loading,
             }];
         }
-        let SessionList { pinned, body } = self.session_list(cx);
+        let mut list = self.session_list_for(&visible_tasks, cx);
+        let results = searching.then(|| self.narrow_sidebar_list(&mut list, cx));
+        let any_hits = results
+            .as_ref()
+            .is_some_and(|results| !results.hits.is_empty());
+        self.sidebar_search.results.replace(results);
+        let SessionList { pinned, body } = list;
+        let session_rows = |tasks: &[backend_protocol::Task], pinned| {
+            self.session_rows_with_collapse(tasks, pinned, searching, cx)
+        };
 
         let collapsed_sections =
             crate::session_preferences::collapsed_sections(&self.draft_ui_state);
         let is_collapsed =
-            |section: SidebarSection| -> bool { collapsed_sections.contains(&section) };
+            |section: SidebarSection| !searching && collapsed_sections.contains(&section);
 
         // Counted over every session, archived and hidden ones included: a row
         // still waits on a delegated session the list does not show.
@@ -755,6 +1329,18 @@ impl ChroShell {
             pinned,
         };
 
+        let section_rows = |tasks: &[backend_protocol::Task], key| {
+            let items = session_rows(tasks, false);
+            if searching {
+                items
+                    .into_iter()
+                    .map(|row| session_row(row, None, false))
+                    .collect()
+            } else {
+                self.foldable_session_rows(items, key, |row| session_row(row, None, false), cx)
+            }
+        };
+
         let mut rows = Vec::new();
         if !pinned.is_empty() {
             let collapsed = is_collapsed(SidebarSection::Pinned);
@@ -763,7 +1349,7 @@ impl ChroShell {
                 collapsed,
                 count: pinned.len(),
             });
-            let pinned_rows = self.session_list_rows(&pinned, true, cx);
+            let pinned_rows = session_rows(&pinned, true);
             for row in band_body(pinned_rows, collapsed) {
                 let origin = self
                     .sessions
@@ -785,7 +1371,7 @@ impl ChroShell {
 
         // While filters narrow the list, a project or band they leave empty is
         // left out rather than shown as "No chats".
-        let filtering = crate::sidebar_view::read_filters(&self.draft_ui_state).is_active();
+        let filtering = searching || filters.is_active();
         match body {
             SessionListBody::Projects {
                 projects: mut project_groups,
@@ -800,7 +1386,10 @@ impl ChroShell {
                     collapsed: projects_collapsed,
                     count: project_groups.len(),
                 });
-                if projects_collapsed {
+                if self.sidebar_search.open {
+                    rows.push(SidebarRow::Search);
+                }
+                if projects_collapsed || (project_groups.is_empty() && any_hits) {
                     // A collapsed band hides its emptiness too.
                 } else if project_groups.is_empty() {
                     rows.push(SidebarRow::Empty(if filtering {
@@ -810,17 +1399,18 @@ impl ChroShell {
                     }));
                 } else {
                     for group in project_groups {
-                        let collapsed = self.collapsed_projects.contains(&group.id);
+                        let collapsed = !searching && self.collapsed_projects.contains(&group.id);
                         rows.push(SidebarRow::ProjectHeader {
                             group: group.clone(),
                             collapsed,
                         });
                         if !collapsed {
-                            if self
-                                .directories
-                                .projects
-                                .get(&group.id)
-                                .is_some_and(|state| state.tree.shows_files)
+                            if !searching
+                                && self
+                                    .directories
+                                    .projects
+                                    .get(&group.id)
+                                    .is_some_and(|state| state.tree.shows_files)
                             {
                                 rows.extend(self.project_map_rows(group.id, cx).into_iter().map(
                                     |row| SidebarRow::DirectoryMap {
@@ -831,10 +1421,9 @@ impl ChroShell {
                             } else if group.tasks.is_empty() {
                                 rows.push(SidebarRow::Empty(SidebarEmptyKey::Project(group.id)));
                             } else {
-                                rows.extend(self.foldable_session_rows(
-                                    self.session_list_rows(&group.tasks, false, cx),
+                                rows.extend(section_rows(
+                                    &group.tasks,
                                     SidebarFoldKey::Project(group.id),
-                                    cx,
                                 ));
                             }
                         }
@@ -858,11 +1447,7 @@ impl ChroShell {
                         SidebarSection::Chats,
                     )));
                 } else {
-                    rows.extend(self.foldable_session_rows(
-                        self.session_list_rows(&chat_tasks, false, cx),
-                        SidebarFoldKey::Chats,
-                        cx,
-                    ));
+                    rows.extend(section_rows(&chat_tasks, SidebarFoldKey::Chats));
                 }
                 rows.push(SidebarRow::SectionEnd(SidebarSection::Chats));
             }
@@ -884,7 +1469,10 @@ impl ChroShell {
                         })
                         .sum(),
                 });
-                if !sessions_collapsed && session_groups.is_empty() {
+                if self.sidebar_search.open {
+                    rows.push(SidebarRow::Search);
+                }
+                if !sessions_collapsed && session_groups.is_empty() && !any_hits {
                     rows.push(SidebarRow::Empty(if filtering {
                         SidebarEmptyKey::NoMatches
                     } else {
@@ -893,8 +1481,9 @@ impl ChroShell {
                 }
                 for group in band_body(session_groups, sessions_collapsed) {
                     let has_header = !group.name.is_empty();
-                    let collapsed =
-                        has_header && self.collapsed_session_groups.contains(&group.key);
+                    let collapsed = !searching
+                        && has_header
+                        && self.collapsed_session_groups.contains(&group.key);
                     if has_header {
                         rows.push(SidebarRow::SessionGroupHeader {
                             group: group.clone(),
@@ -902,15 +1491,10 @@ impl ChroShell {
                         });
                     }
                     if !collapsed {
-                        rows.extend(
-                            self.session_list_rows(&group.tasks, false, cx)
-                                .into_iter()
-                                .map(|row| {
-                                    let origin =
-                                        Some(SidebarTaskOrigin::Project(row.task.project_id));
-                                    session_row(row, origin, false)
-                                }),
-                        );
+                        rows.extend(session_rows(&group.tasks, false).into_iter().map(|row| {
+                            let origin = Some(SidebarTaskOrigin::Project(row.task.project_id));
+                            session_row(row, origin, false)
+                        }));
                     }
                 }
                 rows.push(SidebarRow::SectionEnd(SidebarSection::Sessions));
@@ -926,6 +1510,7 @@ impl ChroShell {
         &self,
         session_rows: Vec<SessionListRow>,
         key: SidebarFoldKey,
+        session_row: impl Fn(SessionListRow) -> SidebarRow,
         cx: &App,
     ) -> Vec<SidebarRow> {
         let preview = self.session_list_preview(&session_rows, cx);
@@ -936,22 +1521,7 @@ impl ChroShell {
         } else {
             session_rows
         };
-        let show_summary = crate::sidebar_view::read_show(&self.draft_ui_state).summary;
-        let running = crate::session_relations::running_delegation_counts(
-            self.sessions.read(cx).backend_tasks(),
-            |task| self.session_activity(task, cx),
-        );
-        let mut rows = shown
-            .into_iter()
-            .map(|row| SidebarRow::Session {
-                subline: row_has_subline(&row, show_summary),
-                running_delegations: running.get(&row.task.id).copied().unwrap_or(0),
-                nesting: row.nesting,
-                task: Box::new(row.task),
-                origin: None,
-                pinned: false,
-            })
-            .collect::<Vec<_>>();
+        let mut rows = shown.into_iter().map(session_row).collect::<Vec<_>>();
         if preview.hidden_count > 0 {
             rows.push(SidebarRow::SessionFold {
                 key,
@@ -975,6 +1545,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
         match row {
+            SidebarRow::Search => return Some(self.sidebar_search.input.read(cx).focus_handle()),
             SidebarRow::Section { section, .. } => {
                 return Some(self.header_focus_handle(
                     format!("sidebar-section-{}", section.storage_value()),
@@ -1095,6 +1666,17 @@ impl ChroShell {
     }
 
     pub(super) fn sync_sidebar_reveals(&self, rows: &[SidebarRow], cx: &mut Context<Self>) {
+        if self.sidebar_search.open {
+            if self.sidebar_search.reveal.replace(false) {
+                if let Some(index) = rows
+                    .iter()
+                    .position(|row| matches!(row, SidebarRow::Search))
+                {
+                    reveal_sidebar_row(&self.sidebar_list_state, index);
+                }
+            }
+            return;
+        }
         let task = self.sidebar_followed_task();
         let project = crate::workspace_shell::sidebar_project_to_reveal(
             task,
@@ -1197,6 +1779,9 @@ impl ChroShell {
         // reorder that carries it elsewhere scrolls along with it. A row the
         // reader has scrolled away from stays where it is.
         let followed = self.sidebar_followed_task().filter(|&task| {
+            if self.sidebar_search.open {
+                return false;
+            }
             sidebar_reveal_row(
                 &self.sidebar_row_cache.borrow(),
                 self.sessions.read(cx).backend_tasks(),
@@ -1429,17 +2014,46 @@ impl ChroShell {
         let Some(row) = rows.get(index) else {
             return div().into_any_element();
         };
+        let results = self.sidebar_search.results.borrow();
         let element = match row {
+            SidebarRow::Search => self.sidebar_search_field(cx),
             SidebarRow::Section {
                 section,
                 collapsed,
                 count,
-            } => self.sidebar_section_header(*section, *collapsed, *count, cx),
-            SidebarRow::ProjectHeader { group, collapsed } => div()
-                .flex_none()
-                .pb(px(2.0))
-                .child(self.sidebar_project_header(group, *collapsed, index, cx))
-                .into_any_element(),
+            } => {
+                let header = self.sidebar_section_header(*section, *collapsed, *count, cx);
+                if matches!(section, SidebarSection::Projects | SidebarSection::Sessions) {
+                    div()
+                        .relative()
+                        .child(header)
+                        .child(self.sidebar_search_button(cx))
+                        .into_any_element()
+                } else {
+                    header
+                }
+            }
+            SidebarRow::ProjectHeader { group, collapsed } => {
+                let header = self.sidebar_project_header(group, *collapsed, index, cx);
+                let count = results.as_ref().and_then(|r| r.projects.get(&group.id));
+                div()
+                    .flex_none()
+                    .pb(px(2.0))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(header))
+                    .when_some(count, |row, (hits, total)| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .pr(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(p::quiet_text())
+                                .child(format!("{hits}/{total}")),
+                        )
+                    })
+                    .into_any_element()
+            }
             SidebarRow::SessionGroupHeader { group, collapsed } => div()
                 .flex_none()
                 .pb(px(2.0))
@@ -1452,19 +2066,26 @@ impl ChroShell {
                 nesting,
                 running_delegations,
                 ..
-            } => self.sidebar_session_row(
-                task,
-                SidebarSessionRowPlacement {
+            } => {
+                let placement = SidebarSessionRowPlacement {
                     pinned: *pinned,
                     nesting: *nesting,
                     running_delegations: *running_delegations,
-                },
-                origin
-                    .as_ref()
-                    .and_then(|origin| self.sidebar_origin_label(origin, cx)),
-                index,
-                cx,
-            ),
+                };
+                if let Some(results) = results.as_ref() {
+                    self.sidebar_search_result(task, placement, index, results, cx)
+                } else {
+                    self.sidebar_session_row(
+                        task,
+                        placement,
+                        origin
+                            .as_ref()
+                            .and_then(|origin| self.sidebar_origin_label(origin, cx)),
+                        index,
+                        cx,
+                    )
+                }
+            }
 
             SidebarRow::SessionFold {
                 key,
@@ -1494,13 +2115,16 @@ impl ChroShell {
             None => element,
         };
         let ancestors = &ancestry[index];
-        let started = (!matches!(row, SidebarRow::Section { .. } | SidebarRow::SectionEnd(_)))
-            .then(|| {
-                self.sidebar_group_reveals
-                    .borrow()
-                    .latest(|key| ancestors.contains(key))
-            })
-            .flatten();
+        let started = (!matches!(
+            row,
+            SidebarRow::Search | SidebarRow::Section { .. } | SidebarRow::SectionEnd(_)
+        ))
+        .then(|| {
+            self.sidebar_group_reveals
+                .borrow()
+                .latest(|key| ancestors.contains(key))
+        })
+        .flatten();
         use crate::motion::RevealExt as _;
         let relation = match row {
             SidebarRow::Session { task, .. } => relations.counterparts.get(&task.id).copied(),
@@ -1510,6 +2134,31 @@ impl ChroShell {
         // drawn in the item's own coordinates, the relation marks in the inset.
         div()
             .relative()
+            // Only a focused descendant of this row can route Find here.
+            // Conversation and editor events never traverse a sidebar row.
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key.eq_ignore_ascii_case("f")
+                    && modifiers.secondary(cx)
+                    && !modifiers.shift
+                    && !modifiers.alt
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if shell.sidebar_search.open {
+                        shell.sidebar_search.reveal.set(true);
+                        shell
+                            .sidebar_search
+                            .input
+                            .read(cx)
+                            .focus_handle()
+                            .focus(window, cx);
+                        shell.notify_region(regions::Region::Sidebar, cx);
+                    } else {
+                        shell.set_sidebar_search(true, window, cx);
+                    }
+                }
+            }))
             .child(div().px(px(SIDEBAR_INSET_X)).child(element).reveal_at(
                 started,
                 4.0,
@@ -1560,6 +2209,91 @@ pub(super) fn routed_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn sidebar_search_reveals_a_collapsed_child_and_esc_restores_the_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::shell::test_host::{open_fixture_project, open_window};
+
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut view) = open_window(clock, Default::default(), cx);
+        let project = open_fixture_project(&shell, &mut view);
+        let mut parent = reveal_fixture_task(1, None);
+        parent.project_id = project;
+        let mut child = reveal_fixture_task(2, Some(1));
+        child.project_id = project;
+        child.forked_from_title = Some("TestFlight".into());
+        view.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.workspace.chrome.left_dock.collapsed = false;
+                shell.sessions.update(cx, |sessions, cx| {
+                    sessions.list_tasks(vec![parent.clone(), child.clone()], cx);
+                });
+                shell.collapsed_delegations.insert(parent.id);
+                shell.collapsed_projects.insert(project);
+                shell.set_sidebar_search(true, window, cx);
+                cx.notify();
+            });
+        });
+        view.run_until_parked();
+        let directory_inputs = view.update(|_, cx| shell.read(cx).sidebar_rows_fingerprint(cx));
+        view.simulate_input("flight");
+        view.run_until_parked();
+        view.update(|window, cx| {
+            let shell = shell.read(cx);
+            assert!(shell
+                .sidebar_search
+                .input
+                .read(cx)
+                .focus_handle()
+                .is_focused(window));
+            let rows = shell.sidebar_rows_cached(cx);
+            assert_eq!(directory_inputs, shell.sidebar_rows_fingerprint(cx));
+            assert!(Rc::ptr_eq(&rows, &shell.sidebar_rows_cached(cx)));
+            let results = shell.sidebar_search.results.borrow();
+            let results = results.as_ref().unwrap();
+            assert_eq!(results.projects[&project], (1, 2));
+            assert_eq!(results.hits, HashSet::from([child.id]));
+            let branch = rows
+                .iter()
+                .filter_map(|row| match row {
+                    SidebarRow::Session { task, nesting, .. } => Some((task.id, nesting.depth)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(branch, [(parent.id, 0), (child.id, 1)]);
+            assert_eq!(shell.sidebar_search_targets().len(), 1);
+            assert_eq!(shell.sidebar_listed_tasks(cx).len(), 2);
+        });
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        view.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(shell.sidebar_search.open);
+            assert_eq!(shell.sidebar_search.input.read(cx).content(), "");
+            assert!(shell.sidebar_search.results.borrow().is_none());
+            assert!(shell.collapsed_projects.contains(&project));
+            assert!(shell.collapsed_delegations.contains(&parent.id));
+        });
+        view.simulate_keystrokes("escape");
+        view.run_until_parked();
+        view.update(|_, cx| assert!(!shell.read(cx).sidebar_search.open));
+
+        view.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.set_sidebar_search(true, window, cx));
+        });
+        view.run_until_parked();
+        view.simulate_input("flight");
+        view.run_until_parked();
+        view.simulate_keystrokes("down enter");
+        view.run_until_parked();
+        view.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.session_ui.active_task, Some(child.id));
+            assert_eq!(shell.sidebar_search.input.read(cx).content(), "flight");
+        });
+    }
 
     #[test]
     fn a_sessions_references_are_asked_for_once_per_update_of_the_session() {

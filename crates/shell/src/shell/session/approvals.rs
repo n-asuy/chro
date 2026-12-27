@@ -64,6 +64,9 @@ impl ChroShell {
         tab_id: TabId,
         cx: &App,
     ) -> Option<ApprovalPrompt> {
+        if self.manual_control(self.task_id_for_tab(tab_id)?, cx) {
+            return None;
+        }
         self.approvals_for_tab(tab_id, cx).into_iter().next()
     }
 
@@ -273,7 +276,8 @@ impl ChroShell {
         response: backend_protocol::ApprovalResponse,
         cx: &mut Context<Self>,
     ) {
-        if self.session_ui.approval_completed.contains(&approval_id)
+        if self.manual_control(task_id, cx)
+            || self.session_ui.approval_completed.contains(&approval_id)
             || !self
                 .session_ui
                 .approval_submitting

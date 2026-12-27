@@ -1,12 +1,13 @@
 //! The conversation's rows: the prompt card, assistant text and notices, the
 //! steps timeline with its tool rows, and the message actions under a turn's
 //! final reply.
+use super::activity;
 use super::colors::{alpha, ConversationColors};
 use super::layout::{
     self, CollapsibleNotice, Detail, DiffLineKind, PlanTone, QuestionTranscript, RunWithLine,
     SectionBody, StatusNote, Steps, StructuredValue, ToolRow,
 };
-use super::markdown::{markdown, rich_markdown, MarkdownStyle, ReplyHost};
+use super::markdown::{rich_markdown, Extras, MarkdownStyle, ReplyHost};
 use super::media::PromptLink;
 use super::motion::{braille_spinner, TextShimmer};
 use super::prompt_content::{self, Attachment, DisplayText, PromptContent, Shown};
@@ -19,8 +20,27 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, FontWeight, Hsla,
     IntoElement, Pixels, SharedString, TextRun, Window,
 };
-use log_types::{FileChange, TodoItem};
+use log_types::{ActionType, FileChange};
 use std::time::Duration;
+
+fn markdown(
+    screen: &SessionScreen,
+    id: impl Into<SharedString>,
+    source: &str,
+    style: MarkdownStyle,
+    cx: &App,
+) -> AnyElement {
+    rich_markdown(
+        id,
+        source,
+        style,
+        &Extras {
+            shell: Some(screen.shell.clone()),
+            ..Extras::default()
+        },
+        cx,
+    )
+}
 
 /// The margin beside every row.
 pub const GUTTER: f32 = 18.;
@@ -38,6 +58,8 @@ const PINNED_LINES: usize = 2;
 const PINNED_SIZE: f32 = 13.5;
 const PINNED_LINE_HEIGHT: f32 = 1.4;
 const PINNED_PADDING: f32 = 6.;
+pub(super) const PINNED_MAX_HEIGHT: f32 =
+    PINNED_LINES as f32 * PINNED_SIZE * PINNED_LINE_HEIGHT + 2. * PINNED_PADDING;
 
 /// When a message was sent or answered, in the phone's clock (hours and minutes).
 pub fn message_time(at: DateTime<Utc>) -> String {
@@ -394,6 +416,7 @@ pub fn report_row(
         )
         .when(open && !body.is_empty(), |column| {
             column.child(div().w_full().child(markdown(
+                screen,
                 entry.id.clone(),
                 body,
                 MarkdownStyle::new(14., p.t200),
@@ -791,6 +814,7 @@ fn collapsible(
             open,
             p.t300,
             markdown(
+                screen,
                 entry.id.clone(),
                 notice.shown(open),
                 MarkdownStyle::new(14., p.t300),
@@ -860,7 +884,7 @@ pub fn rotated_icon(name: &'static str, size: f32, color: Hsla, angle: f32) -> i
         .with_transformation(gpui::Transformation::rotate(gpui::radians(angle)))
 }
 
-fn toggle_set(set: &mut std::collections::HashSet<String>, key: String) {
+pub(super) fn toggle_set(set: &mut std::collections::HashSet<String>, key: String) {
     if !set.remove(&key) {
         set.insert(key);
     }
@@ -1021,14 +1045,15 @@ pub fn steps(
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
     let p = cx.palette().clone();
+    let default_open = steps.expanded_by_default();
     let open = screen
         .memory
         .steps_open
         .get(&steps.id)
         .copied()
-        .unwrap_or(steps.awaiting_approval);
+        .unwrap_or(default_open);
     let key = steps.id.clone();
-    let count = steps.entries.len();
+    let pinned = steps.pinned_plan();
     let header = div()
         .id(SharedString::from(format!("steps-{}", steps.id)))
         .flex()
@@ -1038,8 +1063,16 @@ pub fn steps(
         .min_h(px(44.))
         .active(|s| s.opacity(0.6))
         .map(|header| {
-            if steps.is_live {
-                return header.child(working(screen, steps, cx));
+            if steps.is_live || steps.running && default_open {
+                return header.child(working(screen, steps, open, cx)).child(icon(
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    14.,
+                    p.t400,
+                ));
             }
             header
                 .child(
@@ -1050,7 +1083,17 @@ pub fn steps(
                         .text_ellipsis()
                         .text_style(TextStyle::new(14.).weight(if open { 500. } else { 400. }))
                         .text_color(if open { p.fg } else { p.t300 })
-                        .child(steps.header_text().to_owned()),
+                        .child(if pinned.is_some() {
+                            steps
+                                .entries
+                                .first()
+                                .and_then(|e| screen.streamed.run_times.get(&e.run_id))
+                                .and_then(|time| time.worked())
+                                .map(layout::worked_for)
+                                .unwrap_or_else(|| "Worked".into())
+                        } else {
+                            steps.header_text().to_owned()
+                        }),
                 )
                 .child(rotated_icon(
                     "chevron-right",
@@ -1080,21 +1123,51 @@ pub fn steps(
         .flex()
         .flex_col()
         .child(header)
-        .when(open, |column| {
-            column.children(
-                steps
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(n, entry)| step_row(screen, row, entry, n + 1 == count, dialog, cx)),
-            )
+        .map(|column| {
+            if !open {
+                return column.children(
+                    pinned.map(|(id, items)| activity::plan(screen, id, items, true, cx)),
+                );
+            }
+            // The open Working header already conveys a blank loading sentinel.
+            // Keep named progress messages and the ordinary thinking timeline.
+            let entries = match steps.entries.as_slice() {
+                [entries @ .., Entry {
+                    kind: EntryKind::Loading(text),
+                    ..
+                }] if default_open && text.is_empty() && !entries.is_empty() => entries,
+                entries => entries,
+            };
+            column.children(activity::groups(entries).map(|group| {
+                let entry = &group[0];
+                if activity::explores(entry) {
+                    activity::exploration(screen, row, group, cx)
+                } else if let Some(items) = activity::todos(entry) {
+                    activity::plan(
+                        screen,
+                        &entry.id,
+                        items,
+                        pinned.is_some_and(|(id, _)| id == entry.id),
+                        cx,
+                    )
+                } else {
+                    step_row(
+                        screen,
+                        row,
+                        entry,
+                        entries.last().is_some_and(|last| std::ptr::eq(last, entry)),
+                        dialog,
+                        cx,
+                    )
+                }
+            }))
         })
         .into_any_element()
 }
 
 /// The running turn: the agent's mark, "Working" and how long it has been,
 /// over the step it is at. Waiting for the user is not working.
-fn working(screen: &SessionScreen, steps: &Steps, cx: &App) -> AnyElement {
+fn working(screen: &SessionScreen, steps: &Steps, open: bool, cx: &App) -> AnyElement {
     let p = cx.palette().clone();
     let style = TextStyle::new(14.).weight(550.);
     let time = steps
@@ -1139,7 +1212,7 @@ fn working(screen: &SessionScreen, steps: &Steps, cx: &App) -> AnyElement {
                         .child(time)
                 })),
         )
-        .children(steps.label.clone().map(|step| {
+        .children(steps.label.clone().filter(|_| !open).map(|step| {
             div()
                 .pl(px(24.))
                 .whitespace_nowrap()
@@ -1162,6 +1235,11 @@ fn step_row(
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
     let p = cx.palette().clone();
+    if let EntryKind::Tool(tool) = &entry.kind {
+        if matches!(tool.action, ActionType::FileEdit { .. }) {
+            return tool_row_view(screen, row, &entry.id, tool, cx);
+        }
+    }
     let marker = if is_loading(entry) {
         div()
             .h(px(22.))
@@ -1186,9 +1264,13 @@ fn step_row(
             layout::loading_step_text(text).to_owned(),
         )
         .into_any_element(),
-        EntryKind::Thinking(text) => {
-            markdown(entry.id.clone(), text, MarkdownStyle::new(14., p.t300), cx)
-        }
+        EntryKind::Thinking(text) => markdown(
+            screen,
+            entry.id.clone(),
+            text,
+            MarkdownStyle::new(14., p.t300),
+            cx,
+        ),
         EntryKind::Tool(tool) => {
             let tool_row = ToolRow::new(tool);
             if let Some((plan, tone)) = tool_row.plan() {
@@ -1239,7 +1321,7 @@ fn step_row(
 }
 
 /// `.toolrow`: label, summary and, when it has detail, the disclosure.
-fn tool_row_view(
+pub(super) fn tool_row_view(
     screen: &SessionScreen,
     row: usize,
     entry_id: &str,
@@ -1251,11 +1333,8 @@ fn tool_row_view(
     let open = screen.memory.tools_open.contains(entry_id) != tool_row.starts_expanded();
     let can_expand = tool_row.can_expand();
     let key = entry_id.to_owned();
-    // conversation-view.tsx ToolSummaryText: when the summary is exactly the
-    // file the tool touched and that file resolves, it is a link to open it.
-    let linked = tool_row
-        .linked_path()
-        .filter(|path| tool_row.summary().as_deref() == Some(path.as_str()));
+    // Keep the full path as the link target, even when only its filename fits.
+    let linked = tool_row.linked_path();
     if let (Some(path), Some(media)) = (&linked, &screen.media) {
         media.want_paths(vec![path.clone()]);
     }
@@ -1263,56 +1342,109 @@ fn tool_row_view(
         .as_deref()
         .and_then(|path| screen.media.as_ref()?.path_target(path))
         .zip(screen.media.clone());
-    if let Some((target, media)) = target {
-        return linked_tool_row(row, entry_id, &tool_row, open, target, media, cx);
-    }
-    let header = div()
+    let mut header = div()
         .id(SharedString::from(format!("tool-{entry_id}")))
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .min_h(px(44.))
-        .text_color(p.t300)
-        .child(icon(tool_row.icon().glyph(), 13., p.t300))
-        .child(
+        .text_style(TextStyle::new(14.))
+        .text_color(p.t300);
+    if let Some(path) = linked {
+        let filename = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+        let pill = div()
+            .min_w_0()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .bg(p.muted)
+            .text_color(p.t200)
+            .text_style(TextStyle::new(12.5).mono())
+            .truncate()
+            .child(filename);
+        let edit = matches!(tool.action, ActionType::FileEdit { .. });
+        header = header.child(if edit { "Edited" } else { "Read" }).child(
             div()
-                .flex_none()
-                .whitespace_nowrap()
-                .text_style(TextStyle::new(13.).weight(500.))
-                .child(tool_row.label().to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
+                .id(SharedString::from(format!("path-link-{entry_id}")))
                 .min_w_0()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_style(TextStyle::new(12.).mono())
-                .children(tool_row.summary()),
-        )
-        .when(can_expand, |header| {
-            header
-                .child(rotated_icon(
-                    "chevron-down",
-                    13.,
-                    p.t300,
-                    if !open {
-                        -std::f32::consts::FRAC_PI_2
-                    } else {
-                        0.
-                    },
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let key = key.clone();
-                    this.toggle(
-                        row,
-                        move |memory| toggle_set(&mut memory.tools_open, key),
-                        cx,
-                    );
-                }))
-        });
+                .min_h(px(44.))
+                .flex()
+                .items_center()
+                .child(pill)
+                .when_some(target, |link, (target, media)| {
+                    link.on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        media.open(target.clone(), window, cx);
+                    })
+                }),
+        );
+        if let ActionType::FileEdit { changes, .. } = &tool.action {
+            let (added, removed) = layout::edit_counts(changes);
+            header = header
+                .child(
+                    div()
+                        .flex_none()
+                        .text_style(TextStyle::new(13.))
+                        .text_color(p.done)
+                        .child(format!("+{added}")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_style(TextStyle::new(13.))
+                        .text_color(p.destructive)
+                        .child(format!("−{removed}")),
+                );
+        }
+    } else {
+        let search = matches!(
+            tool.action,
+            ActionType::Search { .. } | ActionType::WebFetch { .. }
+        );
+        header = header
+            .child(icon(tool_row.icon().glyph(), 13., p.t300))
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_style(TextStyle::new(13.).weight(500.))
+                    .child(tool_row.label().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .map(|text| {
+                        if search {
+                            text.text_color(p.t400)
+                        } else {
+                            text.text_style(TextStyle::new(12.).mono())
+                        }
+                    })
+                    .children(tool_row.summary()),
+            );
+    }
+    let header = header.when(can_expand, |header| {
+        header
+            .child(rotated_icon(
+                "chevron-down",
+                13.,
+                p.t300,
+                if !open {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    0.
+                },
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle(
+                    row,
+                    |memory| toggle_set(&mut memory.tools_open, key.clone()),
+                    cx,
+                );
+            }))
+    });
     let note = tool_row.status_note().map(|note| {
         let (text, color) = match note {
             StatusNote::Pending(text) => (text, p.t300),
@@ -1336,125 +1468,7 @@ fn tool_row_view(
         .into_any_element()
 }
 
-/// A tool row whose summary opens its file: the label toggles the detail, the
-/// blue path opens the file.
-#[allow(clippy::too_many_arguments)]
-fn linked_tool_row(
-    row: usize,
-    entry_id: &str,
-    tool_row: &ToolRow,
-    open: bool,
-    target: crate::services::conversation::links::PathTarget,
-    media: std::rc::Rc<super::media::SessionMedia>,
-    cx: &mut Context<SessionScreen>,
-) -> AnyElement {
-    let p = cx.palette().clone();
-    let colors = ConversationColors::of(cx);
-    let can_expand = tool_row.can_expand();
-    let summary = tool_row.summary().unwrap_or_default();
-    let toggle = |key: String| {
-        cx.listener(
-            move |this: &mut SessionScreen, _: &gpui::ClickEvent, _, cx| {
-                let key = key.clone();
-                this.toggle(
-                    row,
-                    move |memory| toggle_set(&mut memory.tools_open, key),
-                    cx,
-                );
-            },
-        )
-    };
-    let note = tool_row.status_note().map(|note| {
-        let (text, color) = match note {
-            StatusNote::Pending(text) => (text, p.t300),
-            StatusNote::Denied(text) => (text, p.destructive),
-        };
-        div()
-            .text_style(TextStyle::new(12.))
-            .text_color(color)
-            .child(text)
-    });
-    let detail = (open && can_expand).then(|| tool_row.detail()).flatten();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .text_color(p.t300)
-                .child(
-                    div()
-                        .id(SharedString::from(format!("tool-{entry_id}")))
-                        .min_h(px(44.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(icon(tool_row.icon().glyph(), 13., p.t300))
-                        .child(
-                            div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_style(TextStyle::new(13.).weight(500.))
-                                .child(tool_row.label().to_owned()),
-                        )
-                        .when(can_expand, |label| {
-                            label.on_click(toggle(entry_id.to_owned()))
-                        }),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("path-link-{entry_id}")))
-                        .flex_1()
-                        .min_w_0()
-                        .min_h(px(44.))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_style(TextStyle::new(12.).mono())
-                                .text_color(colors.blue600)
-                                .child(summary),
-                        )
-                        .on_click(move |_, window, cx| media.open(target.clone(), window, cx)),
-                )
-                .when(can_expand, |header| {
-                    header.child(
-                        div()
-                            .id(SharedString::from(format!("tool-chevron-{entry_id}")))
-                            .min_w(px(24.))
-                            .min_h(px(44.))
-                            .flex()
-                            .items_center()
-                            .child(rotated_icon(
-                                "chevron-down",
-                                13.,
-                                p.t300,
-                                if !open {
-                                    -std::f32::consts::FRAC_PI_2
-                                } else {
-                                    0.
-                                },
-                            ))
-                            .on_click(toggle(entry_id.to_owned())),
-                    )
-                }),
-        )
-        .children(note)
-        .when_some(detail, |column, detail| {
-            column.child(tool_detail(entry_id, &detail, cx))
-        })
-        .into_any_element()
-}
-
-/// The expanded body of a tool row: command sections, file changes, arguments, todos.
+/// The expanded body of a command, file change or structured tool.
 fn tool_detail(id: &str, detail: &Detail, cx: &mut Context<SessionScreen>) -> AnyElement {
     let p = cx.palette().clone();
     match detail {
@@ -1528,7 +1542,6 @@ fn tool_detail(id: &str, detail: &Detail, cx: &mut Context<SessionScreen>) -> An
                 )
             })
             .into_any_element(),
-        Detail::Todos(todos) => todo_list(todos, &p),
     }
 }
 
@@ -1541,54 +1554,6 @@ fn section_title(text: &str, strong: bool, p: &crate::theme::Palette) -> AnyElem
         .text_style(TextStyle::new(10.).weight(if strong { 600. } else { 500. }))
         .text_color(p.t300)
         .child(text.to_uppercase())
-        .into_any_element()
-}
-
-fn todo_list(todos: &[TodoItem], p: &crate::theme::Palette) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(p.border)
-        .child(section_title("Todos", true, p))
-        .children(todos.iter().map(|todo| {
-            div()
-                .border_t_1()
-                .border_color(p.border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(6.))
-                .text_style(TextStyle::new(12.))
-                .child(
-                    div()
-                        .size(px(16.))
-                        .flex_none()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_style(TextStyle::new(10.))
-                        .child(if todo.status == "done" { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(p.fg)
-                        .child(todo.content.clone()),
-                )
-                .child(
-                    div()
-                        .text_color(alpha(p.t300, 0.8))
-                        .child(todo.status.clone()),
-                )
-        }))
         .into_any_element()
 }
 
@@ -1624,8 +1589,8 @@ fn file_change(
                     .py(px(8.))
                     .rounded(px(4.))
                     .bg(alpha(p.muted, 0.3))
-                    .children(unified_diff.replace("\r\n", "\n").split('\n').map(|line| {
-                        let (fill, bar, color) = match layout::diff_line_kind(line) {
+                    .children(layout::diff_lines(unified_diff).map(|(line, kind)| {
+                        let (fill, bar, color) = match kind {
                             DiffLineKind::Hunk => (alpha(blue, 0.05), None, p.t300),
                             DiffLineKind::Added => (
                                 alpha(green, 0.1),
@@ -1814,6 +1779,7 @@ fn plan_card(
         )
         .when(open, |card| {
             card.child(div().px(px(12.)).pb(px(8.)).child(markdown(
+                screen,
                 format!("plan-{entry_id}"),
                 plan,
                 MarkdownStyle::new(14., text),

@@ -1561,3 +1561,62 @@ fn a_dropped_connection_keeps_the_conversation_and_the_draft_and_holds_the_send(
 }
 
 mod performance;
+
+#[test]
+fn latest_plan_survives_prose_and_completion_but_progress_stays_in_the_active_turn() {
+    let plan = |id: &str| {
+        entry(
+            id,
+            "r",
+            EntryKind::Tool(Box::new(ToolUse {
+                name: "TodoWrite".into(),
+                content: String::new(),
+                status: ToolStatus::Success,
+                action: ActionType::TodoManagement {
+                    operation: "write".into(),
+                    todos: vec![log_types::TodoItem {
+                        content: "Ship".into(),
+                        status: "active".into(),
+                        priority: None,
+                    }],
+                },
+            })),
+        )
+    };
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = vec![
+        entry("prompt", "r", EntryKind::User("Work".into())),
+        plan("first"),
+        entry("text", "r", EntryKind::Assistant("Progress".into())),
+        plan("second"),
+        plan("last"),
+    ];
+    conversation.facts = running(true);
+    let rows = build_rows(&conversation, &[]).0;
+    let (steps, id, _) = activity::live_plan(&rows).unwrap();
+    assert!(steps.expanded_by_default());
+    assert_eq!(id, "last");
+    assert!(matches!(&rows[1],Row::Steps{steps,..} if steps.pinned_plan().is_none()));
+    conversation.facts = running(false);
+    conversation.pending_approval = Some(PendingApproval::Question {
+        approval_id: "q".into(),
+        questions: Vec::new(),
+    });
+    assert_eq!(
+        activity::live_plan(&build_rows(&conversation, &[]).0)
+            .unwrap()
+            .1,
+        "last"
+    );
+    conversation.pending_approval = None;
+    let rows = build_rows(&conversation, &[]).0;
+    assert!(activity::live_plan(&rows).is_none());
+    assert!(
+        matches!(&rows[3],Row::Steps{steps,..} if !steps.expanded_by_default() && steps.pinned_plan().unwrap().0 == "last")
+    );
+    conversation
+        .entries
+        .push(entry("next", "r2", EntryKind::User("More".into())));
+    conversation.facts = running(true);
+    assert!(activity::live_plan(&build_rows(&conversation, &[]).0).is_none());
+}

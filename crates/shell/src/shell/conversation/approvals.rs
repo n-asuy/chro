@@ -43,6 +43,11 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // Keep the approval live in the transcript, but do not let a
+        // decision release the agent until the user has resumed recording.
+        if self.manual_control(self.task_id_for_tab(tab_id)?, cx) {
+            return None;
+        }
         let in_composer = self.composer_question_id(tab_id, cx);
         let panels = self
             .approvals_for_tab(tab_id, cx)

@@ -55,7 +55,7 @@ impl ChroShell {
             .and_then(crate::runtime_options::local_only_agent_label)
     }
 
-    fn session_turn_running(&self, tab: TabId, task: TaskId, cx: &App) -> bool {
+    pub(super) fn session_turn_running(&self, tab: TabId, task: TaskId, cx: &App) -> bool {
         self.tab_is_sending(tab, cx)
             || self
                 .sessions

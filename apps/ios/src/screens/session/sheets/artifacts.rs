@@ -474,6 +474,8 @@ mod tests {
             steps: Steps {
                 id: format!("steps:{id}"),
                 entries: vec![entry(id, EntryKind::Tool(Box::new(tool)))],
+                latest_plan: None,
+                running: false,
                 is_live: false,
                 awaiting_approval: false,
                 label: None,

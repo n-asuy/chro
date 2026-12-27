@@ -3,6 +3,7 @@
 //! (desktop: components/markdown.tsx). Paths in code spans and links open once
 //! the desktop confirms they exist; a reply's images and Mermaid blocks are
 //! drawn by the screen that hosts the text (`ReplyHost`).
+mod table;
 use super::artifact::Kind;
 use super::colors::{alpha, ConversationColors};
 use super::find::{self, FindHighlight};
@@ -18,6 +19,8 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
+use table::Table;
 
 /// A text with its inline styles, as byte ranges of `text`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -98,11 +101,7 @@ pub enum Block {
         language: Option<String>,
         text: String,
     },
-    Table {
-        alignments: Vec<Alignment>,
-        header: Vec<Inline>,
-        rows: Vec<Vec<Inline>>,
-    },
+    Table(Arc<Table>),
     Rule,
 }
 
@@ -129,6 +128,13 @@ pub fn parse_with_artifacts(markdown: &str) -> (Vec<Block>, Vec<Option<Kind>>) {
     let mut content_end = 0;
     for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
         match &event {
+            Event::Start(Tag::TableCell) => {
+                // Preserve links, escaped pipes and style delimiters for copying, without
+                // taking the surrounding list or blockquote prefixes into the table.
+                if let Some(Frame::Table { table, .. }) = builder.frames.last_mut() {
+                    table.source.push(markdown[range].trim().to_owned());
+                }
+            }
             Event::Start(Tag::CodeBlock(_)) => content_end = range.start,
             Event::Text(_) if builder.code.is_some() => content_end = range.end,
             Event::End(TagEnd::CodeBlock) => {
@@ -163,9 +169,7 @@ enum Frame {
         blocks: Vec<Block>,
     },
     Table {
-        alignments: Vec<Alignment>,
-        header: Vec<Inline>,
-        rows: Vec<Vec<Inline>>,
+        table: Table,
         row: Vec<Inline>,
         in_head: bool,
     },
@@ -332,9 +336,10 @@ impl Builder {
             Tag::Table(alignments) => {
                 self.flush_paragraph();
                 self.frames.push(Frame::Table {
-                    alignments,
-                    header: Vec::new(),
-                    rows: Vec::new(),
+                    table: Table {
+                        alignments,
+                        ..Table::default()
+                    },
                     row: Vec::new(),
                     in_head: false,
                 });
@@ -401,47 +406,24 @@ impl Builder {
                     row.push(cell);
                 }
             }
-            TagEnd::TableHead => {
+            TagEnd::TableHead | TagEnd::TableRow => {
                 if let Some(Frame::Table {
-                    header,
+                    table,
                     row,
                     in_head,
-                    ..
-                }) = self.frames.last_mut()
-                {
-                    *header = std::mem::take(row);
-                    *in_head = false;
-                }
-            }
-            TagEnd::TableRow => {
-                if let Some(Frame::Table {
-                    rows,
-                    row,
-                    in_head,
-                    header,
-                    ..
                 }) = self.frames.last_mut()
                 {
                     if *in_head {
-                        *header = std::mem::take(row);
+                        table.header = std::mem::take(row);
+                        *in_head = false;
                     } else {
-                        rows.push(std::mem::take(row));
+                        table.rows.push(std::mem::take(row));
                     }
                 }
             }
             TagEnd::Table => {
-                if let Some(Frame::Table {
-                    alignments,
-                    header,
-                    rows,
-                    ..
-                }) = self.frames.pop()
-                {
-                    self.blocks().push(Block::Table {
-                        alignments,
-                        header,
-                        rows,
-                    });
+                if let Some(Frame::Table { table, .. }) = self.frames.pop() {
+                    self.blocks().push(Block::Table(Arc::new(table)));
                 }
             }
             TagEnd::Emphasis => self.style.emphasis = false,
@@ -501,16 +483,9 @@ impl Builder {
                     items,
                 }),
                 Some(Frame::Quote(blocks)) => self.blocks().push(Block::Quote(blocks)),
-                Some(Frame::Table {
-                    alignments,
-                    header,
-                    rows,
-                    ..
-                }) => self.blocks().push(Block::Table {
-                    alignments,
-                    header,
-                    rows,
-                }),
+                Some(Frame::Table { table, .. }) => {
+                    self.blocks().push(Block::Table(Arc::new(table)))
+                }
                 Some(Frame::Root(_)) | None => {}
             }
         }
@@ -562,6 +537,7 @@ pub trait ReplyHost {
 /// What a reply's text is shown with beyond its style.
 #[derive(Clone, Default)]
 pub struct Extras {
+    pub shell: Option<crate::shell::Shell>,
     pub host: Option<Rc<dyn ReplyHost>>,
     pub find: Option<FindHighlight>,
     /// The text is still being written: a code block it ends in is not whole yet.
@@ -617,10 +593,7 @@ pub fn text_nodes(blocks: &[Block]) -> Vec<String> {
                 Block::List { items, .. } => items.iter().for_each(|i| walk(nodes, &i.blocks)),
                 Block::Quote(inner) => walk(nodes, inner),
                 Block::Code { text, .. } => nodes.push(text.clone()),
-                Block::Table { header, rows, .. } => header
-                    .iter()
-                    .chain(rows.iter().flatten())
-                    .for_each(|c| inline(nodes, c)),
+                Block::Table(table) => table.cells().for_each(|c| inline(nodes, c)),
                 Block::Rule => {}
             }
         }
@@ -644,10 +617,7 @@ pub fn path_candidates(blocks: &[Block]) -> Vec<String> {
                 Block::Paragraph(text) | Block::Heading(_, text) => inline(found, text),
                 Block::List { items, .. } => items.iter().for_each(|i| walk(found, &i.blocks)),
                 Block::Quote(inner) => walk(found, inner),
-                Block::Table { header, rows, .. } => header
-                    .iter()
-                    .chain(rows.iter().flatten())
-                    .for_each(|c| inline(found, c)),
+                Block::Table(table) => table.cells().for_each(|c| inline(found, c)),
                 Block::Code { .. } | Block::Rule => {}
             }
         }
@@ -667,10 +637,9 @@ pub fn image_sources(blocks: &[Block]) -> Vec<String> {
                 }
                 Block::List { items, .. } => items.iter().for_each(|i| walk(found, &i.blocks)),
                 Block::Quote(inner) => walk(found, inner),
-                Block::Table { header, rows, .. } => found.extend(
-                    header
-                        .iter()
-                        .chain(rows.iter().flatten())
+                Block::Table(table) => found.extend(
+                    table
+                        .cells()
                         .flat_map(|c| c.images.iter().map(|i| i.source.clone())),
                 ),
                 Block::Code { .. } | Block::Rule => {}
@@ -801,9 +770,14 @@ impl Render<'_> {
     fn block(&self, id: &str, block: &Block, style: MarkdownStyle, cx: &App) -> AnyElement {
         let p = cx.palette();
         match block {
-            Block::Paragraph(inline) => {
-                self.text(id, inline, style, style.size, 400., style.color, false, cx)
-            }
+            Block::Paragraph(inline) => self.text(
+                id,
+                inline,
+                style,
+                TextStyle::new(style.size).line_height(1.625),
+                style.color,
+                cx,
+            ),
             Block::Heading(level, inline) => {
                 let size = [20., 18., 16., 16., 14., 14.][usize::from(*level).clamp(1, 6) - 1];
                 let color = if *level >= 4 {
@@ -811,9 +785,26 @@ impl Render<'_> {
                 } else {
                     style.color
                 };
+                // Small caps belong to level-six headings alone. Preserve byte
+                // ranges for links and highlights when the case mapping expands.
+                let mut heading;
+                let inline = if *level == 6 && inline.text.is_ascii() {
+                    heading = inline.clone();
+                    heading.text.make_ascii_uppercase();
+                    &heading
+                } else {
+                    inline
+                };
                 div()
                     .pt(px(if *level <= 2 { 6. } else { 2. }))
-                    .child(self.text(id, inline, style, size, 600., color, *level == 6, cx))
+                    .child(self.text(
+                        id,
+                        inline,
+                        style,
+                        TextStyle::new(size).weight(600.).line_height(1.625),
+                        color,
+                        cx,
+                    ))
                     .into_any_element()
             }
             Block::List {
@@ -897,11 +888,7 @@ impl Render<'_> {
                         .into_any_element(),
                 }
             }
-            Block::Table {
-                alignments,
-                header,
-                rows,
-            } => self.table(id, alignments, header, rows, style, cx),
+            Block::Table(table) => table.card(self, id, style, cx),
             Block::Rule => div()
                 .py(px(12.))
                 .child(div().h(px(1.)).bg(p.muted))
@@ -953,21 +940,18 @@ impl Render<'_> {
     }
 
     /// A text of the document; its images stand on lines of their own.
-    #[allow(clippy::too_many_arguments)]
     fn text(
         &self,
         id: &str,
         inline: &Inline,
         style: MarkdownStyle,
-        size: f32,
-        weight: f32,
+        face: TextStyle,
         color: Hsla,
-        uppercase: bool,
         cx: &App,
     ) -> AnyElement {
         let pieces = inline.pieces();
         if inline.images.is_empty() {
-            return self.words(id, inline, style, size, weight, color, uppercase, cx);
+            return self.words(id, inline, style, face, color, cx);
         }
         div()
             .flex()
@@ -981,16 +965,14 @@ impl Render<'_> {
                         &format!("{id}.{n}"),
                         &inline.slice(range),
                         style,
-                        size,
-                        weight,
+                        face,
                         color,
-                        uppercase,
                         cx,
                     ),
                     Piece::Images(images) => match &self.extras.host {
                         Some(host) => host.media(&format!("{id}.{n}"), &images, cx),
                         None => div()
-                            .text_style(TextStyle::new(size))
+                            .text_style(face)
                             .text_color(alpha(color, 0.8))
                             .children(images.iter().map(|image| div().child(image.alt.clone())))
                             .into_any_element(),
@@ -1002,18 +984,16 @@ impl Render<'_> {
 
     /// One run of words at `size` and `weight`: bold, slanted, struck, code,
     /// links and find matches as runs.
-    #[allow(clippy::too_many_arguments)]
     fn words(
         &self,
         id: &str,
         inline: &Inline,
         style: MarkdownStyle,
-        size: f32,
-        weight: f32,
+        face: TextStyle,
         color: Hsla,
-        uppercase: bool,
         cx: &App,
     ) -> AnyElement {
+        let weight = face.weight;
         let colors = ConversationColors::of(cx);
         let muted = cx.palette().muted;
         let host = self.extras.host.clone();
@@ -1067,16 +1047,7 @@ impl Render<'_> {
             }
         }
         layers.extend(self.find_highlights(&inline.text, cx));
-        let text = if uppercase {
-            let upper = inline.text.to_uppercase();
-            if upper.len() == inline.text.len() {
-                upper
-            } else {
-                inline.text.clone()
-            }
-        } else {
-            inline.text.clone()
-        };
+        let text = inline.text.clone();
         let highlights = flatten(&layers, text.len());
         let mono: Vec<(Range<usize>, SharedString)> = inline
             .spans
@@ -1108,80 +1079,10 @@ impl Render<'_> {
         div()
             .w_full()
             .min_w_0()
-            .text_style(TextStyle::new(size).weight(weight).line_height(1.625))
+            .text_style(face)
             .text_color(color)
             .when(style.oblique, |d| d.italic())
             .child(body)
-            .into_any_element()
-    }
-
-    /// Columns share the width at hand; the header in small muted caps.
-    fn table(
-        &self,
-        id: &str,
-        alignments: &[Alignment],
-        header: &[Inline],
-        rows: &[Vec<Inline>],
-        style: MarkdownStyle,
-        cx: &App,
-    ) -> AnyElement {
-        let p = cx.palette().clone();
-        let cell = |n: usize,
-                    cell: &Inline,
-                    size: f32,
-                    weight: f32,
-                    color: Hsla,
-                    at: &str,
-                    upper: bool| {
-            let alignment = alignments.get(n).copied().unwrap_or(Alignment::None);
-            let inner = self.text(
-                &format!("{id}.{at}.{n}"),
-                cell,
-                style,
-                size,
-                weight,
-                color,
-                upper,
-                cx,
-            );
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(8.))
-                .py(px(6.))
-                .flex()
-                .when(alignment == Alignment::Center, |d| d.justify_center())
-                .when(alignment == Alignment::Right, |d| d.justify_end())
-                .child(inner)
-        };
-        let header_row = div()
-            .flex()
-            .flex_row()
-            .border_b_1()
-            .border_color(p.border)
-            .children(
-                header
-                    .iter()
-                    .enumerate()
-                    .map(|(n, c)| cell(n, c, 12., 600., p.t300, "h", true)),
-            );
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(header_row)
-            .children(rows.iter().enumerate().map(|(r, row)| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .border_b_1()
-                    .border_color(alpha(p.border, 0.6))
-                    .children(
-                        row.iter()
-                            .enumerate()
-                            .map(|(n, c)| cell(n, c, 14., 400., p.fg, &format!("r{r}"), false)),
-                    )
-            }))
             .into_any_element()
     }
 }
@@ -1332,16 +1233,11 @@ mod tests {
                 text: "fn main() {}".into()
             }
         );
-        let Block::Table {
-            header,
-            rows,
-            alignments,
-        } = &blocks[5]
-        else {
+        let Block::Table(table) = &blocks[5] else {
             panic!()
         };
-        assert_eq!((header.len(), rows.len()), (2, 1));
-        assert_eq!(alignments[1], Alignment::Right);
+        assert_eq!((table.header.len(), table.rows.len()), (2, 1));
+        assert_eq!(table.alignments[1], Alignment::Right);
         assert_eq!(blocks[6], Block::Rule);
     }
 

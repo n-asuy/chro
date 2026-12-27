@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.81
+
+- Desktop and iPhone conversations now render agent plan updates as clean cards with normalized completion states, collapse consecutive file reads and searches into a single expandable summary line, show changed line counts beside edited file pills, keep a live step progress indicator above the composer, and retain the final plan card when finished work folds
+- Desktop sessions that drive a browser now summarize operations in a single live capture card, keep a browsable step filmstrip in the right dock's **Browser** tab with pause-on-inspect, and hide screenshots while manual login or verification is in progress
+- On iPhone, Markdown table cards size columns to fit their contents and scroll horizontally. Copy a table as Markdown or TSV, or expand it to keep the header and first column in view
+- The iPhone **Search** tab now offers four scopes (All, Sessions, Needs you, and Files), a project filter, and search history. Results highlight matches in summaries, notes, and branch names. You can also filter sessions at the top of the **Sessions** list
+- Desktop conversations now render `svg` code blocks in preview cards and automatically preview `.svg` files when a reply includes their paths
+- Click the magnifying glass next to **Projects** in the desktop sidebar to show or hide an inline filter for projects and sessions
+
 ## 0.1.80
 
 - Added a camera button beside the microphone in the desktop composer to hide the main window and open a floating focus bar over the app you are looking at

@@ -2,7 +2,7 @@
 use super::*;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-fn options() -> Options {
+pub(super) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -490,6 +490,14 @@ pub(super) fn blocks(
             Tag::Table(_) => blocks.push(ConversationMarkdownBlock::Table(indices())),
             Tag::CodeBlock(kind) => {
                 let language = match kind {
+                    // GFM also emits End(CodeBlock) at EOF. Do not promote a
+                    // streaming SVG to a diagram until its real fence arrives.
+                    CodeBlockKind::Fenced(language)
+                        if language.eq_ignore_ascii_case("svg")
+                            && !svg_preview::closed_fence(source) =>
+                    {
+                        String::new()
+                    }
                     CodeBlockKind::Fenced(language) => language.to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };

@@ -5,6 +5,7 @@ use super::super::*;
 #[derive(Default)]
 pub(in crate::shell) struct ConversationModel {
     inner: chat_view::ConversationModel<ConversationStreamState>,
+    pub(super) journals: HashMap<TaskId, super::captures::Journal>,
     images_by_task: HashMap<TaskId, HashSet<String>>,
     images: HashSet<String>,
 }
@@ -20,11 +21,20 @@ impl std::ops::Deref for ConversationModel {
 impl ConversationModel {
     pub(in crate::shell) fn apply_feed(
         &mut self,
-        entries: HashMap<TaskId, Arc<Vec<backend_protocol::DisplayEntry>>>,
+        mut entries: HashMap<TaskId, Arc<Vec<backend_protocol::DisplayEntry>>>,
         streams: crate::services::MapDelta<TaskId, ConversationStreamState>,
-    ) {
+    ) -> Vec<TaskId> {
+        let mut dirty = Vec::new();
         let mut changed = false;
-        for (task, entries) in &entries {
+        for (task, entries) in &mut entries {
+            if self.journals.contains_key(task) || entries.iter().any(super::captures::is_browser) {
+                let journal = self.journals.entry(*task).or_default();
+                let state = journal.privacy_state();
+                journal.update(entries, self.inner.entries(*task));
+                if journal.privacy_state() != state {
+                    dirty.push(*task)
+                }
+            }
             let images = image_paths(entries);
             if self.images_by_task.get(task) != Some(&images) {
                 self.images_by_task.insert(*task, images);
@@ -40,6 +50,7 @@ impl ConversationModel {
         if changed {
             self.images = self.images_by_task.values().flatten().cloned().collect();
         }
+        dirty
     }
 
     /// Drops the transcripts, and their images, of tasks the feed released.
@@ -48,6 +59,11 @@ impl ConversationModel {
             return;
         }
         self.inner.forget(tasks);
+        for task in tasks {
+            if let Some(journal) = self.journals.get_mut(task) {
+                journal.release()
+            }
+        }
         let previous_tasks = self.images_by_task.len();
         self.images_by_task.retain(|task, _| !tasks.contains(task));
         if self.images_by_task.len() != previous_tasks {

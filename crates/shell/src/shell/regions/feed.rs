@@ -256,6 +256,15 @@ impl ChroShell {
         }
         let conversations =
             !feed.conversation_entries.is_empty() || !feed.conversation_streams.is_empty();
+        if self.capture_panel_open
+            && self
+                .active_surface_tab()
+                .and_then(|tab| self.task_id_for_tab(tab.id))
+                .as_ref()
+                .is_some_and(conversation)
+        {
+            change.regions.insert(Region::RightDock);
+        }
         if self.is_edge() && (conversations || change.all) {
             change.regions.insert(Region::Edge);
         }

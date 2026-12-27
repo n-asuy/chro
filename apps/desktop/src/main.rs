@@ -377,6 +377,21 @@ fn main() {
         }
 
         ::shell::activation::app(cx);
+
+        // Deterministic E2E hook for the Screen Recording drag-and-drop guide.
+        // Inert in normal runs.
+        #[cfg(target_os = "macos")]
+        if host::perf_reports::env_flag_enabled("CHRO_E2E_PRIVACY_GUIDE") {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = cx.update(|cx| {
+                    host::privacy_guide::open(host::privacy_guide::PrivacyPane::ScreenRecording, cx)
+                });
+            })
+            .detach();
+        }
     });
 }
 

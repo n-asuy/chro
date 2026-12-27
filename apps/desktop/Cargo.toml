@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.80"
+version = "0.1.81"
 description = "Chro is an AI-powered productivity desktop application."
 edition.workspace = true
 license.workspace = true
@@ -137,8 +137,8 @@ tar = "0.4"
 dispatch = "0.2"
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSBundle", "NSKeyValueCoding", "NSLocale", "NSString", "NSTimeZone", "NSUserNotification", "NSValue"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "NSBitmapImageRep", "NSImageRep", "NSScreen", "NSWindow", "NSResponder", "NSEvent", "NSGraphics", "NSImage", "NSSound", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSKeyValueCoding", "NSLocale", "NSObject", "NSString", "NSTimeZone", "NSURL", "NSUserNotification", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "NSApplication", "NSBitmapImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImageRep", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSResponder", "NSEvent", "NSGraphics", "NSImage", "NSSound", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "SCShareableContent", "SCScreenshotManager", "SCStream"] }

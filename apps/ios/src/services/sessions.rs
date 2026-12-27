@@ -84,6 +84,22 @@ impl SessionSummary {
     /// The desktop's fallback for a session the agent has not titled yet.
     pub const UNTITLED: &'static str = "Unconfirmed Session";
 
+    /// Lower tiers appear first. The same fields are matched on windowless hosts.
+    pub(crate) fn search_rank(&self, needle: &regex::Regex, project: &str) -> Option<u8> {
+        if let Some(hit) = self.title.as_deref().and_then(|t| needle.find(t)) {
+            return Some(u8::from(hit.start() != 0));
+        }
+        if self.summary.as_deref().is_some_and(|s| needle.is_match(s))
+            || self.note.as_deref().is_some_and(|s| needle.is_match(s))
+        {
+            return Some(2);
+        }
+        if self.branch.as_deref().is_some_and(|s| needle.is_match(s)) {
+            return Some(3);
+        }
+        needle.is_match(project).then_some(4)
+    }
+
     pub fn has_title(&self) -> bool {
         self.title.as_deref().is_some_and(|t| !t.is_empty())
     }
@@ -94,6 +110,18 @@ impl SessionSummary {
             _ => Self::UNTITLED,
         }
     }
+}
+
+/// A literal search. Match offsets always refer to the original UTF-8 string.
+pub(crate) fn search_pattern(query: &str) -> Option<regex::Regex> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+        .ok()
 }
 
 pub fn short_id(id: &str) -> String {
@@ -604,9 +632,34 @@ impl SessionsService {
         Ok(())
     }
 
-    /// Live sessions of any project whose title or project name contains
-    /// `query`, newest first. The host holds every session and searches; a
-    /// host without the window sent every task, so the phone searches those.
+    async fn local_matches(
+        &self,
+        query: &str,
+        archived: bool,
+        project: Option<&str>,
+    ) -> Result<Vec<TaskRow>, ApiError> {
+        let pattern = search_pattern(query);
+        let agent = self.feed.lock().unwrap().profile_agent.clone();
+        let rows = self.current_rows().await?;
+        let projects = self.projects.rows();
+        let names: HashMap<_, _> = projects.iter().map(|p| (&p.id, p.name.as_str())).collect();
+        let mut matches: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                row.is_archived() == archived
+                    && project.is_none_or(|id| row.project_id == id)
+                    && (query.trim().is_empty()
+                        || pattern.as_ref().is_some_and(|needle| {
+                            let name = names.get(&row.project_id).copied().unwrap_or_default();
+                            row.summary(&agent).search_rank(needle, name).is_some()
+                        }))
+            })
+            .collect();
+        matches.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        Ok(matches)
+    }
+
+    /// Live matches, newest first. Page through the host's window before ranking.
     pub async fn search(&self, query: &str) -> Result<Vec<SessionSummary>, ApiError> {
         let needle = query.trim();
         if needle.is_empty() {
@@ -614,41 +667,41 @@ impl SessionsService {
         }
         let agent = self.feed.lock().unwrap().profile_agent.clone();
         if !self.windowed() {
-            let lowered = needle.to_lowercase();
-            let names: HashMap<String, String> = self
-                .projects
-                .rows()
-                .iter()
-                .map(|r| (r.id.clone(), r.name.to_lowercase()))
-                .collect();
-            let mut rows: Vec<TaskRow> = self
-                .current_rows()
+            return Ok(self
+                .local_matches(needle, false, None)
                 .await?
-                .into_iter()
-                .filter(|r| {
-                    !r.is_archived()
-                        && (r.title.to_lowercase().contains(&lowered)
-                            || names
-                                .get(&r.project_id)
-                                .is_some_and(|n| n.contains(&lowered)))
-                })
-                .collect();
-            rows.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-            return Ok(rows.iter().map(|r| r.summary(&agent)).collect());
+                .iter()
+                .map(|r| r.summary(&agent))
+                .collect());
         }
-        let result = self
-            .page(&[("q", needle.to_owned()), ("limit", "200".to_owned())])
-            .await?;
-        let rows: Vec<(Value, TaskRow)> = result
-            .sessions
-            .into_iter()
-            .filter_map(|v| TaskRow::decode(&v).map(|r| (v, r)))
-            .collect();
-        self.feed.lock().unwrap().searched = rows
-            .iter()
-            .map(|(value, row)| (row.id.clone(), value.clone()))
-            .collect();
-        Ok(rows.iter().map(|(_, r)| r.summary(&agent)).collect())
+        let mut offset = 0;
+        let mut found = Vec::new();
+        let mut searched = HashMap::new();
+        loop {
+            let page = self
+                .page(&[
+                    ("q", needle.to_owned()),
+                    ("limit", "200".to_owned()),
+                    ("offset", offset.to_string()),
+                ])
+                .await?;
+            if page.sessions.is_empty() {
+                break;
+            }
+            offset += page.sessions.len();
+            for value in page.sessions {
+                if let Some(row) = TaskRow::decode(&value) {
+                    if searched.insert(row.id.clone(), value).is_none() {
+                        found.push(row.summary(&agent));
+                    }
+                }
+            }
+            if offset >= page.total {
+                break;
+            }
+        }
+        self.feed.lock().unwrap().searched = searched;
+        Ok(found)
     }
 
     /// Holds a session the window does not (a search result, a pin made
@@ -657,10 +710,10 @@ impl SessionsService {
         self.detached().hold(session_ids).await
     }
 
-    /// A page of the project's archive whose titles contain `query`, newest first.
+    /// A page of the archive, optionally scoped to a project, newest first.
     pub async fn archived(
         &self,
-        project_id: &str,
+        project_id: Option<&str>,
         query: &str,
         offset: usize,
     ) -> Result<ArchivedPage, ApiError> {
@@ -671,18 +724,7 @@ impl SessionsService {
             archived_at: row.updated_at,
         };
         if !self.windowed() {
-            let lowered = needle.to_lowercase();
-            let mut matching: Vec<TaskRow> = self
-                .current_rows()
-                .await?
-                .into_iter()
-                .filter(|r| {
-                    r.is_archived()
-                        && r.project_id == project_id
-                        && (lowered.is_empty() || r.title.to_lowercase().contains(&lowered))
-                })
-                .collect();
-            matching.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+            let matching = self.local_matches(needle, true, project_id).await?;
             return Ok(ArchivedPage {
                 total: matching.len(),
                 sessions: matching
@@ -694,11 +736,13 @@ impl SessionsService {
             });
         }
         let mut query = vec![
-            ("project_id", project_id.to_owned()),
             ("archived", "true".to_owned()),
             ("offset", offset.to_string()),
             ("limit", ArchivedPage::SIZE.to_string()),
         ];
+        if let Some(id) = project_id {
+            query.push(("project_id", id.to_owned()));
+        }
         if !needle.is_empty() {
             query.push(("q", needle.to_owned()));
         }
@@ -1358,12 +1402,16 @@ mod tests {
         assert_eq!(subscribe.params["stream"], ALL_TASKS_STREAM);
         let mut archived = task("a1", "p1", "Old work", "2026-11-01T00:00:00Z");
         archived["status"] = json!(ARCHIVED_STATUS);
+        let mut details = task("s2", "p2", "Unrelated", "2026-12-02T00:00:00Z");
+        details["last_summary"] = json!("請求書 PDF");
+        details["note"] = json!("a.b");
+        details["branch"] = json!("feature/OAuth");
         push_patch(
             &desk,
             &subscribe,
             json!([{"op": "replace", "path": "/tasks", "value": {
                 "s1": task("s1", "p1", "Checkout flow", "2026-12-03T00:00:00Z"),
-                "s2": task("s2", "p2", "Unrelated", "2026-12-02T00:00:00Z"),
+                "s2": details,
                 "a1": archived,
             }}]),
         );
@@ -1380,7 +1428,12 @@ mod tests {
         // By title, or by project name.
         assert_eq!(sessions.search("checkout").await.unwrap().len(), 1);
         assert_eq!(sessions.search("shop").await.unwrap()[0].id, "s1");
-        let page = sessions.archived("p1", "", 0).await.unwrap();
+        for term in ["請求書", "a.b", "oauth"] {
+            assert_eq!(sessions.search(term).await.unwrap()[0].id, "s2");
+        }
+        assert!(sessions.search("a*b").await.unwrap().is_empty());
+        assert_eq!(sessions.archived(None, "shop", 0).await.unwrap().total, 1);
+        let page = sessions.archived(Some("p1"), "", 0).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.sessions[0].session.id, "a1");
         sessions.client.link().stop();

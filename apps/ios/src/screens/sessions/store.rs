@@ -37,6 +37,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct WorkspaceServices {
     pub ui: UiStateService,
+    pub files: crate::services::files::FilesService,
     pub projects: ProjectsService,
     pub composer: ComposerService,
     pub sessions: SessionsService,
@@ -45,6 +46,9 @@ pub struct WorkspaceServices {
 
 impl WorkspaceServices {
     pub fn new(client: Client) -> Self {
+        let files = crate::services::files::FilesService::new(
+            crate::services::checkout::PanelCalls::new(client.clone()),
+        );
         let ui = UiStateService::new(client.clone());
         let projects = ProjectsService::new(client.clone(), ui.clone());
         let composer = ComposerService::new(client.clone(), projects.clone());
@@ -56,6 +60,7 @@ impl WorkspaceServices {
         );
         let onboarding = OnboardingService::new(client, ui.clone(), sessions.clone());
         Self {
+            files,
             ui,
             projects,
             composer,
@@ -88,6 +93,7 @@ pub struct Workspace {
     navigator: Option<WeakEntity<Navigator>>,
     /// The root tab shown under the pushed screens.
     tab: Tab,
+    pub(super) pending_search: Option<String>,
     screens: Option<Screens>,
     sessions: SessionsSnapshot,
     ui: UiSnapshot,
@@ -187,6 +193,7 @@ impl Workspace {
             run_notifier: cx.new(|cx| RunNotifier::new(conversation, cx)),
             navigator: None,
             tab: Tab::default(),
+            pending_search: None,
             screens: None,
             focused_session_id: None,
             collapsed_projects: HashSet::new(),
@@ -424,6 +431,18 @@ impl Workspace {
             return Some(SessionListSection::Chats.title().to_owned());
         }
         self.project(project_id).map(|p| p.name.clone())
+    }
+
+    /// Search also returns sessions outside open and recent projects.
+    pub(super) fn search_project(&self, id: &str) -> String {
+        self.project_name(id)
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.name.clone())
+            })
+            .unwrap_or_default()
     }
 
     pub fn is_pinned(&self, id: &str) -> bool {

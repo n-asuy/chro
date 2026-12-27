@@ -4,5 +4,6 @@ pub mod layout;
 pub mod list;
 pub mod palette;
 pub mod removal;
+mod search;
 pub mod sheets;
 pub mod store;

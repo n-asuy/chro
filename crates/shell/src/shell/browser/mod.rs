@@ -229,7 +229,7 @@ impl ChroShell {
     pub(super) fn browser_content(&self, tab_id: TabId, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = self.browser_sessions.get(&tab_id) else {
             return self.resource_empty_state(
-                "Browser",
+                self.text(T::CaptureBrowser),
                 "Starting browser…",
                 "The native browser session is being prepared.",
             );

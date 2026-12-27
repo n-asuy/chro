@@ -208,7 +208,7 @@ impl Render for OpenProjectSheet {
 /// The host searches and sends them a page at a time; the next page loads at the end.
 pub struct ArchiveSheet {
     workspace: WeakEntity<Workspace>,
-    project_id: String,
+    project_id: Option<String>,
     input: Entity<TextInput>,
     query: String,
     archived: Vec<ArchivedSession>,
@@ -220,12 +220,25 @@ pub struct ArchiveSheet {
 
 impl ArchiveSheet {
     pub fn view(workspace: WeakEntity<Workspace>, project_id: String, cx: &mut App) -> AnyView {
+        Self::search(workspace, Some(project_id), String::new(), cx)
+    }
+
+    pub(super) fn search(
+        workspace: WeakEntity<Workspace>,
+        project_id: Option<String>,
+        query: String,
+        cx: &mut App,
+    ) -> AnyView {
         let input = TextInput::build(cx, "Search...");
+        input.update(cx, |input, cx| input.set_content(query.clone(), cx));
         input.update(cx, |input, _| input.set_bare(true));
         cx.new(|cx| {
             cx.observe(&input, |this: &mut Self, input, cx| {
                 let query = input.read(cx).content().trim().to_owned();
                 if query != this.query {
+                    this.paging = None;
+                    this.archived.clear();
+                    this.total = 0;
                     this.query = query;
                     this.load(true, cx);
                 }
@@ -238,7 +251,7 @@ impl ArchiveSheet {
                 workspace,
                 project_id,
                 input,
-                query: String::new(),
+                query,
                 archived: Vec::new(),
                 total: 0,
                 load: None,
@@ -263,7 +276,7 @@ impl ArchiveSheet {
                     .timer(Duration::from_millis(150))
                     .await;
             }
-            let Ok(page) = sessions.archived(&project, &query, 0).await else {
+            let Ok(page) = sessions.archived(project.as_deref(), &query, 0).await else {
                 return;
             };
             this.update(cx, |this, cx| {
@@ -289,7 +302,7 @@ impl ArchiveSheet {
             self.archived.len(),
         );
         self.paging = Some(cx.spawn(async move |this, cx| {
-            let page = sessions.archived(&project, &query, offset).await;
+            let page = sessions.archived(project.as_deref(), &query, offset).await;
             this.update(cx, |this, cx| {
                 this.paging = None;
                 if let Ok(page) = page {

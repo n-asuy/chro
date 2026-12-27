@@ -3844,21 +3844,27 @@ impl ChroShell {
             );
             let panels = [
                 (
-                    RightDockPanel::FileTree,
+                    Some(RightDockPanel::FileTree),
                     self.text(T::FilesPanelTitle),
                     "file-tree",
                 ),
                 (
-                    RightDockPanel::Search,
+                    Some(RightDockPanel::Search),
                     self.text(T::SearchFilesPlaceholder),
                     "search",
                 ),
                 (
-                    RightDockPanel::SourceControl,
+                    Some(RightDockPanel::SourceControl),
                     self.text(T::SourceControl),
                     "source-control",
                 ),
+                (None, self.text(T::CaptureBrowser), "browser"),
             ];
+            let selected_panel = if self.capture_panel_open {
+                None
+            } else {
+                self.workspace.chrome.right_dock.active_panel
+            };
             let tabs = tree.add_container(
                 dock,
                 "workspace.right-dock.tabs",
@@ -3881,7 +3887,7 @@ impl ChroShell {
                         30.0,
                     ),
                     NodeState {
-                        selected: self.workspace.chrome.right_dock.active_panel == Some(panel),
+                        selected: selected_panel == panel,
                         ..NodeState::default()
                     },
                     &[Action::Click, Action::Focus],
@@ -3893,7 +3899,7 @@ impl ChroShell {
                     tree.set_focus(&key);
                 }
             }
-            if self.workspace.chrome.right_dock.active_panel == Some(RightDockPanel::Search) {
+            if selected_panel == Some(RightDockPanel::Search) {
                 let value = self.file_search_input.read(cx).content().to_string();
                 let search_key = "workspace.right-dock.search-input";
                 tree.add_text_input(
@@ -3915,7 +3921,7 @@ impl ChroShell {
                     tree.set_focus(search_key);
                 }
             }
-            match self.workspace.chrome.right_dock.active_panel {
+            match selected_panel {
                 Some(RightDockPanel::FileTree) => self.append_painted_accessibility(
                     &mut tree,
                     dock,
@@ -4153,6 +4159,7 @@ impl ChroShell {
                 "right-panel:file-tree",
                 "right-panel:search",
                 "right-panel:source-control",
+                "right-panel:browser",
             ]
             .iter()
             .position(|control| *control == event.control)
@@ -4288,6 +4295,7 @@ impl ChroShell {
                     }
                 }
             }
+            "right-panel:browser" if click => self.open_captures(cx),
             "right-panel:file-tree" if click => {
                 self.select_right_panel(RightDockPanel::FileTree, window, cx)
             }

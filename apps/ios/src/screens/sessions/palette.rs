@@ -1,373 +1,867 @@
-//! "Where would you like to go?": the Search tab, from the desktop's quick
-//! switcher (command-palette.tsx, palette-navigation.ts). Browsing lists commands, sessions that need the
-//! user, then a short recency list. Searching ranks commands, projects and
-//! sessions: a title prefix beats a title substring beats a project-name-only
-//! match.
-use super::layout::{relative_time, LeadingMarker, RunState, StatusMarker};
+//! Search across live sessions, open projects and files in one checkout.
+use super::search::{self, action, highlighted, line, marked, Attention, Hit, Row, Scope};
+use super::sheets::ArchiveSheet;
 use super::store::{self, Workspace};
+use crate::services::files::{file_name, parent, search_input, FileSearchResults, FileSearchSort};
 use crate::services::projects::ProjectSummary;
-use crate::services::sessions::SessionSummary;
+use crate::services::sessions::{search_pattern, SessionSummary};
 use crate::shell::tabs::covered_bottom;
-use crate::shell::Route;
+use crate::shell::{FileLocation, PanelRoute, Route};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
-use crate::ui::menu::NATURAL_LINE_HEIGHT;
-use crate::ui::menu::{self, MenuChoice, MenuRow};
+use crate::ui::menu::{self, MenuChoice, NATURAL_LINE_HEIGHT};
+use crate::ui::search_field::bare_input;
+use crate::ui::segmented::{segmented, Segment};
 use crate::ui::text_input::TextInput;
-use crate::ui::{glyphs, icon, nav_bar};
-use chrono::{DateTime, Utc};
-use domain_rules::palette::{
-    rank_palette, Attention, PaletteEntry, PaletteSectionId, PaletteSessionKey,
-};
+use crate::ui::{icon, nav_bar, sheet_header, sheet_menu};
 use gpui::{
-    div, prelude::*, px, AnyElement, AnyView, App, Context, ElementId, Entity, IntoElement, Task,
-    WeakEntity, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, ScrollHandle, Task, WeakEntity,
+    Window,
 };
-use std::collections::HashMap;
+use regex::Regex;
+use std::collections::HashSet;
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PaletteItem {
-    NewChat,
-    Session(Box<SessionSummary>, Option<Attention>),
-    Project(String),
-}
+// The workspace root still imports this factory by its original name.
+pub use SearchScreen as SearchPalette;
+const HISTORY: &str = "chro.mobile-search-history.v1";
 
-/// en.ts paletteSection* headings.
-pub fn section_title(id: PaletteSectionId) -> &'static str {
-    match id {
-        PaletteSectionId::Commands => "Commands",
-        PaletteSectionId::Attention => "Needs attention",
-        PaletteSectionId::Recent => "Recent",
-        PaletteSectionId::Projects => "Projects",
-        PaletteSectionId::Sessions => "Sessions",
-    }
-}
-
-pub const NEW_CHAT: &str = "New chat";
-
-fn flag(session: &SessionSummary, last_viewed_at: Option<DateTime<Utc>>) -> Option<Attention> {
-    if RunState::of(session) == RunState::NeedsInput {
-        return Some(Attention::NeedsInput);
-    }
-    (StatusMarker::derive(session, last_viewed_at, false) == Some(StatusMarker::FailedUnread))
-        .then_some(Attention::Failed)
-}
-
-/// `sessions`: non-archived, most recent first. `projects`: selectable (no scratch).
-pub fn sections(
-    query: &str,
-    sessions: &[SessionSummary],
-    projects: &[ProjectSummary],
-    project_name: impl Fn(&str) -> Option<String>,
-    viewed_at: &HashMap<String, DateTime<Utc>>,
-) -> Vec<(PaletteSectionId, Vec<PaletteItem>)> {
-    let flags: Vec<Option<Attention>> = sessions
-        .iter()
-        .map(|s| flag(s, viewed_at.get(&s.id).copied()))
-        .collect();
-    let titles: Vec<String> = sessions
-        .iter()
-        .map(|s| s.title.clone().unwrap_or_default())
-        .collect();
-    let project_names: Vec<Option<String>> = sessions
-        .iter()
-        .map(|s| project_name(&s.project_id))
-        .collect();
-    let keys: Vec<PaletteSessionKey<'_>> = (0..sessions.len())
-        .map(|index| PaletteSessionKey {
-            title: &titles[index],
-            project_name: project_names[index].as_deref(),
-            attention: flags[index],
-        })
-        .collect();
-    let project_labels: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-    rank_palette(query, &[NEW_CHAT], &project_labels, &keys)
-        .into_iter()
-        .map(|section| {
-            let items = section
-                .entries
-                .into_iter()
-                .map(|entry| match entry {
-                    PaletteEntry::Command(_) => PaletteItem::NewChat,
-                    PaletteEntry::Project(index) => {
-                        PaletteItem::Project(projects[index].id.clone())
-                    }
-                    PaletteEntry::Session(index) => {
-                        PaletteItem::Session(Box::new(sessions[index].clone()), flags[index])
-                    }
-                })
-                .collect();
-            (section.id, items)
-        })
-        .collect()
-}
-
-/// Held and found sessions, once each, newest first.
-pub fn merged(held: &[SessionSummary], found: &[SessionSummary]) -> Vec<SessionSummary> {
-    let mut by_id: HashMap<String, SessionSummary> = HashMap::new();
-    for session in found.iter().chain(held) {
-        by_id.insert(session.id.clone(), session.clone());
-    }
-    let mut all: Vec<SessionSummary> = by_id.into_values().collect();
-    all.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-    all
-}
-
-/// What a row shows besides its item: the project name, the session's marker.
-#[derive(Default)]
-struct Shown {
-    name: String,
-    marker: Option<LeadingMarker>,
-}
-
-pub struct SearchPalette {
+pub struct SearchScreen {
     workspace: WeakEntity<Workspace>,
     input: Entity<TextInput>,
     query: String,
-    /// The host's matches for `query` (it holds sessions the phone does not).
+    pattern: Option<Regex>,
+    scope: Scope,
+    project: Option<String>,
+    history: Vec<String>,
     found: Vec<SessionSummary>,
     search: Option<Task<()>>,
+    session_error: bool,
+    file_project: Option<String>,
+    files: FileSearchResults,
+    file_search: Option<Task<()>>,
+    file_error: bool,
+    expanded: HashSet<String>,
+    scroll: ScrollHandle,
 }
 
-impl SearchPalette {
+// Allow a multi-line explanation to wrap within the phone's margins.
+fn hint(text: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
+    div()
+        .w_full()
+        .px(px(16.))
+        .py(px(12.))
+        .text_center()
+        .text_style(crate::ui::text::HINT)
+        .text_color(cx.palette().t300)
+        .child(
+            div()
+                .w_full()
+                .line_clamp(3)
+                .overflow_hidden()
+                .child(text.into()),
+        )
+}
+
+fn projects(w: &Workspace) -> impl Iterator<Item = &ProjectSummary> {
+    w.projects()
+        .open_projects
+        .iter()
+        .filter(|p| !w.is_scratch(&p.id))
+}
+
+fn default_project(w: &Workspace) -> Option<&ProjectSummary> {
+    w.projects()
+        .recents
+        .iter()
+        .find_map(|recent| projects(w).find(|p| p.id == recent.id))
+        .or_else(|| projects(w).next())
+}
+
+impl SearchScreen {
     pub fn view(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) -> AnyView {
-        let input = menu::search_input("Where would you like to go?", window, cx, false);
-        cx.new(|cx| {
-            cx.observe(&input, |this: &mut Self, input, cx| {
-                let query = input.read(cx).content().to_owned();
-                if query != this.query {
+        let input = bare_input("Search sessions and files", cx);
+        cx.new(|cx: &mut Context<Self>| {
+            let screen = cx.weak_entity();
+            input.update(cx, |i, _| {
+                i.set_on_submit(move |query, window, cx| {
+                    window.blur(cx);
+                    screen
+                        .update(cx, |this, cx| {
+                            this.remember(query, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                })
+            });
+            let focus = input.read(cx).focus_handle();
+            cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+            cx.observe(&input, |this, input, cx| {
+                let query = input.read(cx).content().trim().to_owned();
+                if this.query != query {
                     this.query = query;
-                    this.schedule_search(cx);
+                    this.pattern = search_pattern(&this.query);
+                    this.refresh(cx);
                 }
                 cx.notify();
             })
             .detach();
-            if let Some(workspace) = workspace.upgrade() {
-                cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            let mut history = Vec::new();
+            if let Some(w) = workspace.upgrade() {
+                history = w
+                    .read(cx)
+                    .system
+                    .as_ref()
+                    .and_then(|s| s.defaults.string(HISTORY))
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                cx.observe(&w, |this, w, cx| {
+                    this.sync_workspace(&w, cx);
+                    cx.notify();
+                })
+                .detach();
             }
-            Self {
+            let mut view = Self {
                 workspace,
                 input,
                 query: String::new(),
+                pattern: None,
+                scope: Scope::All,
+                project: None,
+                history,
                 found: Vec::new(),
                 search: None,
+                session_error: false,
+                file_project: None,
+                files: Default::default(),
+                file_search: None,
+                file_error: false,
+                expanded: HashSet::new(),
+                scroll: ScrollHandle::new(),
+            };
+            if let Some(w) = view.workspace.upgrade() {
+                view.sync_workspace(&w, cx);
             }
+            view
         })
         .into()
     }
 
-    fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let needle = self.query.trim().to_owned();
-        if needle.is_empty() {
-            self.found.clear();
-            self.search = None;
+    fn sync_workspace(&mut self, w: &Entity<Workspace>, cx: &mut Context<Self>) {
+        if let Some(query) = w.update(cx, |w, _| w.pending_search.take()) {
+            self.scope = Scope::All;
+            self.project = None;
+            self.input
+                .update(cx, |i, cx| i.set_content(query.clone(), cx));
+            self.pattern = search_pattern(&query);
+            self.query = query;
+            self.refresh(cx);
             return;
         }
-        let workspace = self.workspace.clone();
-        self.search = Some(cx.spawn(async move |this, cx| {
-            // Settle on the typed text before asking the host.
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
-            let Ok(task) = workspace.update(cx, |w, cx| w.search(needle, cx)) else {
-                return;
-            };
-            let found = task.await;
-            this.update(cx, |this, cx| {
-                this.found = found;
-                cx.notify();
-            })
-            .ok();
-        }));
+        let w = w.read(cx);
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|id| !projects(w).any(|p| p.id == *id))
+        {
+            self.project = None;
+        }
+        if self.file_project != self.file_target(w) {
+            self.refresh(cx);
+        }
     }
 
-    fn row(
+    fn file_target(&self, w: &Workspace) -> Option<String> {
+        self.scope
+            .files()
+            .then(|| {
+                self.project
+                    .clone()
+                    .or_else(|| default_project(w).map(|p| p.id.clone()))
+            })
+            .flatten()
+    }
+
+    fn save(&self, cx: &App) {
+        if let Some(w) = self.workspace.upgrade() {
+            if let Some(system) = &w.read(cx).system {
+                let value = (!self.history.is_empty())
+                    .then(|| serde_json::to_string(&self.history).ok())
+                    .flatten();
+                system.defaults.set_string(HISTORY, value.as_deref());
+            }
+        }
+    }
+
+    fn remember(&mut self, query: &str, cx: &App) {
+        self.history = search_input::push_history(query, &self.history);
+        self.save(cx);
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut App) {
+        window.blur(cx);
+        self.history = search_input::push_history(&self.query, &self.history);
+        self.save(cx);
+    }
+
+    fn select(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        self.scope = scope;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.upgrade() else {
+            return;
+        };
+        let w = w.read(cx);
+        self.scroll.set_offset(Default::default());
+        // Dropping each GPUI task cancels its old debounce or pending reply.
+        self.search = None;
+        self.file_search = None;
+        self.found.clear();
+        self.files = Default::default();
+        self.expanded.clear();
+        self.session_error = false;
+        self.file_error = false;
+        self.file_project = self.file_target(w);
+        if self.query.is_empty() {
+            return;
+        }
+        let delay = Duration::from_millis(150);
+        if self.scope != Scope::Files {
+            let sessions = w.services.sessions.clone();
+            let query = self.query.clone();
+            self.search = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let found = sessions.search(&query).await;
+                this.update(cx, |this, cx| {
+                    this.search = None;
+                    this.session_error = found.is_err();
+                    this.found = found.unwrap_or_default();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        if let Some(id) = self.file_project.clone() {
+            let files = w.services.files.clone();
+            let query = self.query.clone();
+            self.file_search = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let results = files
+                    .search_content(
+                        &id,
+                        &query,
+                        false,
+                        FileSearchSort::Relevance,
+                        search_input::RESULT_LIMIT,
+                    )
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.file_search = None;
+                    this.file_error = results.is_err();
+                    this.files = results.unwrap_or_default();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
+    fn choose_project(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        let Some(w) = self.workspace.upgrade() else {
+            return;
+        };
+        let sheets = w.read(cx).shell.sheets.clone();
+        let view = ProjectPicker {
+            screen: cx.weak_entity(),
+            workspace: self.workspace.clone(),
+        };
+        let view = cx.new(|_| view).into();
+        sheets.update(cx, |s, cx| s.present(view, false, cx));
+    }
+
+    fn filters(&self, w: &Workspace, count: String, cx: &Context<Self>) -> impl IntoElement {
+        let p = cx.palette();
+        let screen = cx.weak_entity();
+        let selected = if self.scope == Scope::Files {
+            &self.file_project
+        } else {
+            &self.project
+        };
+        let name = selected.as_deref().and_then(|id| w.project_name(id));
+        let tint = if name.is_some() { p.primary } else { p.t200 };
+        let mut outline = p.primary;
+        outline.a = 0.45;
+        let segments = segmented(
+            "search-scope",
+            self.scope,
+            vec![
+                Segment::new(Scope::All, "All"),
+                Segment::new(Scope::Sessions, "Sessions"),
+                Segment::new(Scope::Needs, "Needs you"),
+                Segment::new(Scope::Files, "Files"),
+            ],
+            move |scope, window, cx| {
+                screen
+                    .update(cx, |this, cx| this.select(scope, window, cx))
+                    .ok();
+            },
+            cx,
+        );
+        div()
+            .flex_none()
+            .px(px(12.))
+            .pb(px(6.))
+            .child(segments)
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("search-project")
+                            .h(px(30.))
+                            .min_w_0()
+                            .px(px(10.))
+                            .flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(15.))
+                            .border_1()
+                            .border_color(if name.is_some() { outline } else { p.border })
+                            .text_style(TextStyle::new(13.).weight(500.))
+                            .text_color(tint)
+                            .child(icon("folder", 14., tint))
+                            .child(line().child(name.unwrap_or_else(|| "All projects".to_string())))
+                            .child(icon("chevron-down", 13., tint))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_project(window, cx)),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_style(TextStyle::new(12.5))
+                            .text_color(p.t300)
+                            .child(count),
+                    ),
+            )
+    }
+
+    fn history_rows(&self, rows: &mut Vec<AnyElement>, cx: &Context<Self>) {
+        if self.history.is_empty() {
+            return;
+        }
+        let p = cx.palette();
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .child(menu::label("Recent searches", cx))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("history-clear")
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_style(TextStyle::new(12.5).weight(500.))
+                        .text_color(p.primary)
+                        .child("Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history.clear();
+                            this.save(cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+        for (index, term) in self.history.iter().take(5).enumerate() {
+            let term = term.clone();
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(("recent", index))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(44.))
+                            .pl(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .text_style(TextStyle::new(15.))
+                            .text_color(p.t200)
+                            .active(|s| s.bg(p.pressed))
+                            .child(icon("clock", 16., p.t400))
+                            .child(line().child(term.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.blur(cx);
+                                this.input
+                                    .update(cx, |i, cx| i.set_content(term.clone(), cx));
+                                this.remember(&term, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("forget", index))
+                            .size(px(40.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("x", 16., p.t400))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.history.remove(index);
+                                this.save(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    fn result(&self, hit: &Hit, kind: Row, w: &Workspace, cx: &Context<Self>) -> AnyElement {
+        let id = hit.session.id.clone();
+        search::session_row(hit, kind, self.pattern.as_ref(), w, cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.commit(window, cx);
+                this.workspace
+                    .update(cx, |w, cx| w.open_session(&id, window, cx))
+                    .ok();
+            }))
+            .into_any_element()
+    }
+
+    fn idle(&self, hits: &[Hit], w: &Workspace, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if self.scope.files() {
+            self.history_rows(&mut rows, cx);
+        }
+        if self.scope == Scope::Files {
+            let prompt = self
+                .file_project
+                .as_deref()
+                .and_then(|id| w.project_name(id))
+                .map(|name| format!("Search file names and contents in {name}"))
+                .unwrap_or_else(|| "Open a project to search files".into());
+            rows.push(hint(prompt, cx).into_any_element());
+            return rows;
+        }
+        if self.scope != Scope::Sessions {
+            let mut last = None;
+            for hit in hits.iter().filter(|h| h.attention != Attention::None) {
+                let label = match (self.scope, hit.attention) {
+                    (Scope::All, _) => "Needs you",
+                    (_, Attention::Waiting) => "Waiting for you",
+                    _ => "Failed",
+                };
+                if last != Some(label) {
+                    rows.push(menu::label(label, cx).into_any_element());
+                    last = Some(label);
+                }
+                rows.push(self.result(hit, Row::State, w, cx));
+            }
+            if self.scope == Scope::Needs && hits.is_empty() {
+                rows.push(hint("Nothing needs you right now", cx).into_any_element());
+            }
+        }
+        if self.scope != Scope::Needs {
+            let opened = search::recent(hits, self.scope);
+            if !opened.is_empty() {
+                rows.push(menu::label("Recently opened", cx).into_any_element());
+                rows.extend(
+                    opened
+                        .into_iter()
+                        .map(|h| self.result(h, Row::Recent, w, cx)),
+                );
+            }
+            if rows.is_empty() {
+                rows.push(hint("No recently opened sessions", cx).into_any_element());
+            }
+        }
+        rows
+    }
+
+    fn file_rows(&self, rows: &mut Vec<AnyElement>, cx: &Context<Self>) {
+        let Some(project) = &self.file_project else {
+            return;
+        };
+        let p = cx.palette();
+        let limit = if self.scope == Scope::All {
+            2
+        } else {
+            search_input::RESULT_LIMIT
+        };
+        let needles = search_input::plain_needles(&self.query);
+        for (index, hit) in self
+            .files
+            .hits
+            .iter()
+            .filter(|h| h.is_file)
+            .take(limit)
+            .enumerate()
+        {
+            if index > 0 {
+                rows.push(menu::separator(cx).into_any_element());
+            }
+            let open = |line| {
+                let location = FileLocation {
+                    project_id: project.clone(),
+                    session_id: None,
+                    path: hit.path.clone(),
+                    line,
+                };
+                cx.listener(move |this, _, window, cx| {
+                    this.commit(window, cx);
+                    store::push(
+                        &this.workspace,
+                        Route::Panel(PanelRoute::File(location.clone())),
+                        window,
+                        cx,
+                    );
+                })
+            };
+            let name = file_name(&hit.path);
+            let ranges = search_input::needle_ranges(name, &needles);
+            rows.push(
+                div()
+                    .id(("file", index))
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .min_h(px(44.))
+                    .active(|s| s.bg(p.pressed))
+                    .child(icon("file", 16., p.t300))
+                    .child(
+                        line()
+                            .max_w(gpui::relative(0.7))
+                            .text_style(TextStyle::new(15.).weight(500.))
+                            .text_color(p.fg)
+                            .child(highlighted(name, ranges, p)),
+                    )
+                    .child(
+                        line()
+                            .flex_1()
+                            .text_style(TextStyle::new(12.5))
+                            .text_color(p.t300)
+                            .child(parent(&hit.path).to_owned()),
+                    )
+                    .on_click(open(None))
+                    .into_any_element(),
+            );
+            let expanded = self.expanded.contains(&hit.path);
+            for (i, m) in hit
+                .lines
+                .iter()
+                .take(if expanded { usize::MAX } else { 2 })
+                .enumerate()
+            {
+                let (text, ranges) = file_snippet(m);
+                rows.push(
+                    div()
+                        .id(gpui::SharedString::from(format!("match-{index}-{i}")))
+                        .flex()
+                        .items_center()
+                        .pl(px(26.))
+                        .pr(px(10.))
+                        .gap(px(8.))
+                        .min_h(px(36.))
+                        .active(|s| s.bg(p.pressed))
+                        .child(
+                            div()
+                                .w(px(30.))
+                                .flex_none()
+                                .text_right()
+                                .text_style(TextStyle::new(12.).mono())
+                                .text_color(p.t400)
+                                .child(m.line_number.to_string()),
+                        )
+                        .child(
+                            line()
+                                .flex_1()
+                                .text_style(TextStyle::new(12.5).mono())
+                                .text_color(p.t200)
+                                .child(highlighted(&text, ranges, p)),
+                        )
+                        .on_click(open(u32::try_from(m.line_number).ok()))
+                        .into_any_element(),
+                );
+            }
+            if hit.lines.len() > 2 {
+                let path = hit.path.clone();
+                let label = if expanded {
+                    "Show fewer".into()
+                } else {
+                    format!("+{} more in this file", hit.lines.len() - 2)
+                };
+                rows.push(
+                    div()
+                        .id(("expand-file", index))
+                        .pl(px(64.))
+                        .flex()
+                        .items_center()
+                        .h(px(36.))
+                        .text_style(TextStyle::new(12.5).weight(500.))
+                        .text_color(p.primary)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded.remove(&path) {
+                                this.expanded.insert(path.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    fn active(
         &self,
-        item: &PaletteItem,
-        shown: &Shown,
-        highlighted: bool,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = cx.palette().clone();
-        match item {
-            PaletteItem::NewChat => MenuChoice::new("palette-new-chat", NEW_CHAT)
-                .icon("square-pen")
-                .highlighted(highlighted)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let target = this.workspace.clone();
-                    this.workspace
-                        .update(cx, |w, cx| {
-                            w.open_scratch_chat(
-                                move |project_id, window, cx| {
-                                    store::push(
-                                        &target,
-                                        Route::NewSession { project_id },
-                                        window,
-                                        cx,
-                                    );
+        hits: &[Hit],
+        projects: &[&ProjectSummary],
+        w: &Workspace,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let all = self.scope == Scope::All;
+        if !hits.is_empty() {
+            if all {
+                rows.push(menu::label("Sessions", cx).into_any_element());
+            }
+            let limit = if all { 5 } else { hits.len() };
+            rows.extend(
+                hits.iter()
+                    .take(limit)
+                    .map(|h| self.result(h, Row::Result, w, cx)),
+            );
+            if hits.len() > limit {
+                rows.push(
+                    action(
+                        "more-sessions",
+                        "chevron-right",
+                        format!("Show all {} sessions", hits.len()),
+                        cx,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.select(Scope::Sessions, window, cx)),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        if self.session_error {
+            rows.push(
+                hint("Couldn’t search the desktop. Showing local sessions.", cx).into_any_element(),
+            );
+        }
+        if !projects.is_empty() {
+            rows.push(menu::label("Projects", cx).into_any_element());
+            for (i, project) in projects.iter().enumerate() {
+                let id = project.id.clone();
+                rows.push(
+                    menu::MenuRow::new(("project-hit", i))
+                        .child(icon("folder", 16., cx.palette().t300))
+                        .child(line().child(marked(
+                            &project.name,
+                            self.pattern.as_ref(),
+                            cx.palette(),
+                        )))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.commit(window, cx);
+                            store::push(
+                                &this.workspace,
+                                Route::Home {
+                                    project_id: id.clone(),
                                 },
                                 window,
                                 cx,
-                            )
-                        })
-                        .ok();
-                }))
-                .into_any_element(),
-            PaletteItem::Project(id) => {
-                let name = shown.name.clone();
-                let id = id.clone();
-                MenuRow::new(ElementId::Name(format!("palette-project-{index}").into()))
-                    .highlighted(highlighted)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let route = Route::Home {
-                            project_id: id.clone(),
-                        };
-                        store::push(&this.workspace, route, window, cx);
-                    }))
-                    .child(div().opacity(0.7).child(icon("folder", 16., p.t300)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(name),
-                    )
-                    .into_any_element()
-            }
-            PaletteItem::Session(session, _) => {
-                let marker = shown.marker.clone().unwrap_or(LeadingMarker::Status(None));
-                let project = shown.name.clone();
-                let id = session.id.clone();
-                let trailing: AnyElement = if session.is_running {
-                    glyphs::activity(session.awaiting_input, 15., &p)
-                } else {
-                    div()
-                        .text_style(TextStyle::new(12.5))
-                        .text_color(p.t300)
-                        .child(relative_time(session.updated_at, Utc::now()))
-                        .into_any_element()
-                };
-                MenuRow::new(ElementId::Name(format!("palette-session-{index}").into()))
-                    .highlighted(highlighted)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let id = id.clone();
-                        this.workspace
-                            .update(cx, |w, cx| w.open_session(&id, window, cx))
-                            .ok();
-                    }))
-                    .child(
-                        div()
-                            .w(px(18.))
-                            .flex()
-                            .justify_center()
-                            .child(glyphs::leading_marker(&marker, 16., &p, p.bg)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(
-                                div()
-                                    .text_color(p.fg)
-                                    .flex_none()
-                                    .max_w_full()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(session.display_title().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.t300)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(format!(" · {project}")),
-                            ),
-                    )
-                    .child(trailing)
-                    .into_any_element()
+                            );
+                        }))
+                        .into_any_element(),
+                );
             }
         }
+        if !self.files.hits.is_empty() {
+            if all {
+                let name = self
+                    .file_project
+                    .as_deref()
+                    .and_then(|id| w.project_name(id))
+                    .unwrap_or_default();
+                rows.push(menu::label(format!("Files in {name}"), cx).into_any_element());
+            }
+            self.file_rows(&mut rows, cx);
+        }
+        if self.file_error {
+            rows.push(hint("Couldn’t search files in this project", cx).into_any_element());
+        } else if self.scope == Scope::Files && self.file_project.is_none() {
+            rows.push(hint("Open a project to search files", cx).into_any_element());
+        }
+        if self.search.is_some() || self.file_search.is_some() {
+            rows.push(hint("Searching…", cx).into_any_element());
+        }
+        let empty = rows.is_empty();
+        if empty {
+            rows.push(hint(format!("No results for “{}”", self.query), cx).into_any_element());
+            if self.scope == Scope::Sessions || all {
+                rows.push(
+                    hint(
+                        "Titles, summaries, notes, branches and project names were searched.",
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        if all || (empty && self.scope != Scope::Files) {
+            rows.push(
+                action(
+                    "in-files",
+                    "search",
+                    format!("Search “{}” in files", self.query),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.select(Scope::Files, window, cx)))
+                .into_any_element(),
+            );
+        }
+        if empty {
+            rows.push(
+                action(
+                    "in-archive",
+                    "archive",
+                    "Search archived sessions".into(),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.commit(window, cx);
+                    let Some(w) = this.workspace.upgrade() else {
+                        return;
+                    };
+                    let sheets = w.read(cx).shell.sheets.clone();
+                    let view = ArchiveSheet::search(
+                        this.workspace.clone(),
+                        this.project.clone(),
+                        this.query.clone(),
+                        cx,
+                    );
+                    sheets.update(cx, |s, cx| s.present(view, false, cx));
+                }))
+                .into_any_element(),
+            );
+        }
+        rows
     }
 }
 
-impl Render for SearchPalette {
+fn file_snippet(
+    m: &crate::services::files::FileLineMatch,
+) -> (String, Vec<std::ops::Range<usize>>) {
+    let ranges = search_input::merge(m.ranges.clone());
+    let first = ranges.first().map_or(0, |r| r.start);
+    // Keep the whole beginning of short lines. For long lines, keep the
+    // first match on screen even when it follows a long run of indentation.
+    let offset = if m.text.len() <= 40 && m.text.is_ascii() {
+        0
+    } else {
+        m.text[..first]
+            .char_indices()
+            .rev()
+            .nth(16)
+            .map_or(0, |(i, c)| i + c.len_utf8())
+    };
+    let prefix = if offset > 0 { "…" } else { "" };
+    let tail = &m.text[offset..];
+    let end = tail
+        .char_indices()
+        .nth(128)
+        .map_or(tail.len(), |(at, _)| at);
+    let text = format!("{prefix}{}", &tail[..end]);
+    let ranges = ranges
+        .iter()
+        .take_while(|r| r.start < offset + end)
+        .map(|r| r.start - offset + prefix.len()..(r.end - offset).min(end) + prefix.len())
+        .collect();
+    (text, ranges)
+}
+
+#[test]
+fn file_ranges_follow_the_visible_snippet() {
+    use crate::services::files::FileLineMatch;
+    let line = FileLineMatch {
+        text: format!("{}auth + auth", "日".repeat(30)),
+        line_number: 4,
+        ranges: vec![97..101, 90..94],
+    };
+    let (snippet, ranges) = file_snippet(&line);
+    assert!(snippet.starts_with('…'));
+    assert_eq!(ranges.len(), 2);
+    for range in ranges {
+        assert_eq!(&snippet[range], "auth");
+    }
+}
+
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+impl Render for SearchScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(workspace) = self.workspace.upgrade() else {
             return div();
         };
-        let workspace = workspace.read(cx);
-        let held = workspace.sessions();
-        let needle = self.query.trim().to_owned();
-        let sessions = if needle.is_empty() {
-            held
-        } else {
-            merged(&held, &self.found)
-        };
-        let selectable: Vec<ProjectSummary> = workspace
-            .projects()
-            .open_projects
-            .iter()
-            .filter(|p| !workspace.is_scratch(&p.id))
-            .cloned()
-            .collect();
-        let sections = sections(
-            &self.query,
-            &sessions,
-            &selectable,
-            |id| workspace.project_name(id),
-            &workspace.preferences().viewed_at,
+        let w = workspace.read(cx);
+        let needle = self.pattern.as_ref();
+        let hits = search::ranked(
+            w.held()
+                .chain(self.found.iter().filter(|s| !w.is_deleting(&s.id))),
+            |id| w.search_project(id),
+            &w.preferences().viewed_at,
+            needle,
+            self.scope,
+            self.project.as_deref(),
         );
-        // What each row shows of the workspace, read before the rows are built.
-        let shown: Vec<Vec<Shown>> = sections
-            .iter()
-            .map(|(_, items)| {
-                items
-                    .iter()
-                    .map(|item| match item {
-                        PaletteItem::NewChat => Shown::default(),
-                        PaletteItem::Project(id) => Shown {
-                            name: workspace
-                                .project(id)
-                                .map(|p| p.name.clone())
-                                .unwrap_or_else(|| id.clone()),
-                            marker: None,
-                        },
-                        PaletteItem::Session(session, _) => Shown {
-                            name: workspace
-                                .project_name(&session.project_id)
-                                .unwrap_or_default(),
-                            marker: Some(workspace.leading_marker(session, false)),
-                        },
-                    })
-                    .collect()
+        let matches: Vec<_> = projects(w)
+            .filter(|p| {
+                self.scope == Scope::All
+                    && self.project.as_ref().is_none_or(|id| id == &p.id)
+                    && needle.is_some_and(|re| re.is_match(&p.name))
             })
             .collect();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if sections.is_empty() {
-            rows.push(menu::hint("No matching destinations", cx).into_any_element());
-        }
-        let mut index = 0;
-        for (section_index, (id, items)) in sections.iter().enumerate() {
-            rows.push(menu::label(section_title(*id), cx).into_any_element());
-            for (item_index, item) in items.iter().enumerate() {
-                let highlighted = section_index == 0 && item_index == 0;
-                rows.push(self.row(
-                    item,
-                    &shown[section_index][item_index],
-                    highlighted,
-                    index,
-                    cx,
-                ));
-                index += 1;
+        let idle = self.query.is_empty();
+        let total = hits.len() + matches.len() + self.files.total_files;
+        let label = match self.scope {
+            Scope::Needs => count(hits.len(), "session"),
+            _ if idle || total == 0 => String::new(),
+            Scope::Sessions => count(hits.len(), "session"),
+            Scope::All => count(total, "result"),
+            Scope::Files => {
+                let n = self.files.total_line_matches;
+                format!(
+                    "{} · {n}{} {}",
+                    count(self.files.total_files, "file"),
+                    if self.files.truncated { "+" } else { "" },
+                    if n == 1 { "match" } else { "matches" }
+                )
             }
-        }
+        };
+        let rows = if idle {
+            self.idle(&hits, w, cx)
+        } else {
+            self.active(&hits, &matches, w, cx)
+        };
+        let focus = self.input.read(cx).focus_handle();
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .size_full()
@@ -375,88 +869,83 @@ impl Render for SearchPalette {
             .flex_col()
             .bg(cx.palette().bg)
             .child(nav_bar("Search", None, None, cx))
+            .child(search::field(&self.input, false, window, cx))
+            .child(self.filters(w, label, cx))
             .child(
                 div()
-                    .px(px(10.))
-                    .pt(px(2.))
-                    .pb(px(6.))
-                    .child(menu::search_field(&self.input, cx)),
-            )
-            .child(
-                div()
-                    .id("palette-results")
+                    .id("search-results")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    // The last rows scroll clear of the tab bar and the keyboard.
-                    .pb(covered_bottom(&window.insets()))
+                    .track_scroll(&self.scroll)
+                    .on_scroll(move |_, window, cx| {
+                        if focus.is_focused(window) {
+                            window.blur(cx)
+                        }
+                    })
+                    .mb(covered_bottom(&window.insets()) + px(4.))
                     .child(menu::menu(rows)),
             )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::screens::sessions::layout::tests::session;
+struct ProjectPicker {
+    screen: WeakEntity<SearchScreen>,
+    workspace: WeakEntity<Workspace>,
+}
 
-    fn ids(items: &[PaletteItem]) -> Vec<String> {
-        items
-            .iter()
-            .map(|item| match item {
-                PaletteItem::NewChat => "new-chat".to_owned(),
-                PaletteItem::Session(s, _) => s.id.clone(),
-                PaletteItem::Project(id) => format!("project:{id}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn browsing_lists_what_needs_attention_then_recent_sessions() {
-        let mut waiting = session("w", "p", "Waiting", 3);
-        waiting.awaiting_input = true;
-        let mut failed = session("f", "p", "Failed", 2);
-        failed.status = "failed".into();
-        let sessions = vec![session("a", "p", "A", 0), failed, waiting];
-        let result = sections("", &sessions, &[], |_| None, &HashMap::new());
-        assert_eq!(
-            result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [
-                PaletteSectionId::Commands,
-                PaletteSectionId::Attention,
-                PaletteSectionId::Recent
-            ]
-        );
-        assert_eq!(ids(&result[1].1), ["w", "f"]);
-        assert_eq!(ids(&result[2].1), ["a"]);
-    }
-
-    #[test]
-    fn searching_ranks_title_prefixes_over_substrings_over_project_names() {
-        let sessions = vec![
-            session("s1", "shop", "Fix cart", 0),
-            session("s2", "other", "Cart badge", 1),
-            session("s3", "other", "Discount", 2),
-        ];
-        let projects = vec![ProjectSummary {
-            id: "shop".into(),
-            name: "Cart service".into(),
-            path: "/shop".into(),
-            is_git_repository: true,
-            badge_color: None,
-        }];
-        let name = |id: &str| (id == "other").then(|| "Cartography".to_owned());
-        let result = sections("cart", &sessions, &projects, name, &HashMap::new());
-        assert_eq!(
-            result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [PaletteSectionId::Projects, PaletteSectionId::Sessions]
-        );
-        assert_eq!(ids(&result[0].1), ["project:shop"]);
-        assert_eq!(ids(&result[1].1), ["s2", "s1", "s3"]);
-        assert_eq!(
-            ids(&sections("new", &sessions, &[], |_| None, &HashMap::new())[0].1),
-            ["new-chat"]
-        );
-        assert!(merged(&sessions[..1], &sessions).len() == 3);
+impl Render for ProjectPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (Some(screen), Some(w)) = (self.screen.upgrade(), self.workspace.upgrade()) else {
+            return div();
+        };
+        let w = w.read(cx);
+        let sheets = w.shell.sheets.clone();
+        let files = screen.read(cx).scope == Scope::Files;
+        let selected = if files {
+            &screen.read(cx).file_project
+        } else {
+            &screen.read(cx).project
+        };
+        let options = (!files)
+            .then_some((None, "All projects"))
+            .into_iter()
+            .chain(projects(w).map(|p| (Some(p.id.clone()), p.name.as_str())));
+        let mut rows = Vec::new();
+        for (i, (id, name)) in options.enumerate() {
+            let screen = self.screen.clone();
+            let sheets = sheets.clone();
+            rows.push(
+                MenuChoice::new(("project-option", i), name.to_owned())
+                    .icon("folder")
+                    .checked(*selected == id)
+                    .on_click(move |_, _, cx| {
+                        sheets.update(cx, |s, cx| s.dismiss(cx));
+                        screen
+                            .update(cx, |this, cx| {
+                                this.project = id.clone();
+                                this.refresh(cx);
+                                cx.notify();
+                            })
+                            .ok();
+                    })
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(sheet_header(
+                "Project",
+                move |_, _, cx| sheets.update(cx, |s, cx| s.dismiss(cx)),
+                cx,
+            ))
+            .child(
+                div()
+                    .id("project-options")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .child(sheet_menu(rows)),
+            )
     }
 }

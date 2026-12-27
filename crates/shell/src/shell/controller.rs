@@ -128,6 +128,9 @@ impl ChroShell {
 
     pub(super) fn refresh_localized_inputs(&mut self, cx: &mut Context<Self>) {
         let locale = self.locale();
+        self.sidebar_search.input.update(cx, |input, cx| {
+            input.set_placeholder(locale.original_text(T::SidebarSearch), cx)
+        });
         let overview_query = self
             .overview_project_search_input
             .read(cx)
@@ -283,6 +286,7 @@ impl ChroShell {
             encode_settings,
             cx.foreground_executor().clone(),
         );
+        let settings_document = conversation::CapturePrivacy::install(cx, settings_document);
         if metrics.is_enabled() {
             metrics.mark("workspace_ui_load_finished_ms");
         }
@@ -828,6 +832,7 @@ impl ChroShell {
             pending_tab_focus: None,
             file_tree_focus: cx.focus_handle(),
             right_panel_segment_focus: cx.focus_handle().tab_stop(true),
+            capture_panel_open: false,
             right_panel_focused_index: 0,
             file_tree_typeahead: String::new(),
             file_tree_typeahead_at: None,
@@ -907,6 +912,7 @@ impl ChroShell {
             overview_project_search_input,
             conversation_model: cx.new(|_| conversation::ConversationModel::default()),
             conversation_views: conversation::ConversationViewState::default(),
+            sidebar_search: sidebar::SidebarSearch::new(cx),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(SIDEBAR_LIST_OVERDRAW)),
             sidebar_row_cache: RefCell::new(Rc::new(Vec::new())),
             sidebar_session_reveal: RefCell::default(),
@@ -1025,6 +1031,9 @@ impl ChroShell {
                 appearance_subscription,
                 bounds_subscription,
                 edge_preferences_subscription,
+                cx.observe_global::<conversation::CapturePrivacy>(|shell, cx| {
+                    shell.sync_capture_privacy(cx)
+                }),
                 activation_subscription,
                 merge_template_focus_subscription,
             ],
@@ -1676,6 +1685,7 @@ impl ChroShell {
                 true
             }
             ["files"] => {
+                self.capture_panel_open = false;
                 self.pane_maximized = false;
                 self.workspace
                     .chrome
@@ -1786,6 +1796,7 @@ impl ChroShell {
         match target.reveal {
             None => {}
             Some(crate::task_notifications::SessionReveal::Changes) => {
+                self.capture_panel_open = false;
                 self.workspace.chrome.right_dock.active_panel = Some(RightDockPanel::SourceControl);
                 self.workspace.chrome.right_dock.collapsed = false;
                 self.persist_workspace_ui();
@@ -2060,9 +2071,9 @@ impl ChroShell {
                 backend_protocol::AppTheme::Light => ui_core::ThemeMode::Light,
                 backend_protocol::AppTheme::Dark => ui_core::ThemeMode::Dark,
             };
-            let app_settings = self.settings_state.app_settings.clone();
+            let theme = self.settings_state.app_settings.appearance.theme;
             self.settings_document
-                .update(|stored| *stored = app_settings);
+                .update(|stored| stored.appearance.theme = theme);
         }
         if self.metrics.is_enabled()
             && self.active_workspace_scope(cx).is_some_and(|scope| {
@@ -2176,10 +2187,15 @@ impl ChroShell {
                     .map(|project| project.id);
             }
         }
-        self.conversation_model.update(cx, |model, _cx| {
-            model.apply_feed(feed.conversation_entries, feed.conversation_streams);
+        let dirty = self.conversation_model.update(cx, |model, cx| {
+            model.restore_guards(feed.conversation_entries.keys(), cx);
+            let dirty = model.apply_feed(feed.conversation_entries, feed.conversation_streams);
             model.forget(&feed.forgotten_tasks);
+            dirty
         });
+        for task in dirty {
+            self.publish_capture_privacy(task, cx);
+        }
         self.sync_directory_ui(cx);
         self.sync_conversation_list_states(cx);
         if settings.locale {
@@ -5745,6 +5761,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.pane_maximized = false;
+        self.capture_panel_open = false;
         self.right_panel_focused_index = panel as usize;
         if panel == RightDockPanel::Search {
             self.workspace.chrome.right_dock.focus_search();
@@ -6631,6 +6648,12 @@ impl ChroShell {
                 .focus_handle()
                 .is_focused(window)
             || self
+                .sidebar_search
+                .input
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+            || self
                 .archive_search_input
                 .read(cx)
                 .focus_handle()
@@ -6664,6 +6687,12 @@ impl ChroShell {
                 .any(|input| input.read(cx).focus_handle().is_focused(window))
             || self
                 .palette_input
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+            || self
+                .sidebar_search
+                .input
                 .read(cx)
                 .focus_handle()
                 .is_focused(window)
@@ -7211,6 +7240,24 @@ impl ChroShell {
         }
         if self.handle_blocking_confirmation_key(&key, window, cx) {
             return;
+        }
+        if self.sidebar_search.open
+            && self.sidebar_customize.is_none()
+            && self
+                .sidebar_search
+                .input
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        {
+            if self.handle_sidebar_search_key(&key, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if !modifiers.secondary(cx) {
+                return;
+            }
         }
         if self.handle_file_surface_escape(&key, window, cx) {
             return;
@@ -8567,15 +8614,24 @@ impl ChroShell {
     /// in its chat order. The inbox and the directory map keep reading every
     /// visible session.
     pub(super) fn sidebar_listed_tasks(&self, cx: &App) -> Rc<Vec<backend_protocol::Task>> {
+        self.sidebar_ordered_tasks(&crate::sidebar_view::read_filters(&self.draft_ui_state), cx)
+    }
+
+    pub(super) fn sidebar_ordered_tasks(
+        &self,
+        filters: &crate::sidebar_view::SidebarFilters,
+        cx: &App,
+    ) -> Rc<Vec<backend_protocol::Task>> {
         let visible = self.sidebar_visible_tasks(cx);
-        let filters = crate::sidebar_view::read_filters(&self.draft_ui_state);
         let order = crate::sidebar_view::read_chat_order(&self.draft_ui_state);
         if !filters.is_active() && order == crate::sidebar_view::ChatOrder::Updated {
             return visible;
         }
         let mut tasks = visible
             .iter()
-            .filter(|task| filters.matches(&self.sidebar_filter_facts(task, cx)))
+            .filter(|task| {
+                !filters.is_active() || filters.matches(&self.sidebar_filter_facts(task, cx))
+            })
             .cloned()
             .collect::<Vec<_>>();
         crate::sidebar_view::apply_chat_order(&mut tasks, order, |task| {
@@ -8584,7 +8640,7 @@ impl ChroShell {
         Rc::new(tasks)
     }
 
-    fn sidebar_filter_facts(
+    pub(super) fn sidebar_filter_facts(
         &self,
         task: &backend_protocol::Task,
         cx: &App,
@@ -8665,8 +8721,15 @@ impl ChroShell {
     }
 
     pub(super) fn sidebar_project_groups(&self, cx: &App) -> Vec<SidebarProjectGroup> {
+        self.sidebar_project_groups_for(&self.sidebar_listed_tasks(cx), cx)
+    }
+
+    pub(super) fn sidebar_project_groups_for(
+        &self,
+        visible: &[backend_protocol::Task],
+        cx: &App,
+    ) -> Vec<SidebarProjectGroup> {
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
-        let visible = self.sidebar_listed_tasks(cx);
         let mode = crate::session_preferences::read_sort_mode(&self.draft_ui_state);
         let scratch_ids = self
             .sessions
@@ -8695,19 +8758,17 @@ impl ChroShell {
                 Some((id, tab.name.clone()))
             })
             .collect::<Vec<_>>();
+        let mut latest = HashMap::new();
+        if mode == crate::session_preferences::ProjectSortMode::Recent {
+            for task in &project_tasks {
+                let at = latest.entry(task.project_id).or_insert(task.updated_at);
+                *at = (*at).max(task.updated_at);
+            }
+        }
         ordered_projects.sort_by(|(a_id, a_name), (b_id, b_name)| match mode {
-            crate::session_preferences::ProjectSortMode::Recent => project_tasks
-                .iter()
-                .filter(|task| task.project_id == *b_id)
-                .map(|task| task.updated_at)
-                .max()
-                .cmp(
-                    &project_tasks
-                        .iter()
-                        .filter(|task| task.project_id == *a_id)
-                        .map(|task| task.updated_at)
-                        .max(),
-                )
+            crate::session_preferences::ProjectSortMode::Recent => latest
+                .get(b_id)
+                .cmp(&latest.get(a_id))
                 .then_with(|| crate::session_grouping::compare_project_names(a_name, b_name)),
             crate::session_preferences::ProjectSortMode::NameAsc => {
                 crate::session_grouping::compare_project_names(a_name, b_name)
@@ -8754,13 +8815,20 @@ impl ChroShell {
     }
 
     pub(super) fn sidebar_session_groups(&self, cx: &App) -> Vec<SidebarSessionGroup> {
+        self.sidebar_session_groups_for(&self.sidebar_listed_tasks(cx), cx)
+    }
+
+    pub(super) fn sidebar_session_groups_for(
+        &self,
+        visible: &[backend_protocol::Task],
+        cx: &App,
+    ) -> Vec<SidebarSessionGroup> {
         let mode = crate::session_grouping::read_group_mode(&self.draft_ui_state);
         if mode == crate::session_grouping::SessionGroupMode::Project {
             return Vec::new();
         }
         let pins = crate::session_preferences::read_pins(&self.draft_ui_state);
-        let tasks = self
-            .sidebar_listed_tasks(cx)
+        let tasks = visible
             .iter()
             .filter(|task| !pins.contains_key(&task.id.to_string()))
             .cloned()

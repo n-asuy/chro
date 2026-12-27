@@ -91,7 +91,9 @@ impl ChroShell {
     /// are marked.
     pub(super) fn review_diffs_visible(&self) -> bool {
         let dock = &self.workspace.chrome.right_dock;
-        let panel = !dock.collapsed && dock.active_panel == Some(RightDockPanel::SourceControl);
+        let panel = !self.capture_panel_open
+            && !dock.collapsed
+            && dock.active_panel == Some(RightDockPanel::SourceControl);
         let tab = matches!(
             self.workspace.layout.active_tab().map(|tab| &tab.kind),
             Some(
@@ -222,6 +224,9 @@ impl ChroShell {
             Some(TabKind::Diff { .. } | TabKind::ProjectDiff { .. })
         ) {
             return self.active_review_scope(cx);
+        }
+        if self.capture_panel_open {
+            return None;
         }
         match self.workspace.chrome.right_dock.active_panel {
             Some(RightDockPanel::FileTree) => match self.active_workspace_scope(cx) {

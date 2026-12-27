@@ -1,6 +1,7 @@
 //! Tab-scoped conversation rendering and interaction state.
 
 use super::super::*;
+use super::svg_preview::DiagramKind;
 
 /// The inline text element id and byte range of the link under the pointer.
 pub(super) type HoveredLink = Rc<RefCell<Option<(SharedString, Range<usize>)>>>;
@@ -111,11 +112,26 @@ pub(in crate::shell) fn saved_session_scroll(task: TaskId) -> Option<SavedSessio
 #[derive(Default)]
 pub(in crate::shell) struct WorkDisclosure {
     collapsed: HashSet<String>,
+    // Once the final snapshot is pinned the timeline starts folded. Its
+    // disclosure is independent of the running section and live approvals.
+    pinned_open: HashSet<String>,
     observed_approvals: HashSet<String>,
     automatically_expanded: HashSet<String>,
 }
 
 impl WorkDisclosure {
+    pub(super) fn pinned_open(&self, key: &str) -> bool {
+        self.pinned_open.contains(key)
+    }
+
+    pub(super) fn set_pinned_open(&mut self, key: &str, open: bool) -> bool {
+        if open {
+            self.pinned_open.insert(key.to_owned())
+        } else {
+            self.pinned_open.remove(key)
+        }
+    }
+
     pub(in crate::shell) fn expanded(&mut self, key: &str, awaiting_approval: bool) -> bool {
         if awaiting_approval && self.observed_approvals.insert(key.to_string()) {
             self.automatically_expanded.insert(key.to_string());
@@ -193,17 +209,18 @@ pub(in crate::shell) struct ConversationViewState {
     pub(in crate::shell) thinking_disclosure_transitions:
         HashMap<String, ThinkingDisclosureTransition>,
     pub(in crate::shell) thinking_disclosure_transition_generation: u64,
-    /// Tool groups the reader folded away. A group is open while its work
-    /// section is open, so the set records the exceptions rather than the
-    /// expansions.
-    pub(in crate::shell) collapsed_activity_groups: HashSet<String>,
+    pub(super) plan_flash: Option<(TabId, String, u64)>,
+    pub(super) plan_jump: Option<usize>,
+    pub(super) plan_generation: u64,
     pub(in crate::shell) expanded_step_entries: HashSet<String>,
     pub(in crate::shell) collapsed_step_entries: HashSet<String>,
-    pub(in crate::shell) mermaid_raw_blocks: HashSet<String>,
-    pub(in crate::shell) mermaid_render_cache:
-        RefCell<HashMap<(String, bool), Result<MermaidDiagram, String>>>,
-    pub(in crate::shell) mermaid_render_pending: RefCell<HashSet<(String, bool)>>,
-    pub(in crate::shell) mermaid_active_renders: Cell<usize>,
+    // Cache syntax only. Existence changes independently of message text.
+    pub(super) svg_mentions: RefCell<HashMap<String, Vec<String>>>,
+    pub(super) diagram_raw_blocks: HashSet<String>,
+    pub(super) diagram_render_cache:
+        RefCell<HashMap<(String, DiagramKind), Result<MermaidDiagram, String>>>,
+    pub(super) diagram_render_pending: RefCell<HashSet<(String, DiagramKind)>>,
+    pub(super) diagram_active_renders: Cell<usize>,
     pub(in crate::shell) expanded_mermaid: Option<ExpandedMermaidState>,
     /// The transcript's type scale, which View > Zoom steps.
     pub(in crate::shell) scale: crate::pane_zoom::ConversationScale,

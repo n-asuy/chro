@@ -264,7 +264,7 @@ pub struct SessionQuery {
     pub project_id: Option<Uuid>,
     /// Archived sessions instead of live ones.
     pub archived: bool,
-    /// Case-insensitive substring of the title or the project's name.
+    /// Literal substring of the title, summary, note, branch or project name.
     pub text: Option<String>,
     /// Only these sessions (live or archived per `archived`).
     pub ids: Vec<Uuid>,
@@ -334,12 +334,16 @@ impl SessionListItem {
             }
             if let Some(text) = query.text.as_deref().filter(|text| !text.is_empty()) {
                 let pattern = format!("%{}%", escape_like(text));
-                builder
-                    .push(" AND (t.title LIKE ")
-                    .push_bind(pattern.clone())
-                    .push(" ESCAPE '\\' OR p.name LIKE ")
-                    .push_bind(pattern)
-                    .push(" ESCAPE '\\')");
+                builder.push(" AND (");
+                let mut terms = builder.separated(" OR ");
+                for column in ["t.title", "t.last_summary", "t.note", "t.branch", "p.name"] {
+                    terms
+                        .push(column)
+                        .push_unseparated(" LIKE ")
+                        .push_bind_unseparated(pattern.clone())
+                        .push_unseparated(" ESCAPE '\\'");
+                }
+                builder.push(")");
             }
         }
         const FROM_PROJECT: &str = " LEFT JOIN project_records p ON p.id = t.project_id";
@@ -721,7 +725,15 @@ mod tests {
         let pool = migrated_pool().await;
         let repo = project(&pool, "/tmp/repo", "Website").await;
         let other = project(&pool, "/tmp/other", "tools").await;
-        task(&pool, &repo, "Fix login", 1).await;
+        let login = task(&pool, &repo, "Fix login", 1).await;
+        sqlx::query("UPDATE task_records SET last_summary = ?, note = ?, branch = ? WHERE id = ?")
+            .bind("請求書 PDF")
+            .bind(r"test_50%\done")
+            .bind("fix/oauth")
+            .bind(login.id)
+            .execute(&pool)
+            .await
+            .unwrap();
         task(&pool, &other, "100% coverage", 2).await;
         task(&pool, &other, "1000 coverage", 3).await;
         let archived = task(&pool, &other, "login archive", 4).await;
@@ -732,6 +744,10 @@ mod tests {
             limit: 10,
             ..SessionQuery::default()
         };
+        for term in ["請求書", r"_50%\", "OAuth"] {
+            let page = SessionListItem::query(&pool, &search(term)).await.unwrap();
+            assert_eq!((page_titles(&page), page.total), (vec!["Fix login"], 1));
+        }
         let found = SessionListItem::query(&pool, &search("LOGIN"))
             .await
             .unwrap();

@@ -267,6 +267,7 @@ pub(in crate::shell) struct ConversationListPresentation {
 }
 
 pub(super) struct ConversationRowPresentation {
+    pub latest_plan: Option<usize>,
     pub active_find: bool,
     pub can_load_earlier: bool,
     pub header_frame: Rc<super::sticky::HeaderFrame>,
@@ -297,6 +298,7 @@ pub(in crate::shell) struct ConversationEntryRenderContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::shell) struct ThinkingSegmentPresentation<'a> {
+    pub latest_plan: Option<usize>,
     pub(in crate::shell) live: bool,
     pub(in crate::shell) awaiting_approval: bool,
     pub(in crate::shell) label: Option<&'a str>,

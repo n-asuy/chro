@@ -111,10 +111,23 @@ pub fn open(
             crate::host::capture::ScreenCapture::supported(),
             "Region capture requires macOS 14 or later."
         );
-        anyhow::ensure!(
-            super::native::screen_access(true),
-            "Allow Screen Recording in System Settings, then try again."
-        );
+        if !super::native::screen_access(false) {
+            let guided = crate::host::privacy_guide::open(
+                crate::host::privacy_guide::PrivacyPane::ScreenRecording,
+                cx,
+            );
+            let ja = matches!(
+                crate::native_menu::current_locale(),
+                ui_core::i18n::Locale::Ja
+            );
+            let message = match (guided, ja) {
+                (true, true) => "システム設定で Chro を画面収録へドラッグしてください。",
+                (true, false) => "Drag Chro into Screen Recording in System Settings.",
+                (false, true) => "システム設定で画面収録を許可してから、もう一度お試しください。",
+                (false, false) => "Allow Screen Recording in System Settings, then try again.",
+            };
+            anyhow::bail!(message);
+        }
         let edge_number = super::native::ns_window(edge_window)
             .map(|ns| ns.windowNumber() as u32)
             .unwrap_or(0);

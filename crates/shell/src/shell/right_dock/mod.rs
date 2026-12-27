@@ -121,17 +121,21 @@ impl ChroShell {
             RightDockPanel::Search,
             RightDockPanel::SourceControl,
         ];
-        let active_index = panels
-            .iter()
-            .position(|panel| *panel == active)
-            .unwrap_or(0);
+        let active_index = if self.capture_panel_open {
+            3
+        } else {
+            panels
+                .iter()
+                .position(|panel| *panel == active)
+                .unwrap_or(0)
+        };
         let segment_state = ui_core::SegmentedControlState {
             hovered_index: self.right_panel_hovered_index,
             focused_index: self
                 .right_panel_segment_focus
                 .is_focused(window)
-                .then_some(self.right_panel_focused_index.min(panels.len() - 1)),
-            ..ui_core::SegmentedControlState::new(panels.len(), Some(active_index))
+                .then_some(self.right_panel_focused_index.min(panels.len())),
+            ..ui_core::SegmentedControlState::new(panels.len() + 1, Some(active_index))
         };
         div()
             .relative()
@@ -171,28 +175,39 @@ impl ChroShell {
                             .document_child(self.right_panel_segment_layers(segment_state))
                             .document_child(self.right_panel_segment(
                                 0,
-                                RightDockPanel::FileTree,
+                                Some(RightDockPanel::FileTree),
                                 "list-tree",
                                 segment_state,
                                 cx,
                             ))
                             .document_child(self.right_panel_segment(
                                 1,
-                                RightDockPanel::Search,
+                                Some(RightDockPanel::Search),
                                 "search",
                                 segment_state,
                                 cx,
                             ))
                             .document_child(self.right_panel_segment(
                                 2,
-                                RightDockPanel::SourceControl,
+                                Some(RightDockPanel::SourceControl),
                                 "git-branch",
+                                segment_state,
+                                cx,
+                            ))
+                            .document_child(self.right_panel_segment(
+                                3,
+                                None,
+                                "monitor",
                                 segment_state,
                                 cx,
                             )),
                     ),
             )
-            .document_child(self.right_panel_content(active, window, cx))
+            .document_child(if self.capture_panel_open {
+                self.capture_history(cx)
+            } else {
+                self.right_panel_content(active, window, cx)
+            })
             .document_child(self.dock_resize_handle(DockSide::Right, cx))
             .into_any_element()
     }
@@ -310,19 +325,23 @@ impl ChroShell {
     pub(super) fn right_panel_segment(
         &self,
         index: usize,
-        panel: RightDockPanel,
+        panel: Option<RightDockPanel>,
         icon_name: &'static str,
         state: ui_core::SegmentedControlState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = state.selected_index == Some(index);
         let tooltip = match panel {
-            RightDockPanel::FileTree => self.text(T::FilesPanelTitle),
-            RightDockPanel::Search => self.text(T::SearchFiles),
-            RightDockPanel::SourceControl => self.text(T::SourceControl),
+            Some(RightDockPanel::FileTree) => self.text(T::FilesPanelTitle),
+            Some(RightDockPanel::Search) => self.text(T::SearchFiles),
+            Some(RightDockPanel::SourceControl) => self.text(T::SourceControl),
+            None => self.text(T::CaptureBrowser),
         };
         div()
-            .id(SharedString::from(format!("right-panel-{panel:?}")))
+            .id(SharedString::from(panel.map_or_else(
+                || "right-panel-browser".to_owned(),
+                |panel| format!("right-panel-{panel:?}"),
+            )))
             .flex()
             .items_center()
             .justify_center()
@@ -334,7 +353,7 @@ impl ChroShell {
             .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
                 if *hovered {
                     shell.right_panel_hovered_index = Some(index);
-                    if shell.workspace.chrome.right_dock.active_panel != Some(panel) {
+                    if !selected {
                         shell.right_panel_hover_pill_index = Some(index);
                     }
                     cx.notify();
@@ -343,7 +362,11 @@ impl ChroShell {
             .tooltip_text(cx, tooltip, ui_core::MOTION.tooltip_dense_delay)
             .on_click(cx.listener(move |shell, _event, window, cx| {
                 shell.right_panel_focused_index = index;
-                shell.select_right_panel(panel, window, cx)
+                if let Some(panel) = panel {
+                    shell.select_right_panel(panel, window, cx)
+                } else {
+                    shell.open_captures(cx)
+                }
             }))
             .document_child(div().tween_with(
                 "segment-stroke",
@@ -374,11 +397,10 @@ impl ChroShell {
         ];
         let key = event.keystroke.key.to_lowercase();
         if let RightPanelSegmentKeyAction::Move(command) = right_panel_segment_key_action(&key) {
-            let mut state = ui_core::SegmentedControlState::new(panels.len(), None);
-            if let Some(index) = state.move_focus(
-                self.right_panel_focused_index.min(panels.len() - 1),
-                command,
-            ) {
+            let mut state = ui_core::SegmentedControlState::new(panels.len() + 1, None);
+            if let Some(index) =
+                state.move_focus(self.right_panel_focused_index.min(panels.len()), command)
+            {
                 self.right_panel_focused_index = index;
                 cx.notify();
             }
@@ -387,8 +409,11 @@ impl ChroShell {
             return;
         }
         if right_panel_segment_key_action(&key) == RightPanelSegmentKeyAction::Activate {
-            let index = self.right_panel_focused_index.min(panels.len() - 1);
-            self.select_right_panel(panels[index], window, cx);
+            if let Some(panel) = panels.get(self.right_panel_focused_index) {
+                self.select_right_panel(*panel, window, cx)
+            } else {
+                self.open_captures(cx)
+            }
             window.prevent_default();
             cx.stop_propagation();
         }

@@ -1,6 +1,8 @@
 //! Conversation projection, virtualized rows, and message rendering.
 
 mod approvals;
+mod captures;
+pub(super) use captures::CapturePrivacy;
 
 use super::*;
 use crate::motion::{
@@ -17,16 +19,20 @@ mod gfm;
 mod image_source;
 mod markdown;
 mod model;
+mod plan;
 mod presentation;
 mod request_fold;
 mod scrolling;
 mod selection;
 mod session_mention;
 mod sticky;
+mod svg_preview;
 mod tool_cards;
+use tool_cards::edit_count_labels;
 mod types;
 mod view_state;
 use request_fold::RequestSurface;
+use svg_preview::DiagramKind;
 use view_state::{save_session_scroll, saved_session_scroll, SavedSessionScroll};
 
 pub(in crate::shell) use attachments::annotation_number;
@@ -586,6 +592,7 @@ impl Render for ConversationListView {
                     row_index,
                     row,
                     ConversationRowPresentation {
+                        latest_plan: plan::latest_in_row(&groups, row_index),
                         active_find: active_find_row == Some(row_index),
                         can_load_earlier,
                         header_frame: row_frame.clone(),
@@ -1042,11 +1049,9 @@ fn tool_detail_card_segments(
             .collect();
     }
     if let backend_protocol::ActionType::TodoManagement { todos, .. } = action {
-        let mut segments = new_line(locale.original_text(T::TodosLabel));
+        let mut segments = new_line(plan::title(locale));
         for todo in todos {
-            segments.extend(new_line(if todo.status == "done" { "✓" } else { "○" }));
-            segments.push((todo.content.clone(), SegmentJoin::SameLine));
-            segments.push((todo.status.clone(), SegmentJoin::SameLine));
+            segments.extend(new_line(&todo.content));
         }
         return segments;
     }
@@ -3318,6 +3323,9 @@ impl ChroShell {
                 }
             })
             .child(body)
+            .when(last_block, |row| {
+                row.children(self.mentioned_svg_previews(tab_id, &markdown.content, cx))
+            })
             .when(*show_actions, |row| {
                 row.child(
                     div()
@@ -3354,6 +3362,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ConversationRowPresentation {
+            latest_plan,
             active_find,
             can_load_earlier,
             header_frame,
@@ -3410,6 +3419,7 @@ impl ChroShell {
                 key,
                 entries,
                 ThinkingSegmentPresentation {
+                    latest_plan,
                     live: *live,
                     awaiting_approval: *awaiting_approval,
                     label: label.as_deref(),
@@ -3483,6 +3493,11 @@ impl ChroShell {
                 .then(|| entry.key.clone())
             })
         });
+        let latest = group
+            .following_entries
+            .iter()
+            .rev()
+            .find(|e| plan::todos(e).is_some());
         for segment in &segments {
             body = body.child(match segment {
                 backend_protocol::ConversationSegment::Entry(entry) => self.rich_entry(
@@ -3506,6 +3521,8 @@ impl ChroShell {
                     key,
                     entries,
                     ThinkingSegmentPresentation {
+                        latest_plan: latest
+                            .and_then(|last| entries.iter().position(|e| e.key == last.key)),
                         live: *live,
                         awaiting_approval: *awaiting_approval,
                         label: label.as_deref(),
@@ -4422,6 +4439,7 @@ impl ChroShell {
                         }
                     })
                     .child(self.markdown_body(tab_id, &entry.content, cx))
+                    .children(self.mentioned_svg_previews(tab_id, &entry.content, cx))
                     .when(render_context.show_actions, |row| {
                         row.child(self.message_actions(
                             &display.key,
@@ -4518,20 +4536,25 @@ impl ChroShell {
         }
     }
 
-    /// Absolute images load directly; relative ones stay pending until the
-    /// server confirms either a file or a miss in this conversation's scope.
+    /// Explicit absolute images load directly. Inferred images always need
+    /// a positive probe, even when the author wrote an absolute path.
     fn resolved_local_image(
         &self,
         tab_id: TabId,
         src: &str,
+        explicit: bool,
         now: Tick,
         cx: &App,
     ) -> ResolvedLocalImage {
         if attached_image_path(src).is_some() || remote_image_source(src).is_some() {
             return ResolvedLocalImage::Missing;
         }
-        let raw = normalize_conversation_file_path_href(src);
-        let direct = absolute_image_target(&raw);
+        let raw = if explicit {
+            normalize_conversation_file_path_href(src)
+        } else {
+            src.to_owned()
+        };
+        let direct = explicit.then(|| absolute_image_target(&raw)).flatten();
         let probe = if let Some(probe) = direct.as_ref() {
             probe
         } else {
@@ -4541,8 +4564,8 @@ impl ChroShell {
             self.api.request_path_probes(scope, vec![raw.clone()], now);
             match self.sessions.read(cx).path_probes().get(&(scope, raw)) {
                 None => return ResolvedLocalImage::Pending,
-                Some(None) => return ResolvedLocalImage::Missing,
-                Some(Some(probe)) => probe,
+                Some(Some(probe)) if probe.exists => probe,
+                Some(_) => return ResolvedLocalImage::Missing,
             }
         };
         let Some((url, absolute_path)) = local_image_source(probe).zip(probe.absolute_path.clone())
@@ -4563,7 +4586,7 @@ impl ChroShell {
             url,
             alt,
             self.documents.read(cx).images(),
-            self.resolved_local_image(tab_id, url, ShellHost::now(cx), cx),
+            self.resolved_local_image(tab_id, url, true, ShellHost::now(cx), cx),
         );
         match image {
             ConversationMarkdownImage::Content {
@@ -5481,56 +5504,55 @@ impl ChroShell {
             .into_any_element()
     }
 
-    pub(super) fn conversation_mermaid(
+    fn conversation_diagram(
         &self,
         tab_id: TabId,
         identity: &str,
+        kind: DiagramKind,
         body: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text_color = p::text();
-        let dark = (text_color.r + text_color.g + text_color.b) / 3.0 > 0.65;
-        let cache_key = (body.to_string(), dark);
+        let cache_key = (body.to_string(), kind);
         let (rendered, loading) = if let Some(rendered) = self
             .conversation_views
-            .mermaid_render_cache
+            .diagram_render_cache
             .borrow()
             .get(&cache_key)
             .cloned()
         {
             (rendered, false)
         } else {
-            let schedule = self.conversation_views.mermaid_active_renders.get() < 2
+            let schedule = self.conversation_views.diagram_active_renders.get() < 2
                 && self
                     .conversation_views
-                    .mermaid_render_pending
+                    .diagram_render_pending
                     .borrow_mut()
                     .insert(cache_key.clone());
             if schedule {
                 self.conversation_views
-                    .mermaid_active_renders
-                    .set(self.conversation_views.mermaid_active_renders.get() + 1);
+                    .diagram_active_renders
+                    .set(self.conversation_views.diagram_active_renders.get() + 1);
                 let pending_key = cache_key.clone();
                 let render_body = body.to_string();
                 let render_task = cx
                     .background_executor()
-                    .spawn(async move { render_mermaid(&render_body, dark) });
+                    .spawn(async move { kind.render(&render_body) });
                 cx.spawn(async move |shell, cx| {
                     let result = render_task.await;
                     let _ = shell.update(cx, |shell, cx| {
                         shell
                             .conversation_views
-                            .mermaid_render_pending
+                            .diagram_render_pending
                             .borrow_mut()
                             .remove(&pending_key);
-                        shell.conversation_views.mermaid_active_renders.set(
+                        shell.conversation_views.diagram_active_renders.set(
                             shell
                                 .conversation_views
-                                .mermaid_active_renders
+                                .diagram_active_renders
                                 .get()
                                 .saturating_sub(1),
                         );
-                        let mut cache = shell.conversation_views.mermaid_render_cache.borrow_mut();
+                        let mut cache = shell.conversation_views.diagram_render_cache.borrow_mut();
                         // Conversation history can be long lived; keep successful and
                         // failed parses hot without allowing arbitrary transcript input
                         // to grow an unbounded process cache.
@@ -5545,9 +5567,12 @@ impl ChroShell {
             }
             (Err("Rendering diagram…".into()), true)
         };
+        if kind == DiagramKind::Svg && rendered.is_err() {
+            return self.conversation_markdown_raw_code(tab_id, identity, body);
+        }
         let raw_selected = self
             .conversation_views
-            .mermaid_raw_blocks
+            .diagram_raw_blocks
             .contains(identity);
         let show_raw = raw_selected || (!loading && rendered.is_err());
         let render_key = identity.to_string();
@@ -5555,6 +5580,9 @@ impl ChroShell {
         let raw_key = identity.to_string();
         let raw_shell = cx.weak_entity();
         let expand = rendered.as_ref().ok().cloned().map(|diagram| {
+            if kind == DiagramKind::Svg {
+                return svg_preview::Expand { diagram }.into_any_element();
+            }
             let expand_key = identity.to_string();
             let expand_shell = cx.weak_entity();
             div()
@@ -5599,11 +5627,8 @@ impl ChroShell {
         } else if show_raw {
             self.conversation_markdown_raw_code(tab_id, &format!("{identity}-raw"), body)
         } else {
-            let diagram = rendered.as_ref().expect("successful Mermaid render");
-            let image = Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Svg,
-                diagram.svg.as_bytes().to_vec(),
-            ));
+            let diagram = rendered.as_ref().expect("successful diagram render");
+            let image = svg_preview::image(diagram);
             div()
                 .id(SharedString::from(format!("mermaid-preview-{identity}")))
                 .w_full()
@@ -5611,7 +5636,8 @@ impl ChroShell {
                 .horizontal_scroll()
                 .p(px(12.0))
                 .child(
-                    crate::user_images::user_img(image)
+                    image
+                        .flex_none()
                         .w(px(diagram.width.max(260.0)))
                         .h(px(diagram.height.max(132.0)))
                         .object_fit(ObjectFit::Contain),
@@ -5646,7 +5672,11 @@ impl ChroShell {
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(p::muted())
-                            .child("MERMAID"),
+                            .child(if kind == DiagramKind::Svg {
+                                "SVG"
+                            } else {
+                                "MERMAID"
+                            }),
                     )
                     .child(
                         div()
@@ -5691,12 +5721,16 @@ impl ChroShell {
                                                 let _ = render_shell.update(cx, |shell, cx| {
                                                     shell
                                                         .conversation_views
-                                                        .mermaid_raw_blocks
+                                                        .diagram_raw_blocks
                                                         .remove(&render_key);
                                                     cx.notify();
                                                 });
                                             })
-                                            .child(self.text(T::MermaidRenderedLabel)),
+                                            .child(self.text(if kind == DiagramKind::Svg {
+                                                T::FilePreviewTitle
+                                            } else {
+                                                T::MermaidRenderedLabel
+                                            })),
                                     )
                                     .child(
                                         div()
@@ -5722,7 +5756,7 @@ impl ChroShell {
                                                 let _ = raw_shell.update(cx, |shell, cx| {
                                                     shell
                                                         .conversation_views
-                                                        .mermaid_raw_blocks
+                                                        .diagram_raw_blocks
                                                         .insert(raw_key.clone());
                                                     cx.notify();
                                                 });
@@ -5757,7 +5791,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if language.eq_ignore_ascii_case("mermaid") {
-            self.conversation_mermaid(tab_id, identity, body, cx)
+            let color = p::text();
+            let dark = (color.r + color.g + color.b) / 3.0 > 0.65;
+            self.conversation_diagram(tab_id, identity, DiagramKind::Mermaid { dark }, body, cx)
+        } else if language.eq_ignore_ascii_case("svg") && svg_preview::complete(body) {
+            self.conversation_diagram(tab_id, identity, DiagramKind::Svg, body, cx)
         } else {
             self.conversation_markdown_raw_code(tab_id, identity, body)
         }
@@ -6258,28 +6296,6 @@ impl ChroShell {
             .into_any_element()
     }
 
-    pub(super) fn set_activity_group_expanded(
-        &mut self,
-        key: String,
-        expanded: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let changed = if expanded {
-            self.conversation_views
-                .collapsed_activity_groups
-                .remove(&key)
-        } else {
-            self.conversation_views
-                .collapsed_activity_groups
-                .insert(key)
-        };
-        if changed {
-            self.conversation_views.invalidate_row_projections();
-            self.recompute_open_conversation_finds(cx);
-            cx.notify();
-        }
-    }
-
     /// Fold or unfold an automation's quiet runs. The toggle stays where the
     /// reader clicked it rather than the view following the conversation's
     /// end while the rows below it appear or go.
@@ -6302,16 +6318,18 @@ impl ChroShell {
         &mut self,
         key: String,
         expanded: bool,
-        awaiting_approval: bool,
+        pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let _ = awaiting_approval;
-        if !self
-            .conversation_views
-            .work_disclosure
-            .borrow_mut()
-            .set(&key, expanded)
-        {
+        let changed = {
+            let mut state = self.conversation_views.work_disclosure.borrow_mut();
+            if pinned {
+                state.set_pinned_open(&key, expanded)
+            } else {
+                state.set(&key, expanded)
+            }
+        };
+        if !changed {
             return;
         }
         self.recompute_open_conversation_finds(cx);
@@ -6683,84 +6701,91 @@ impl ChroShell {
         key: &str,
         entries: &[backend_protocol::DisplayEntry],
         live: bool,
+        latest_plan: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let locale = self.locale();
         let mut blocks = Vec::new();
         for run in activity_runs(entries) {
-            match run.kind {
-                ActivityRunKind::Thought => {
-                    for entry in &entries[run.start..run.end] {
-                        blocks.push(self.measured_activity_step(key, entry, tab_id, live, cx));
-                    }
-                }
-                ActivityRunKind::Tools => {
-                    let group = &entries[run.start..run.end];
-                    let Some(summary) = activity_group_summary(group, live, locale) else {
-                        continue;
-                    };
-                    let group_key = format!("{key}:tools:{}", run.start);
-                    let expanded = !self
-                        .conversation_views
-                        .collapsed_activity_groups
-                        .contains(&group_key);
-                    let toggle_key = group_key.clone();
-                    let toggle_shell = cx.weak_entity();
-                    blocks.push(
-                        self.activity_header_line(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(ACTIVITY_VERB_GAP))
-                                .child(activity_step_verb(
-                                    self.selectable_styled_text(tab_id, &summary.verb),
-                                ))
-                                .child(activity_step_detail(
-                                    self.selectable_styled_text_beside(tab_id, &summary.detail),
-                                ))
-                                .into_any_element(),
-                            Some(expanded),
-                            crate::motion::Motion::new(150, crate::motion::tailwind_ease_out),
-                        )
-                        .id(SharedString::from(format!("activity-group-{group_key}")))
-                        .track_focus(
-                            &self.transcript_control_focus(&format!("group-{group_key}"), cx),
-                        )
-                        .cursor_default()
-                        .on_click(move |event: &ClickEvent, _window, cx| {
-                            if !transcript_control_click(event) {
-                                return;
-                            }
+            let group = &entries[run.start..run.end];
+            if run.kind == ActivityRunKind::Browser {
+                blocks.extend(self.capture_card(tab_id, group, live, cx));
+                continue;
+            }
+            let exploration = run.kind == ActivityRunKind::Exploration;
+            if run.grouped() {
+                let Some(summary) = activity_group_summary(group, live, locale) else {
+                    continue;
+                };
+                let group_key = run.key(key);
+                let expanded = self.activity_step_expanded(&group_key, !exploration);
+                let toggle_shell = cx.weak_entity();
+                let label = div().min_w_0().flex().items_center();
+                let label = if exploration && locale == Locale::Ja {
+                    label
+                        .child(activity_step_detail(
+                            self.selectable_styled_text(tab_id, &summary.detail),
+                        ))
+                        .child(activity_step_verb(
+                            self.selectable_styled_text_beside(tab_id, &summary.verb),
+                        ))
+                } else {
+                    label
+                        .gap(px(ACTIVITY_VERB_GAP))
+                        .child(activity_step_verb(
+                            self.selectable_styled_text(tab_id, &summary.verb),
+                        ))
+                        .child(activity_step_detail(
+                            self.selectable_styled_text_beside(tab_id, &summary.detail),
+                        ))
+                };
+                blocks.push(
+                    self.activity_header_line(
+                        label.into_any_element(),
+                        Some(expanded),
+                        crate::motion::Motion::new(150, tailwind_ease_out),
+                    )
+                    .id(SharedString::from(format!("activity-group-{group_key}")))
+                    .track_focus(&self.transcript_control_focus(&format!("group-{group_key}"), cx))
+                    .cursor_pointer()
+                    .on_click(move |event: &ClickEvent, _, cx| {
+                        if transcript_control_click(event) {
                             cx.stop_propagation();
                             let _ = toggle_shell.update(cx, |shell, cx| {
-                                shell.set_activity_group_expanded(
-                                    toggle_key.clone(),
-                                    !expanded,
-                                    cx,
-                                );
+                                shell.toggle_tool_detail(&group_key, expanded, cx)
                             });
-                        })
-                        .into_any_element(),
-                    );
-                    if !expanded {
-                        continue;
-                    }
-                    let steps = group
-                        .iter()
-                        .map(|entry| self.measured_activity_step(key, entry, tab_id, live, cx))
-                        .collect::<Vec<_>>();
-                    blocks.push(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .children(steps)
-                            .into_any_element(),
-                    );
+                        }
+                    })
+                    .into_any_element(),
+                );
+                if !expanded {
+                    continue;
                 }
             }
+            let steps = group
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    // A snapshot can change height in place. Let it size
+                    // naturally instead of clipping it to a step's entrance height.
+                    if latest_plan == Some(run.start + i) {
+                        return self.rich_working_entry(tab_id, entry, live, cx);
+                    }
+                    if let Some(items) = plan::todos(entry) {
+                        return self.previous_plan_step(tab_id, entry, items, cx);
+                    }
+                    self.measured_activity_step(key, entry, tab_id, live, cx)
+                })
+                .collect::<Vec<_>>();
+            blocks.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(steps)
+                    .into_any_element(),
+            );
         }
         blocks
     }
@@ -6826,11 +6851,13 @@ impl ChroShell {
     ) -> AnyElement {
         let _selection_scope = self.message_selection_scope(false);
         let ThinkingSegmentPresentation {
+            latest_plan,
             live,
             awaiting_approval,
             label,
         } = presentation;
-        let expanded = self.work_section_expanded(key, awaiting_approval);
+        let pinned = !live && latest_plan.is_some();
+        let expanded = self.work_section_expanded(key, awaiting_approval, pinned);
         let disclosure_transition = self
             .conversation_views
             .thinking_disclosure_transitions
@@ -6855,7 +6882,7 @@ impl ChroShell {
         );
         let label = self.work_section_label(tab_id, key, &label_text, live);
         let detail = if render_detail {
-            self.activity_blocks(tab_id, key, entries, live, cx)
+            self.activity_blocks(tab_id, key, entries, live, latest_plan, cx)
         } else {
             Vec::new()
         };
@@ -6877,7 +6904,15 @@ impl ChroShell {
             )
             .absolute()
             .inset_0();
+            // Reserve the prose inset inside the clip so a plan's hairline
+            // can align with the request bubble on both sides.
+            let inset = if self.is_edge() {
+                0.0
+            } else {
+                CONVERSATION_MESSAGE_PADDING_X
+            };
             let detail_content = div()
+                .px(px(inset))
                 .relative()
                 .w_full()
                 .min_w_0()
@@ -6888,7 +6923,7 @@ impl ChroShell {
                 .children(detail)
                 .child(measurement);
             let detail_region = div()
-                .w_full()
+                .mx(px(-inset))
                 .min_w_0()
                 .overflow_hidden()
                 .child(detail_content);
@@ -6954,13 +6989,22 @@ impl ChroShell {
                         shell.set_thinking_segment_expanded(
                             toggle_key.clone(),
                             !expanded,
-                            awaiting_approval,
+                            pinned,
                             cx,
                         );
                     });
                 }),
             )
             .when_some(detail_region, |card, detail| card.child(detail))
+            .when(!render_detail, |section| {
+                section.children(self.capture_card(tab_id, entries, live, cx))
+            })
+            .when_some(
+                latest_plan.filter(|_| !live && !render_detail),
+                |section, index| {
+                    section.child(self.rich_working_entry(tab_id, &entries[index], false, cx))
+                },
+            )
             .into_any_element()
     }
 
@@ -7041,6 +7085,9 @@ impl ChroShell {
         if let backend_protocol::ActionType::PlanPresentation { plan } = action {
             return self.plan_presentation_card(tab_id, &display.key, plan, status, cx);
         }
+        if let backend_protocol::ActionType::TodoManagement { todos, .. } = action {
+            return self.plan_card(tab_id, &display.key, todos, true, cx);
+        }
         if tool_name == "AskUserQuestion" {
             if let backend_protocol::ActionType::Tool {
                 arguments, result, ..
@@ -7071,24 +7118,26 @@ impl ChroShell {
         let summary_key = display.key.clone();
         let summary_shell = cx.weak_entity();
         let now = ShellHost::now(cx);
-        let summary_action = conversation_tool_link_action(action).and_then(|action| {
-            self.resolved_conversation_links(
-                tab_id,
-                vec![ConversationLink {
-                    hit_range: 0..summary.len(),
-                    action,
-                }],
-                now,
-                cx,
-            )
-            .into_iter()
-            .next()
-            .map(|link| link.action)
-        });
+        let summary_action = conversation_tool_link_action(action)
+            .filter(|_| !matches!(action, backend_protocol::ActionType::FileEdit { .. }))
+            .and_then(|action| {
+                self.resolved_conversation_links(
+                    tab_id,
+                    vec![ConversationLink {
+                        hit_range: 0..summary.len(),
+                        action,
+                    }],
+                    now,
+                    cx,
+                )
+                .into_iter()
+                .next()
+                .map(|link| link.action)
+            });
         let task_run_id = display.run_id;
         let status_detail = tool_status_detail(status, self.locale());
         let (status_label, status_color) = tool_status_presentation(status, self.locale());
-        let show_status_label = !matches!(status, backend_protocol::NormalizedToolStatus::Success);
+        let show_status_label = show_tool_status(action, status);
         let verb = activity_step_verb(self.selectable_styled_text(
             tab_id,
             &tool_action_label(action, tool_name, status, self.locale()),
@@ -7098,6 +7147,25 @@ impl ChroShell {
             .id(SharedString::from(format!(
                 "activity-step-summary-{summary_key}"
             )))
+            .when(
+                matches!(
+                    action,
+                    backend_protocol::ActionType::FileEdit { .. }
+                        | backend_protocol::ActionType::FileRead { .. }
+                ),
+                |label| {
+                    label
+                        .h(px(self.conversation_size(20.0)))
+                        .px(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(if expanded { p::pressed() } else { p::hover() })
+                        .font_family(p::MONO_FONT)
+                        .text_size(px(self.conversation_size(12.0)))
+                        .text_color(p::muted())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p::pressed()).text_color(p::text()))
+                },
+            )
             .when_some(summary_action, |label, action| {
                 let tooltip = match &action {
                     ConversationLinkAction::File(path) | ConversationLinkAction::External(path) => {
@@ -7111,7 +7179,6 @@ impl ChroShell {
                     .track_focus(&focus)
                     .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
                     .tooltip_text(cx, tooltip, ui_core::MOTION.tooltip_delay)
-                    .text_color(p::blue())
                     .cursor_pointer()
                     .hover(|style| style.opacity(0.82))
                     .on_click(move |event: &ClickEvent, _window, cx| {
@@ -7132,6 +7199,17 @@ impl ChroShell {
                     })
             })
             .into_any_element();
+        let summary = match action {
+            backend_protocol::ActionType::FileEdit { changes, .. } => div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(summary)
+                .children(edit_count_labels(changes))
+                .into_any_element(),
+            _ => summary,
+        };
         let trailing = show_status_label.then(|| {
             div()
                 .flex_none()
@@ -7155,7 +7233,7 @@ impl ChroShell {
                     )
                 })
                 .when(expanded, |block| {
-                    block.child(self.tool_detail_card(tab_id, &display.key, action, &detail, cx))
+                    block.child(self.tool_detail_card(tab_id, display, action, &detail, cx))
                 })
                 .into_any_element()
         });
@@ -7223,7 +7301,8 @@ impl ChroShell {
                 };
                 (
                     status,
-                    self.session_ui.approval_flows.contains_key(approval_id),
+                    self.session_ui.approval_flows.contains_key(approval_id)
+                        && self.composer_question_id(tab_id, cx).as_ref() != Some(approval_id),
                     self.session_ui.approval_submitting.contains(approval_id)
                         || self.session_ui.approval_completed.contains(approval_id),
                 )
@@ -7239,18 +7318,34 @@ impl ChroShell {
             submitting,
         ) {
             QuestionToolPresentation::Asking => div()
-                .min_h(px(24.0))
+                .min_w_0()
+                .h(px(self.conversation_size(ACTIVITY_ROW_HEIGHT)))
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .px(px(8.0))
-                .text_size(px(12.0))
-                .text_color(p::muted())
-                .child(self.shimmer_label(
+                .gap(px(ACTIVITY_VERB_GAP))
+                .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
+                .line_height(px(self.conversation_size(ACTIVITY_ROW_LINE_HEIGHT)))
+                .child(div().flex_none().child(self.shimmer_label(
                     "asking-question",
-                    self.locale().text(M::ApprovalAsking),
+                    if self.locale() == Locale::Ja {
+                        "質問しています"
+                    } else {
+                        "Asking"
+                    },
                     Duration::from_millis(1_500),
-                ))
+                )))
+                .when_some(
+                    plan::question_summary(arguments, self.locale()),
+                    |row, label| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p::quiet_text())
+                                .child(label),
+                        )
+                    },
+                )
                 .into_any_element(),
             QuestionToolPresentation::Status { label, status } => div()
                 .min_h(px(24.0))
@@ -8412,6 +8507,29 @@ impl ChroShell {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, Option<AnyElement>)> {
+        if let Some(progress) = self.plan_progress(tab_id, cx) {
+            return Some((
+                div()
+                    .absolute()
+                    .left(px(2.0))
+                    .right(px(2.0))
+                    .top_0()
+                    .h(px(58.0))
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .rounded_t(px(16.0))
+                    .bg(p::composer_tray_bg())
+                    .px(px(8.0))
+                    .pb(px(16.0))
+                    .when_some(self.plan_environment(tab_id, cx), |tray, environment| {
+                        tray.child(environment).child(div().flex_1())
+                    })
+                    .child(progress)
+                    .into_any_element(),
+                None,
+            ));
+        }
         let tray_kind = self.execution_tray(tab_id, cx)?;
         let state = self.execution_options.get(&tab_id)?.clone();
         let project_chip = self
@@ -9687,6 +9805,7 @@ impl ChroShell {
             .map_or((None, None), |(tray, menu)| (Some(tray), menu));
         let conflict_menu_open = self.conflict_menu == Some(tab_id);
         let has_conflict_tray = conflict_tray.is_some();
+        let handoff = self.capture_handoff(tab_id, cx);
         let approval_panel = self.approval_panel(tab_id, cx);
         let composer_question = self.composer_question(tab_id, card, viewport_height, cx);
         let session_queue = self.session_queue_list(tab_id, cx);
@@ -9766,6 +9885,7 @@ impl ChroShell {
                 area.max_w(px(CONTENT_MAX_WIDTH)).mx_auto().py(px(16.0))
             })
             .child(self.cloud_result_notice(tab_id, cx))
+            .children(handoff)
             .when_some(approval_panel, |area, approval| {
                 // A card is short: long approvals scroll inside it.
                 area.child(

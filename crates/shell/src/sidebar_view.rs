@@ -2,9 +2,9 @@
 //! the choices made in its customize menu. Each is persisted in the UI state;
 //! a missing or unreadable value falls back to the default.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use backend_protocol::{SessionMergeState, Task};
+use backend_protocol::{ProjectId, SessionMergeState, Task, TaskId};
 use serde_json::{Map, Value};
 
 use crate::remote_hosts::LocationLabel;
@@ -395,6 +395,99 @@ pub fn read_filters(ui_state: &Map<String, Value>) -> SidebarFilters {
     }
 }
 
+/// A transient projection of the sidebar's loaded groups. The edge list,
+/// inbox and persisted preferences never see the query or expanded branches.
+#[derive(Default)]
+pub(crate) struct SidebarMatches {
+    pub query: String,
+    pub hits: HashSet<TaskId>,
+    pub projects: HashMap<ProjectId, (usize, usize)>,
+    pub children: HashMap<TaskId, usize>,
+}
+
+fn normalized(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    text.nfkc().flat_map(char::to_lowercase).collect()
+}
+
+impl SidebarMatches {
+    pub fn new(query: &str) -> Self {
+        Self {
+            query: normalized(query.trim()),
+            ..Self::default()
+        }
+    }
+
+    pub fn contains(&self, text: &str) -> bool {
+        self.query.is_empty() || normalized(text).contains(&self.query)
+    }
+
+    /// Only the ancestors in this group form a branch. Each ancestor enters
+    /// the kept set at most once, including with cyclic delegation data.
+    pub fn narrow(
+        &mut self,
+        tasks: &mut Vec<Task>,
+        project_hits: &HashSet<ProjectId>,
+        accepts: impl Fn(&Task) -> bool,
+    ) {
+        let mut parents = HashMap::new();
+        let mut keep = HashSet::new();
+        let mut pending = Vec::new();
+        for task in tasks.iter() {
+            if let Some(parent) = task.delegated_from_id {
+                parents.insert(task.id, parent);
+                *self.children.entry(parent).or_default() += 1;
+            }
+            if (project_hits.contains(&task.project_id)
+                || self.contains(&task.title)
+                || task
+                    .forked_from_title
+                    .as_deref()
+                    .is_some_and(|title| self.contains(title)))
+                && accepts(task)
+            {
+                self.hits.insert(task.id);
+                keep.insert(task.id);
+                pending.push(task.id);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if let Some(&parent) = parents.get(&id) {
+                if keep.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        tasks.retain(|task| keep.contains(&task.id));
+    }
+
+    /// Only painted labels need source byte ranges. A normalized grapheme
+    /// may expand (a ligature) or shrink (a full-width Latin character).
+    pub fn ranges(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        use unicode_segmentation::UnicodeSegmentation;
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        let mut folded = String::new();
+        let mut source = Vec::new();
+        for (start, grapheme) in text.grapheme_indices(true) {
+            folded.push_str(&normalized(grapheme));
+            source.resize(folded.len(), start..start + grapheme.len());
+        }
+        let mut ranges = Vec::new();
+        for (at, hit) in folded.match_indices(&self.query) {
+            let range = source[at].start..source[at + hit.len() - 1].end;
+            if ranges
+                .last()
+                .is_none_or(|last: &std::ops::Range<usize>| last.end <= range.start)
+            {
+                ranges.push(range);
+            }
+        }
+        ranges
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +524,56 @@ mod tests {
             merge_state: None,
             archive_reason: None,
         }
+    }
+
+    #[test]
+    fn sidebar_search_keeps_only_matching_branches_and_counts_real_hits() {
+        let mut tasks = vec![
+            task("Lead", 1),
+            task("Middle", 2),
+            task("署名 TestFlight", 3),
+            task("Other", 4),
+        ];
+        tasks[1].delegated_from_id = Some(tasks[0].id);
+        tasks[2].delegated_from_id = Some(tasks[1].id);
+        tasks[3].delegated_from_id = Some(tasks[0].id);
+        let mut matches = SidebarMatches::new("  ＦＬＩＧht  ");
+        matches.narrow(&mut tasks, &HashSet::new(), |_| true);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(matches.children[&tasks[0].id], 2);
+        assert_eq!(matches.hits, HashSet::from([tasks[2].id]));
+        assert_eq!(
+            &tasks[2].title[matches.ranges(&tasks[2].title)[0].clone()],
+            "Flight"
+        );
+    }
+
+    #[test]
+    fn sidebar_search_combines_project_or_continuation_with_status() {
+        let mut tasks = vec![task("Lead", 1), task("Worker", 2), task("Other", 3)];
+        tasks[1].forked_from_title = Some("旧 UI".into());
+        tasks[1].delegated_from_id = Some(tasks[0].id);
+        tasks[0].delegated_from_id = Some(tasks[1].id);
+        let mut continued = SidebarMatches::new("旧 u");
+        continued.narrow(&mut tasks.clone(), &HashSet::new(), |_| true);
+        assert_eq!(continued.hits, HashSet::from([tasks[1].id]));
+        let mut project = SidebarMatches::new("ProJ");
+        assert!(project.contains("My Project"));
+        let projects = HashSet::from([tasks[0].project_id]);
+        project.narrow(&mut tasks, &projects, |task| task.title == "Worker");
+        assert_eq!(project.hits, HashSet::from([tasks[1].id]));
+        assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn sidebar_highlights_cover_whole_original_graphemes() {
+        let text = "ＡﬃＡ ﬃ";
+        let ranges = SidebarMatches::new("f").ranges(text);
+        assert_eq!(
+            ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["ﬃ", "ﬃ"]
+        );
+        assert!(SidebarMatches::new("  ").ranges(text).is_empty());
     }
 
     fn facts(state: SessionState) -> FilterFacts {

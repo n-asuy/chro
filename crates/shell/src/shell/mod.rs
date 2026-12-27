@@ -2325,6 +2325,7 @@ pub struct ChroShell {
     pending_tab_focus: Option<TabId>,
     file_tree_focus: FocusHandle,
     right_panel_segment_focus: FocusHandle,
+    capture_panel_open: bool,
     right_panel_focused_index: usize,
     file_tree_typeahead: String,
     file_tree_typeahead_at: Option<Tick>,
@@ -2419,6 +2420,7 @@ pub struct ChroShell {
     conversation_views: conversation::ConversationViewState,
     /// Virtualized left-dock history. The row snapshot is keyed by structural
     /// identity so task metadata updates do not discard measured geometry.
+    sidebar_search: sidebar::SidebarSearch,
     sidebar_list_state: ListState,
     sidebar_row_cache: RefCell<Rc<Vec<SidebarRow>>>,
     sidebar_session_reveal: RefCell<sidebar::RevealGate<backend_protocol::TaskId>>,

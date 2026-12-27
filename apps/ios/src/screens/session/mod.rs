@@ -2,6 +2,7 @@
 //! over the whole screen with its prompts pinned while their replies scroll,
 //! and floating over it the header, and at the bottom the notices, the pending
 //! approval, the branch and references chips and the composer.
+mod activity;
 mod approvals;
 pub mod artifact;
 mod colors;
@@ -196,7 +197,11 @@ pub fn build_rows(
     let turns = layout::turns(&conversation.entries, approval_on_card);
     let count = turns.len();
     for (index, turn) in turns.into_iter().enumerate() {
-        let shows_actions = layout::shows_message_actions(index, count, conversation.is_running());
+        let shows_actions = layout::shows_message_actions(
+            index,
+            count,
+            conversation.is_running() || conversation.pending_approval.is_some(),
+        );
         push_turn(
             &mut rows,
             &mut prompts,
@@ -271,10 +276,13 @@ fn push_turn(
             }
         }
         rows.push(match segment {
-            Segment::Steps(steps) => Row::Steps {
-                steps,
-                dialog: dialog.clone(),
-            },
+            Segment::Steps(mut steps) => {
+                steps.running = !shows_actions;
+                Row::Steps {
+                    steps,
+                    dialog: dialog.clone(),
+                }
+            }
             Segment::Entry(entry) => {
                 let actions = (shows_actions
                     && turn.last_assistant.as_deref() == Some(entry.id.as_str()))
@@ -317,6 +325,7 @@ struct SessionMemory {
     composer: Option<Entity<ComposerModel>>,
     steps_open: HashMap<String, bool>,
     tools_open: HashSet<String>,
+    explorations_open: HashSet<String>,
     prompts_open: HashSet<String>,
     /// Turns whose delegated sessions are folded away.
     delegations_closed: HashSet<String>,
@@ -390,6 +399,7 @@ pub struct SessionScreen {
     /// For each row, the row of its turn's prompt.
     prompt_rows: Vec<Option<usize>>,
     list: ListState,
+    plan_jump: Option<activity::PlanJump>,
     memory: SessionMemory,
     workspace: WeakEntity<Workspace>,
     composer: Entity<ComposerModel>,
@@ -608,6 +618,7 @@ impl SessionScreen {
             held_relatives: HashSet::new(),
             rows: Vec::new(),
             prompt_rows: Vec::new(),
+            plan_jump: None,
             list,
             memory,
             workspace: workspace.downgrade(),
@@ -1697,7 +1708,12 @@ impl SessionScreen {
         shown: &SessionConversation,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.list.is_following_tail() || self.rows.len() <= 2 {
+        // When a plan is visible the return arrow lives in its progress bar,
+        // clear of the transcript even above a tall question card.
+        if self.list.is_following_tail()
+            || self.rows.len() <= 2
+            || activity::live_plan(&self.rows).is_some_and(|(_, _, items)| !items.is_empty())
+        {
             return None;
         }
         let p = cx.palette().clone();
@@ -2041,6 +2057,12 @@ impl SessionScreen {
         let available = (window.viewport_size().height - insets.top - insets.bottom).max(px(200.));
         let other_focused = self.other_input.read(cx).focus_handle().is_focused(window);
         let hide_composer = other_focused && window.insets().ime.bottom > px(0.);
+        let progress = activity::progress(self, cx);
+        let available = if progress.is_some() {
+            available - px(activity::PROGRESS_HEIGHT)
+        } else {
+            available
+        };
         let max_card = if hide_composer {
             (available - px(64.)).clamp(px(140.), px(400.))
         } else {
@@ -2076,6 +2098,7 @@ impl SessionScreen {
             .block_mouse_except_scroll()
             .flex()
             .flex_col()
+            .children(progress)
             .when(!cards.is_empty(), |area| {
                 area.child(
                     div()
@@ -2188,6 +2211,7 @@ impl SessionScreen {
         }
         let in_last_turn = !self.rows.iter().skip(row + 1).any(Row::opens_turn);
         markdown::Extras {
+            shell: Some(self.shell.clone()),
             host: self.media.clone().map(|m| m as Rc<dyn markdown::ReplyHost>),
             find: self.find_highlight(entry_id, cx),
             streaming: self.effective_shown(cx).is_running() && in_last_turn,
