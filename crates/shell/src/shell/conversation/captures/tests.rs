@@ -28,10 +28,7 @@ fn parses_cli_without_echoing_input_or_url_secrets() {
         cli("echo agent-browser-helper"),
     ]);
     let step = Step::parse(&entries[0]).unwrap();
-    assert_eq!(
-        (step.action.as_str(), step.target.as_str()),
-        ("fill", "@e7")
-    );
+    assert_eq!(step.action, "fill");
     assert_eq!(step.verb(), Verb::Type);
     assert!(!format!("{step:?}").contains("confidential"));
     assert_eq!(step.identity(), "work :9333");
@@ -57,7 +54,7 @@ fn projects_mcp_images_coordinates_and_plain_data_urls() {
     ]);
     let step = Step::parse(&entries[0]).unwrap();
     assert_eq!(step.title, "Billing");
-    assert_eq!((step.verb(), step.subject()), (Verb::Click, "Save"));
+    assert_eq!(step.verb(), Verb::Click);
     assert_eq!(step.cursor, Some([140., 215.]));
     assert_eq!(step.bounds, Some([100., 200., 72., 34.]));
     assert_eq!(step.image.as_deref(), Some("data:image/png;base64,YWJj"));
@@ -91,15 +88,18 @@ fn one_card_per_turn_even_across_prose_and_replaced_results() {
 }
 
 #[test]
-fn selected_key_survives_paging_and_new_operations_until_following() {
+fn the_right_pane_always_follows_the_latest_step() {
     let mut j = Journal::default();
+    assert_eq!(j.latest(), None);
     let mut entries = log(&[capture(0), capture(1), capture(2), capture(3)]);
     j.update(&mut Arc::new(entries[1..3].to_vec()), &[]);
-    j.select(Some(entries[1].key.clone()));
+    assert_eq!(j.latest(), Some(1));
     j.update(&mut entries, &[]);
-    assert_eq!(j.position(), Some(1));
-    j.select(None);
-    assert_eq!(j.position(), Some(3));
+    let latest = j.latest().unwrap();
+    assert_eq!(latest, 3);
+    assert_eq!(j.steps[latest].key, entries[3].key);
+    assert_eq!(j.card_frame(latest).image.as_deref(), Some("/tmp/3.png"));
+    assert_eq!(j.status(latest, true, None), Status::Live);
 }
 
 #[test]
@@ -125,9 +125,9 @@ fn manual_entries_and_replacements_stay_out_of_replay_after_restart() {
         restored
             .steps
             .iter()
-            .map(|s| s.target.as_str())
+            .map(|s| s.image.as_deref().unwrap_or_default())
             .collect::<Vec<_>>(),
-        ["Link 1", "Link 4"]
+        ["/tmp/1.png", "/tmp/4.png"]
     );
     assert_eq!(restored.steps[1].count, 2);
 }
@@ -341,7 +341,64 @@ fn a_finished_turn_counts_its_pages_and_keeps_its_last_screen() {
     assert_eq!(j.card_frame(3).image.as_deref(), Some("/tmp/2.png"));
     assert_eq!(j.status(3, true, None), Status::Live);
     assert_eq!(j.status(3, false, None), Status::Done);
-    assert_eq!(j.status(1, false, None), Status::Past);
+}
+
+fn on(action: &str) -> Value {
+    tool("browser", json!({ "action": action }), json!({}))
+}
+
+#[test]
+fn a_query_on_the_same_site_keeps_its_last_screen() {
+    let mut j = Journal::default();
+    let mut entries = log(&[
+        visit("https://kiyone.app/", Some("/tmp/kiyone.png")),
+        on("click"),
+        on("get_title"),
+    ]);
+    j.update(&mut entries, &[]);
+    for index in [1, 2] {
+        assert_eq!(j.steps[index].host(), "kiyone.app");
+        assert_eq!(
+            j.card_frame(index).image.as_deref(),
+            Some("/tmp/kiyone.png")
+        );
+    }
+}
+
+#[test]
+fn another_site_never_borrows_the_previous_sites_screen() {
+    let mut j = Journal::default();
+    let mut entries = log(&[
+        visit("https://kiyone.app/", Some("/tmp/kiyone.png")),
+        on("click"),
+        visit("https://ads.google.com/aw/adgroups", None),
+        query(),
+    ]);
+    j.update(&mut entries, &[]);
+    for index in [2, 3] {
+        let step = &j.steps[index];
+        assert_eq!(step.host(), "ads.google.com");
+        let frame = j.card_frame(index);
+        assert_eq!(frame.key, step.key);
+        assert!(frame.image.is_none());
+    }
+    // Without a screen of its own, the turn shows a line, not a stale frame.
+    let image = j.card_frame(3).image.is_some();
+    assert_eq!(j.presence(3, true, None).shape(false, image), Shape::Line);
+    assert_eq!(j.presence(3, false, None).shape(false, image), Shape::Line);
+    assert_eq!(j.status(3, true, None), Status::Live);
+    assert_eq!(j.status(3, false, None), Status::Done);
+    // A capture on the new site is used from then on, and going back to the
+    // first site does not reach across the second one.
+    let mut entries = log(&[
+        visit("https://kiyone.app/", Some("/tmp/kiyone.png")),
+        visit("https://ads.google.com/aw/adgroups", Some("/tmp/ads.png")),
+        query(),
+        visit("https://kiyone.app/settings", None),
+    ]);
+    j.update(&mut entries, &[]);
+    assert_eq!(j.card_frame(2).image.as_deref(), Some("/tmp/ads.png"));
+    assert!(j.card_frame(3).image.is_none());
 }
 
 #[test]

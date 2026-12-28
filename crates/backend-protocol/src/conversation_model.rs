@@ -233,6 +233,9 @@ pub enum ConversationSegment {
         live: bool,
         awaiting_approval: bool,
         label: Option<String>,
+        /// The turn has settled and this section stands for all of its work:
+        /// every step and interim message before the answer, in order.
+        settled: bool,
     },
 }
 
@@ -308,33 +311,122 @@ pub fn step_entry_summary(entry: &NormalizedEntry) -> Option<String> {
     Some(line.to_string())
 }
 
+/// A section is titled by its newest reasoning, else by its newest tool call.
+fn steps_label(steps: &[DisplayEntry]) -> Option<String> {
+    let mut tool_summary = None;
+    for display in steps.iter().rev() {
+        let Some(entry) = display.normalized() else {
+            continue;
+        };
+        match entry.entry_type {
+            NormalizedEntryType::Thinking
+            | NormalizedEntryType::ToolUse { .. }
+            | NormalizedEntryType::Loading => {}
+            _ => continue,
+        }
+        let Some(summary) = step_entry_summary(entry) else {
+            continue;
+        };
+        if matches!(entry.entry_type, NormalizedEntryType::Thinking) {
+            return Some(summary);
+        }
+        tool_summary.get_or_insert(summary);
+    }
+    tool_summary
+}
+
+/// Segment one turn's entries (everything after its prompt).
+///
+/// While the turn runs, every stretch of working rows is its own section and
+/// the rows between them stay in place, so the reader follows the work as it
+/// happens. Once it settles, the turn presents its answer under a single work
+/// section standing in for everything before it; see [`settle_turn`].
+pub fn segment_conversation_entries(entries: &[DisplayEntry]) -> Vec<ConversationSegment> {
+    settle_turn(segment_working_runs(entries))
+}
+
+/// The rows a settled turn leaves outside its work section: the trailing run
+/// of non-empty assistant text, with any error or system notice among it.
+fn is_turn_outcome(segment: &ConversationSegment) -> bool {
+    let ConversationSegment::Entry(entry) = segment else {
+        return false;
+    };
+    entry
+        .normalized()
+        .is_some_and(|entry| match entry.entry_type {
+            NormalizedEntryType::AssistantMessage => !entry.content.trim().is_empty(),
+            NormalizedEntryType::ErrorMessage { .. } | NormalizedEntryType::SystemMessage => true,
+            _ => false,
+        })
+}
+
+fn is_blank_assistant_message(entry: &DisplayEntry) -> bool {
+    entry.normalized().is_some_and(|entry| {
+        matches!(entry.entry_type, NormalizedEntryType::AssistantMessage)
+            && entry.content.trim().is_empty()
+    })
+}
+
+/// A settled turn folds reasoning, tool activity and interim commentary alike
+/// into one section at the top of the turn, the way the work began. Splitting
+/// it at every interim message would title each piece "Worked for …" with the
+/// same duration, as if the turn had been cut in two.
+///
+/// A turn is settled once nothing in it is live: no loading sentinel (its run
+/// still streams) and no tool waiting for approval. A turn that produced no
+/// answer, interrupted or pure tool output, folds entirely. One without any
+/// working step keeps its rows as they are.
+fn settle_turn(mut segments: Vec<ConversationSegment>) -> Vec<ConversationSegment> {
+    let running = segments.iter().any(|segment| {
+        matches!(
+            segment,
+            ConversationSegment::ThinkingSteps { live: true, .. }
+        )
+    });
+    let answer = segments
+        .iter()
+        .rposition(|segment| !is_turn_outcome(segment))
+        .map_or(0, |index| index + 1);
+    let has_work = segments[..answer]
+        .iter()
+        .any(|segment| matches!(segment, ConversationSegment::ThinkingSteps { .. }));
+    if running || !has_work {
+        return segments;
+    }
+    let outcome = segments.split_off(answer);
+    let work = segments
+        .into_iter()
+        .flat_map(|segment| match segment {
+            ConversationSegment::Entry(entry) => vec![*entry],
+            ConversationSegment::ThinkingSteps { entries, .. } => entries,
+        })
+        .filter(|entry| !is_blank_assistant_message(entry))
+        .collect::<Vec<_>>();
+    let mut folded = Vec::with_capacity(outcome.len() + 1);
+    folded.push(ConversationSegment::ThinkingSteps {
+        key: format!("steps:{}", work[0].key),
+        label: steps_label(&work),
+        entries: work,
+        live: false,
+        awaiting_approval: false,
+        settled: true,
+    });
+    folded.extend(outcome);
+    folded
+}
+
 /// Port of the original segmenter. Non-working rows are hard boundaries;
 /// pending approvals keep their thinking group open and live. A run is titled
 /// only by its own steps: nothing crosses a boundary, because anything before
 /// it is older than the row that separates them.
-pub fn segment_conversation_entries(entries: &[DisplayEntry]) -> Vec<ConversationSegment> {
+fn segment_working_runs(entries: &[DisplayEntry]) -> Vec<ConversationSegment> {
     fn flush(run: &mut Vec<DisplayEntry>, segments: &mut Vec<ConversationSegment>) {
         if run.is_empty() {
             return;
         }
         let awaiting_approval = run.iter().any(is_pending_approval);
         let live = run.last().is_some_and(DisplayEntry::is_loading) || awaiting_approval;
-        let mut thinking_summary = None;
-        let mut tool_summary = None;
-        for display in run.iter().rev() {
-            let Some(entry) = display.normalized() else {
-                continue;
-            };
-            let Some(summary) = step_entry_summary(entry) else {
-                continue;
-            };
-            if matches!(entry.entry_type, NormalizedEntryType::Thinking) {
-                thinking_summary = Some(summary);
-                break;
-            }
-            tool_summary.get_or_insert(summary);
-        }
-        let label = thinking_summary.or(tool_summary);
+        let label = steps_label(run);
         let key = format!("steps:{}", run[0].key);
         // The loading sentinel is the run's liveness, not a step of its own:
         // `live` carries it and the section heading renders it. Leaving it
@@ -348,6 +440,7 @@ pub fn segment_conversation_entries(entries: &[DisplayEntry]) -> Vec<Conversatio
             live,
             awaiting_approval,
             label,
+            settled: false,
         });
     }
 
@@ -682,6 +775,116 @@ mod tests {
                 Some("$ curl localhost".to_string()),
             ]
         );
+    }
+
+    fn command(command: &str) -> Value {
+        json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"tool_use","tool_name":"Bash","action_type":{"action":"command_run","command":command},"status":{"status":"success"}},"content":""}})
+    }
+
+    fn assistant(text: &str) -> Value {
+        json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"assistant_message"},"content":text}})
+    }
+
+    fn settled_turn() -> Vec<Value> {
+        let mut values = (0..5)
+            .map(|i| command(&format!("cmd {i}")))
+            .collect::<Vec<_>>();
+        values.push(assistant("I wrote the failing test first."));
+        values.extend((5..10).map(|i| command(&format!("cmd {i}"))));
+        values.push(assistant("Added the GA4 read to the daily job."));
+        values
+    }
+
+    #[test]
+    fn a_settled_turn_folds_interim_commentary_and_all_work_into_one_section() {
+        let entries = rows(run_id(7), settled_turn());
+        let segments = segment_conversation_entries(&entries);
+        assert_eq!(segments.len(), 2, "one work section, then the answer");
+        let ConversationSegment::ThinkingSteps {
+            key,
+            entries: work,
+            live,
+            settled,
+            ..
+        } = &segments[0]
+        else {
+            panic!("expected the work section first");
+        };
+        assert!(*settled && !*live);
+        assert_eq!(key, &format!("steps:{}", entries[0].key));
+        let keys = work
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>();
+        let expected = entries[..11]
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, expected, "the interim message keeps its place");
+        let ConversationSegment::Entry(answer) = &segments[1] else {
+            panic!("expected the answer outside the section");
+        };
+        assert_eq!(answer.key, entries[11].key);
+    }
+
+    #[test]
+    fn a_running_turn_keeps_its_interim_commentary_between_sections() {
+        let mut values = settled_turn();
+        values.push(
+            json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"loading"},"content":""}}),
+        );
+        let segments = segment_conversation_entries(&rows(run_id(8), values));
+        assert_eq!(segments.len(), 5);
+        assert!(segments.iter().all(|segment| !matches!(
+            segment,
+            ConversationSegment::ThinkingSteps { settled: true, .. }
+        )));
+
+        let mut waiting = settled_turn();
+        waiting.insert(
+            10,
+            json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"tool_use","tool_name":"Bash","action_type":{"action":"command_run","command":"rm"},"status":{"status":"pending_approval","approval_id":"a","requested_at":"r","timeout_at":"t"}},"content":""}}),
+        );
+        let segments = segment_conversation_entries(&rows(run_id(9), waiting));
+        assert!(segments.iter().any(|segment| matches!(
+            segment,
+            ConversationSegment::ThinkingSteps {
+                awaiting_approval: true,
+                settled: false,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn trailing_errors_and_notices_stay_outside_and_a_turn_without_an_answer_folds_whole() {
+        let mut values = settled_turn();
+        values.push(json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"error_message","error_type":{"type":"api_error"}},"content":"rate"}}));
+        values.push(json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"system_message"},"content":"note"}}));
+        let segments = segment_conversation_entries(&rows(run_id(10), values));
+        assert_eq!(segments.len(), 4);
+        assert!(matches!(
+            segments[0],
+            ConversationSegment::ThinkingSteps { settled: true, .. }
+        ));
+
+        let mut unanswered = settled_turn();
+        unanswered.pop();
+        unanswered.push(assistant("   "));
+        let segments = segment_conversation_entries(&rows(run_id(11), unanswered));
+        assert_eq!(segments.len(), 1);
+        let ConversationSegment::ThinkingSteps { entries, .. } = &segments[0] else {
+            panic!("expected one work section");
+        };
+        assert_eq!(entries.len(), 11, "the blank reply renders nothing");
+
+        let prose = segment_conversation_entries(&rows(
+            run_id(12),
+            vec![assistant("Hello"), assistant("there")],
+        ));
+        assert!(prose
+            .iter()
+            .all(|segment| matches!(segment, ConversationSegment::Entry(_))));
     }
 
     #[test]

@@ -1612,11 +1612,116 @@ fn latest_plan_survives_prose_and_completion_but_progress_stays_in_the_active_tu
     let rows = build_rows(&conversation, &[]).0;
     assert!(activity::live_plan(&rows).is_none());
     assert!(
-        matches!(&rows[3],Row::Steps{steps,..} if !steps.expanded_by_default() && steps.pinned_plan().unwrap().0 == "last")
+        matches!(&rows[1],Row::Steps{steps,..} if !steps.expanded_by_default() && steps.pinned_plan().unwrap().0 == "last")
     );
     conversation
         .entries
         .push(entry("next", "r2", EntryKind::User("More".into())));
     conversation.facts = running(true);
     assert!(activity::live_plan(&build_rows(&conversation, &[]).0).is_none());
+}
+
+fn command(id: &str) -> Entry {
+    entry(
+        id,
+        "r",
+        EntryKind::Tool(Box::new(ToolUse {
+            name: "Bash".into(),
+            action: ActionType::CommandRun {
+                command: format!("run {id}"),
+                description: None,
+                result: None,
+            },
+            status: ToolStatus::Success,
+            content: String::new(),
+        })),
+    )
+}
+
+fn turn_with_interim_reply() -> Vec<Entry> {
+    let mut entries = vec![entry("prompt", "r", EntryKind::User("Add GA4".into()))];
+    entries.extend((0..5).map(|i| command(&format!("c{i}"))));
+    entries.push(entry(
+        "interim",
+        "r",
+        EntryKind::Assistant("I wrote the failing test first.".into()),
+    ));
+    entries.extend((5..10).map(|i| command(&format!("c{i}"))));
+    entries.push(entry(
+        "answer",
+        "r",
+        EntryKind::Assistant("Added the GA4 read to the daily job.".into()),
+    ));
+    entries
+}
+
+#[test]
+fn a_finished_turn_folds_its_interim_reply_and_all_its_work_under_one_timeline() {
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = turn_with_interim_reply();
+    conversation.facts = running(false);
+    let rows = build_rows(&conversation, &[]).0;
+    let keys: Vec<&str> = rows.iter().map(Row::key).collect();
+    assert_eq!(keys, ["prompt", "work:c0", "answer", "foot"]);
+    let Row::Steps { steps, .. } = &rows[1] else {
+        panic!()
+    };
+    assert!(!steps.running && !steps.is_live);
+    assert!(
+        !steps.expanded_by_default(),
+        "a finished turn starts folded"
+    );
+    let order: Vec<&str> = steps.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        order,
+        ["c0", "c1", "c2", "c3", "c4", "interim", "c5", "c6", "c7", "c8", "c9"]
+    );
+    let Row::Entry { actions, .. } = &rows[2] else {
+        panic!()
+    };
+    assert!(actions.is_some(), "the answer carries the message actions");
+}
+
+#[test]
+fn a_running_turn_keeps_its_interim_reply_between_live_timelines() {
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = turn_with_interim_reply();
+    conversation.entries.pop();
+    conversation
+        .entries
+        .push(entry("l", "r", EntryKind::Loading(String::new())));
+    conversation.facts = running(true);
+    let rows = build_rows(&conversation, &[]).0;
+    let keys: Vec<&str> = rows.iter().map(Row::key).collect();
+    assert_eq!(keys, ["prompt", "steps:c0", "interim", "steps:c5", "foot"]);
+}
+
+#[test]
+fn a_finished_turn_leaves_trailing_errors_outside_and_folds_a_turn_without_an_answer() {
+    let mut conversation = SessionConversation::new("s");
+    conversation.entries = turn_with_interim_reply();
+    conversation.entries.push(entry(
+        "error",
+        "r",
+        EntryKind::Error {
+            text: "Rate limited".into(),
+            kind: crate::services::conversation::ErrorKind::ApiError,
+        },
+    ));
+    conversation.facts = running(false);
+    let keys: Vec<String> = build_rows(&conversation, &[])
+        .0
+        .iter()
+        .map(|row| row.key().to_owned())
+        .collect();
+    assert_eq!(keys, ["prompt", "work:c0", "answer", "error", "foot"]);
+
+    conversation.entries = turn_with_interim_reply();
+    conversation.entries.pop();
+    let keys: Vec<String> = build_rows(&conversation, &[])
+        .0
+        .iter()
+        .map(|row| row.key().to_owned())
+        .collect();
+    assert_eq!(keys, ["prompt", "work:c0", "foot"]);
 }

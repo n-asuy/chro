@@ -6,7 +6,13 @@
 //! last reply: chro asks it to answer `NO_REPORT` when there is nothing worth
 //! reading, and only runs that report (or fail) reach the inbox.
 
+mod guard;
+mod intake;
 pub mod schedule;
+pub use intake::{
+    install_slack_connector, slack_credentials_changed, AutomationEvent, SlackConnector,
+};
+use server_contract::{AutomationSafetyPolicy, AutomationSettings, AutomationTrigger as Trigger};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -55,6 +61,8 @@ const LOG_SETTLE_TIMEOUT: StdDuration = StdDuration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutomationView {
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
     pub id: Uuid,
     pub project_id: Uuid,
     pub project_name: String,
@@ -297,11 +305,17 @@ impl<'a> AutomationService<'a> {
         let notify_of: HashMap<Uuid, AutomationNotify> =
             automations.iter().map(|a| (a.id, a.notify)).collect();
 
+        let mut configs = self.settings_map().await?;
         let views = automations
             .iter()
             .map(|a| {
                 let runs = by_automation.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
-                view(a, projects.get(&a.project_id).cloned(), runs)
+                view(
+                    a,
+                    projects.get(&a.project_id).cloned(),
+                    runs,
+                    configs.remove(&a.id).unwrap_or_default(),
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -326,7 +340,7 @@ impl<'a> AutomationService<'a> {
             let Some(notify) = notify_of.get(&run.automation_id) else {
                 continue;
             };
-            if !run.outcome.is_final() || run.outcome.reaches_inbox(*notify) {
+            if !run.outcome.is_final() || reaches_inbox(run, *notify) {
                 continue;
             }
             let newest_turn: Option<Uuid> = sqlx::query_scalar(
@@ -353,7 +367,12 @@ impl<'a> AutomationService<'a> {
             .await
             .ok();
         Ok(AutomationDetail {
-            automation: view(&automation, project.map(|p| p.name), &refs)?,
+            automation: view(
+                &automation,
+                project.map(|p| p.name),
+                &refs,
+                self.settings(id).await?,
+            )?,
             runs,
         })
     }
@@ -371,6 +390,22 @@ impl<'a> AutomationService<'a> {
     // ----- writing ------------------------------------------------------
 
     pub async fn create(&self, input: CreateAutomation) -> Result<AutomationView, RuntimeError> {
+        self.create_configured(input, AutomationSettings::default())
+            .await
+    }
+
+    pub async fn create_configured(
+        &self,
+        input: CreateAutomation,
+        settings: AutomationSettings,
+    ) -> Result<AutomationView, RuntimeError> {
+        intake::validate(&settings)?;
+        let external = !settings.trigger.is_schedule();
+        if external && (input.session_id.is_some() || input.precheck_command.is_some()) {
+            return Err(invalid(
+                "external triggers cannot attach to arbitrary sessions or run prechecks",
+            ));
+        }
         let prompt = input.prompt.trim().to_string();
         if prompt.is_empty() {
             return Err(invalid("prompt must not be empty"));
@@ -399,7 +434,8 @@ impl<'a> AutomationService<'a> {
             timezone: input.timezone.trim().to_string(),
             executor_profile: encode_profile(input.executor_profile.as_ref())?,
             use_worktree: input.use_worktree.unwrap_or(true),
-            reuse_session: input.session_id.is_some() || input.reuse_session.unwrap_or(true),
+            reuse_session: !external
+                && (input.session_id.is_some() || input.reuse_session.unwrap_or(true)),
             session_id: input.session_id,
             precheck_command: trimmed(input.precheck_command),
             precheck_timeout_secs: precheck_timeout(input.precheck_timeout_secs)?,
@@ -411,11 +447,19 @@ impl<'a> AutomationService<'a> {
             created_at: now,
             updated_at: now,
         };
-        automation.next_run_at = compute_next(&automation, now)?;
-        if automation.next_run_at.is_none() {
+        if !external {
+            automation.next_run_at = compute_next(&automation, now)?;
+        }
+        if !external && automation.next_run_at.is_none() {
             return Err(invalid("the schedule has no run in the future"));
         }
-        automation.insert(self.pool()).await?;
+        let config = external
+            .then(|| serde_json::to_string(&settings))
+            .transpose()
+            .map_err(invalid)?;
+        automation
+            .insert_configured(self.pool(), config.as_deref())
+            .await?;
         info!(automation_id = %automation.id, next = ?automation.next_run_at, "automation created");
         self.announce_change();
         self.view_of(automation.id).await
@@ -426,9 +470,29 @@ impl<'a> AutomationService<'a> {
         id: Uuid,
         input: UpdateAutomation,
     ) -> Result<AutomationView, RuntimeError> {
+        self.update_configured(id, input, None, None).await
+    }
+
+    pub async fn update_configured(
+        &self,
+        id: Uuid,
+        input: UpdateAutomation,
+        trigger: Option<Trigger>,
+        safety: Option<AutomationSafetyPolicy>,
+    ) -> Result<AutomationView, RuntimeError> {
         let mut a = self.get(id).await?;
+        let mut settings = self.settings(id).await?;
+        let changed = trigger.is_some() || safety.is_some();
+        if let Some(trigger) = trigger {
+            settings.trigger = trigger;
+        }
+        if let Some(safety) = safety {
+            settings.safety = safety;
+        }
+        intake::validate(&settings)?;
+        let external = !settings.trigger.is_schedule();
         let now = Utc::now();
-        let mut reschedule = false;
+        let mut reschedule = changed;
         if let Some(name) = input.name {
             a.name = name.trim().to_string();
             if a.name.is_empty() {
@@ -480,7 +544,13 @@ impl<'a> AutomationService<'a> {
             reschedule |= enabled && !a.enabled;
             a.enabled = enabled;
         }
-        let next = if reschedule && !a.completed {
+        if external {
+            a.reuse_session = false;
+            if a.precheck_command.is_some() {
+                return Err(invalid("external triggers cannot run prechecks"));
+            }
+        }
+        a.next_run_at = if reschedule && !external && (!a.completed || changed) {
             let next = compute_next(&a, now)?;
             if next.is_none() {
                 return Err(invalid("the schedule has no run in the future"));
@@ -489,10 +559,16 @@ impl<'a> AutomationService<'a> {
         } else {
             None
         };
-        a.save(self.pool()).await?;
-        if next.is_some() {
-            Automation::reschedule(self.pool(), id, next).await?;
-        }
+        let config = changed
+            .then(|| serde_json::to_string(&settings))
+            .transpose()
+            .map_err(invalid)?;
+        a.save_configured(
+            self.pool(),
+            config.as_deref(),
+            reschedule && (!a.completed || changed),
+        )
+        .await?;
         self.announce_change();
         self.view_of(id).await
     }
@@ -516,6 +592,7 @@ impl<'a> AutomationService<'a> {
     /// is how people test one. The schedule is unchanged.
     pub async fn run_now(&self, id: Uuid) -> Result<AutomationRun, RuntimeError> {
         let a = self.get(id).await?;
+        self.ensure_schedule(id).await?;
         self.settle_running().await?;
         self.start_occurrence(&a, Utc::now(), AutomationTrigger::Manual)
             .await
@@ -630,11 +707,14 @@ impl<'a> AutomationService<'a> {
         // The precheck can take minutes; run what the automation says now,
         // and nothing for one deleted meanwhile.
         let a = self.get(a.id).await?;
+        self.ensure_schedule(a.id).await?;
         let session = match (a.reuse_session, a.session_id) {
             (true, Some(id)) => TaskRecord::find_by_id(self.pool(), id).await?,
             _ => None,
         };
-        let (session_id, task_run_id) = self.start_turn(&a, session).await?;
+        let (session_id, task_run_id) = self
+            .start_turn(&a, session, scheduled_prompt(&a.prompt))
+            .await?;
         Ok(Started::Turn(session_id, task_run_id))
     }
 
@@ -642,9 +722,9 @@ impl<'a> AutomationService<'a> {
         &self,
         a: &Automation,
         session: Option<TaskRecord>,
+        prompt: String,
     ) -> Result<(Uuid, Uuid), RuntimeError> {
         let profile = decode_profile(a.executor_profile.as_deref())?;
-        let prompt = scheduled_prompt(&a.prompt);
         let tasks = self.tasks();
         let session_id = match session {
             Some(session) => session.id,
@@ -786,16 +866,24 @@ impl<'a> AutomationService<'a> {
     }
 }
 
+fn reaches_inbox(run: &AutomationRun, notify: AutomationNotify) -> bool {
+    run.external
+        .as_ref()
+        .is_some_and(|origin| origin.status != server_contract::IntakeStatus::Admitted)
+        || run.outcome.reaches_inbox(notify)
+}
+
 fn view(
     a: &Automation,
     project_name: Option<String>,
     runs: &[&AutomationRun],
+    settings: AutomationSettings,
 ) -> Result<AutomationView, RuntimeError> {
     let rule = Rule::parse(&a.rrule).map_err(invalid)?;
     let last_run = runs.first().map(|r| (*r).clone());
     let unread = runs
         .iter()
-        .any(|r| r.read_at.is_none() && r.outcome.reaches_inbox(a.notify));
+        .any(|r| r.read_at.is_none() && reaches_inbox(r, a.notify));
     // Oldest first, so the last one is where it ran most recently.
     let mut session_ids: Vec<Uuid> = Vec::new();
     for id in runs
@@ -808,6 +896,7 @@ fn view(
         session_ids.push(id);
     }
     Ok(AutomationView {
+        settings,
         id: a.id,
         project_id: a.project_id,
         project_name: project_name.unwrap_or_default(),

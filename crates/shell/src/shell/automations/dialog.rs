@@ -1,23 +1,37 @@
 //! The create/edit dialog every entry point opens: the automations tab, the
-//! header chip, a row's menu and the composer's "+" menu. The form's state is
-//! an [`AutomationDraft`]; its text fields write into the draft as they
-//! change, so switching repeat kinds keeps what was typed.
+//! header chip, a row's menu and the composer's "+" menu. Its trigger is a
+//! schedule or an external event (Slack, Linear, GitHub, a signed webhook);
+//! an event's prompt may name the event's fields, and its runs get limits
+//! and always wait for approval before writing outside. A Slack trigger picks
+//! a connected workspace by name (or connects one from here); a webhook gets
+//! a signing secret of its own, saved to the keychain with the automation.
+//! The form's state is an [`AutomationDraft`]; its text fields write into
+//! the draft as they change, so switching repeat or trigger kinds keeps what
+//! was typed.
+
+use std::collections::HashMap;
 
 use backend_protocol::{
-    Automation, AutomationId, AutomationNotify, BaseCodingAgent, ExecutorProfileId, ProjectId,
-    TaskId,
+    Automation, AutomationId, AutomationNotify, AutomationSettings, AutomationTrigger,
+    BaseCodingAgent, ExecutorProfileId, ProjectId, TaskId,
 };
 
+use super::super::issues::{outline_button, AccountKind};
 use super::super::*;
+use super::trigger_icon::{lock_icon, trigger_icon};
 use crate::automations::draft::{
     create_request_from_draft, draft_from_automation, new_automation_draft, new_automation_project,
-    update_request_from_draft, validate_draft, AutomationDraft, DraftError, DraftSeed, Repeat,
-    MIN_INTERVAL_MINUTES,
+    patch_is_empty, update_request_from_draft, validate_draft, AutomationDraft, DraftError,
+    DraftSeed, GithubEventChoice, Repeat, MIN_INTERVAL_MINUTES,
 };
 use crate::automations::format::{notify_label, schedule_kind_label, weekday_name};
+use crate::automations::intake::{
+    github_event_label, insert_variable, localized, webhook_path, TriggerKind,
+};
+use crate::automations::store::slack_workspace_name;
 use crate::automations::timezones::timezones;
 
-const DIALOG_WIDTH: f32 = 500.0;
+const DIALOG_WIDTH: f32 = 540.0;
 /// The weekday menu starts on Monday.
 const WEEKDAYS: [u8; 7] = [1, 2, 3, 4, 5, 6, 0];
 
@@ -40,12 +54,14 @@ enum DialogMenu {
     Agent,
     Model,
     Effort,
+    GithubEvent,
+    SlackWorkspace,
 }
 
 pub(in crate::shell) struct AutomationDialog {
     generation: u64,
-    /// The automation being edited; `None` creates one.
-    editing: Option<Automation>,
+    /// The automation being edited and its settings; `None` creates one.
+    editing: Option<(Automation, AutomationSettings)>,
     draft: AutomationDraft,
     details_open: bool,
     /// Errors show once the user has tried to save.
@@ -53,33 +69,121 @@ pub(in crate::shell) struct AutomationDialog {
     saving: bool,
     menu: Option<DialogMenu>,
     prompt: Entity<PromptInput>,
-    interval: Entity<TextInput>,
-    time: Entity<TextInput>,
-    date: Entity<TextInput>,
-    rrule: Entity<TextInput>,
-    precheck: Entity<TextInput>,
+    inputs: HashMap<DraftField, Entity<TextInput>>,
+}
+
+impl AutomationDialog {
+    fn input(&self, field: DraftField) -> &Entity<TextInput> {
+        &self.inputs[&field]
+    }
 }
 
 /// Which draft field a text input writes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DraftField {
     Interval,
     Time,
     Date,
     Rrule,
     Precheck,
+    SlackChannel,
+    SlackMention,
+    AllowedSenders,
+    LinearTeam,
+    LinearAssignee,
+    LinearLabel,
+    GithubRepository,
+    GithubLabel,
+    WebhookSecret,
+    WebhookPointer,
+    MaxMinutes,
+    MaxTurns,
 }
 
 impl DraftField {
-    fn write(self, draft: &mut AutomationDraft, value: &str) {
-        let target = match self {
+    const ALL: [Self; 17] = [
+        Self::Interval,
+        Self::Time,
+        Self::Date,
+        Self::Rrule,
+        Self::Precheck,
+        Self::SlackChannel,
+        Self::SlackMention,
+        Self::AllowedSenders,
+        Self::LinearTeam,
+        Self::LinearAssignee,
+        Self::LinearLabel,
+        Self::GithubRepository,
+        Self::GithubLabel,
+        Self::WebhookSecret,
+        Self::WebhookPointer,
+        Self::MaxMinutes,
+        Self::MaxTurns,
+    ];
+
+    /// Applies `f` to the draft field this input edits, so reading and
+    /// writing name each field once. Typing a webhook secret makes it the
+    /// secret to save.
+    fn with<R>(self, draft: &mut AutomationDraft, f: impl FnOnce(&mut String) -> R) -> R {
+        let trigger = &mut draft.trigger;
+        f(match self {
             Self::Interval => &mut draft.interval_minutes,
             Self::Time => &mut draft.time,
             Self::Date => &mut draft.once_date,
             Self::Rrule => &mut draft.rrule,
             Self::Precheck => &mut draft.precheck_command,
-        };
-        *target = value.to_owned();
+            Self::SlackChannel => &mut trigger.slack_channel,
+            Self::SlackMention => &mut trigger.slack_mention,
+            Self::AllowedSenders => &mut trigger.allowed_senders,
+            Self::LinearTeam => &mut trigger.linear_team,
+            Self::LinearAssignee => &mut trigger.linear_assignee,
+            Self::LinearLabel => &mut trigger.linear_label,
+            Self::GithubRepository => &mut trigger.github_repository,
+            Self::GithubLabel => &mut trigger.github_label,
+            Self::WebhookSecret => trigger.webhook_secret.get_or_insert_with(String::new),
+            Self::WebhookPointer => &mut trigger.webhook_pointer,
+            Self::MaxMinutes => &mut trigger.max_minutes,
+            Self::MaxTurns => &mut trigger.max_turns,
+        })
+    }
+
+    fn write(self, draft: &mut AutomationDraft, value: &str) {
+        self.with(draft, |field| *field = value.to_owned());
+    }
+
+    /// What the input starts with. A saved secret is never known here, so
+    /// its field starts empty without taking the place of the saved one.
+    fn initial(self, draft: &mut AutomationDraft) -> String {
+        match self {
+            Self::WebhookSecret => draft.trigger.webhook_secret.clone().unwrap_or_default(),
+            _ => self.with(draft, |value| value.clone()),
+        }
+    }
+
+    /// What an empty field shows: an example of what goes in it.
+    fn placeholder(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Interval | Self::Precheck | Self::MaxMinutes | Self::MaxTurns => "",
+            Self::Time => "09:00",
+            Self::Date => "YYYY-MM-DD",
+            Self::Rrule => "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0",
+            Self::SlackChannel => "#eng-requests",
+            Self::SlackMention => localized(locale, "空欄ですべての投稿", "Empty: all posts"),
+            Self::AllowedSenders => "U0123ABCD, U0456EFGH",
+            Self::LinearTeam => "ENG",
+            Self::LinearAssignee => localized(locale, "担当者の ID", "Assignee ID"),
+            Self::LinearLabel => localized(locale, "すべて", "Any"),
+            Self::GithubRepository => "owner/repo",
+            Self::GithubLabel => "ready-for-agent",
+            Self::WebhookSecret => localized(
+                locale,
+                "送信元のシークレットを貼り付け",
+                "Paste the sender’s secret",
+            ),
+            Self::WebhookPointer => {
+                localized(locale, "空欄でペイロード全体", "Empty: whole payload")
+            }
+        }
     }
 }
 
@@ -137,16 +241,18 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(automation) = self.automations.store.automation(id).cloned() else {
+        let store = &self.automations.store;
+        let Some(automation) = store.automation(id).cloned() else {
             return;
         };
-        let draft = draft_from_automation(&automation, self.utc_now());
-        self.show_automation_dialog(Some(automation), draft, true, window, cx);
+        let settings = store.settings(id).cloned().unwrap_or_default();
+        let draft = draft_from_automation(&automation, &settings, self.utc_now());
+        self.show_automation_dialog(Some((automation, settings)), draft, true, window, cx);
     }
 
     fn show_automation_dialog(
         &mut self,
-        editing: Option<Automation>,
+        editing: Option<(Automation, AutomationSettings)>,
         mut draft: AutomationDraft,
         details_open: bool,
         window: &mut Window,
@@ -184,10 +290,12 @@ impl ChroShell {
                 });
             });
         }
-        let field = |cx: &mut Context<Self>, field: DraftField, value: &str, placeholder: &str| {
-            let input = crate::input_chrome::build_text_input(cx, placeholder.to_owned());
+        let locale = self.locale();
+        let field = |cx: &mut Context<Self>, field: DraftField, draft: &mut AutomationDraft| {
+            let input =
+                crate::input_chrome::build_text_input(cx, field.placeholder(locale).to_owned());
             let change = shell.clone();
-            let value = value.to_owned();
+            let value = field.initial(draft);
             input.update(cx, |input, cx| {
                 input.set_content(value, cx);
                 input.set_on_change(move |value, _window, cx| {
@@ -202,16 +310,10 @@ impl ChroShell {
             });
             input
         };
-        let interval = field(cx, DraftField::Interval, &draft.interval_minutes, "");
-        let time = field(cx, DraftField::Time, &draft.time, "09:00");
-        let date = field(cx, DraftField::Date, &draft.once_date, "YYYY-MM-DD");
-        let rrule = field(
-            cx,
-            DraftField::Rrule,
-            &draft.rrule,
-            "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0",
-        );
-        let precheck = field(cx, DraftField::Precheck, &draft.precheck_command, "");
+        let inputs = DraftField::ALL
+            .into_iter()
+            .map(|kind| (kind, field(cx, kind, &mut draft)))
+            .collect();
         window.focus(&prompt.read(cx).focus_handle(), cx);
         self.automations.dialog_generation = self.automations.dialog_generation.wrapping_add(1);
         self.automations.dialog = Some(AutomationDialog {
@@ -223,16 +325,15 @@ impl ChroShell {
             saving: false,
             menu: None,
             prompt,
-            interval,
-            time,
-            date,
-            rrule,
-            precheck,
+            inputs,
         });
         if let Some(dialog) = &self.automations.dialog {
             let zone = dialog.draft.timezone.clone();
             self.request_zone_names([zone], cx);
         }
+        // The connected workspaces the Slack trigger offers, and the saved
+        // keys a webhook's secret is masked from.
+        self.refresh_automation_connectors(cx);
         cx.notify();
     }
 
@@ -275,7 +376,8 @@ impl ChroShell {
 
     fn submit_automation_dialog(&mut self, cx: &mut Context<Self>) {
         let now = self.utc_now();
-        let Some(dialog) = self.automations.dialog.as_mut() else {
+        let automations = &mut self.automations;
+        let Some(dialog) = automations.dialog.as_mut() else {
             return;
         };
         if dialog.saving {
@@ -283,6 +385,13 @@ impl ChroShell {
         }
         dialog.attempted = true;
         dialog.menu = None;
+        // A Slack trigger left as it opened takes the workspace it shows.
+        let trigger = &mut dialog.draft.trigger;
+        if trigger.kind == Some(TriggerKind::Slack) && trigger.slack_workspace.trim().is_empty() {
+            if let Some(first) = automations.connectors.slack().first() {
+                trigger.slack_workspace = first.workspace.clone();
+            }
+        }
         if !validate_draft(&dialog.draft, now).is_empty() {
             // The fields at fault may be folded away.
             if dialog.draft.project_id.is_none() {
@@ -292,32 +401,44 @@ impl ChroShell {
             return;
         }
         enum Save {
-            Create(backend_protocol::CreateAutomationRequest),
-            Update(AutomationId, backend_protocol::UpdateAutomationRequest),
+            Create(
+                backend_protocol::ConfiguredAutomation<backend_protocol::CreateAutomationRequest>,
+            ),
+            Update(AutomationId, backend_protocol::AutomationPatch),
         }
         let save = match &dialog.editing {
-            Some(original) => match update_request_from_draft(&dialog.draft, original, now) {
-                Some(patch) if patch.is_empty() => None,
-                Some(patch) => Some(Save::Update(original.id, patch)),
-                None => return,
-            },
+            Some((original, settings)) => {
+                match update_request_from_draft(&dialog.draft, original, settings, now) {
+                    Some(patch) if patch_is_empty(&patch) => None,
+                    Some(patch) => Some(Save::Update(original.id, patch)),
+                    None => return,
+                }
+            }
             None => match create_request_from_draft(&dialog.draft, now) {
                 Some(request) => Some(Save::Create(request)),
                 None => return,
             },
         };
-        let Some(save) = save else {
+        // A new or changed webhook secret goes to the keychain first, so the
+        // automation never names a key that is not there.
+        let key = dialog.draft.trigger.webhook_key_to_save();
+        if save.is_none() && key.is_none() {
             self.close_automation_dialog(cx);
             return;
-        };
+        }
         dialog.saving = true;
         let generation = dialog.generation;
         cx.notify();
         self.automation_request(
             move |client| async move {
+                use crate::automations::client;
+                if let Some(key) = key {
+                    client::save_webhook_key(client.clone(), key).await?;
+                }
                 match save {
-                    Save::Create(request) => client.create_automation(&request).await.map(drop),
-                    Save::Update(id, patch) => client.update_automation(id, &patch).await.map(drop),
+                    Some(Save::Create(request)) => client::create(client, request).await,
+                    Some(Save::Update(id, patch)) => client::update(client, id, patch).await,
+                    None => Ok(()),
                 }
             },
             move |shell, result, cx| {
@@ -337,9 +458,103 @@ impl ChroShell {
                         shell.show_toast(shell.text(T::AutomationSaveFailed).into(), true, cx);
                     }
                 }
+                // The webhook's secret now reads as saved.
+                shell.refresh_automation_connectors(cx);
             },
             cx,
         );
+    }
+
+    /// Settings › 接続's Slack dialog, opened above this one; the workspace
+    /// it connects becomes this trigger's.
+    fn connect_slack_for_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.automations.dialog.as_mut() else {
+            return;
+        };
+        dialog.menu = None;
+        let generation = dialog.generation;
+        self.open_account_dialog_for(AccountKind::Slack, Some(generation), window, cx);
+    }
+
+    /// The workspace the Slack dialog connected for the automation dialog of
+    /// `generation`, if that one is still open.
+    pub(in crate::shell) fn pick_automation_slack_workspace(
+        &mut self,
+        generation: u64,
+        workspace: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self
+            .automations
+            .dialog
+            .as_mut()
+            .filter(|dialog| dialog.generation == generation)
+        {
+            dialog.draft.trigger.slack_workspace = workspace;
+        }
+        cx.notify();
+    }
+
+    /// Change the webhook's secret: `regenerate` puts a fresh random one in
+    /// the field, else the field empties for the sender's to be pasted.
+    fn change_automation_webhook_secret(
+        &mut self,
+        regenerate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.automations.dialog.as_mut() else {
+            return;
+        };
+        let trigger = &mut dialog.draft.trigger;
+        if regenerate {
+            trigger.regenerate_webhook_secret();
+        } else {
+            trigger.change_webhook_secret(String::new());
+        }
+        let secret = trigger.webhook_secret.clone().unwrap_or_default();
+        let input = dialog.input(DraftField::WebhookSecret).clone();
+        input.update(cx, |input, cx| input.set_content(secret, cx));
+        if !regenerate {
+            window.focus(&input.read(cx).focus_handle(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Back to the secret the edited automation's key already has.
+    fn keep_automation_webhook_secret(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.automations.dialog.as_mut() else {
+            return;
+        };
+        if let Some(AutomationTrigger::Webhook { key_id, .. }) = dialog
+            .editing
+            .as_ref()
+            .map(|(_, settings)| &settings.trigger)
+        {
+            dialog.draft.trigger.webhook_key_id = key_id.clone();
+            dialog.draft.trigger.webhook_secret = None;
+        }
+        cx.notify();
+    }
+
+    fn copy_automation_webhook_secret(&mut self, cx: &mut Context<Self>) {
+        let Some(secret) = self
+            .automations
+            .dialog
+            .as_ref()
+            .and_then(|dialog| dialog.draft.trigger.webhook_secret.as_deref())
+            .map(str::trim)
+            .filter(|secret| !secret.is_empty())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(secret.to_owned()));
+        let copied = localized(
+            self.locale(),
+            "署名シークレットをコピーしました",
+            "Copied the signing secret",
+        );
+        self.show_toast(copied.into(), false, cx);
     }
 
     fn toggle_automation_menu(&mut self, menu: DialogMenu, cx: &mut Context<Self>) {
@@ -364,32 +579,37 @@ impl ChroShell {
             Vec::new()
         };
         let editing = dialog.editing.is_some();
-        let mut schedule_lines = vec![dialog_line(self.text(T::AutomationFieldRepeat), None)
-            .child(
-                self.choice_menu(
-                    DialogMenu::Repeat,
-                    schedule_kind_label(draft.repeat.kind(), self.locale()).to_owned(),
-                    Repeat::CHOICES
-                        .iter()
-                        .map(|repeat| {
-                            (
-                                schedule_kind_label(repeat.kind(), self.locale()).to_owned(),
-                                *repeat == draft.repeat,
-                            )
-                        })
-                        .collect(),
-                    None,
-                    false,
-                    |shell, index, cx| {
-                        let repeat = Repeat::CHOICES[index].clone();
-                        shell.update_automation_draft(cx, |draft| draft.repeat = repeat);
-                    },
-                    cx,
-                ),
-            )
-            .into_any_element()];
-        schedule_lines.extend(self.schedule_fields(dialog, cx));
-        let schedule_group = dialog_group(schedule_lines);
+        let external = draft.trigger.is_external();
+        let trigger_group = if external {
+            self.event_fields(dialog, cx)
+        } else {
+            let mut schedule_lines = vec![dialog_line(self.text(T::AutomationFieldRepeat), None)
+                .child(
+                    self.choice_menu(
+                        DialogMenu::Repeat,
+                        schedule_kind_label(draft.repeat.kind(), self.locale()).to_owned(),
+                        Repeat::CHOICES
+                            .iter()
+                            .map(|repeat| {
+                                (
+                                    schedule_kind_label(repeat.kind(), self.locale()).to_owned(),
+                                    *repeat == draft.repeat,
+                                )
+                            })
+                            .collect(),
+                        None,
+                        false,
+                        |shell, index, _window, cx| {
+                            let repeat = Repeat::CHOICES[index].clone();
+                            shell.update_automation_draft(cx, |draft| draft.repeat = repeat);
+                        },
+                        cx,
+                    ),
+                )
+                .into_any_element()];
+            schedule_lines.extend(self.schedule_fields(dialog, cx));
+            schedule_lines
+        };
 
         let details_toggle = div()
             .id("automation-details")
@@ -426,7 +646,7 @@ impl ChroShell {
             .flex_col()
             .child(
                 div()
-                    .mb(px(12.0))
+                    .mb(px(10.0))
                     .text_size(px(15.0))
                     .line_height(px(24.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -437,8 +657,18 @@ impl ChroShell {
                     })),
             )
             .child(
+                div()
+                    .mb(px(6.0))
+                    .px(px(2.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(localized(self.locale(), "トリガー", "Trigger")),
+            )
+            .child(self.trigger_segments(draft, cx))
+            .child(
                 input_chrome(&dialog.prompt, cx)
-                    .mb(px(10.0))
+                    .mt(px(10.0))
+                    .mb(px(if external { 6.0 } else { 10.0 }))
                     .w_full()
                     .px(px(11.0))
                     .py(px(9.0))
@@ -447,18 +677,26 @@ impl ChroShell {
                     .border_color(p::card_border())
                     .text_size(px(13.0))
                     .child(dialog.prompt.clone()),
-            )
-            .child(schedule_group.mb(px(8.0)))
-            .child(div().flex().child(details_toggle));
+            );
+        if let Some(kind) = draft.trigger.kind.filter(|kind| kind.is_external()) {
+            body = body.child(self.variable_chips(kind, cx));
+        }
+        if !trigger_group.is_empty() {
+            body = body.child(dialog_group(trigger_group).mb(px(8.0)));
+        }
+        if external {
+            body = body.child(self.safety_group(dialog, cx).mb(px(8.0)));
+        }
+        body = body.child(div().flex().child(details_toggle));
 
         if dialog.details_open {
-            body = body
-                .child(self.location_group(dialog, cx).mb(px(8.0)))
-                .child(self.delivery_group(dialog, cx).mb(px(8.0)))
-                .child(self.agent_group(dialog, cx).mb(px(8.0)));
+            body = body.child(self.location_group(dialog, cx).mb(px(8.0)));
+            if !external {
+                body = body.child(self.delivery_group(dialog, cx).mb(px(8.0)));
+            }
+            body = body.child(self.agent_group(dialog, cx).mb(px(8.0)));
         }
         if !errors.is_empty() {
-            let count = MIN_INTERVAL_MINUTES.to_string();
             body = body.child(
                 div()
                     .mt(px(4.0))
@@ -467,9 +705,11 @@ impl ChroShell {
                     .gap(px(2.0))
                     .text_size(px(12.0))
                     .text_color(p::error_text())
-                    .children(errors.into_iter().map(|error| {
-                        div().child(self.text_with(error_key(error), &[("count", &count)]))
-                    })),
+                    .children(
+                        errors
+                            .into_iter()
+                            .map(|error| div().child(self.draft_error_text(error))),
+                    ),
             );
         }
         let saving = dialog.saving;
@@ -587,6 +827,8 @@ impl ChroShell {
                     .child(body)
                     .dialog_content_motion(),
             )
+            // Connecting Slack from here opens its dialog above this one.
+            .children(self.account_dialog_over_automation(cx))
             .into_any_element()
     }
 
@@ -606,7 +848,7 @@ impl ChroShell {
                         .items_center()
                         .gap(px(6.0))
                         .text_color(p::icon_fg())
-                        .child(inline_field(&dialog.time, 52.0, cx))
+                        .child(inline_field(dialog.input(DraftField::Time), 52.0, cx))
                         .child(shell.timezone_menu(dialog, cx)),
                 )
                 .into_any_element()
@@ -620,7 +862,7 @@ impl ChroShell {
                         .items_center()
                         .gap(px(4.0))
                         .text_color(p::icon_fg())
-                        .child(inline_field(&dialog.interval, 56.0, cx))
+                        .child(inline_field(dialog.input(DraftField::Interval), 56.0, cx))
                         .child(self.text(T::AutomationMinutesUnit)),
                 )
                 .into_any_element()],
@@ -642,7 +884,7 @@ impl ChroShell {
                                 .collect(),
                             None,
                             false,
-                            |shell, index, cx| {
+                            |shell, index, _window, cx| {
                                 let weekday = WEEKDAYS[index];
                                 shell.update_automation_draft(cx, |draft| draft.weekday = weekday);
                             },
@@ -655,7 +897,7 @@ impl ChroShell {
             Repeat::Once => vec![
                 dialog_line(self.text(T::AutomationFieldDate), None)
                     .child(div().ml_auto().text_color(p::icon_fg()).child(inline_field(
-                        &dialog.date,
+                        dialog.input(DraftField::Date),
                         96.0,
                         cx,
                     )))
@@ -667,7 +909,7 @@ impl ChroShell {
                     .px(px(12.0))
                     .py(px(9.0))
                     .child(self.text(T::AutomationFieldRrule))
-                    .child(mono_field(&dialog.rrule, cx))
+                    .child(mono_field(dialog.input(DraftField::Rrule), cx))
                     .into_any_element(),
                 dialog_line(self.text(T::AutomationFieldTime), None)
                     .child(div().ml_auto().child(self.timezone_menu(dialog, cx)))
@@ -698,7 +940,7 @@ impl ChroShell {
             options,
             None,
             false,
-            move |shell, index, cx| {
+            move |shell, index, _window, cx| {
                 let zone = timezones(&current)[index].to_owned();
                 shell.update_automation_draft(cx, |draft| draft.timezone = zone);
             },
@@ -730,7 +972,8 @@ impl ChroShell {
         let scratch = self.automation_project_is_scratch(draft.project_id, cx);
         let use_worktree = draft.use_worktree;
         let new_session = draft.new_session_each_run;
-        dialog_group(vec![
+        let external = draft.trigger.is_external();
+        let mut lines = vec![
             dialog_line(self.text(T::AutomationFieldProject), None)
                 .child(
                     self.choice_menu(
@@ -745,7 +988,7 @@ impl ChroShell {
                         Some("folder"),
                         // An automation continuing a session stays in its project.
                         draft.session_id.is_some(),
-                        move |shell, index, cx| {
+                        move |shell, index, _window, cx| {
                             let project = ids[index];
                             shell.update_automation_draft(cx, |draft| {
                                 draft.project_id = Some(project)
@@ -757,7 +1000,15 @@ impl ChroShell {
                 .into_any_element(),
             dialog_line(
                 self.text(T::AutomationUseWorktree),
-                Some(self.text(T::AutomationUseWorktreeHelp)),
+                Some(if external {
+                    localized(
+                        self.locale(),
+                        "起票ごとに 1 つ作り、終わったら片付ける",
+                        "One per request, cleaned up afterwards",
+                    )
+                } else {
+                    self.text(T::AutomationUseWorktreeHelp)
+                }),
             )
             .child(div().ml_auto().child(crate::settings_view::switch(
                 "automation-use-worktree",
@@ -768,22 +1019,28 @@ impl ChroShell {
                 }),
             )))
             .into_any_element(),
-            dialog_line(
-                self.text(T::AutomationNewSessionEachRun),
-                Some(self.text(T::AutomationNewSessionEachRunHelp)),
-            )
-            .child(div().ml_auto().child(crate::settings_view::switch(
-                "automation-new-session",
-                new_session,
-                false,
-                cx.surface_listener(move |shell, _event, _window, cx| {
-                    shell.update_automation_draft(cx, |draft| {
-                        draft.new_session_each_run = !new_session
-                    });
-                }),
-            )))
-            .into_any_element(),
-        ])
+        ];
+        // Each request an event brings runs in a session of its own.
+        if !external {
+            lines.push(
+                dialog_line(
+                    self.text(T::AutomationNewSessionEachRun),
+                    Some(self.text(T::AutomationNewSessionEachRunHelp)),
+                )
+                .child(div().ml_auto().child(crate::settings_view::switch(
+                    "automation-new-session",
+                    new_session,
+                    false,
+                    cx.surface_listener(move |shell, _event, _window, cx| {
+                        shell.update_automation_draft(cx, |draft| {
+                            draft.new_session_each_run = !new_session
+                        });
+                    }),
+                )))
+                .into_any_element(),
+            );
+        }
+        dialog_group(lines)
     }
 
     fn delivery_group(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Div {
@@ -802,7 +1059,7 @@ impl ChroShell {
                             .collect(),
                         None,
                         false,
-                        |shell, index, cx| {
+                        |shell, index, _window, cx| {
                             let notify = AutomationNotify::OPTIONS[index].clone();
                             shell.update_automation_draft(cx, |draft| draft.notify = notify);
                         },
@@ -820,7 +1077,7 @@ impl ChroShell {
                         .text_color(p::muted())
                         .child(self.text(T::AutomationPrecheckHelp)),
                 )
-                .child(mono_field(&dialog.precheck, cx))
+                .child(mono_field(dialog.input(DraftField::Precheck), cx))
                 .into_any_element(),
         ])
     }
@@ -921,7 +1178,7 @@ impl ChroShell {
                 agent_options,
                 None,
                 false,
-                move |shell, index, cx| {
+                move |shell, index, _window, cx| {
                     let profile = index.checked_sub(1).map(|agent| ExecutorProfileId {
                         executor: agent_ids[agent],
                         variant: None,
@@ -942,7 +1199,7 @@ impl ChroShell {
                     model_options,
                     None,
                     profile.is_none() || models.is_empty(),
-                    move |shell, index, cx| {
+                    move |shell, index, _window, cx| {
                         let model = index
                             .checked_sub(1)
                             .map(|model| model_values[model].clone());
@@ -968,7 +1225,7 @@ impl ChroShell {
                         effort_options,
                         None,
                         profile.is_none(),
-                        move |shell, index, cx| {
+                        move |shell, index, _window, cx| {
                             let effort = index
                                 .checked_sub(1)
                                 .map(|effort| effort_values[effort].clone());
@@ -986,6 +1243,661 @@ impl ChroShell {
         dialog_group(lines)
     }
 
+    /// Why the draft cannot be saved yet, one line per problem.
+    fn draft_error_text(&self, error: DraftError) -> String {
+        let locale = self.locale();
+        let key = match error {
+            DraftError::PromptRequired => T::AutomationErrorPrompt,
+            DraftError::ProjectRequired => T::AutomationErrorProject,
+            DraftError::IntervalTooShort => T::AutomationErrorInterval,
+            DraftError::TimeInvalid => T::AutomationErrorTime,
+            DraftError::OnceInPast => T::AutomationErrorOnceInPast,
+            DraftError::RruleInvalid => T::AutomationErrorRrule,
+            DraftError::TriggerIncomplete => {
+                return localized(
+                    locale,
+                    "トリガーの条件を入力してください。",
+                    "Fill in the trigger’s conditions.",
+                )
+                .to_owned()
+            }
+            DraftError::LimitInvalid => {
+                return localized(
+                    locale,
+                    "1 回の実行上限は 1 以上の整数で入力してください。",
+                    "Enter whole numbers of 1 or more for the limits per run.",
+                )
+                .to_owned()
+            }
+            DraftError::SecretInvalid => {
+                return localized(
+                    locale,
+                    "署名シークレットは空白を含まない 8 文字以上で入力してください。",
+                    "Enter a signing secret of 8 or more characters without spaces.",
+                )
+                .to_owned()
+            }
+        };
+        self.text_with(key, &[("count", &MIN_INTERVAL_MINUTES.to_string())])
+    }
+
+    /// The five triggers as one segmented control.
+    fn trigger_segments(&self, draft: &AutomationDraft, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale();
+        div()
+            .debug_selector(|| "automation-trigger".into())
+            .flex()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(9.0))
+            .bg(p::hover())
+            .children(TriggerKind::CHOICES.into_iter().map(|kind| {
+                let selected = draft.trigger.kind == Some(kind);
+                div()
+                    .id(SharedString::from(format!("automation-trigger-{kind:?}")))
+                    .debug_selector(move || format!("automation-trigger-{kind:?}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .text_size(px(12.5))
+                    .text_color(if selected { p::text() } else { p::icon_fg() })
+                    .when(selected, |segment| segment.bg(p::card_bg()).shadow_sm())
+                    .when(!selected, |segment| {
+                        segment
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(p::text()))
+                            .on_click(cx.surface_listener(move |shell, _event, window, cx| {
+                                shell.update_automation_draft(cx, |draft| {
+                                    draft.trigger.kind = Some(kind);
+                                });
+                                // The prompt keeps the keyboard: what it may
+                                // name changes with the trigger.
+                                if let Some(dialog) = shell.automations.dialog.as_ref() {
+                                    window.focus(&dialog.prompt.read(cx).focus_handle(), cx);
+                                }
+                            }))
+                    })
+                    .child(trigger_icon(kind, 13.0))
+                    .child(div().min_w_0().ellipsize().child(kind.label(locale)))
+            }))
+    }
+
+    /// The event fields a prompt may name; a click puts one at the caret.
+    fn variable_chips(&self, kind: TriggerKind, cx: &mut Context<Self>) -> Div {
+        div()
+            .mb(px(10.0))
+            .px(px(2.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(localized(self.locale(), "変数", "Variables")),
+            )
+            .children(kind.variables().iter().copied().map(|variable| {
+                div()
+                    .id(SharedString::from(format!(
+                        "automation-variable-{variable}"
+                    )))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p::primary_alpha(0.1))
+                    .font_family(p::MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(p::blue())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p::primary_alpha(0.18)))
+                    .on_click(cx.surface_listener(move |shell, _event, window, cx| {
+                        shell.insert_automation_variable(variable, window, cx)
+                    }))
+                    .child(variable)
+            }))
+    }
+
+    fn insert_automation_variable(
+        &mut self,
+        variable: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.automations.dialog.as_mut() else {
+            return;
+        };
+        let prompt = dialog.prompt.clone();
+        let (text, caret) = {
+            let input = prompt.read(cx);
+            insert_variable(input.content(), input.selected_byte_range(), variable)
+        };
+        dialog.draft.prompt = text.clone();
+        prompt.update(cx, |input, cx| {
+            input.set_content_with_cursor_as_edit(text, caret, cx)
+        });
+        window.focus(&prompt.read(cx).focus_handle(), cx);
+        cx.notify();
+    }
+
+    /// The Slack trigger's workspace: a menu of the connected ones by name
+    /// (the first until one is chosen) ending in connecting another, or,
+    /// with none connected, a button that connects one.
+    fn slack_workspace_line(
+        &self,
+        dialog: &AutomationDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locale = self.locale();
+        let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
+        let connectors = &self.automations.connectors;
+        let connected = connectors.slack();
+        let line = dialog_line(
+            t("ワークスペース", "Workspace"),
+            Some(t(
+                "メンションを受け取る Slack ワークスペース",
+                "The Slack workspace that hears the mention",
+            )),
+        );
+        let chosen = dialog.draft.trigger.slack_workspace.trim();
+        if connected.is_empty() {
+            let status = match (connectors.loaded(), chosen.is_empty()) {
+                (false, _) => t("確認中…", "Checking…").to_owned(),
+                (true, true) => t("未接続", "Not connected").to_owned(),
+                // An automation for a workspace disconnected since.
+                (true, false) => format!("{chosen} · {}", t("未接続", "not connected")),
+            };
+            return line
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .debug_selector(|| "automation-slack-not-connected".into())
+                                .text_size(px(12.5))
+                                .text_color(p::muted())
+                                .child(status),
+                        )
+                        .when(connectors.loaded(), |line| {
+                            line.child(outline_button(
+                                "automation-slack-connect",
+                                Some("plus"),
+                                t("Slack を接続…", "Connect Slack…"),
+                                None,
+                                cx.surface_listener(|shell, _event, window, cx| {
+                                    shell.connect_slack_for_automation(window, cx)
+                                }),
+                            ))
+                        }),
+                )
+                .into_any_element();
+        }
+        let current = if chosen.is_empty() {
+            connected.first().map(|first| first.workspace.as_str())
+        } else {
+            Some(chosen)
+        };
+        let label = match current.and_then(|id| connectors.slack_connection(id)) {
+            Some(connection) => slack_workspace_name(connection).to_owned(),
+            None => format!(
+                "{} · {}",
+                current.unwrap_or_default(),
+                t("未接続", "not connected")
+            ),
+        };
+        let mut options: Vec<(String, bool)> = connected
+            .iter()
+            .map(|connection| {
+                (
+                    slack_workspace_name(connection).to_owned(),
+                    Some(connection.workspace.as_str()) == current,
+                )
+            })
+            .collect();
+        options.push((
+            t(
+                "+ 別のワークスペースを接続…",
+                "+ Connect another workspace…",
+            )
+            .to_owned(),
+            false,
+        ));
+        let workspaces: Vec<String> = connected
+            .iter()
+            .map(|connection| connection.workspace.clone())
+            .collect();
+        line.child(self.choice_menu(
+            DialogMenu::SlackWorkspace,
+            label,
+            options,
+            None,
+            false,
+            move |shell, index, window, cx| match workspaces.get(index).cloned() {
+                Some(workspace) => shell.update_automation_draft(cx, |draft| {
+                    draft.trigger.slack_workspace = workspace;
+                }),
+                None => shell.connect_slack_for_automation(window, cx),
+            },
+            cx,
+        ))
+        .into_any_element()
+    }
+
+    /// The webhook's signing secret. A new one shows in the field to copy
+    /// into the sender (or is replaced by the sender's own, pasted); a saved
+    /// one shows masked, to change or regenerate.
+    fn webhook_secret_line(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> AnyElement {
+        let locale = self.locale();
+        let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
+        let trigger = &dialog.draft.trigger;
+        let label = t("署名シークレット", "Signing secret");
+        let change = |cx: &mut Context<Self>| {
+            outline_button(
+                "automation-webhook-secret-change",
+                Some("pencil"),
+                t("変更", "Change"),
+                None,
+                cx.surface_listener(|shell, _event, window, cx| {
+                    shell.change_automation_webhook_secret(false, window, cx)
+                }),
+            )
+        };
+        let regenerate = |cx: &mut Context<Self>| {
+            outline_button(
+                "automation-webhook-secret-regenerate",
+                Some("refresh-cw"),
+                t("再生成", "Regenerate"),
+                None,
+                cx.surface_listener(|shell, _event, window, cx| {
+                    shell.change_automation_webhook_secret(true, window, cx)
+                }),
+            )
+        };
+        if trigger.webhook_secret.is_none() {
+            let saved = self
+                .automations
+                .connectors
+                .webhook_key(&trigger.webhook_key_id)
+                .map(|key| key.masked_secret.clone());
+            let status = match (saved, self.automations.connectors.loaded()) {
+                (Some(masked), _) => format!("{} ({masked})", t("設定済み", "Set")),
+                (None, true) => t("未設定", "Not set").to_owned(),
+                (None, false) => t("確認中…", "Checking…").to_owned(),
+            };
+            return dialog_line(
+                label,
+                Some(t("キーチェーンに保存済み", "Saved in the keychain")),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "automation-webhook-secret-saved".into())
+                            .mr(px(2.0))
+                            .font_family(p::MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(p::icon_fg())
+                            .child(status),
+                    )
+                    .child(change(cx))
+                    .child(regenerate(cx)),
+            )
+            .into_any_element();
+        }
+        let edited_saved = matches!(
+            dialog
+                .editing
+                .as_ref()
+                .map(|(_, settings)| &settings.trigger),
+            Some(AutomationTrigger::Webhook { .. })
+        );
+        let input = dialog.input(DraftField::WebhookSecret);
+        div()
+            .px(px(12.0))
+            .py(px(9.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p::muted())
+                            .child(t(
+                                "送信元（GitHub・Sentry など）の Webhook 設定に貼り付けます。送信元が発行したシークレットを貼り付けても構いません。",
+                                "Paste it into the sender’s webhook settings (GitHub, Sentry, …), or paste the secret the sender issued here.",
+                            )),
+                    ),
+            )
+            // The whole secret fits on its own row: `whsec_` and 48 digits.
+            .child(
+                input_chrome(input, cx)
+                    .debug_selector(|| "automation-webhook-secret".into())
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .bg(p::input())
+                    .font_family(p::MONO_FONT)
+                    .text_size(px(11.5))
+                    .child(input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(outline_button(
+                        "automation-webhook-secret-copy",
+                        Some("copy"),
+                        t("コピー", "Copy"),
+                        None,
+                        cx.surface_listener(|shell, _event, _window, cx| {
+                            shell.copy_automation_webhook_secret(cx)
+                        }),
+                    ))
+                    .child(regenerate(cx))
+                    .when(edited_saved, |row| {
+                        row.child(outline_button(
+                            "automation-webhook-secret-keep",
+                            None,
+                            t("取り消す", "Undo"),
+                            None,
+                            cx.surface_listener(|shell, _event, _window, cx| {
+                                shell.keep_automation_webhook_secret(cx)
+                            }),
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The conditions of the chosen external trigger.
+    fn event_fields(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let locale = self.locale();
+        let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
+        let field = |label: &'static str,
+                     help: Option<&'static str>,
+                     input: DraftField,
+                     width: f32,
+                     cx: &mut Context<Self>| {
+            dialog_line(label, help)
+                .child(div().ml_auto().text_color(p::text()).child(bordered_field(
+                    dialog.input(input),
+                    width,
+                    cx,
+                )))
+                .into_any_element()
+        };
+        let trigger = &dialog.draft.trigger;
+        match trigger.kind {
+            Some(TriggerKind::Slack) => vec![
+                self.slack_workspace_line(dialog, cx),
+                field(
+                    t("チャンネル", "Channel"),
+                    None,
+                    DraftField::SlackChannel,
+                    200.0,
+                    cx,
+                ),
+                field(
+                    t("メンション", "Mention"),
+                    Some(t(
+                        "指定したメンションを含む投稿で実行",
+                        "Runs on posts that include this mention",
+                    )),
+                    DraftField::SlackMention,
+                    200.0,
+                    cx,
+                ),
+                field(
+                    t("許可する送信者", "Allowed senders"),
+                    Some(t(
+                        "未登録の送信者からの実行は承認待ちになります",
+                        "Runs from other senders require approval",
+                    )),
+                    DraftField::AllowedSenders,
+                    200.0,
+                    cx,
+                ),
+            ],
+            Some(TriggerKind::Linear) => vec![
+                field(t("チーム", "Team"), None, DraftField::LinearTeam, 200.0, cx),
+                field(
+                    t("担当者", "Assignee"),
+                    Some(t(
+                        "指定した担当者に割り当てられたときに実行",
+                        "Runs when assigned to this user",
+                    )),
+                    DraftField::LinearAssignee,
+                    200.0,
+                    cx,
+                ),
+                field(
+                    t("ラベル", "Label"),
+                    Some(t(
+                        "任意（指定したラベルの課題のみ対象）",
+                        "Optional: only issues with this label",
+                    )),
+                    DraftField::LinearLabel,
+                    200.0,
+                    cx,
+                ),
+            ],
+            Some(TriggerKind::Github) => {
+                let event = trigger.github_event;
+                let event_label = |choice: GithubEventChoice| {
+                    github_event_label(
+                        &match choice {
+                            GithubEventChoice::PrCheckFailed => {
+                                backend_protocol::GithubAutomationEvent::PrCheckFailed
+                            }
+                            GithubEventChoice::LabelAdded => {
+                                backend_protocol::GithubAutomationEvent::LabelAdded {
+                                    label: String::new(),
+                                }
+                            }
+                        },
+                        locale,
+                    )
+                };
+                let mut lines = vec![
+                    field(
+                        t("リポジトリ", "Repository"),
+                        None,
+                        DraftField::GithubRepository,
+                        200.0,
+                        cx,
+                    ),
+                    dialog_line(t("イベント", "Event"), None)
+                        .child(
+                            self.choice_menu(
+                                DialogMenu::GithubEvent,
+                                event_label(event),
+                                GithubEventChoice::CHOICES
+                                    .iter()
+                                    .map(|choice| (event_label(*choice), *choice == event))
+                                    .collect(),
+                                None,
+                                false,
+                                |shell, index, _window, cx| {
+                                    let choice = GithubEventChoice::CHOICES[index];
+                                    shell.update_automation_draft(cx, |draft| {
+                                        draft.trigger.github_event = choice;
+                                    });
+                                },
+                                cx,
+                            ),
+                        )
+                        .into_any_element(),
+                ];
+                if event == GithubEventChoice::LabelAdded {
+                    lines.push(field(
+                        t("ラベル", "Label"),
+                        None,
+                        DraftField::GithubLabel,
+                        200.0,
+                        cx,
+                    ));
+                }
+                lines
+            }
+            Some(TriggerKind::Webhook) => {
+                let id = dialog.editing.as_ref().map(|(automation, _)| automation.id);
+                let path = webhook_path(id);
+                vec![
+                    dialog_line(
+                        t("Webhook パス", "Webhook path"),
+                        id.is_none()
+                            .then(|| t("作成時に ID が確定します", "The ID is assigned on create")),
+                    )
+                    // The path takes only the room the label leaves, and
+                    // shortens rather than wrapping the label.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p::card_border())
+                                    .bg(p::input())
+                                    .font_family(p::MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .ellipsize()
+                                    .child(path),
+                            )
+                            .when_some(id, |line, id| {
+                                line.child(
+                                    div()
+                                        .id("automation-webhook-copy")
+                                        .flex_none()
+                                        .p(px(3.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(p::hover()))
+                                        .on_click(cx.surface_listener(
+                                            move |shell, _event, _window, cx| {
+                                                shell.copy_automation_webhook_path(id, cx)
+                                            },
+                                        ))
+                                        .child(icon("copy", 13.0, p::icon_fg())),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+                    self.webhook_secret_line(dialog, cx),
+                    field(
+                        t("JSON ポインタ", "JSON pointer"),
+                        Some(t(
+                            "抽出対象パス（空欄でペイロード全体）",
+                            "Path to extract (empty for the whole payload)",
+                        )),
+                        DraftField::WebhookPointer,
+                        160.0,
+                        cx,
+                    ),
+                ]
+            }
+            // A schedule has its own fields; a trigger from a newer server is
+            // kept as it is and has none to edit here.
+            Some(TriggerKind::Schedule) | None => Vec::new(),
+        }
+    }
+
+    /// The limits every run an event starts gets, and the approval it always
+    /// waits for before writing outside.
+    fn safety_group(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale();
+        let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
+        dialog_group(vec![
+            dialog_line(
+                t("1 回の実行上限", "Limit per run"),
+                Some(t(
+                    "上限に達すると停止して受信箱に通知します",
+                    "Stops and notifies the inbox when reached",
+                )),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_color(p::icon_fg())
+                    .child(bordered_field(
+                        dialog.input(DraftField::MaxMinutes),
+                        40.0,
+                        cx,
+                    ))
+                    .child(t("分", "min"))
+                    .child(div().w(px(6.0)))
+                    .child(bordered_field(dialog.input(DraftField::MaxTurns), 40.0, cx))
+                    .child(t("ターン", "turns")),
+            )
+            .into_any_element(),
+            dialog_line(
+                t(
+                    "外部への書き込み時に承認を必須にする",
+                    "Require approval for external writes",
+                ),
+                Some(t(
+                    "push・PR 作成・Slack 返信",
+                    "push, opening PRs, Slack replies",
+                )),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(lock_icon(12.0, p::muted()))
+                    .child(t("常にオン", "Always on"))
+                    .child(div().w(px(6.0)))
+                    .child(crate::settings_view::switch(
+                        "automation-external-write-approval",
+                        true,
+                        true,
+                        |_event, _window, _cx| {},
+                    )),
+            )
+            .into_any_element(),
+        ])
+    }
+
     /// A trigger showing the current choice, and its menu when open.
     #[allow(clippy::too_many_arguments)]
     fn choice_menu(
@@ -995,7 +1907,7 @@ impl ChroShell {
         options: Vec<(String, bool)>,
         leading_icon: Option<&'static str>,
         disabled: bool,
-        on_select: impl Fn(&mut Self, usize, &mut Context<Self>) + Clone + 'static,
+        on_select: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self
@@ -1006,6 +1918,7 @@ impl ChroShell {
         let color = if disabled { p::muted() } else { p::icon_fg() };
         let trigger = div()
             .id(SharedString::from(format!("automation-choice-{menu:?}")))
+            .debug_selector(move || format!("automation-choice-{menu:?}"))
             .flex()
             .min_w_0()
             .items_center()
@@ -1036,6 +1949,7 @@ impl ChroShell {
                         .id(SharedString::from(format!(
                             "automation-choice-{menu:?}-{index}"
                         )))
+                        .debug_selector(move || format!("automation-choice-{menu:?}-{index}"))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1047,8 +1961,8 @@ impl ChroShell {
                         .text_size(px(12.5))
                         .text_color(p::text())
                         .hover(|style| style.bg(p::hover()))
-                        .on_click(cx.surface_listener(move |shell, _event, _window, cx| {
-                            on_select(shell, index, cx)
+                        .on_click(cx.surface_listener(move |shell, _event, window, cx| {
+                            on_select(shell, index, window, cx)
                         }))
                         .child(div().min_w_0().ellipsize().child(label))
                         .when(selected, |item| item.child(icon("check", 14.0, p::text())))
@@ -1107,17 +2021,6 @@ fn retain_supported_overrides(
     }
 }
 
-fn error_key(error: DraftError) -> T {
-    match error {
-        DraftError::PromptRequired => T::AutomationErrorPrompt,
-        DraftError::ProjectRequired => T::AutomationErrorProject,
-        DraftError::IntervalTooShort => T::AutomationErrorInterval,
-        DraftError::TimeInvalid => T::AutomationErrorTime,
-        DraftError::OnceInPast => T::AutomationErrorOnceInPast,
-        DraftError::RruleInvalid => T::AutomationErrorRrule,
-    }
-}
-
 /// A bordered block of form lines, divided by hairlines.
 fn dialog_group(lines: Vec<AnyElement>) -> Div {
     div()
@@ -1163,6 +2066,20 @@ fn inline_field(input: &Entity<TextInput>, width: f32, cx: &App) -> AnyElement {
         .w(px(width))
         .rounded(px(4.0))
         .px(px(2.0))
+        .child(input.clone())
+        .into_any_element()
+}
+
+/// A small boxed number field (the per-run limits).
+fn bordered_field(input: &Entity<TextInput>, width: f32, cx: &App) -> AnyElement {
+    input_chrome(input, cx)
+        .w(px(width))
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p::card_border())
+        .bg(p::input())
         .child(input.clone())
         .into_any_element()
 }
@@ -1236,6 +2153,328 @@ mod tests {
                 .expect("the dialog");
             assert_eq!(dialog.draft.project_id, Some(chats));
             assert!(!dialog.draft.use_worktree);
+        });
+    }
+
+    /// Choosing an event shows its conditions and limits, and a variable
+    /// chip puts its field into the prompt at the caret.
+    #[gpui::test]
+    fn an_event_trigger_offers_its_variables_and_limits(cx: &mut gpui::TestAppContext) {
+        use crate::automations::intake::TriggerKind;
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_automation_create(None, window, cx);
+                shell.update_automation_draft(cx, |draft| {
+                    draft.prompt = "対応して".into();
+                    draft.trigger.kind = Some(TriggerKind::Slack);
+                });
+                let prompt = shell.automations.dialog.as_ref().unwrap().prompt.clone();
+                prompt.update(cx, |input, cx| input.set_content("対応して", cx));
+            })
+        });
+        cx.run_until_parked();
+        for selector in [
+            "automation-trigger-Slack",
+            "automation-trigger-Webhook",
+            "automation-trigger",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.insert_automation_variable("{{message}}", window, cx)
+            })
+        });
+        cx.update(|_, cx| {
+            let dialog = shell.read(cx).automations.dialog.as_ref().unwrap();
+            assert_eq!(dialog.draft.prompt, "対応して{{message}}");
+            assert_eq!(dialog.prompt.read(cx).content(), "対応して{{message}}");
+            assert!(dialog.draft.trigger.is_external());
+        });
+        // Every kind lays out without a schedule's fields getting in.
+        for kind in TriggerKind::CHOICES {
+            cx.update(|_, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.update_automation_draft(cx, |draft| draft.trigger.kind = Some(kind))
+                })
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("automation-trigger").is_some(), "{kind:?}");
+        }
+    }
+
+    fn connection(
+        workspace: &str,
+        name: Option<&str>,
+    ) -> backend_protocol::AutomationSlackConnection {
+        backend_protocol::AutomationSlackConnection {
+            workspace: workspace.into(),
+            workspace_name: name.map(str::to_owned),
+            has_bot_token: true,
+            last_received_at: None,
+        }
+    }
+
+    /// A Slack trigger offers the connected workspaces by name, takes the
+    /// first until one is chosen, and connecting another from its menu
+    /// opens the Slack dialog above, whose workspace it then takes.
+    #[gpui::test]
+    fn a_slack_trigger_picks_a_connected_workspace_by_name(cx: &mut gpui::TestAppContext) {
+        use crate::automations::intake::TriggerKind;
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.automations.connectors.apply(
+                    Ok(vec![
+                        connection("T04DEMO001", Some("Demo")),
+                        connection("T1", Some("Acme")),
+                    ]),
+                    Ok(Vec::new()),
+                );
+                shell.open_automation_create(None, window, cx);
+                shell.update_automation_draft(cx, |draft| {
+                    draft.prompt = "対応して".into();
+                    draft.trigger.kind = Some(TriggerKind::Slack);
+                    draft.trigger.slack_channel = "eng-requests".into();
+                });
+                shell.toggle_automation_menu(super::DialogMenu::SlackWorkspace, cx);
+            })
+        });
+        cx.run_until_parked();
+        for selector in [
+            "automation-choice-SlackWorkspace",
+            "automation-choice-SlackWorkspace-0",
+            "automation-choice-SlackWorkspace-1",
+            // + 別のワークスペースを接続…
+            "automation-choice-SlackWorkspace-2",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        assert!(cx.debug_bounds("automation-saved-SlackWorkspace").is_none());
+        assert!(cx.debug_bounds("automation-slack-not-connected").is_none());
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.submit_automation_dialog(cx);
+                let dialog = shell.automations.dialog.as_ref().unwrap();
+                assert_eq!(
+                    dialog.draft.trigger.slack_workspace, "T1",
+                    "the first by name, Acme"
+                );
+            })
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                if let Some(dialog) = shell.automations.dialog.as_mut() {
+                    dialog.saving = false;
+                }
+                shell.connect_slack_for_automation(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("slack-app-create").is_some(),
+            "the Slack dialog draws above the automation dialog"
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let picks_for = shell.automations.dialog.as_ref().map(|d| d.generation);
+                shell.slack_connected(connection("T2NEW", Some("Newco")), picks_for, cx);
+                let dialog = shell.automations.dialog.as_ref().expect("still open");
+                assert_eq!(dialog.draft.trigger.slack_workspace, "T2NEW");
+            })
+        });
+    }
+
+    /// With no workspace connected there is no ID to type: the line says so
+    /// and offers to connect one.
+    #[gpui::test]
+    fn with_no_workspace_the_slack_trigger_offers_to_connect(cx: &mut gpui::TestAppContext) {
+        use crate::automations::intake::TriggerKind;
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell
+                    .automations
+                    .connectors
+                    .apply(Ok(Vec::new()), Ok(Vec::new()));
+                shell.open_automation_create(None, window, cx);
+                shell.update_automation_draft(cx, |draft| {
+                    draft.trigger.kind = Some(TriggerKind::Slack);
+                });
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("automation-slack-not-connected").is_some());
+        assert!(cx.debug_bounds("automation-slack-connect").is_some());
+        assert!(cx
+            .debug_bounds("automation-choice-SlackWorkspace")
+            .is_none());
+    }
+
+    /// A new webhook shows its generated secret with copy and regenerate,
+    /// and the create saves the secret to the keychain before the
+    /// automation.
+    #[gpui::test]
+    fn a_new_webhook_saves_its_generated_secret_first(cx: &mut gpui::TestAppContext) {
+        use crate::automations::intake::TriggerKind;
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx, host) = crate::shell::test_host::open_window_holding_requests(
+            clock.clone(),
+            "/automation-webhook-keys",
+            cx,
+        );
+        let cx = &mut window_cx;
+        // The startup feed brings the backend up before anything is asked.
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                let tick = std::time::Duration::from_millis(50);
+                clock.advance(tick);
+                cx.executor().advance_clock(tick);
+                cx.run_until_parked();
+            }
+        };
+        settle(cx);
+        let project = open_fixture_project(&shell, cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_automation_create(None, window, cx);
+                shell.update_automation_draft(cx, |draft| {
+                    draft.prompt = "{{payload.title}} を調べて".into();
+                    draft.trigger.kind = Some(TriggerKind::Webhook);
+                    draft.project_id = Some(project);
+                });
+            })
+        });
+        settle(cx);
+        assert_eq!(host.held_requests(), ["/rpc/automation-webhook-keys"]);
+        host.answer_held_request(200, serde_json::json!([]));
+        settle(cx);
+        for selector in [
+            "automation-webhook-secret",
+            "automation-webhook-secret-copy",
+            "automation-webhook-secret-regenerate",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        assert!(cx.debug_bounds("automation-saved-id-sentry").is_none());
+        let first = cx.update(|_, cx| {
+            let dialog = shell.read(cx).automations.dialog.as_ref().unwrap();
+            let secret = dialog.draft.trigger.webhook_secret.clone().unwrap();
+            assert!(secret.starts_with("whsec_"));
+            assert_eq!(
+                dialog
+                    .input(super::DraftField::WebhookSecret)
+                    .read(cx)
+                    .content(),
+                secret
+            );
+            secret
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.change_automation_webhook_secret(true, window, cx);
+                shell.copy_automation_webhook_secret(cx);
+            })
+        });
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let dialog = shell.automations.dialog.as_ref().unwrap();
+                let secret = dialog.draft.trigger.webhook_secret.clone().unwrap();
+                assert_ne!(secret, first, "regenerated");
+                assert_eq!(copied.as_deref(), Some(secret.as_str()));
+                assert!(dialog.draft.trigger.webhook_key_id.starts_with("hook-"));
+                shell.submit_automation_dialog(cx);
+                assert!(shell.automations.dialog.as_ref().unwrap().saving);
+            })
+        });
+        settle(cx);
+        assert_eq!(
+            host.held_requests(),
+            ["/rpc/automation-webhook-keys"],
+            "the secret is saved before the automation is created"
+        );
+        host.answer_held_request(204, serde_json::Value::Null);
+        settle(cx);
+        cx.update(|_, cx| {
+            let dialog = shell.read(cx).automations.dialog.as_ref();
+            assert!(
+                dialog.is_some_and(|dialog| !dialog.saving),
+                "the create ran next (and this host refuses it)"
+            );
+        });
+    }
+
+    /// Editing a webhook shows its saved secret masked; changing it opens
+    /// the field, and undo goes back to the saved one.
+    #[gpui::test]
+    fn an_edited_webhook_shows_its_saved_secret_masked(cx: &mut gpui::TestAppContext) {
+        use crate::automations::list::tests::{automation, id};
+        use backend_protocol::{AutomationList, AutomationWebhookKey};
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        open_fixture_project(&shell, cx);
+        let mut list = crate::automations::store::configured(AutomationList {
+            automations: vec![automation()],
+            quiet_session_ids: Vec::new(),
+            session_runs: Vec::new(),
+        });
+        list.automations[0].settings.trigger = backend_protocol::AutomationTrigger::Webhook {
+            key_id: "hook-3f9a".into(),
+            payload_pointer: String::new(),
+        };
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.automations.store.apply(list);
+                shell.automations.connectors.apply(
+                    Ok(Vec::new()),
+                    Ok(vec![AutomationWebhookKey {
+                        key_id: "hook-3f9a".into(),
+                        masked_secret: "****3f9a".into(),
+                        last_received_at: None,
+                    }]),
+                );
+                shell.open_automation_edit(id(1), window, cx);
+            })
+        });
+        cx.run_until_parked();
+        for selector in [
+            "automation-webhook-secret-saved",
+            "automation-webhook-secret-change",
+            "automation-webhook-secret-regenerate",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        assert!(cx.debug_bounds("automation-webhook-secret").is_none());
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.change_automation_webhook_secret(false, window, cx);
+                let dialog = shell.automations.dialog.as_ref().unwrap();
+                assert_eq!(dialog.draft.trigger.webhook_secret.as_deref(), Some(""));
+                assert_eq!(dialog.draft.trigger.webhook_key_id, "hook-3f9a");
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("automation-webhook-secret").is_some());
+        assert!(cx.debug_bounds("automation-webhook-secret-keep").is_some());
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.keep_automation_webhook_secret(cx);
+                let dialog = shell.automations.dialog.as_ref().unwrap();
+                assert_eq!(dialog.draft.trigger.webhook_secret, None);
+                assert!(dialog.draft.trigger.webhook_key_to_save().is_none());
+            })
         });
     }
 }

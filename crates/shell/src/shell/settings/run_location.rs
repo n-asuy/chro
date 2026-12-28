@@ -282,23 +282,25 @@ impl ChroShell {
 
     // -- Page ---------------------------------------------------------------
 
-    /// Settings › 接続: the remote hosts while their beta is on, then where
-    /// sessions run.
+    /// Settings › 接続: the accounts (issue trackers and Slack), the remote
+    /// hosts while their beta is on, then where sessions run. A webhook's
+    /// signing secret is set on its automation, not here.
     pub(in crate::shell) fn connections_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let page = div()
+        div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(SETTINGS_SECTION_GAP));
-        let page = if self.remote_hosts_enabled() {
-            page.child(self.connections_settings_content(cx))
-        } else {
-            page.child(settings_page_header(
+            .gap(px(SETTINGS_SECTION_GAP))
+            .child(settings_page_header(
                 self.text(T::SettingsTabsConnections),
                 None,
             ))
-        };
-        page.child(self.run_location_section(cx)).into_any_element()
+            .child(self.accounts_section(cx))
+            .when(self.remote_hosts_enabled(), |page| {
+                page.child(self.connections_settings_content(cx))
+            })
+            .child(self.run_location_section(cx))
+            .into_any_element()
     }
 
     fn run_location_section(&self, cx: &mut Context<Self>) -> AnyElement {

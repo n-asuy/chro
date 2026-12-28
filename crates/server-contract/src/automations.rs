@@ -91,12 +91,285 @@ open_enum! {
     }
 }
 
-open_enum! {
-    /// What started a run.
-    AutomationTrigger {
-        Schedule => "schedule",
-        Manual => "manual",
+/// Schedule and manual runs retain their original string encoding. Configured
+/// triggers carry their matching conditions alongside the kind.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case")]
+pub enum AutomationTrigger {
+    #[default]
+    Schedule,
+    Manual,
+    SlackMention {
+        workspace: String,
+        channel: String,
+        #[serde(default)]
+        mention: Option<String>,
+        #[serde(default)]
+        continue_thread: bool,
+    },
+    LinearAssigned {
+        team: String,
+        assignee: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    GithubEvent {
+        repository: String,
+        event: GithubAutomationEvent,
+    },
+    Webhook {
+        key_id: String,
+        /// JSON Pointer into the signed document. Empty selects the whole document.
+        #[serde(default)]
+        payload_pointer: String,
+    },
+    #[serde(skip)]
+    Other(String),
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GithubAutomationEvent {
+    PrCheckFailed,
+    LabelAdded { label: String },
+}
+
+impl From<&str> for AutomationTrigger {
+    fn from(kind: &str) -> Self {
+        match kind {
+            "schedule" => Self::Schedule,
+            "manual" => Self::Manual,
+            _ => Self::Other(kind.to_owned()),
+        }
     }
+}
+
+impl AutomationTrigger {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Schedule => "schedule",
+            Self::Manual => "manual",
+            Self::SlackMention { .. } => "slack_mention",
+            Self::LinearAssigned { .. } => "linear_assigned",
+            Self::GithubEvent { .. } => "github_event",
+            Self::Webhook { .. } => "webhook",
+            Self::Other(kind) => kind,
+            Self::Unknown(value) => value["kind"].as_str().unwrap_or_default(),
+        }
+    }
+
+    pub fn is_schedule(&self) -> bool {
+        *self == Self::Schedule
+    }
+}
+
+impl fmt::Display for AutomationTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for AutomationTrigger {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Schedule | Self::Manual | Self::Other(_) => {
+                serializer.serialize_str(self.as_str())
+            }
+            Self::Unknown(value) => value.serialize(serializer),
+            _ => Self::serialize(self, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutomationTrigger {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(kind) = value.as_str() {
+            return Ok(Self::from(kind));
+        }
+        match value["kind"].as_str() {
+            Some(
+                "schedule" | "manual" | "slack_mention" | "linear_assigned" | "github_event"
+                | "webhook",
+            ) => Self::deserialize(value).map_err(serde::de::Error::custom),
+            Some(_) => Ok(Self::Unknown(value)),
+            None => Err(serde::de::Error::custom("missing trigger kind")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationSafetyPolicy {
+    pub max_minutes: u32,
+    pub max_turns: u32,
+    pub hourly_limit: u32,
+    /// Provider IDs. An empty list requires approval for every sender.
+    pub allowed_senders: Vec<String>,
+    #[serde(deserialize_with = "approval_required")]
+    pub require_approval_for_external_writes: bool,
+}
+
+fn approval_required<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "external writes always require human approval",
+        ))
+    }
+}
+
+impl Default for AutomationSafetyPolicy {
+    fn default() -> Self {
+        Self {
+            max_minutes: 30,
+            max_turns: 40,
+            hourly_limit: 4,
+            allowed_senders: Vec::new(),
+            require_approval_for_external_writes: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationSettings {
+    #[serde(default, skip_serializing_if = "AutomationTrigger::is_schedule")]
+    pub trigger: AutomationTrigger,
+    #[serde(default, skip_serializing_if = "default_safety")]
+    pub safety: AutomationSafetyPolicy,
+}
+
+fn default_safety(value: &AutomationSafetyPolicy) -> bool {
+    *value == AutomationSafetyPolicy::default()
+}
+
+/// Flattened extension keeps Rust literals in existing schedule-only clients valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfiguredAutomation<T> {
+    #[serde(flatten)]
+    pub automation: T,
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationPatch {
+    #[serde(flatten)]
+    pub changes: UpdateAutomationRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<AutomationTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<AutomationSafetyPolicy>,
+}
+
+/// Origin and limits are a snapshot, including after the automation is edited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationOrigin {
+    pub trigger: AutomationTrigger,
+    pub author: String,
+    pub channel: String,
+    pub thread_url: String,
+    pub max_minutes: u32,
+    pub max_turns: u32,
+    pub require_approval_for_external_writes: bool,
+    pub status: IntakeStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntakeStatus {
+    Admitted,
+    AccessPending,
+    Denied,
+    RateLimited,
+    MinuteLimit,
+    TurnLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredRun")]
+pub struct IntakeRun {
+    #[serde(flatten)]
+    pub run: AutomationRun,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<AutomationOrigin>,
+}
+
+// The legacy SQLite trigger column can only represent schedule/manual.
+// Prefer the exact source snapshot when projecting an external run.
+#[derive(Deserialize)]
+struct StoredRun {
+    #[serde(flatten)]
+    run: AutomationRun,
+    #[serde(default)]
+    external: Option<AutomationOrigin>,
+}
+
+impl From<StoredRun> for IntakeRun {
+    fn from(mut value: StoredRun) -> Self {
+        if let Some(origin) = &value.external {
+            value.run.trigger = origin.trigger.clone();
+        }
+        Self {
+            run: value.run,
+            external: value.external,
+        }
+    }
+}
+
+pub type ConfiguredAutomationView = ConfiguredAutomation<Automation<IntakeRun>>;
+pub type ConfiguredAutomationList = AutomationList<ConfiguredAutomationView, IntakeRun>;
+pub type ConfiguredAutomationDetail = AutomationDetail<ConfiguredAutomationView, IntakeRun>;
+
+/// Normalized events accepted from the authenticated issue connectors.
+/// Slack and webhook events have separate, authenticated entry points.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationEvent {
+    LinearAssigned {
+        event_id: String,
+        author: String,
+        team: String,
+        assignee: String,
+        #[serde(default)]
+        labels: Vec<String>,
+        issue: Value,
+    },
+    GithubEvent {
+        event_id: String,
+        author: String,
+        repository: String,
+        event: GithubAutomationEvent,
+        pr: Value,
+        #[serde(default)]
+        check: Value,
+    },
+}
+
+pub const AUTOMATION_WRITE_APPROVAL: &str = "/automations/writes/:turn/approval";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationWriteRequest {
+    pub action: String,
+    pub destination: String,
+    pub contents: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationWriteDecision {
+    pub approved: bool,
+}
+
+pub const AUTOMATION_WEBHOOK: &str = "/automations/:id/webhook";
+pub const AUTOMATION_EVENT: &str = "/automations/:id/event";
+pub const AUTOMATION_ACCESS: &str = "/automations/:id/access/:run";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationAccessDecision {
+    pub approve: bool,
 }
 
 /// When an automation runs, as the app's schedule picker sends it.
@@ -211,6 +484,7 @@ pub struct AutomationRun {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub trigger: AutomationTrigger,
     pub outcome: AutomationOutcome,
     #[serde(default)]
@@ -224,7 +498,8 @@ pub struct AutomationRun {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Automation {
+#[serde(bound(deserialize = "R: Deserialize<'de>"))]
+pub struct Automation<R = AutomationRun> {
     pub id: AutomationId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -253,7 +528,7 @@ pub struct Automation {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
-    pub last_run: Option<AutomationRun>,
+    pub last_run: Option<R>,
     #[serde(default)]
     pub unread: bool,
     /// Every session this automation has run in.
@@ -261,23 +536,39 @@ pub struct Automation {
     pub session_ids: Vec<TaskId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationList {
-    pub automations: Vec<Automation>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(deserialize = "A: Deserialize<'de>, R: Deserialize<'de>"))]
+pub struct AutomationList<A = Automation, R = AutomationRun> {
+    pub automations: Vec<A>,
     /// Sessions whose last run is not delivered to the inbox: read for the UI.
     #[serde(default)]
     pub quiet_session_ids: Vec<TaskId>,
     /// The latest run of each session an automation ran in.
     #[serde(default)]
-    pub session_runs: Vec<AutomationRun>,
+    pub session_runs: Vec<R>,
+}
+
+impl<A, R> Default for AutomationList<A, R> {
+    fn default() -> Self {
+        Self {
+            automations: Vec::new(),
+            quiet_session_ids: Vec::new(),
+            session_runs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationDetail {
-    pub automation: Automation,
+#[serde(bound(deserialize = "A: Deserialize<'de>, R: Deserialize<'de>"))]
+pub struct AutomationDetail<A = Automation, R = AutomationRun> {
+    pub automation: A,
     /// Newest first, at most 50.
     #[serde(default)]
-    pub runs: Vec<AutomationRun>,
+    pub runs: Vec<R>,
+}
+
+fn missing_schedule() -> AutomationSchedule {
+    AutomationSchedule::Other(Value::Null)
 }
 
 /// `POST /rpc/automations`.
@@ -287,7 +578,9 @@ pub struct CreateAutomationRequest {
     pub missed_run_grace_minutes: Option<i64>,
     pub project_id: ProjectId,
     pub prompt: String,
+    #[serde(default = "missing_schedule")]
     pub schedule: AutomationSchedule,
+    #[serde(default)]
     pub timezone: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -541,5 +834,105 @@ mod tests {
                 "notify": "reported"
             })
         );
+    }
+
+    #[test]
+    fn scheduled_views_keep_the_legacy_wire_shape() {
+        let old = automation_json();
+        let definition: ConfiguredAutomationView = serde_json::from_value(old.clone()).unwrap();
+        assert!(definition.settings.trigger.is_schedule());
+        let safety = &definition.settings.safety;
+        assert_eq!(
+            (safety.max_minutes, safety.max_turns, safety.hourly_limit),
+            (30, 40, 4)
+        );
+        assert!(safety.require_approval_for_external_writes);
+        // Both projections apply the existing profile serializer, which
+        // omits an absent variant even when the input spelled it as null.
+        let legacy: Automation = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(definition).unwrap(),
+            serde_json::to_value(legacy).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(AutomationTrigger::Manual).unwrap(),
+            "manual"
+        );
+    }
+
+    #[test]
+    fn trigger_shapes_round_trip_and_approval_cannot_be_disabled() {
+        for trigger in [
+            json!({"kind":"webhook","key_id":"errors","payload_pointer":"/data"}),
+            json!({"kind":"github_event","repository":"a/b","event":{"kind":"pr_check_failed"}}),
+            json!({"kind":"github_event","repository":"a/b","event":{"kind":"label_added","label":"go"}}),
+            json!({"kind":"linear_assigned","team":"ENG","assignee":"user","label":null}),
+            json!({"kind":"slack_mention","workspace":"T","channel":"C","mention":null,"continue_thread":true}),
+            json!({"kind":"future","extra":7}),
+        ] {
+            let value: AutomationTrigger = serde_json::from_value(trigger.clone()).unwrap();
+            assert_eq!(serde_json::to_value(value).unwrap(), trigger);
+        }
+        assert!(serde_json::from_value::<AutomationSafetyPolicy>(
+            json!({"require_approval_for_external_writes":false})
+        )
+        .is_err());
+    }
+}
+
+/// Collection routes relative to /rpc. DELETE appends the workspace or key id.
+pub const AUTOMATION_SLACK_CONNECTIONS: &str = "/automation-slack-connections";
+pub const AUTOMATION_WEBHOOK_KEYS: &str = "/automation-webhook-keys";
+
+/// A saved Socket Mode configuration. Presence does not imply a live socket.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutomationSlackConnection {
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    pub has_bot_token: bool,
+    pub last_received_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SaveAutomationSlackConnection {
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    pub app_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
+}
+
+impl fmt::Debug for SaveAutomationSlackConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveAutomationSlackConnection")
+            .field("workspace", &self.workspace)
+            .field("app_token", &"[redacted]")
+            .field("bot_token", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutomationWebhookKey {
+    pub key_id: String,
+    pub masked_secret: String,
+    pub last_received_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SaveAutomationWebhookKey {
+    pub key_id: String,
+    pub secret: String,
+}
+
+impl fmt::Debug for SaveAutomationWebhookKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveAutomationWebhookKey")
+            .field("key_id", &self.key_id)
+            .field("secret", &"[redacted]")
+            .finish()
     }
 }

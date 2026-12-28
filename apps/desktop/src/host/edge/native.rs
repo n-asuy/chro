@@ -496,19 +496,6 @@ mod platform {
             escape: unsafe { CGEventSourceKeyState(0, 53) },
         })
     }
-    /// Register an undecided client with macOS after ScreenCaptureKit
-    /// refused access. Its result never overrides ScreenCaptureKit.
-    pub fn request_screen_access_once() {
-        static REQUEST: std::sync::Once = std::sync::Once::new();
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGRequestScreenCaptureAccess() -> bool;
-        }
-        REQUEST.call_once(|| unsafe {
-            CGRequestScreenCaptureAccess();
-        });
-    }
-
     pub fn play_sound(name: &str) {
         let bytes: &[u8] = match name {
             "complete" => include_bytes!("../../../assets/edge-sounds/complete.wav"),

@@ -55,7 +55,40 @@ use gpui::{
     WindowKind, WindowOptions,
 };
 #[cfg(target_os = "macos")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use crate::host::{
+    capture::{Content, ScreenCapture},
+    privacy_guide::{self, PrivacyPane},
+};
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Denial {
+    OpenSettings,
+    FollowPrompt,
+}
+
+#[cfg(target_os = "macos")]
+fn denial(elapsed: Duration) -> Denial {
+    // A cached rejection normally returns immediately. A slower reply may
+    // reflect a choice in the system dialog, so leave opening Settings to it.
+    if elapsed < Duration::from_millis(250) {
+        Denial::OpenSettings
+    } else {
+        Denial::FollowPrompt
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_an_immediate_denial_opens_settings() {
+    assert_eq!(denial(Duration::ZERO), Denial::OpenSettings);
+    assert_eq!(denial(Duration::from_millis(249)), Denial::OpenSettings);
+    assert_eq!(denial(Duration::from_millis(250)), Denial::FollowPrompt);
+    assert_eq!(denial(Duration::from_millis(600)), Denial::FollowPrompt);
+}
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +110,7 @@ pub struct Capture {
     rect: Option<Rect>,
     input: Entity<PromptInput>,
     screen: Option<ScreenInfo>,
+    content: Option<Content>,
     life: Life,
     started: std::time::Instant,
     sending: bool,
@@ -110,8 +144,9 @@ pub fn open(
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
+        privacy_guide::dismiss(cx);
         anyhow::ensure!(
-            crate::host::capture::ScreenCapture::supported(),
+            ScreenCapture::supported(),
             "Region capture requires macOS 14 or later."
         );
         let edge_number = super::native::ns_window(edge_window)
@@ -135,7 +170,7 @@ pub fn open(
                 super::native::configure(window, true);
                 let screen = super::native::ns_window(window)
                     .and_then(|ns| {
-                        crate::host::capture::ScreenCapture::cover_pointer_screen(
+                        ScreenCapture::cover_pointer_screen(
                             (ns as *const objc2_app_kit::NSWindow).cast_mut().cast(),
                         )
                         .ok()
@@ -172,6 +207,7 @@ pub fn open(
                         rect: None,
                         input,
                         screen,
+                        content: None,
                         life: Life::default(),
                         started: std::time::Instant::now(),
                         sending: false,
@@ -193,42 +229,13 @@ pub fn open(
             if matches!(capture.purpose, Purpose::Edge(_)) {
                 capture.follow_voice(window, cx);
             }
-            // A full-screen shot requests content immediately itself.
-            if !matches!(capture.purpose, Purpose::Attachment { full: true, .. }) {
-                cx.spawn_in(window, async move |capture, cx| {
-                    if let Err(HostError::Denied) =
-                        crate::host::capture::ScreenCapture::probe().await
-                    {
-                        let _ = capture.update_in(cx, |capture, window, cx| {
-                            capture.denied(window, cx);
-                        });
-                    }
-                })
-                .detach();
-            }
             capture.life.page_load();
             let ready = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = ready.update(cx, |capture, cx| {
                     let step = capture.life.report(LayerReport::Ready);
                     if step == Step::Show {
-                        if matches!(capture.purpose, Purpose::Attachment { full: true, .. }) {
-                            let size = window.viewport_size();
-                            capture.attach(
-                                Rect {
-                                    x: 0.,
-                                    y: 0.,
-                                    width: size.width.into(),
-                                    height: size.height.into(),
-                                },
-                                window,
-                                cx,
-                            );
-                            return;
-                        }
-                        ::shell::activation::app(cx);
-                        super::native::show(window, true);
-                        ::shell::activation::window(window);
+                        capture.prepare(window, cx);
                     }
                     cx.notify();
                 });
@@ -290,12 +297,51 @@ pub fn open(
 
 #[cfg(target_os = "macos")]
 impl Capture {
-    #[cfg(target_os = "macos")]
-    fn begin_screenshot(&mut self, rect: Rect, cx: &mut Context<Self>) {
-        let Some(screen) = self.screen else {
+    /// Do not expose the picker until its single content query has resolved.
+    /// This also prevents a fast drag from racing the permission prompt.
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |capture, cx| {
+            let started = Instant::now();
+            let result = ScreenCapture::probe().await;
+            let elapsed = started.elapsed();
+            let _ = capture.update_in(cx, |capture, window, cx| {
+                match result {
+                    Ok(content) => capture.content = Some(content),
+                    Err(HostError::Denied) => return capture.denied(elapsed, window, cx),
+                    Err(error) => {
+                        tracing::warn!(%error, "capture preparation failed");
+                        return capture.close(window, cx);
+                    }
+                }
+                privacy_guide::dismiss(cx);
+                if matches!(capture.purpose, Purpose::Attachment { full: true, .. }) {
+                    let size = window.viewport_size();
+                    capture.attach(
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            width: size.width.into(),
+                            height: size.height.into(),
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    ::shell::activation::app(cx);
+                    super::native::show(window, true);
+                    ::shell::activation::window(window);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn begin_screenshot(&mut self, rect: Rect, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(screen), Some(content)) = (self.screen, self.content.take()) else {
             return;
         };
-        let shot = self.media.capture_screen(Some(ui_core::host::ScreenRegion {
+        let region = ui_core::host::ScreenRegion {
             screen: screen.screen,
             rect: ui_core::host::Rect {
                 x: rect.x,
@@ -303,15 +349,28 @@ impl Capture {
                 width: rect.width,
                 height: rect.height,
             },
-        }));
+        };
+        let shot = self.media.capture().capture_region(content, region);
         self.shot = Some(
-            cx.spawn(async move |_, _| shot.await.map(|blob| blob.bytes))
-                .shared(),
+            cx.spawn_in(window, async move |capture, cx| {
+                // Handle permission here, before the edge user types and sends.
+                let started = Instant::now();
+                let result = shot.await;
+                let elapsed = started.elapsed();
+                let _ = capture.update_in(cx, |capture, window, cx| match &result {
+                    Ok(_) => privacy_guide::dismiss(cx),
+                    Err(HostError::Denied) => capture.denied(elapsed, window, cx),
+                    Err(_) => {}
+                });
+                result
+            })
+            .shared(),
         );
     }
+
     fn attach(&mut self, rect: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.sending = true;
-        self.begin_screenshot(rect, cx);
+        self.begin_screenshot(rect, window, cx);
         let shot = self.shot.take();
         cx.spawn_in(window, async move |capture, cx| {
             let result = match shot {
@@ -320,7 +379,7 @@ impl Capture {
             };
             let _ = capture.update_in(cx, |capture, window, cx| match result {
                 Ok(bytes) => capture.dismiss(window, cx, Ok(Some(bytes))),
-                Err(HostError::Denied) => capture.denied(window, cx),
+                Err(HostError::Denied) => {}
                 Err(error) => {
                     tracing::warn!(%error, "capture attachment failed");
                     capture.close(window, cx);
@@ -330,18 +389,19 @@ impl Capture {
         .detach();
     }
 
-    fn denied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        super::native::request_screen_access_once();
+    fn denied(&mut self, elapsed: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let action = denial(elapsed);
         let edge = matches!(self.purpose, Purpose::Edge(_));
         let shell = self.shell.clone();
-        self.dismiss(window, cx, Err(()));
+        self.dismiss(window, cx, Err(action));
+        if action == Denial::FollowPrompt {
+            privacy_guide::after_prompt(PrivacyPane::ScreenRecording, cx);
+            return;
+        }
         // Open Settings after the bar's deferred activation so the card
         // can follow the frontmost Settings window.
         cx.defer(move |cx| {
-            let guided = crate::host::privacy_guide::open(
-                crate::host::privacy_guide::PrivacyPane::ScreenRecording,
-                cx,
-            );
+            let guided = privacy_guide::open(PrivacyPane::ScreenRecording, cx);
             if edge {
                 let ja = matches!(
                     crate::native_menu::current_locale(),
@@ -385,7 +445,7 @@ impl Capture {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        result: Result<Option<Vec<u8>>, ()>,
+        result: Result<Option<Vec<u8>>, Denial>,
     ) {
         CAPTURE.with(|slot| slot.set(None));
         self.cancel_voice(cx);
@@ -397,7 +457,15 @@ impl Capture {
         let _ = self.shell.update(cx, |shell, cx| match self.purpose {
             Purpose::Edge(_) => shell.edge_capture_closed(cx),
             Purpose::Attachment { bar, .. } => {
-                shell.focus_capture_result(result, cx);
+                // Restoring keyboard focus would steal it from Settings if
+                // the user just chose to open it in the system dialog.
+                if matches!(result, Err(Denial::FollowPrompt)) {
+                    cx.defer(move |cx| {
+                        let _ = bar.update(cx, |_, window, _| super::native::show(window, true));
+                    });
+                    return;
+                }
+                shell.focus_capture_result(result.map_err(|_| ()), cx);
                 cx.defer(move |cx| {
                     let _ = bar.update(cx, |_, window, cx| {
                         ::shell::activation::app(cx);
@@ -567,7 +635,7 @@ impl Capture {
             }
             let rect = self.rect.unwrap();
             if self.shot.is_none() {
-                self.begin_screenshot(rect, cx);
+                self.begin_screenshot(rect, window, cx);
             }
             let shot = self.shot.clone();
             self.sending = true;
@@ -594,7 +662,7 @@ impl Capture {
                             cx.notify();
                         }
                     }
-                    Err(HostError::Denied) => capture.denied(window, cx),
+                    Err(HostError::Denied) => {}
                     Err(error) => {
                         capture.sending = false;
                         capture.error = Some(error.to_string());
@@ -667,7 +735,7 @@ impl Render for Capture {
                             capture.attach(rect, window, cx);
                             return;
                         }
-                        capture.begin_screenshot(rect, cx);
+                        capture.begin_screenshot(rect, window, cx);
                         let focus = capture.input.read(cx).focus_handle();
                         window.focus(&focus, cx);
                         cx.notify();

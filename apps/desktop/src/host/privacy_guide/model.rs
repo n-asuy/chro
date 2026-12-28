@@ -197,29 +197,58 @@ pub struct Observation {
 pub enum Step {
     Show(Rect),
     Hide,
-    /// System Settings quit (or never opened): the guide is over.
+    /// System Settings quit or stayed out of view too long.
     End,
 }
 
 /// How long System Settings may take to come up before the guide gives up.
 pub const LAUNCH_TIMEOUT_MS: u64 = 60_000;
 
-/// Follows System Settings from the moment the pane was asked for.
+const BACKGROUND_TIMEOUT_MS: u64 = 20_000;
+const PROMPT_TIMEOUT_MS: u64 = 5_000;
+
+/// After a system prompt, wait briefly for the user to open Settings.
+/// Once visible, both modes follow the same foreground and quit rules.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Watch {
     seen: bool,
+    awaiting_prompt_choice: bool,
     waited_ms: u64,
+    hidden_ms: u64,
 }
 
 impl Watch {
+    pub fn after_prompt() -> Self {
+        Self {
+            awaiting_prompt_choice: true,
+            ..Self::default()
+        }
+    }
+
     pub fn step(&mut self, observation: Observation, elapsed_ms: u64) -> Step {
         self.waited_ms += elapsed_ms;
-        if observation.settings_running {
-            self.seen = true;
-        } else if self.seen || self.waited_ms >= LAUNCH_TIMEOUT_MS {
+        if self.awaiting_prompt_choice && self.waited_ms >= PROMPT_TIMEOUT_MS {
             return Step::End;
         }
-        observation.settings_window.map_or(Step::Hide, Step::Show)
+        if !observation.settings_running {
+            return if self.seen || self.waited_ms >= LAUNCH_TIMEOUT_MS {
+                Step::End
+            } else {
+                Step::Hide
+            };
+        }
+        self.seen = true;
+        if let Some(window) = observation.settings_window {
+            self.awaiting_prompt_choice = false;
+            self.hidden_ms = 0;
+            return Step::Show(window);
+        }
+        self.hidden_ms += elapsed_ms;
+        if self.hidden_ms >= BACKGROUND_TIMEOUT_MS {
+            Step::End
+        } else {
+            Step::Hide
+        }
     }
 }
 
@@ -351,6 +380,49 @@ mod tests {
         let mut watch = Watch::default();
         assert_eq!(watch.step(GONE, LAUNCH_TIMEOUT_MS - 1), Step::Hide);
         assert_eq!(watch.step(GONE, 1), Step::End);
+    }
+
+    #[test]
+    fn only_continuous_time_in_the_background_counts() {
+        let mut watch = Watch::default();
+        let settings = Rect::default();
+        assert_eq!(
+            watch.step(seen(None), BACKGROUND_TIMEOUT_MS - 1),
+            Step::Hide
+        );
+        assert_eq!(watch.step(seen(Some(settings)), 100), Step::Show(settings));
+        assert_eq!(
+            watch.step(seen(None), BACKGROUND_TIMEOUT_MS - 1),
+            Step::Hide
+        );
+        assert_eq!(watch.step(seen(None), 1), Step::End);
+    }
+
+    #[test]
+    fn a_prompt_requires_a_foreground_window_within_five_seconds() {
+        for observation in [GONE, seen(None)] {
+            let mut watch = Watch::after_prompt();
+            assert_eq!(watch.step(observation, 4_999), Step::Hide);
+            assert_eq!(watch.step(observation, 1), Step::End);
+        }
+        let mut watch = Watch::after_prompt();
+        assert_eq!(watch.step(GONE, 4_900), Step::Hide);
+        assert_eq!(watch.step(seen(Some(Rect::default())), 101), Step::End);
+    }
+
+    #[test]
+    fn settings_opened_from_the_prompt_keeps_the_guide_until_hidden_or_quit() {
+        let mut watch = Watch::after_prompt();
+        let settings = Rect::default();
+        assert_eq!(watch.step(seen(None), 4_800), Step::Hide);
+        assert_eq!(watch.step(seen(Some(settings)), 100), Step::Show(settings));
+        assert_eq!(
+            watch.step(seen(Some(settings)), 6_000),
+            Step::Show(settings)
+        );
+        let mut hidden = watch;
+        assert_eq!(hidden.step(seen(None), BACKGROUND_TIMEOUT_MS), Step::End);
+        assert_eq!(watch.step(GONE, 100), Step::End);
     }
 
     #[test]

@@ -814,6 +814,9 @@ impl ChroShell {
                 ComposerPopoverItem::Category(ComposerPopoverView::Files),
                 ComposerPopoverItem::Category(ComposerPopoverView::Sessions),
             ]);
+            if self.has_issue_mentions(tab_id, cx) {
+                items.push(ComposerPopoverItem::Category(ComposerPopoverView::Issues));
+            }
             return items;
         }
 
@@ -930,6 +933,20 @@ impl ChroShell {
         }
         if include_files {
             items.extend(state.files.iter().cloned().map(ComposerPopoverItem::File));
+        }
+        if state.kind == ComposerSuggestionKind::At {
+            // Among files and sessions only the best few; the category lists
+            // every issue that matches.
+            let limit = match state.view {
+                ComposerPopoverView::Categories if !query.is_empty() => crate::issues::MENTION_ROWS,
+                ComposerPopoverView::Issues => crate::issues::FETCH_LIMIT,
+                _ => 0,
+            };
+            items.extend(
+                self.issue_mentions(tab_id, &query, limit, cx)
+                    .into_iter()
+                    .map(|issue| ComposerPopoverItem::Issue(Box::new(issue))),
+            );
         }
         items
     }
@@ -1107,6 +1124,11 @@ impl ChroShell {
                 if let Some(profile) = self.profile_override_for_tab(tab_id, cx) {
                     profile.reasoning_effort = Some(effort);
                 }
+            }
+            ComposerPopoverItem::Issue(issue) => {
+                // An issue rides as a chip at the top of the composer, not
+                // as an inline atom: its context is added when sending.
+                self.attach_issue(tab_id, *issue, cx);
             }
             ComposerPopoverItem::Category(_) | ComposerPopoverItem::SettingCategory { .. } => {
                 unreachable!()

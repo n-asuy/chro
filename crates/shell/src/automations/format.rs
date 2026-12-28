@@ -358,7 +358,7 @@ pub(crate) fn run_range_label(
     )
 }
 
-/// What folded runs came to: "報告なし 2 回 · 実行前チェックでとばした 1 回".
+/// What folded runs came to: "報告なし 2 回 · 実行前チェックでスキップ 1 回".
 pub(crate) fn quiet_runs_label(runs: &[&AutomationRun], locale: Locale) -> String {
     [
         (AutomationOutcome::NoReport, T::AutomationQuietNoReport),
@@ -398,6 +398,8 @@ pub(crate) enum OutcomeTone {
     Quiet,
     Failed,
     Running,
+    /// Waiting on the owner (a sender to approve).
+    Attention,
 }
 
 pub(crate) fn outcome_tone(outcome: &AutomationOutcome) -> OutcomeTone {
@@ -726,7 +728,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             outcome_label(&AutomationOutcome::SkippedOverlap, Locale::Ja),
-            "とばした"
+            "スキップ"
         );
         assert_eq!(
             outcome_label(&AutomationOutcome::Failed, Locale::Ja),
@@ -812,7 +814,7 @@ pub(crate) mod tests {
         let refs: Vec<_> = runs.iter().collect();
         assert_eq!(
             quiet_runs_label(&refs, Locale::Ja),
-            "報告なし 2 回 · 実行前チェックでとばした 1 回"
+            "報告なし 2 回 · 実行前チェックでスキップ 1 回"
         );
     }
 

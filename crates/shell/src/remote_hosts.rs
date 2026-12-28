@@ -2,15 +2,30 @@
 //! edits, the rows the location picker offers, the connection notice of a
 //! turn running on a host, and the edit dialog's validation. Keys are sent
 //! once and never held here after the request is built.
+//!
+//! A host speaks one of two protocols: SSH (chro logs in and runs Codex or
+//! Claude Code there) or the Hermes agent's HTTP API. Either way a session on
+//! a host carries the Hermes executor profile on the wire; an SSH host's own
+//! agent setting decides which CLI runs.
 
 use std::collections::HashSet;
 
 use backend_protocol::{BaseCodingAgent, ExecutionLocation, RunId};
 use server_contract::{
-    AddRemoteHost, RemoteHost, RemoteHostId, RemoteHostStatus, RemoteTurnConnection,
-    UpdateRemoteHost,
+    AddRemoteHost, AddRemoteHostRequest, RemoteHostDetails, RemoteHostId, RemoteHostProbe,
+    RemoteHostProtocol, RemoteHostStatus, RemoteTurnConnection, SshAgent, SshOptions,
+    UpdateRemoteHost, UpdateRemoteHostRequest,
 };
 use ui_core::i18n::{Locale, TranslationKey as T};
+
+/// Copy that has no translation key yet, chosen by the window's language.
+fn localized(locale: Locale, ja: &'static str, en: &'static str) -> &'static str {
+    if locale == Locale::Ja {
+        ja
+    } else {
+        en
+    }
+}
 
 /// The beta key both the shell and the server read.
 pub const BETA_KEY: &str = "remote_hosts";
@@ -19,11 +34,12 @@ pub const BETA_KEY: &str = "remote_hosts";
 // Registry
 // ---------------------------------------------------------------------------
 
-/// The configured hosts, each with the status of its latest probe.
+/// The configured hosts, each with the status of its latest probe and, for an
+/// SSH host, its options and the environment that probe found.
 #[derive(Default)]
 pub struct RemoteHostRegistry {
     /// `None` until the first list arrives.
-    hosts: Option<Vec<RemoteHost>>,
+    hosts: Option<Vec<RemoteHostDetails>>,
     pub error: Option<String>,
     revision: u64,
     checking: HashSet<RemoteHostId>,
@@ -34,12 +50,12 @@ impl RemoteHostRegistry {
         self.hosts.is_some()
     }
 
-    pub fn hosts(&self) -> &[RemoteHost] {
+    pub fn hosts(&self) -> &[RemoteHostDetails] {
         self.hosts.as_deref().unwrap_or_default()
     }
 
-    pub fn host(&self, id: RemoteHostId) -> Option<&RemoteHost> {
-        self.hosts().iter().find(|host| host.id == id)
+    pub fn host(&self, id: RemoteHostId) -> Option<&RemoteHostDetails> {
+        self.hosts().iter().find(|details| details.host.id == id)
     }
 
     /// Starts a list request; an answer to an older one is ignored.
@@ -48,7 +64,11 @@ impl RemoteHostRegistry {
         self.revision
     }
 
-    pub fn apply_list(&mut self, revision: u64, result: Result<Vec<RemoteHost>, String>) -> bool {
+    pub fn apply_list(
+        &mut self,
+        revision: u64,
+        result: Result<Vec<RemoteHostDetails>, String>,
+    ) -> bool {
         if revision != self.revision {
             return false;
         }
@@ -72,25 +92,34 @@ impl RemoteHostRegistry {
         self.checking.contains(&id)
     }
 
-    pub fn apply_check(&mut self, id: RemoteHostId, result: Result<RemoteHostStatus, String>) {
+    /// A probe's answer replaces the host's status and what it found. A
+    /// probe that could not be asked reads as offline.
+    pub fn apply_check(&mut self, id: RemoteHostId, result: Result<RemoteHostProbe, String>) {
         self.checking.remove(&id);
-        let status = result.unwrap_or(RemoteHostStatus::Offline);
-        if let Some(host) = self
+        let probe = result.unwrap_or(RemoteHostProbe {
+            status: RemoteHostStatus::Offline,
+            environment: None,
+        });
+        if let Some(details) = self
             .hosts
             .as_mut()
-            .and_then(|hosts| hosts.iter_mut().find(|host| host.id == id))
+            .and_then(|hosts| hosts.iter_mut().find(|details| details.host.id == id))
         {
-            host.status = status;
+            details.host.status = probe.status;
+            details.environment = probe.environment;
         }
     }
 
     /// A host the server saved (added or changed) replaces its old record.
-    pub fn apply_saved(&mut self, saved: RemoteHost) {
+    pub fn apply_saved(&mut self, saved: RemoteHostDetails) {
         // A newer list supersedes any request still in flight.
         self.revision += 1;
         let hosts = self.hosts.get_or_insert_with(Vec::new);
-        match hosts.iter_mut().find(|host| host.id == saved.id) {
-            Some(host) => *host = saved,
+        match hosts
+            .iter_mut()
+            .find(|details| details.host.id == saved.host.id)
+        {
+            Some(details) => *details = saved,
             None => hosts.push(saved),
         }
     }
@@ -98,7 +127,7 @@ impl RemoteHostRegistry {
     pub fn apply_removed(&mut self, id: RemoteHostId) {
         self.revision += 1;
         if let Some(hosts) = self.hosts.as_mut() {
-            hosts.retain(|host| host.id != id);
+            hosts.retain(|details| details.host.id != id);
         }
     }
 }
@@ -141,14 +170,67 @@ pub enum LocationNote {
     Unavailable(RemoteHostStatus),
     /// The tab's agent runs only on this computer (Cloud row).
     ComputerOnly(&'static str),
+    /// A connected SSH host: the agent a session there runs.
+    Agent(SshAgent),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocationOption {
     pub location: ExecutionLocation,
     pub label: LocationLabel,
+    /// How chro reaches the row's host; `None` for this computer and Cloud.
+    pub protocol: Option<RemoteHostProtocol>,
     pub note: Option<LocationNote>,
     pub disabled: bool,
+}
+
+impl LocationOption {
+    /// The row's shown name: a host is prefixed with its protocol.
+    pub fn text(&self, locale: Locale) -> String {
+        match (&self.label, self.protocol) {
+            (LocationLabel::Host(name), Some(protocol)) => host_title(protocol, name),
+            (label, _) => label.text(locale),
+        }
+    }
+}
+
+/// The short protocol name rows and badges show.
+pub fn protocol_label(protocol: RemoteHostProtocol) -> &'static str {
+    match protocol {
+        RemoteHostProtocol::Ssh => "SSH",
+        RemoteHostProtocol::HermesApi => "Hermes",
+    }
+}
+
+/// "SSH · spark", "Hermes · ops-box".
+pub fn host_title(protocol: RemoteHostProtocol, name: &str) -> String {
+    format!("{} · {name}", protocol_label(protocol))
+}
+
+/// The agent an SSH host runs; `None` for a Hermes API host.
+pub fn host_agent(details: &RemoteHostDetails) -> Option<SshAgent> {
+    (details.host.protocol == RemoteHostProtocol::Ssh).then(|| {
+        details
+            .ssh
+            .as_ref()
+            .map(|ssh| ssh.agent)
+            .unwrap_or_default()
+    })
+}
+
+pub fn agent_label(agent: SshAgent) -> &'static str {
+    match agent {
+        SshAgent::Codex => "Codex",
+        SshAgent::Claude => "Claude Code",
+    }
+}
+
+/// The executor whose name and logo stand for an SSH host's agent.
+pub fn agent_executor(agent: SshAgent) -> BaseCodingAgent {
+    match agent {
+        SshAgent::Codex => BaseCodingAgent::Codex,
+        SshAgent::Claude => BaseCodingAgent::ClaudeCode,
+    }
 }
 
 /// The rows of the new-session location picker: this computer, Cloud when it
@@ -156,11 +238,12 @@ pub struct LocationOption {
 pub fn location_options(
     cloud_available: bool,
     local_only_agent: Option<&'static str>,
-    hosts: &[RemoteHost],
+    hosts: &[RemoteHostDetails],
 ) -> Vec<LocationOption> {
     let mut options = vec![LocationOption {
         location: ExecutionLocation::Computer,
         label: LocationLabel::Computer,
+        protocol: None,
         note: None,
         disabled: false,
     }];
@@ -168,23 +251,35 @@ pub fn location_options(
         options.push(LocationOption {
             location: ExecutionLocation::Cloud,
             label: LocationLabel::Cloud,
+            protocol: None,
             note: local_only_agent.map(LocationNote::ComputerOnly),
             disabled: local_only_agent.is_some(),
         });
     }
-    options.extend(hosts.iter().filter(|host| host.enabled).map(|host| {
-        LocationOption {
-            location: ExecutionLocation::RemoteHost(host.id),
-            label: LocationLabel::Host(host.name.clone()),
-            note: (host.status != RemoteHostStatus::Connected)
-                .then_some(LocationNote::Unavailable(host.status)),
-            disabled: false,
-        }
-    }));
+    options.extend(
+        hosts
+            .iter()
+            .filter(|details| details.host.enabled)
+            .map(|details| {
+                let host = &details.host;
+                let note = if host.status == RemoteHostStatus::Connected {
+                    host_agent(details).map(LocationNote::Agent)
+                } else {
+                    Some(LocationNote::Unavailable(host.status))
+                };
+                LocationOption {
+                    location: ExecutionLocation::RemoteHost(host.id),
+                    label: LocationLabel::Host(host.name.clone()),
+                    protocol: Some(host.protocol),
+                    note,
+                    disabled: false,
+                }
+            }),
+    );
     options
 }
 
-/// The rows whose label contains `query` (case-insensitive).
+/// The rows whose shown name contains `query` (case-insensitive).
 pub fn filter_options(
     options: Vec<LocationOption>,
     query: &str,
@@ -196,7 +291,7 @@ pub fn filter_options(
     }
     options
         .into_iter()
-        .filter(|option| option.label.text(locale).to_lowercase().contains(&query))
+        .filter(|option| option.text(locale).to_lowercase().contains(&query))
         .collect()
 }
 
@@ -240,9 +335,26 @@ pub fn location_label(location: ExecutionLocation, registry: &RemoteHostRegistry
         ExecutionLocation::RemoteHost(id) => LocationLabel::Host(
             registry
                 .host(id)
-                .map(|host| host.name.clone())
+                .map(|details| details.host.name.clone())
                 .unwrap_or_else(|| id.to_string().chars().take(8).collect()),
         ),
+    }
+}
+
+/// A location chip's text: a known host is prefixed with its protocol
+/// ("SSH · spark"); a host missing from the registry shows its short id.
+pub fn location_text(
+    location: ExecutionLocation,
+    registry: &RemoteHostRegistry,
+    locale: Locale,
+) -> String {
+    match location
+        .remote_host()
+        .and_then(|id| registry.host(id))
+        .map(|details| &details.host)
+    {
+        Some(host) => host_title(host.protocol, &host.name),
+        None => location_label(location, registry).text(locale),
     }
 }
 
@@ -506,30 +618,67 @@ pub fn status_text(locale: Locale, status: RemoteHostStatus) -> Option<&'static 
     Some(locale.original_text(key))
 }
 
-/// A host row's small status line: "● Hermes API" plus the state when the
-/// host is not connected.
-pub fn status_line(locale: Locale, host: &RemoteHost) -> (StatusTone, String) {
-    let protocol = locale.original_text(T::RemoteHostProtocolHermesApi);
+/// What a host's status reads as, connected included.
+pub fn state_text(locale: Locale, status: RemoteHostStatus) -> &'static str {
+    status_text(locale, status).unwrap_or_else(|| localized(locale, "接続中", "Connected"))
+}
+
+/// The address a person typed or reads: an SSH destination without its
+/// `ssh://` scheme, a Hermes URL as stored.
+pub fn display_address(protocol: RemoteHostProtocol, base_url: &str) -> String {
+    match protocol {
+        RemoteHostProtocol::Ssh => base_url
+            .strip_prefix("ssh://")
+            .unwrap_or(base_url)
+            .to_string(),
+        RemoteHostProtocol::HermesApi => base_url.to_string(),
+    }
+}
+
+/// A host row's small status line: the state, where the host is, what its
+/// latest SSH probe found and the agent it runs, e.g.
+/// "接続中 · spark · macOS arm64 · Codex".
+pub fn host_summary(locale: Locale, details: &RemoteHostDetails) -> (StatusTone, String) {
+    let host = &details.host;
     let tone = match host.status {
         RemoteHostStatus::Connected => StatusTone::Connected,
         RemoteHostStatus::Offline => StatusTone::Offline,
         RemoteHostStatus::NeedsAuth | RemoteHostStatus::NeedsUpdate => StatusTone::Attention,
     };
-    let line = match status_text(locale, host.status) {
-        Some(state) => format!("{protocol} · {state}"),
-        None => protocol.to_string(),
-    };
-    (tone, line)
+    let mut parts = vec![
+        state_text(locale, host.status).to_string(),
+        display_address(host.protocol, &host.base_url),
+    ];
+    if let Some(environment) = details
+        .environment
+        .as_ref()
+        .filter(|_| host.status == RemoteHostStatus::Connected)
+    {
+        let os = match environment.os.as_str() {
+            "Darwin" => "macOS",
+            os => os,
+        };
+        parts.push(format!("{os} {}", environment.arch));
+    }
+    if let Some(agent) = host_agent(details) {
+        parts.push(agent_label(agent).to_string());
+    }
+    (tone, parts.join(" · "))
 }
 
 /// The add/edit dialog's fields. The key field is write-only: an edited
-/// host's key is never shown, and leaving it blank keeps it.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// host's key is never shown, and leaving it blank keeps it. The SSH fields
+/// apply only to an SSH host, the key only to a Hermes API host.
+#[derive(Clone)]
 pub struct HostForm {
-    pub editing: Option<RemoteHost>,
+    pub editing: Option<RemoteHostDetails>,
+    pub protocol: RemoteHostProtocol,
     pub name: String,
     pub address: String,
     pub key: String,
+    pub remote_dir: String,
+    pub identity_file: String,
+    pub agent: SshAgent,
 }
 
 /// The key never reaches logs through a derived `Debug`.
@@ -537,10 +686,17 @@ impl std::fmt::Debug for HostForm {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HostForm")
-            .field("editing", &self.editing.as_ref().map(|host| host.id))
+            .field(
+                "editing",
+                &self.editing.as_ref().map(|details| details.host.id),
+            )
+            .field("protocol", &self.protocol)
             .field("name", &self.name)
             .field("address", &self.address)
             .field("key", &(!self.key.is_empty()).then_some("<redacted>"))
+            .field("remote_dir", &self.remote_dir)
+            .field("identity_file", &self.identity_file)
+            .field("agent", &self.agent)
             .finish()
     }
 }
@@ -550,87 +706,186 @@ pub enum FormError {
     NameMissing,
     NameTaken,
     AddressInvalid,
+    SshAddressInvalid,
+    PathInvalid,
     KeyMissing,
 }
 
 impl FormError {
-    pub fn key(self) -> T {
-        match self {
+    pub fn text(self, locale: Locale) -> String {
+        let key = match self {
             Self::NameMissing => T::RemoteHostErrorName,
             Self::NameTaken => T::RemoteHostErrorNameTaken,
             Self::AddressInvalid => T::RemoteHostErrorAddress,
             Self::KeyMissing => T::RemoteHostErrorKey,
-        }
+            Self::SshAddressInvalid => {
+                return localized(
+                    locale,
+                    "接続先は SSH のエイリアスか user@host[:port] の形で入力してください。",
+                    "Enter an SSH alias or user@host[:port] as the destination.",
+                )
+                .into()
+            }
+            Self::PathInvalid => {
+                return localized(
+                    locale,
+                    "作業ディレクトリと鍵ファイルは 1 行のパスで入力してください。",
+                    "Enter the working directory and key file as one-line paths.",
+                )
+                .into()
+            }
+        };
+        locale.original_text(key).into()
     }
 }
 
 /// What saving the dialog sends.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum FormSubmission {
-    Add(AddRemoteHost),
-    Update(RemoteHostId, UpdateRemoteHost),
+    Add(AddRemoteHostRequest),
+    Update(RemoteHostId, UpdateRemoteHostRequest),
     /// Nothing changed: the dialog just closes.
     Unchanged,
 }
 
 impl HostForm {
+    /// A new host: SSH unless the person switches to the Hermes API.
     pub fn new_host() -> Self {
-        Self::default()
-    }
-
-    pub fn edit(host: &RemoteHost) -> Self {
         Self {
-            editing: Some(host.clone()),
-            name: host.name.clone(),
-            address: host.base_url.clone(),
+            editing: None,
+            protocol: RemoteHostProtocol::Ssh,
+            name: String::new(),
+            address: String::new(),
             key: String::new(),
+            remote_dir: String::new(),
+            identity_file: String::new(),
+            agent: SshAgent::default(),
         }
     }
 
-    pub fn validate(&self, others: &[RemoteHost]) -> Result<FormSubmission, Vec<FormError>> {
+    pub fn edit(details: &RemoteHostDetails) -> Self {
+        let host = &details.host;
+        let ssh = details.ssh.clone().unwrap_or_default();
+        Self {
+            editing: Some(details.clone()),
+            protocol: host.protocol,
+            name: host.name.clone(),
+            address: display_address(host.protocol, &host.base_url),
+            key: String::new(),
+            remote_dir: ssh.remote_dir.unwrap_or_default(),
+            identity_file: ssh.identity_file.unwrap_or_default(),
+            agent: ssh.agent,
+        }
+    }
+
+    /// Fills the name and destination from a `~/.ssh/config` alias. A name
+    /// the person typed is kept.
+    pub fn use_candidate(&mut self, alias: &str) {
+        let auto_named = self.name.trim().is_empty() || self.name.trim() == self.address.trim();
+        if auto_named {
+            self.name = alias.to_string();
+        }
+        self.address = alias.to_string();
+    }
+
+    pub fn validate(&self, others: &[RemoteHostDetails]) -> Result<FormSubmission, Vec<FormError>> {
         let name = self.name.trim();
-        let address = normalize_address(&self.address);
         let key = self.key.trim();
+        let ssh = self.protocol == RemoteHostProtocol::Ssh;
+        let editing = self.editing.as_ref().map(|details| &details.host);
         let mut errors = Vec::new();
         if name.is_empty() {
             errors.push(FormError::NameMissing);
-        } else if others.iter().any(|host| {
-            Some(host.id) != self.editing.as_ref().map(|editing| editing.id)
-                && host.name.trim().eq_ignore_ascii_case(name)
+        } else if others.iter().any(|details| {
+            Some(details.host.id) != editing.map(|host| host.id)
+                && details.host.name.trim().eq_ignore_ascii_case(name)
         }) {
             errors.push(FormError::NameTaken);
         }
+        let address = if ssh {
+            ssh_destination(&self.address)
+        } else {
+            normalize_address(&self.address)
+        };
         if address.is_none() {
-            errors.push(FormError::AddressInvalid);
+            errors.push(if ssh {
+                FormError::SshAddressInvalid
+            } else {
+                FormError::AddressInvalid
+            });
         }
-        if self.editing.is_none() && key.is_empty() {
+        let remote_dir = self.remote_dir.trim();
+        let identity_file = self.identity_file.trim();
+        if ssh
+            && [remote_dir, identity_file]
+                .iter()
+                .any(|path| path.contains(char::is_control))
+        {
+            errors.push(FormError::PathInvalid);
+        }
+        if !ssh && editing.is_none() && key.is_empty() {
             errors.push(FormError::KeyMissing);
         }
         if !errors.is_empty() {
             return Err(errors);
         }
         let address = address.expect("validated above");
-        Ok(match &self.editing {
-            None => FormSubmission::Add(AddRemoteHost {
-                name: name.into(),
-                base_url: address,
-                key: key.into(),
-            }),
-            Some(host) => {
-                let update = UpdateRemoteHost {
-                    name: (name != host.name).then(|| name.into()),
-                    // The server keeps a trailing slash; compare like for like.
-                    base_url: (normalize_address(&host.base_url).as_ref() != Some(&address))
-                        .then_some(address),
-                    key: (!key.is_empty()).then(|| key.into()),
-                    enabled: None,
-                };
-                if update == UpdateRemoteHost::default() {
-                    FormSubmission::Unchanged
+        let optional = |path: &str| (!path.is_empty()).then(|| path.to_string());
+        let Some(details) = self.editing.as_ref() else {
+            return Ok(FormSubmission::Add(AddRemoteHostRequest {
+                host: AddRemoteHost {
+                    name: name.into(),
+                    base_url: address,
+                    key: if ssh { String::new() } else { key.into() },
+                },
+                protocol: self.protocol,
+                ssh: if ssh {
+                    SshOptions {
+                        agent: self.agent,
+                        remote_dir: optional(remote_dir),
+                        identity_file: optional(identity_file),
+                    }
                 } else {
-                    FormSubmission::Update(host.id, update)
-                }
-            }
+                    SshOptions::default()
+                },
+            }));
+        };
+        let host = &details.host;
+        let stored_address = if ssh {
+            ssh_destination(&host.base_url)
+        } else {
+            // The server keeps a trailing slash; compare like for like.
+            normalize_address(&host.base_url)
+        };
+        let stored = details.ssh.clone().unwrap_or_default();
+        // An emptied path is sent as "" so the server resets it.
+        let changed_path = |now: &str, before: Option<&String>| {
+            (now != before.map(String::as_str).unwrap_or_default()).then(|| now.to_string())
+        };
+        let request = UpdateRemoteHostRequest {
+            host: UpdateRemoteHost {
+                name: (name != host.name).then(|| name.into()),
+                base_url: (stored_address.as_ref() != Some(&address)).then_some(address),
+                key: (!ssh && !key.is_empty()).then(|| key.into()),
+                enabled: None,
+            },
+            protocol: None,
+            agent: (ssh && self.agent != stored.agent).then_some(self.agent),
+            remote_dir: ssh
+                .then(|| changed_path(remote_dir, stored.remote_dir.as_ref()))
+                .flatten(),
+            identity_file: ssh
+                .then(|| changed_path(identity_file, stored.identity_file.as_ref()))
+                .flatten(),
+        };
+        let unchanged = request.host == UpdateRemoteHost::default()
+            && request.agent.is_none()
+            && request.remote_dir.is_none()
+            && request.identity_file.is_none();
+        Ok(if unchanged {
+            FormSubmission::Unchanged
+        } else {
+            FormSubmission::Update(host.id, request)
         })
     }
 }
@@ -648,19 +903,95 @@ fn normalize_address(address: &str) -> Option<String> {
     Some(url.as_str().trim_end_matches('/').to_string())
 }
 
+/// A word OpenSSH can only read as a name, never as an option.
+fn ssh_word(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+/// The stored form of an SSH destination: an OpenSSH alias as typed, or
+/// `user@host[:port]` (with or without `ssh://`) as `ssh://user@host[:port]`.
+/// The server applies the same rules again before it connects.
+pub fn ssh_destination(address: &str) -> Option<String> {
+    let address = address.trim();
+    let authority = address.strip_prefix("ssh://").unwrap_or(address);
+    if authority == address && ssh_word(address) {
+        return Some(address.to_string());
+    }
+    let (user, rest) = match authority.split_once('@') {
+        Some((user, rest)) if ssh_word(user) => (Some(user), rest),
+        Some(_) => return None,
+        None => (None, authority),
+    };
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let (ip, port) = v6.split_once(']')?;
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+        (rest[..ip.len() + 2].to_string(), port)
+    } else {
+        let at = rest.find(':').unwrap_or(rest.len());
+        let (host, port) = rest.split_at(at);
+        if !ssh_word(host) {
+            return None;
+        }
+        (host.to_string(), port)
+    };
+    if !port.is_empty() {
+        port.strip_prefix(':')?
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)?;
+    }
+    let user = user.map(|user| format!("{user}@")).unwrap_or_default();
+    Some(format!("ssh://{user}{host}{port}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use server_contract::{RemoteHost, SshEnvironment};
     use uuid::Uuid;
 
-    fn host(n: u128, name: &str, status: RemoteHostStatus, enabled: bool) -> RemoteHost {
-        RemoteHost {
-            id: RemoteHostId::from_uuid(Uuid::from_u128(n)),
-            name: name.into(),
-            base_url: format!("http://100.64.0.{n}:8642"),
-            protocol: Default::default(),
-            enabled,
-            status,
+    fn host(n: u128, name: &str, status: RemoteHostStatus, enabled: bool) -> RemoteHostDetails {
+        RemoteHostDetails {
+            host: RemoteHost {
+                id: RemoteHostId::from_uuid(Uuid::from_u128(n)),
+                name: name.into(),
+                base_url: format!("http://100.64.0.{n}:8642"),
+                protocol: RemoteHostProtocol::HermesApi,
+                enabled,
+                status,
+            },
+            ssh: None,
+            environment: None,
+        }
+    }
+
+    fn ssh_host(n: u128, name: &str, address: &str, agent: SshAgent) -> RemoteHostDetails {
+        RemoteHostDetails {
+            host: RemoteHost {
+                id: RemoteHostId::from_uuid(Uuid::from_u128(n)),
+                name: name.into(),
+                base_url: address.into(),
+                protocol: RemoteHostProtocol::Ssh,
+                enabled: true,
+                status: RemoteHostStatus::Connected,
+            },
+            ssh: Some(SshOptions {
+                agent,
+                remote_dir: Some("~/work".into()),
+                identity_file: None,
+            }),
+            environment: Some(SshEnvironment {
+                os: "Darwin".into(),
+                arch: "arm64".into(),
+                git: true,
+                claude: false,
+                codex: true,
+                python3: true,
+            }),
         }
     }
 
@@ -671,8 +1002,18 @@ mod tests {
     fn labels(options: &[LocationOption]) -> Vec<(String, Option<LocationNote>, bool)> {
         options
             .iter()
-            .map(|option| (option.label.text(Locale::Ja), option.note, option.disabled))
+            .map(|option| (option.text(Locale::Ja), option.note, option.disabled))
             .collect()
+    }
+
+    fn wire(submission: &FormSubmission) -> serde_json::Value {
+        match submission {
+            FormSubmission::Add(request) => serde_json::to_value(request).unwrap(),
+            FormSubmission::Update(id, request) => {
+                serde_json::json!({"id": id, "update": serde_json::to_value(request).unwrap()})
+            }
+            FormSubmission::Unchanged => serde_json::Value::Null,
+        }
     }
 
     #[test]
@@ -691,12 +1032,13 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_lists_enabled_hosts_and_marks_only_unreachable_ones() {
+    fn the_picker_lists_enabled_hosts_by_protocol_and_marks_only_unreachable_ones() {
         let hosts = [
             host(1, "build-01", RemoteHostStatus::Connected, true),
             host(2, "staging-02", RemoteHostStatus::Offline, true),
             host(3, "ops-bot", RemoteHostStatus::NeedsAuth, true),
             host(4, "retired", RemoteHostStatus::Connected, false),
+            ssh_host(5, "spark", "spark", SshAgent::Claude),
         ];
         let options = location_options(true, None, &hosts);
         assert_eq!(
@@ -704,15 +1046,20 @@ mod tests {
             [
                 ("このコンピュータ".into(), None, false),
                 ("クラウド".into(), None, false),
-                ("build-01".into(), None, false),
+                ("Hermes · build-01".into(), None, false),
                 (
-                    "staging-02".into(),
+                    "Hermes · staging-02".into(),
                     Some(LocationNote::Unavailable(RemoteHostStatus::Offline)),
                     false
                 ),
                 (
-                    "ops-bot".into(),
+                    "Hermes · ops-bot".into(),
                     Some(LocationNote::Unavailable(RemoteHostStatus::NeedsAuth)),
+                    false
+                ),
+                (
+                    "SSH · spark".into(),
+                    Some(LocationNote::Agent(SshAgent::Claude)),
                     false
                 ),
             ]
@@ -720,8 +1067,9 @@ mod tests {
         assert_eq!(options[2].label.icon(), "server");
         assert_eq!(
             options[2].location,
-            ExecutionLocation::RemoteHost(hosts[0].id)
+            ExecutionLocation::RemoteHost(hosts[0].host.id)
         );
+        assert_eq!(options[5].protocol, Some(RemoteHostProtocol::Ssh));
     }
 
     #[test]
@@ -734,15 +1082,15 @@ mod tests {
         assert_eq!(
             choose_location(&options[1]),
             Some(LocationChoice {
-                location: ExecutionLocation::RemoteHost(hosts[0].id),
+                location: ExecutionLocation::RemoteHost(hosts[0].host.id),
                 recheck: None,
             })
         );
         assert_eq!(
             choose_location(&options[2]),
             Some(LocationChoice {
-                location: ExecutionLocation::RemoteHost(hosts[1].id),
-                recheck: Some(hosts[1].id),
+                location: ExecutionLocation::RemoteHost(hosts[1].host.id),
+                recheck: Some(hosts[1].host.id),
             })
         );
     }
@@ -760,6 +1108,7 @@ mod tests {
         let hosts = [
             host(1, "build-01", RemoteHostStatus::Connected, true),
             host(2, "staging-02", RemoteHostStatus::Offline, true),
+            ssh_host(3, "spark", "spark", SshAgent::Codex),
         ];
         let options = filter_options(location_options(true, None, &hosts), "BUILD", Locale::En);
         assert_eq!(labels(&options).len(), 1);
@@ -768,6 +1117,9 @@ mod tests {
             filter_options(location_options(true, None, &hosts), "クラ", Locale::Ja).len(),
             1
         );
+        let ssh = filter_options(location_options(true, None, &hosts), "ssh", Locale::Ja);
+        assert_eq!(ssh.len(), 1);
+        assert_eq!(ssh[0].label, LocationLabel::Host("spark".into()));
     }
 
     #[test]
@@ -785,19 +1137,54 @@ mod tests {
     }
 
     #[test]
-    fn the_header_chip_names_the_host_or_its_short_id_when_it_is_gone() {
+    fn an_ssh_host_shows_its_own_agent_and_a_hermes_host_none() {
+        let spark = ssh_host(1, "spark", "spark", SshAgent::Claude);
+        assert_eq!(host_agent(&spark), Some(SshAgent::Claude));
+        assert_eq!(
+            agent_executor(SshAgent::Claude),
+            BaseCodingAgent::ClaudeCode
+        );
+        assert_eq!(agent_executor(SshAgent::Codex), BaseCodingAgent::Codex);
+        assert_eq!(agent_label(SshAgent::Claude), "Claude Code");
+        // A flattened, empty SSH section on a Hermes host means nothing.
+        let ops = RemoteHostDetails {
+            ssh: Some(SshOptions::default()),
+            ..host(2, "ops", RemoteHostStatus::Connected, true)
+        };
+        assert_eq!(host_agent(&ops), None);
+    }
+
+    #[test]
+    fn the_header_chip_names_the_host_with_its_protocol_or_its_short_id_when_it_is_gone() {
         let mut registry = RemoteHostRegistry::default();
         let revision = registry.begin_load();
         let build = host(1, "build-01", RemoteHostStatus::Connected, true);
-        registry.apply_list(revision, Ok(vec![build.clone()]));
+        let spark = ssh_host(2, "spark", "spark", SshAgent::Codex);
+        registry.apply_list(revision, Ok(vec![build.clone(), spark.clone()]));
         assert_eq!(
-            location_label(ExecutionLocation::RemoteHost(build.id), &registry),
+            location_label(ExecutionLocation::RemoteHost(build.host.id), &registry),
             LocationLabel::Host("build-01".into())
         );
-        registry.apply_removed(build.id);
         assert_eq!(
-            location_label(ExecutionLocation::RemoteHost(build.id), &registry),
+            location_text(
+                ExecutionLocation::RemoteHost(spark.host.id),
+                &registry,
+                Locale::Ja
+            ),
+            "SSH · spark"
+        );
+        registry.apply_removed(build.host.id);
+        assert_eq!(
+            location_label(ExecutionLocation::RemoteHost(build.host.id), &registry),
             LocationLabel::Host("00000000".into())
+        );
+        assert_eq!(
+            location_text(
+                ExecutionLocation::RemoteHost(build.host.id),
+                &registry,
+                Locale::En
+            ),
+            "00000000"
         );
         assert_eq!(
             location_label(ExecutionLocation::Cloud, &registry),
@@ -812,24 +1199,36 @@ mod tests {
         let first = registry.begin_load();
         let second = registry.begin_load();
         assert!(!registry.apply_list(first, Ok(vec![])));
-        let build = host(1, "build-01", RemoteHostStatus::Connected, true);
+        let build = ssh_host(1, "build-01", "build-01", SshAgent::Codex);
         assert!(registry.apply_list(second, Ok(vec![build.clone()])));
         let third = registry.begin_load();
         registry.apply_list(third, Err("offline".into()));
-        assert_eq!(registry.hosts(), std::slice::from_ref(&build));
+        assert_eq!(registry.hosts()[0].host, build.host);
         assert_eq!(registry.error.as_deref(), Some("offline"));
-        assert!(registry.begin_check(build.id));
-        assert!(!registry.begin_check(build.id));
-        assert!(registry.checking(build.id));
-        registry.apply_check(build.id, Err("timeout".into()));
-        assert!(!registry.checking(build.id));
-        assert_eq!(registry.hosts()[0].status, RemoteHostStatus::Offline);
-        registry.apply_saved(RemoteHost {
-            name: "build-1".into(),
+        assert!(registry.begin_check(build.host.id));
+        assert!(!registry.begin_check(build.host.id));
+        assert!(registry.checking(build.host.id));
+        registry.apply_check(build.host.id, Err("timeout".into()));
+        assert!(!registry.checking(build.host.id));
+        assert_eq!(registry.hosts()[0].host.status, RemoteHostStatus::Offline);
+        assert_eq!(registry.hosts()[0].environment, None);
+        registry.apply_check(
+            build.host.id,
+            Ok(RemoteHostProbe {
+                status: RemoteHostStatus::Connected,
+                environment: build.environment.clone(),
+            }),
+        );
+        assert_eq!(registry.hosts()[0].environment, build.environment);
+        registry.apply_saved(RemoteHostDetails {
+            host: RemoteHost {
+                name: "build-1".into(),
+                ..build.host.clone()
+            },
             ..build.clone()
         });
         assert_eq!(registry.hosts().len(), 1);
-        assert_eq!(registry.hosts()[0].name, "build-1");
+        assert_eq!(registry.hosts()[0].host.name, "build-1");
     }
 
     // --- turn notice -------------------------------------------------------
@@ -1007,95 +1406,193 @@ mod tests {
     // --- settings ------------------------------------------------------------
 
     #[test]
-    fn host_rows_show_the_protocol_and_only_a_problem() {
+    fn host_rows_show_the_state_address_environment_and_agent() {
         let rows = [
             host(1, "build-01", RemoteHostStatus::Connected, true),
             host(2, "staging-02", RemoteHostStatus::Offline, true),
             host(3, "ops-bot", RemoteHostStatus::NeedsAuth, true),
             host(4, "old-box", RemoteHostStatus::NeedsUpdate, true),
+            ssh_host(5, "air", "ssh://alice@air.local:2222", SshAgent::Codex),
         ]
         .iter()
-        .map(|host| status_line(Locale::Ja, host))
+        .map(|host| host_summary(Locale::Ja, host))
         .collect::<Vec<_>>();
         assert_eq!(
             rows,
             [
-                (StatusTone::Connected, "Hermes API".to_string()),
-                (StatusTone::Offline, "Hermes API · オフライン".to_string()),
-                (StatusTone::Attention, "Hermes API · 認証が必要".to_string()),
-                (StatusTone::Attention, "Hermes API · 更新が必要".to_string()),
+                (
+                    StatusTone::Connected,
+                    "接続中 · http://100.64.0.1:8642".to_string()
+                ),
+                (
+                    StatusTone::Offline,
+                    "オフライン · http://100.64.0.2:8642".to_string()
+                ),
+                (
+                    StatusTone::Attention,
+                    "認証が必要 · http://100.64.0.3:8642".to_string()
+                ),
+                (
+                    StatusTone::Attention,
+                    "更新が必要 · http://100.64.0.4:8642".to_string()
+                ),
+                (
+                    StatusTone::Connected,
+                    "接続中 · alice@air.local:2222 · macOS arm64 · Codex".to_string()
+                ),
             ]
         );
+        let offline = RemoteHostDetails {
+            host: RemoteHost {
+                status: RemoteHostStatus::Offline,
+                ..ssh_host(6, "spark", "spark", SshAgent::Claude).host
+            },
+            ..ssh_host(6, "spark", "spark", SshAgent::Claude)
+        };
         assert_eq!(
-            status_line(Locale::En, &host(3, "x", RemoteHostStatus::NeedsAuth, true)).1,
-            "Hermes API · Needs authentication"
+            host_summary(Locale::En, &offline).1,
+            "Offline · spark · Claude Code"
+        );
+        assert_eq!(protocol_label(RemoteHostProtocol::Ssh), "SSH");
+        assert_eq!(protocol_label(RemoteHostProtocol::HermesApi), "Hermes");
+    }
+
+    #[test]
+    fn a_new_host_is_ssh_and_needs_only_a_name_and_a_destination() {
+        let form = HostForm::new_host();
+        assert_eq!(form.protocol, RemoteHostProtocol::Ssh);
+        assert_eq!(
+            form.validate(&[]).unwrap_err(),
+            vec![FormError::NameMissing, FormError::SshAddressInvalid]
+        );
+        let mut form = HostForm::new_host();
+        form.use_candidate("alice-work");
+        assert_eq!(
+            (form.name.as_str(), form.address.as_str()),
+            ("alice-work", "alice-work")
+        );
+        form.remote_dir = " ~/src/app ".into();
+        form.agent = SshAgent::Claude;
+        assert_eq!(
+            wire(&form.validate(&[]).unwrap()),
+            serde_json::json!({
+                "name": "alice-work",
+                "base_url": "alice-work",
+                "protocol": "ssh",
+                "agent": "claude",
+                "remote_dir": "~/src/app",
+            })
+        );
+        // Another candidate replaces a name that came from a candidate, but
+        // never one the person typed.
+        form.use_candidate("spark");
+        assert_eq!(form.name, "spark");
+        form.name = "gpu".into();
+        form.use_candidate("alice-work");
+        assert_eq!(
+            (form.name.as_str(), form.address.as_str()),
+            ("gpu", "alice-work")
         );
     }
 
     #[test]
-    fn adding_needs_a_name_an_http_address_and_a_key() {
-        let form = HostForm::new_host();
+    fn ssh_destinations_are_aliases_or_user_at_host_and_never_options() {
+        for (typed, stored) in [
+            ("spark", "spark"),
+            (" build.local ", "build.local"),
+            ("alice@air.local", "ssh://alice@air.local"),
+            ("alice@air.local:2222", "ssh://alice@air.local:2222"),
+            ("ssh://dev@box:22", "ssh://dev@box:22"),
+            ("ssh://spark", "ssh://spark"),
+            ("box:2200", "ssh://box:2200"),
+            ("me@[::1]:2222", "ssh://me@[::1]:2222"),
+        ] {
+            assert_eq!(ssh_destination(typed).as_deref(), Some(stored), "{typed}");
+        }
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "a b",
+            "box;id",
+            "me@-l",
+            "a@b@c",
+            "box:0",
+            "box:65536",
+            "box:port",
+            "ssh://box/path",
+            "[::1",
+            "$(id)",
+        ] {
+            assert_eq!(ssh_destination(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_hermes_host_needs_a_name_an_http_address_and_a_key() {
+        let hermes = |name: &str, address: &str, key: &str| HostForm {
+            protocol: RemoteHostProtocol::HermesApi,
+            name: name.into(),
+            address: address.into(),
+            key: key.into(),
+            ..HostForm::new_host()
+        };
         assert_eq!(
-            form.validate(&[]),
-            Err(vec![
+            hermes("", "", "").validate(&[]).unwrap_err(),
+            vec![
                 FormError::NameMissing,
                 FormError::AddressInvalid,
                 FormError::KeyMissing
-            ])
+            ]
         );
         for bad in ["100.64.0.2:8642", "ftp://box", "http://", "http://box/?a=1"] {
-            let form = HostForm {
-                name: "box".into(),
-                address: bad.into(),
-                key: "k".into(),
-                ..HostForm::default()
-            };
             assert_eq!(
-                form.validate(&[]),
-                Err(vec![FormError::AddressInvalid]),
+                hermes("box", bad, "k").validate(&[]).unwrap_err(),
+                vec![FormError::AddressInvalid],
                 "{bad}"
             );
         }
-        let form = HostForm {
-            name: "  build-01 ".into(),
-            address: " http://100.64.0.2:8642/ ".into(),
-            key: " sk-test ".into(),
-            ..HostForm::default()
+        let submission = hermes("  build-01 ", " http://100.64.0.2:8642/ ", " sk-test ")
+            .validate(&[])
+            .unwrap();
+        let FormSubmission::Add(request) = &submission else {
+            panic!("add");
         };
+        assert_eq!(request.protocol, RemoteHostProtocol::HermesApi);
         assert_eq!(
-            form.validate(&[]),
-            Ok(FormSubmission::Add(AddRemoteHost {
+            request.host,
+            AddRemoteHost {
                 name: "build-01".into(),
                 base_url: "http://100.64.0.2:8642".into(),
                 key: "sk-test".into(),
-            }))
+            }
         );
+        assert!(!format!("{submission:?}").contains("sk-test"));
     }
 
     #[test]
     fn names_are_unique_among_the_other_hosts() {
         let existing = host(1, "build-01", RemoteHostStatus::Connected, true);
-        let form = HostForm {
-            name: "BUILD-01".into(),
-            address: "https://box.example".into(),
-            key: "k".into(),
-            ..HostForm::default()
-        };
+        let mut form = HostForm::new_host();
+        form.name = "BUILD-01".into();
+        form.address = "spark".into();
         assert_eq!(
-            form.validate(std::slice::from_ref(&existing)),
-            Err(vec![FormError::NameTaken])
+            form.validate(std::slice::from_ref(&existing)).unwrap_err(),
+            vec![FormError::NameTaken]
         );
         // Editing a host keeps its own name, and the address the server
         // stored with a trailing slash is not a change.
-        let existing = RemoteHost {
-            base_url: "http://100.64.0.1:8642/".into(),
+        let existing = RemoteHostDetails {
+            host: RemoteHost {
+                base_url: "http://100.64.0.1:8642/".into(),
+                ..existing.host
+            },
             ..existing
         };
         let edit = HostForm::edit(&existing);
-        assert_eq!(
+        assert!(matches!(
             edit.validate(std::slice::from_ref(&existing)),
             Ok(FormSubmission::Unchanged)
-        );
+        ));
     }
 
     #[test]
@@ -1105,22 +1602,72 @@ mod tests {
         assert_eq!(form.key, "");
         assert_eq!(form.address, "http://100.64.0.1:8642");
         form.address = "http://100.64.0.9:8642".into();
+        let submission = form.validate(std::slice::from_ref(&existing)).unwrap();
         assert_eq!(
-            form.validate(std::slice::from_ref(&existing)),
-            Ok(FormSubmission::Update(
-                existing.id,
-                UpdateRemoteHost {
-                    base_url: Some("http://100.64.0.9:8642".into()),
-                    ..UpdateRemoteHost::default()
-                }
-            ))
+            wire(&submission)["update"],
+            serde_json::json!({
+                "base_url": "http://100.64.0.9:8642",
+                "protocol": null,
+                "agent": null,
+                "remote_dir": null,
+                "identity_file": null,
+            })
         );
         form.key = "sk-new".into();
         let Ok(FormSubmission::Update(_, update)) = form.validate(std::slice::from_ref(&existing))
         else {
             panic!("update");
         };
-        assert_eq!(update.key.as_deref(), Some("sk-new"));
+        assert_eq!(update.host.key.as_deref(), Some("sk-new"));
         assert!(!format!("{form:?}").contains("sk-new"));
+    }
+
+    #[test]
+    fn editing_an_ssh_host_sends_changed_options_and_resets_an_emptied_path() {
+        let existing = ssh_host(1, "air", "ssh://alice@air.local:2222", SshAgent::Codex);
+        let mut form = HostForm::edit(&existing);
+        assert_eq!(form.protocol, RemoteHostProtocol::Ssh);
+        assert_eq!(form.address, "alice@air.local:2222");
+        assert_eq!(form.remote_dir, "~/work");
+        assert!(matches!(
+            form.validate(std::slice::from_ref(&existing)),
+            Ok(FormSubmission::Unchanged)
+        ));
+        form.agent = SshAgent::Claude;
+        form.remote_dir = String::new();
+        form.identity_file = "~/.ssh/air_ed25519".into();
+        form.key = "ignored".into();
+        let submission = form.validate(std::slice::from_ref(&existing)).unwrap();
+        assert_eq!(
+            wire(&submission)["update"],
+            serde_json::json!({
+                "protocol": null,
+                "agent": "claude",
+                "remote_dir": "",
+                "identity_file": "~/.ssh/air_ed25519",
+            })
+        );
+        form.identity_file = "a\nb".into();
+        assert_eq!(
+            form.validate(std::slice::from_ref(&existing)).unwrap_err(),
+            vec![FormError::PathInvalid]
+        );
+    }
+
+    #[test]
+    fn form_errors_read_in_both_languages() {
+        assert_eq!(
+            FormError::SshAddressInvalid.text(Locale::En),
+            "Enter an SSH alias or user@host[:port] as the destination."
+        );
+        assert_eq!(
+            FormError::NameMissing.text(Locale::Ja),
+            "名前を入力してください。"
+        );
+        assert_eq!(
+            state_text(Locale::Ja, RemoteHostStatus::Connected),
+            "接続中"
+        );
+        assert_eq!(state_text(Locale::En, RemoteHostStatus::Offline), "Offline");
     }
 }

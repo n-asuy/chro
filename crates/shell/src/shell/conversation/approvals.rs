@@ -831,6 +831,10 @@ impl ChroShell {
                     )
                     .into_any_element()
             }
+            ApprovalPrompt::Guarded {
+                request: GuardedRequest::ExternalWrite(write),
+                ..
+            } => self.external_write_card(&approval_id, &write, time_left, submitting, cx),
             ApprovalPrompt::Guarded { request, .. } => {
                 let approve_shell = shell.clone();
                 let approve_id = approval_id.clone();
@@ -1013,6 +1017,169 @@ impl ChroShell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// An automation's write outside chro, held for the owner: whose it is,
+    /// the question, why it waits, what it would do, and the three answers.
+    fn external_write_card(
+        &self,
+        approval_id: &str,
+        write: &crate::approval_ui::ExternalWrite,
+        time_left: TimeLeftLabel,
+        submitting: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::approval_ui::ExternalWrite;
+        let locale = self.locale();
+        let automation = write
+            .automation_id
+            .and_then(|id| self.automations.store.automation(id))
+            .map(|automation| automation.name.as_str());
+        let [decline, revise, approve] = ExternalWrite::decision_labels(locale);
+        let rows = write
+            .rows(locale)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, value))| {
+                div()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(p::card_border())
+                    })
+                    .flex()
+                    .items_start()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .text_color(p::muted())
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .text_color(p::text())
+                            .child(value.to_owned()),
+                    )
+            });
+        let button =
+            |control: &'static str, label: &'static str, primary: bool, cx: &mut Context<Self>| {
+                let focus = format!("approval:{approval_id}:{control}");
+                let click_id = approval_id.to_owned();
+                div()
+                    .id(SharedString::from(format!(
+                        "external-write-{control}-{approval_id}"
+                    )))
+                    .track_focus(&self.header_focus_handle(focus.clone(), cx))
+                    .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
+                    .relative()
+                    .child(self.approval_control_measurement(focus, cx))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(11.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .when(primary, |button| {
+                        button
+                            .bg(p::blue())
+                            .text_color(p::primary_foreground())
+                            .hover(|style| style.opacity(0.9))
+                    })
+                    .when(!primary, |button| {
+                        button
+                            .text_color(p::icon_fg())
+                            .hover(|style| style.bg(p::hover()).text_color(p::text()))
+                    })
+                    .when(!submitting, |button| button.cursor_pointer())
+                    .on_click(cx.surface_listener(move |shell, _event, window, cx| {
+                        if submitting {
+                            return;
+                        }
+                        match control {
+                            "allow" => shell.decide_guarded_approval(&click_id, true, cx),
+                            "revise" => shell.revise_external_write(&click_id, window, cx),
+                            _ => shell.decide_guarded_approval(&click_id, false, cx),
+                        }
+                    }))
+                    .child(label)
+                    .when(primary, |button| {
+                        button.child(
+                            div()
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p::primary_foreground().opacity(0.45))
+                                .text_size(px(10.5))
+                                .child("⌘⏎"),
+                        )
+                    })
+            };
+        div()
+            .debug_selector(|| "external-write-approval-card".into())
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(p::muted())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(write.header(locale, automation)),
+                    )
+                    .child(time_left),
+            )
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(6.0))
+                    .text_size(px(15.0))
+                    .child(write.title(locale)),
+            )
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(10.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(ExternalWrite::reason(locale)),
+            )
+            .child(
+                div()
+                    .mx(px(12.0))
+                    .overflow_hidden()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .bg(p::hover())
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .h(px(50.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .child(button("deny", decline, false, cx))
+                    .child(button("revise", revise, false, cx))
+                    .child(button("allow", approve, true, cx)),
+            )
+            .into_any_element()
     }
 
     /// The question's own header on the left; the time left, and with

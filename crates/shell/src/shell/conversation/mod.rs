@@ -593,6 +593,7 @@ impl Render for ConversationListView {
                     row,
                     ConversationRowPresentation {
                         latest_plan: plan::latest_in_row(&groups, row_index),
+                        settled_work: settled_work_section(&groups, row_index),
                         active_find: active_find_row == Some(row_index),
                         can_load_earlier,
                         header_frame: row_frame.clone(),
@@ -3135,6 +3136,7 @@ impl ChroShell {
                     live,
                     awaiting_approval,
                     label,
+                    ..
                 } => {
                     let search_text = entries
                         .iter()
@@ -3352,6 +3354,7 @@ impl ChroShell {
     ) -> AnyElement {
         let ConversationRowPresentation {
             latest_plan,
+            settled_work,
             active_find,
             can_load_earlier,
             header_frame,
@@ -3412,6 +3415,7 @@ impl ChroShell {
                     live: *live,
                     awaiting_approval: *awaiting_approval,
                     label: label.as_deref(),
+                    settled: settled_work,
                 },
                 cx,
             ),
@@ -3505,6 +3509,7 @@ impl ChroShell {
                     live,
                     awaiting_approval,
                     label,
+                    settled,
                 } => self.rich_thinking_steps(
                     tab_id,
                     key,
@@ -3515,6 +3520,7 @@ impl ChroShell {
                         live: *live,
                         awaiting_approval: *awaiting_approval,
                         label: label.as_deref(),
+                        settled: *settled,
                     },
                     cx,
                 ),
@@ -5132,9 +5138,13 @@ impl ChroShell {
                     else {
                         return;
                     };
-                    cx.stop_propagation();
-                    let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                     let _ = shell.update(cx, |shell, cx| {
+                        if shell.conversation_views.has_selection(tab_id) {
+                            return;
+                        }
+                        shell.finish_text_selection(cx);
+                        cx.stop_propagation();
+                        let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                         shell.activate_conversation_link(tab_id, action, task_run_id, opener, cx);
                     });
                 })
@@ -5391,9 +5401,13 @@ impl ChroShell {
                     }) else {
                         return;
                     };
-                    cx.stop_propagation();
-                    let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                     let _ = shell.update(cx, |shell, cx| {
+                        if shell.conversation_views.has_selection(tab_id) {
+                            return;
+                        }
+                        shell.finish_text_selection(cx);
+                        cx.stop_propagation();
+                        let opener = crate::external_navigation::LinkOpener::for_click(event, cx);
                         shell.activate_conversation_link(tab_id, action, task_run_id, opener, cx);
                     });
                 })
@@ -6048,6 +6062,7 @@ impl ChroShell {
         .map(|width| width * scale)
         .collect::<Vec<_>>();
         let aligns = conversation_table_aligns(content, &document.lines, line_indices);
+        let registry = self.conversation_views.selection_registry(tab_id);
         let last_row = rows.len().checked_sub(1)?;
         let last_column = widths.len().checked_sub(1)?;
         let children = rows
@@ -6059,7 +6074,20 @@ impl ChroShell {
                 let cells = widths.iter().enumerate().map(|(column, width)| {
                     let right = column == last_column;
                     let source = cells.get(column).map(String::as_str).unwrap_or_default();
+                    let first = registry.borrow().next_key();
+                    let inline = self.conversation_markdown_inline(
+                        tab_id,
+                        &format!("{identity}-{row}-{column}"),
+                        source,
+                        false,
+                        self.conversation_size(CONVERSATION_BODY_FONT_SIZE),
+                        cx,
+                    );
+                    let probe =
+                        first.and_then(|key| registry.borrow_mut().table_cell_probe(key, column));
                     div()
+                        .relative()
+                        .cursor(CursorStyle::IBeam)
                         .flex_none()
                         .w(px(*width))
                         .min_w_0()
@@ -6098,14 +6126,8 @@ impl ChroShell {
                         .when(bottom && right, |cell| {
                             cell.rounded_br(px(CONVERSATION_TABLE_RADIUS))
                         })
-                        .child(self.conversation_markdown_inline(
-                            tab_id,
-                            &format!("{identity}-{row}-{column}"),
-                            source,
-                            false,
-                            self.conversation_size(CONVERSATION_BODY_FONT_SIZE),
-                            cx,
-                        ))
+                        .child(inline)
+                        .children(probe)
                 });
                 div().flex().children(cells)
             })
@@ -6703,6 +6725,14 @@ impl ChroShell {
                 blocks.extend(self.capture_card(tab_id, group, live, cx));
                 continue;
             }
+            if run.kind == ActivityRunKind::Message {
+                blocks.extend(
+                    group
+                        .iter()
+                        .map(|entry| self.work_section_message(tab_id, entry, cx)),
+                );
+                continue;
+            }
             let exploration = run.kind == ActivityRunKind::Exploration;
             if run.grouped() {
                 let Some(summary) = activity_group_summary(group, live, locale) else {
@@ -6781,6 +6811,54 @@ impl ChroShell {
         blocks
     }
 
+    /// A row a settled turn folded in with its work, in its original place:
+    /// interim commentary reads as prose aligned with the steps around it, and
+    /// any other row renders as it would in the transcript.
+    fn work_section_message(
+        &self,
+        tab_id: TabId,
+        display: &backend_protocol::DisplayEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(entry) = display.normalized().filter(|entry| {
+            matches!(
+                entry.entry_type,
+                backend_protocol::NormalizedEntryType::AssistantMessage
+            )
+        }) {
+            return div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
+                .line_height(px(self.conversation_body_line_height()))
+                .child(self.markdown_body(tab_id, &entry.content, cx))
+                .children(self.mentioned_svg_previews(tab_id, &entry.content, cx))
+                .into_any_element();
+        }
+        // The transcript insets its rows by the prose padding the section
+        // already applies.
+        let inset = if self.is_edge() {
+            0.0
+        } else {
+            CONVERSATION_MESSAGE_PADDING_X
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .mx(px(-inset))
+            .child(self.rich_entry(
+                tab_id,
+                display,
+                ConversationEntryRenderContext {
+                    show_actions: false,
+                    allow_fork: false,
+                    turn_timestamp: None,
+                },
+                cx,
+            ))
+            .into_any_element()
+    }
+
     /// The work section's title. A settled turn is titled by how long it took
     /// and reads as ordinary transcript text; a running one shimmers letter by
     /// letter, which has no single layout to select against.
@@ -6846,8 +6924,12 @@ impl ChroShell {
             live,
             awaiting_approval,
             label,
+            settled,
         } = presentation;
-        let pinned = !live && latest_plan.is_some();
+        // A settled turn's work starts folded under its duration, the way a
+        // finished turn reads; so does an earlier stretch of a running turn
+        // once the plan it ended on is pinned below it.
+        let pinned = settled || (!live && latest_plan.is_some());
         let expanded = self.work_section_expanded(key, awaiting_approval, pinned);
         let disclosure_transition = self
             .conversation_views
@@ -8421,6 +8503,14 @@ impl ChroShell {
                     ComposerPopoverView::Sessions => {
                         (self.text(T::CommandPaletteSessions), "messages-square")
                     }
+                    ComposerPopoverView::Issues => (
+                        if self.locale() == Locale::Ja {
+                            "課題"
+                        } else {
+                            "Issues"
+                        },
+                        "layout-list",
+                    ),
                     ComposerPopoverView::Categories
                     | ComposerPopoverView::Runtime
                     | ComposerPopoverView::Model
@@ -8503,6 +8593,7 @@ impl ChroShell {
                 )
                 .into_any_element()
             }
+            ComposerPopoverItem::Issue(issue) => self.issue_mention_row(row, &issue),
         }
     }
 
@@ -9080,12 +9171,13 @@ impl ChroShell {
                         .expect("execution picker owns search")
                         .clone();
                     let rows = self.location_menu_rows(tab_id, menu.active_index, cx);
+                    let manage_hosts = self.location_menu_manage_row(cx);
                     div()
                         .absolute()
                         .left(px(8.0))
                         .bottom(relative(1.0))
                         .mb(px(4.0))
-                        .w(px(256.0))
+                        .w(px(300.0))
                         .rounded(px(9.0))
                         .border_1()
                         .border_color(p::card_border())
@@ -9121,6 +9213,10 @@ impl ChroShell {
                                 })
                                 .children(rows),
                         )
+                        .when_some(manage_hosts, |menu, row| {
+                            menu.child(div().h(px(1.0)).my(px(4.0)).bg(p::card_border()))
+                                .child(row)
+                        })
                         .popup_motion(PopupSide::Top)
                 }
                 ExecutionMenuView::Mode => {
@@ -9790,10 +9886,14 @@ impl ChroShell {
         let send_composer = composer.clone();
         let queue_composer = composer.clone();
         let (model, model_secondary) = self.runtime_pill_labels(tab_id, cx);
-        let runtime_mark = self.profile_for_tab(tab_id, cx).and_then(|profile| {
-            let executor = profile.executor.to_string();
-            agent_logo(Some(&executor), 14.0, p::muted())
-        });
+        let runtime_mark = self
+            .remote_host_agent_for_tab(tab_id, cx)
+            .map(crate::remote_hosts::agent_executor)
+            .or_else(|| {
+                self.profile_for_tab(tab_id, cx)
+                    .map(|profile| profile.executor)
+            })
+            .and_then(|executor| agent_logo(Some(&executor.to_string()), 14.0, p::muted()));
         let image_previews = self.composer_image_previews(tab_id, cx);
         let popover = self.composer_popover(tab_id, cx);
         let tools_popover = self.composer_tools_popover(tab_id, cx);
@@ -9834,10 +9934,20 @@ impl ChroShell {
         // A remote host takes no image attachments; its files are not here.
         let attach_disabled = stopping || self.tab_on_remote_host(tab_id, cx);
         let composer_text = composer.read(cx).content().to_string();
-        let composer_empty = self
-            .stored_draft(tab_id)
-            .map(|draft| draft.is_empty_with_text(&composer_text))
-            .unwrap_or_else(|| composer_text.trim().is_empty());
+        let composer_empty = self.attached_issues(tab_id).is_empty()
+            && self
+                .stored_draft(tab_id)
+                .map(|draft| draft.is_empty_with_text(&composer_text))
+                .unwrap_or_else(|| composer_text.trim().is_empty());
+        // An empty new chat suggests the issues assigned to its accounts,
+        // except while a suggestion popover stands where the rows would be.
+        let issue_suggestions = (!card
+            && self.task_id_for_tab(tab_id).is_none()
+            && !sending
+            && !self.composer_popovers.contains_key(&tab_id))
+        .then(|| self.issue_suggestions(tab_id, cx))
+        .flatten();
+        let issue_chips = self.issue_chips(tab_id, cx);
         let prompt_error = self.session_ui.prompt_errors.get(&tab_id).cloned();
         let uploading = self.image_uploads.get(&tab_id).is_some_and(|items| {
             items.iter().any(|item| {
@@ -9911,6 +10021,7 @@ impl ChroShell {
                         .child(session_error_text(self.locale(), &error)),
                 )
             })
+            .children(issue_suggestions)
             .child(
                 div()
                     .relative()
@@ -10053,6 +10164,9 @@ impl ChroShell {
                                             .child(icon("circle-slash", 14.0, p::muted()))
                                             .child(self.text(T::SessionWorktreeCleanedNotice)),
                                     )
+                                })
+                                .when_some(issue_chips, |composer_box, chips| {
+                                    composer_box.child(div().mt(px(-4.0)).child(chips))
                                 })
                                 .when(!image_previews.is_empty(), |composer_box| {
                                     composer_box.child(

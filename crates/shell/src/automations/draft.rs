@@ -1,14 +1,21 @@
 //! The create/edit dialog's form state and its translation to and from the
-//! contract. Every repeat kind keeps its own fields, so switching 毎日 → 毎週
-//! → 毎日 does not lose the time the user typed.
+//! contract. Every repeat kind and every trigger kind keeps its own fields,
+//! so switching 毎日 → 毎週 → 毎日, or Slack → Webhook → Slack, does not lose
+//! what the user typed. A webhook trigger carries its own signing secret,
+//! generated with the form; the Slack connection form of Settings ›
+//! Connections, whose workspaces the Slack trigger names, lives here too.
 
 use backend_protocol::{
-    Automation, AutomationNotify, AutomationSchedule, CreateAutomationRequest, ExecutorProfileId,
-    Project, ProjectId, TaskId, UpdateAutomationRequest,
+    Automation, AutomationNotify, AutomationPatch, AutomationSafetyPolicy, AutomationSchedule,
+    AutomationSettings, AutomationTrigger, ConfiguredAutomation, CreateAutomationRequest,
+    ExecutorProfileId, GithubAutomationEvent, Project, ProjectId, SaveAutomationSlackConnection,
+    SaveAutomationWebhookKey, TaskId, UpdateAutomationRequest,
 };
 use chrono::{DateTime, NaiveDate, Utc};
+use ui_core::i18n::Locale;
 
 use super::format::{parse_timezone, zoned_parts, zoned_wall_time_to_utc};
+use super::intake::TriggerKind;
 
 /// Which repeat the form describes. `Unknown` is a kind from a newer server,
 /// kept so that saving other fields leaves the schedule as it was.
@@ -77,6 +84,290 @@ pub(crate) struct AutomationDraft {
     pub(crate) notify: AutomationNotify,
     pub(crate) precheck_command: String,
     pub(crate) executor_profile: Option<ExecutorProfileId>,
+    /// What starts it, and the limits an external trigger's runs get.
+    pub(crate) trigger: TriggerDraft,
+}
+
+/// The GitHub events the dialog offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GithubEventChoice {
+    PrCheckFailed,
+    LabelAdded,
+}
+
+impl GithubEventChoice {
+    pub(crate) const CHOICES: [Self; 2] = [Self::PrCheckFailed, Self::LabelAdded];
+}
+
+/// The trigger part of the form. Each kind keeps its own fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerDraft {
+    /// `None` keeps a trigger from a newer server (`unknown`) as it is.
+    pub(crate) kind: Option<TriggerKind>,
+    pub(crate) unknown: Option<AutomationTrigger>,
+    pub(crate) slack_workspace: String,
+    pub(crate) slack_channel: String,
+    /// Who the message must mention; empty listens to every post.
+    pub(crate) slack_mention: String,
+    pub(crate) slack_continue_thread: bool,
+    pub(crate) linear_team: String,
+    pub(crate) linear_assignee: String,
+    /// Empty: any label.
+    pub(crate) linear_label: String,
+    pub(crate) github_repository: String,
+    pub(crate) github_event: GithubEventChoice,
+    pub(crate) github_label: String,
+    /// The signing key the webhook checks deliveries with: one of the
+    /// automation's own (`hook-…`) unless it was made before those.
+    pub(crate) webhook_key_id: String,
+    /// The secret to save under `webhook_key_id` with the automation, as
+    /// generated or pasted; `None` keeps the secret the key already has.
+    pub(crate) webhook_secret: Option<String>,
+    /// JSON Pointer into the signed document; empty takes all of it.
+    pub(crate) webhook_pointer: String,
+    /// Sender IDs whose requests run without the owner's approval, as typed
+    /// (separated by commas or spaces).
+    pub(crate) allowed_senders: String,
+    /// Minutes and turns per run, as typed.
+    pub(crate) max_minutes: String,
+    pub(crate) max_turns: String,
+    /// Not edited here; kept as the server has it.
+    pub(crate) hourly_limit: u32,
+}
+
+impl Default for TriggerDraft {
+    fn default() -> Self {
+        let safety = AutomationSafetyPolicy::default();
+        Self {
+            kind: Some(TriggerKind::Schedule),
+            unknown: None,
+            slack_workspace: String::new(),
+            slack_channel: String::new(),
+            slack_mention: "@chro".to_owned(),
+            slack_continue_thread: true,
+            linear_team: String::new(),
+            linear_assignee: String::new(),
+            linear_label: String::new(),
+            github_repository: String::new(),
+            github_event: GithubEventChoice::PrCheckFailed,
+            github_label: String::new(),
+            webhook_key_id: dedicated_webhook_key_id(),
+            webhook_secret: Some(generated_webhook_secret()),
+            webhook_pointer: String::new(),
+            allowed_senders: String::new(),
+            max_minutes: safety.max_minutes.to_string(),
+            max_turns: safety.max_turns.to_string(),
+            hourly_limit: safety.hourly_limit,
+        }
+    }
+}
+
+impl TriggerDraft {
+    /// The form for an automation's settings.
+    pub(crate) fn from_settings(settings: &AutomationSettings) -> Self {
+        let mut draft = Self {
+            kind: TriggerKind::of(&settings.trigger),
+            max_minutes: settings.safety.max_minutes.to_string(),
+            max_turns: settings.safety.max_turns.to_string(),
+            hourly_limit: settings.safety.hourly_limit,
+            allowed_senders: settings.safety.allowed_senders.join(", "),
+            ..Self::default()
+        };
+        match &settings.trigger {
+            AutomationTrigger::SlackMention {
+                workspace,
+                channel,
+                mention,
+                continue_thread,
+            } => {
+                draft.slack_workspace = workspace.clone();
+                draft.slack_channel = channel.clone();
+                draft.slack_mention = mention.clone().unwrap_or_default();
+                draft.slack_continue_thread = *continue_thread;
+            }
+            AutomationTrigger::LinearAssigned {
+                team,
+                assignee,
+                label,
+            } => {
+                draft.linear_team = team.clone();
+                draft.linear_assignee = assignee.clone();
+                draft.linear_label = label.clone().unwrap_or_default();
+            }
+            AutomationTrigger::GithubEvent { repository, event } => {
+                draft.github_repository = repository.clone();
+                match event {
+                    GithubAutomationEvent::PrCheckFailed => {
+                        draft.github_event = GithubEventChoice::PrCheckFailed;
+                    }
+                    GithubAutomationEvent::LabelAdded { label } => {
+                        draft.github_event = GithubEventChoice::LabelAdded;
+                        draft.github_label = label.clone();
+                    }
+                }
+            }
+            AutomationTrigger::Webhook {
+                key_id,
+                payload_pointer,
+            } => {
+                draft.webhook_key_id = key_id.clone();
+                draft.webhook_secret = None;
+                draft.webhook_pointer = payload_pointer.clone();
+            }
+            AutomationTrigger::Schedule | AutomationTrigger::Manual => {}
+            other @ (AutomationTrigger::Other(_) | AutomationTrigger::Unknown(_)) => {
+                draft.unknown = Some(other.clone());
+            }
+        }
+        draft
+    }
+
+    /// Whether the form describes an event rather than a schedule.
+    pub(crate) fn is_external(&self) -> bool {
+        match self.kind {
+            Some(kind) => kind.is_external(),
+            None => self.unknown.as_ref().is_some_and(|t| !t.is_schedule()),
+        }
+    }
+
+    pub(crate) fn allowed_sender_ids(&self) -> Vec<String> {
+        self.allowed_senders
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The trigger the form describes, or `None` while a required field of
+    /// the chosen kind is empty.
+    pub(crate) fn trigger(&self) -> Option<AutomationTrigger> {
+        let text = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        Some(match self.kind {
+            None => self.unknown.clone()?,
+            Some(TriggerKind::Schedule) => AutomationTrigger::Schedule,
+            Some(TriggerKind::Slack) => AutomationTrigger::SlackMention {
+                workspace: text(&self.slack_workspace)?,
+                channel: text(&self.slack_channel)?,
+                mention: text(&self.slack_mention),
+                continue_thread: self.slack_continue_thread,
+            },
+            Some(TriggerKind::Linear) => AutomationTrigger::LinearAssigned {
+                team: text(&self.linear_team)?,
+                assignee: text(&self.linear_assignee)?,
+                label: text(&self.linear_label),
+            },
+            Some(TriggerKind::Github) => AutomationTrigger::GithubEvent {
+                repository: text(&self.github_repository)?,
+                event: match self.github_event {
+                    GithubEventChoice::PrCheckFailed => GithubAutomationEvent::PrCheckFailed,
+                    GithubEventChoice::LabelAdded => GithubAutomationEvent::LabelAdded {
+                        label: text(&self.github_label)?,
+                    },
+                },
+            },
+            Some(TriggerKind::Webhook) => {
+                let pointer = self.webhook_pointer.trim();
+                if !(pointer.is_empty() || pointer.starts_with('/')) {
+                    return None;
+                }
+                AutomationTrigger::Webhook {
+                    key_id: text(&self.webhook_key_id)?,
+                    payload_pointer: pointer.to_owned(),
+                }
+            }
+        })
+    }
+
+    /// The limits the form describes; a schedule's are the defaults, which
+    /// is all the server takes for one. `None` while a limit is not a
+    /// positive whole number.
+    pub(crate) fn safety(&self) -> Option<AutomationSafetyPolicy> {
+        if !self.is_external() {
+            return Some(AutomationSafetyPolicy::default());
+        }
+        let positive = |value: &str| value.trim().parse::<u32>().ok().filter(|n| *n > 0);
+        Some(AutomationSafetyPolicy {
+            max_minutes: positive(&self.max_minutes)?,
+            max_turns: positive(&self.max_turns)?,
+            hourly_limit: self.hourly_limit.max(1),
+            allowed_senders: self.allowed_sender_ids(),
+            require_approval_for_external_writes: true,
+        })
+    }
+
+    pub(crate) fn settings(&self) -> Option<AutomationSettings> {
+        Some(AutomationSettings {
+            trigger: self.trigger()?,
+            safety: self.safety()?,
+        })
+    }
+
+    /// Puts `secret` (pasted from the sender, or empty to paste next) in
+    /// place of the saved one. It stays on the automation's own key; a key
+    /// from before those may be shared, so the change moves to a new key
+    /// of its own and the automations sharing the old one keep theirs.
+    pub(crate) fn change_webhook_secret(&mut self, secret: String) {
+        if !self.webhook_key_id.starts_with(DEDICATED_KEY_PREFIX) {
+            self.webhook_key_id = dedicated_webhook_key_id();
+        }
+        self.webhook_secret = Some(secret);
+    }
+
+    /// A fresh random secret in place of the saved one (再生成).
+    pub(crate) fn regenerate_webhook_secret(&mut self) {
+        self.change_webhook_secret(generated_webhook_secret());
+    }
+
+    /// Whether the webhook's secret, when one is to be saved, is one the
+    /// server takes.
+    fn webhook_secret_valid(&self) -> bool {
+        self.kind != Some(TriggerKind::Webhook)
+            || self
+                .webhook_secret
+                .as_deref()
+                .is_none_or(|secret| signing_secret(secret.trim(), &self.webhook_key_id))
+    }
+
+    /// The signing key to save before the automation: only while the
+    /// webhook is the trigger and its secret is new or changed.
+    pub(crate) fn webhook_key_to_save(&self) -> Option<SaveAutomationWebhookKey> {
+        if self.kind != Some(TriggerKind::Webhook) || !self.webhook_secret_valid() {
+            return None;
+        }
+        Some(SaveAutomationWebhookKey {
+            key_id: self.webhook_key_id.clone(),
+            secret: self.webhook_secret.as_deref()?.trim().to_owned(),
+        })
+    }
+}
+
+/// The prefix of a signing key an automation owns alone. The server forgets
+/// such a key when the last automation naming it is deleted.
+pub(crate) const DEDICATED_KEY_PREFIX: &str = "hook-";
+
+/// A new key of the automation's own: `hook-` and 32 hex digits.
+pub(crate) fn dedicated_webhook_key_id() -> String {
+    format!("{DEDICATED_KEY_PREFIX}{}", uuid::Uuid::new_v4().simple())
+}
+
+/// A random signing secret: `whsec_` and 48 hex digits (about 184 random
+/// bits), short enough to read whole in the dialog and nothing a sender's
+/// settings field would trip on.
+pub(crate) fn generated_webhook_secret() -> String {
+    let second = uuid::Uuid::new_v4().simple().to_string();
+    format!("whsec_{}{}", uuid::Uuid::new_v4().simple(), &second[..16])
+}
+
+/// A signing secret the server takes: 8 to 4096 characters, no spaces or
+/// control characters, and not a part of the key id it is filed under.
+fn signing_secret(secret: &str, key_id: &str) -> bool {
+    (8..=4096).contains(&secret.len())
+        && !secret.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !key_id.contains(secret)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +378,12 @@ pub(crate) enum DraftError {
     TimeInvalid,
     OnceInPast,
     RruleInvalid,
+    /// A condition the chosen trigger needs is empty or malformed.
+    TriggerIncomplete,
+    /// A per-run limit is not a positive whole number.
+    LimitInvalid,
+    /// The webhook's new signing secret is too short or holds spaces.
+    SecretInvalid,
 }
 
 pub(crate) const MIN_INTERVAL_MINUTES: u32 = 5;
@@ -178,12 +475,14 @@ pub(crate) fn new_automation_draft(seed: DraftSeed, now: DateTime<Utc>) -> Autom
         notify: AutomationNotify::Reported,
         precheck_command: String::new(),
         executor_profile: seed.executor_profile,
+        trigger: TriggerDraft::default(),
     }
 }
 
 /// The draft an existing automation edits.
 pub(crate) fn draft_from_automation(
     automation: &Automation,
+    settings: &AutomationSettings,
     now: DateTime<Utc>,
 ) -> AutomationDraft {
     let mut draft = new_automation_draft(
@@ -231,6 +530,7 @@ pub(crate) fn draft_from_automation(
         }
         other @ AutomationSchedule::Other(_) => Repeat::Unknown(other.clone()),
     };
+    draft.trigger = TriggerDraft::from_settings(settings);
     draft
 }
 
@@ -314,12 +614,24 @@ pub(crate) fn draft_schedule(
 }
 
 /// Everything wrong with the draft, in the order the form shows its fields.
+/// An external trigger has no schedule to check: its conditions and limits
+/// take the schedule's place.
 pub(crate) fn validate_draft(draft: &AutomationDraft, now: DateTime<Utc>) -> Vec<DraftError> {
     let mut errors = Vec::new();
     if draft.prompt.trim().is_empty() {
         errors.push(DraftError::PromptRequired);
     }
-    if let Err(error) = draft_schedule(draft, now) {
+    if draft.trigger.is_external() {
+        if draft.trigger.trigger().is_none() {
+            errors.push(DraftError::TriggerIncomplete);
+        }
+        if draft.trigger.safety().is_none() {
+            errors.push(DraftError::LimitInvalid);
+        }
+        if !draft.trigger.webhook_secret_valid() {
+            errors.push(DraftError::SecretInvalid);
+        }
+    } else if let Err(error) = draft_schedule(draft, now) {
         errors.push(error);
     }
     if draft.project_id.is_none() {
@@ -333,33 +645,48 @@ fn precheck(draft: &AutomationDraft) -> Option<String> {
     (!command.is_empty()).then(|| command.to_owned())
 }
 
-/// The create request, or `None` while the draft is invalid.
+/// The create request, or `None` while the draft is invalid. An event's
+/// automation sends no schedule; the server keeps an inert one for older
+/// clients.
 pub(crate) fn create_request_from_draft(
     draft: &AutomationDraft,
     now: DateTime<Utc>,
-) -> Option<CreateAutomationRequest> {
-    let schedule = draft_schedule(draft, now).ok()?;
-    let project_id = draft.project_id?;
-    let prompt = draft.prompt.trim();
-    if prompt.is_empty() {
+) -> Option<ConfiguredAutomation<CreateAutomationRequest>> {
+    if !validate_draft(draft, now).is_empty() {
         return None;
     }
-    Some(CreateAutomationRequest {
-        missed_run_grace_minutes: None,
-        project_id,
-        prompt: prompt.to_owned(),
-        schedule,
-        timezone: draft.timezone.clone(),
-        name: None,
-        executor_profile: draft.executor_profile.clone(),
-        use_worktree: Some(draft.use_worktree),
-        reuse_session: Some(!draft.new_session_each_run),
-        session_id: draft.session_id,
-        precheck_command: precheck(draft),
-        precheck_timeout_secs: None,
-        notify: Some(draft.notify.clone()),
-        enabled: None,
+    let settings = draft.trigger.settings()?;
+    let external = draft.trigger.is_external();
+    let schedule = if external {
+        AutomationSchedule::Other(serde_json::Value::Null)
+    } else {
+        draft_schedule(draft, now).ok()?
+    };
+    Some(ConfiguredAutomation {
+        automation: CreateAutomationRequest {
+            missed_run_grace_minutes: None,
+            project_id: draft.project_id?,
+            prompt: draft.prompt.trim().to_owned(),
+            schedule,
+            timezone: draft.timezone.clone(),
+            name: None,
+            executor_profile: draft.executor_profile.clone(),
+            use_worktree: Some(draft.use_worktree),
+            // Each request an event brings is its own session.
+            reuse_session: Some(!external && !draft.new_session_each_run),
+            session_id: draft.session_id.filter(|_| !external),
+            precheck_command: precheck(draft).filter(|_| !external),
+            precheck_timeout_secs: None,
+            notify: Some(draft.notify.clone()),
+            enabled: None,
+        },
+        settings,
     })
+}
+
+/// Whether a patch would change nothing.
+pub(crate) fn patch_is_empty(patch: &AutomationPatch) -> bool {
+    patch.changes.is_empty() && patch.trigger.is_none() && patch.safety.is_none()
 }
 
 /// Profiles compare with unset and explicit-null overrides alike.
@@ -377,13 +704,19 @@ fn same_profile(a: Option<&ExecutorProfileId>, b: Option<&ExecutorProfileId>) ->
 }
 
 /// The fields of the draft that differ from the automation it edits. `None`
-/// while the draft is invalid; an empty request when nothing changed.
+/// while the draft is invalid; an empty patch when nothing changed. A
+/// schedule an event's automation still carries is left as it is.
 pub(crate) fn update_request_from_draft(
     draft: &AutomationDraft,
     original: &Automation,
+    original_settings: &AutomationSettings,
     now: DateTime<Utc>,
-) -> Option<UpdateAutomationRequest> {
-    let create = create_request_from_draft(draft, now)?;
+) -> Option<AutomationPatch> {
+    let ConfiguredAutomation {
+        automation: create,
+        settings,
+    } = create_request_from_draft(draft, now)?;
+    let external = draft.trigger.is_external();
     let mut patch = UpdateAutomationRequest::default();
     if create.project_id != original.project_id {
         patch.project_id = Some(create.project_id);
@@ -391,10 +724,10 @@ pub(crate) fn update_request_from_draft(
     if create.prompt != original.prompt {
         patch.prompt = Some(create.prompt);
     }
-    if create.schedule != original.schedule {
+    if !external && create.schedule != original.schedule {
         patch.schedule = Some(create.schedule);
     }
-    if create.timezone != original.timezone {
+    if !external && create.timezone != original.timezone {
         patch.timezone = Some(create.timezone);
     }
     if !same_profile(
@@ -415,7 +748,136 @@ pub(crate) fn update_request_from_draft(
     if create.notify.as_ref() != Some(&original.notify) {
         patch.notify = create.notify;
     }
-    Some(patch)
+    let trigger_changed = settings.trigger != original_settings.trigger;
+    let safety_changed = settings.safety != original_settings.safety;
+    Some(AutomationPatch {
+        changes: patch,
+        trigger: trigger_changed.then(|| settings.trigger.clone()),
+        // A trigger change resends the limits: they belong to the trigger
+        // (a schedule takes only the defaults).
+        safety: (trigger_changed || safety_changed).then_some(settings.safety),
+    })
+}
+
+// -- Slack connection form ---------------------------------------------------
+
+/// Why the Slack connection form cannot be sent yet: what the server would
+/// refuse, said before the tokens leave the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialFormError {
+    AppTokenInvalid,
+    BotTokenInvalid,
+}
+
+impl CredentialFormError {
+    pub(crate) fn text(self, locale: Locale) -> &'static str {
+        let ja = locale == Locale::Ja;
+        match self {
+            Self::AppTokenInvalid if ja => {
+                "App-Level Token は xapp- で始まる値を入力してください。"
+            }
+            Self::AppTokenInvalid => "Enter an App-Level Token starting with xapp-.",
+            Self::BotTokenInvalid if ja => {
+                "Bot User OAuth Token は xoxb- で始まる値を入力してください。"
+            }
+            Self::BotTokenInvalid => "Enter a Bot User OAuth Token starting with xoxb-.",
+        }
+    }
+}
+
+/// The connect-a-workspace dialog as typed. The workspace is not asked
+/// for: the server reads it, and its name, from the bot token.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct SlackConnectionForm {
+    pub(crate) app_token: String,
+    pub(crate) bot_token: String,
+}
+
+impl SlackConnectionForm {
+    /// The request to save, or every problem to show.
+    pub(crate) fn request(
+        &self,
+    ) -> Result<SaveAutomationSlackConnection, Vec<CredentialFormError>> {
+        let app_token = self.app_token.trim();
+        let bot_token = self.bot_token.trim();
+        let mut errors = Vec::new();
+        if !slack_token(app_token, "xapp-") {
+            errors.push(CredentialFormError::AppTokenInvalid);
+        }
+        if !slack_token(bot_token, "xoxb-") {
+            errors.push(CredentialFormError::BotTokenInvalid);
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(SaveAutomationSlackConnection {
+            workspace: String::new(),
+            workspace_name: None,
+            app_token: app_token.to_owned(),
+            bot_token: Some(bot_token.to_owned()),
+        })
+    }
+}
+
+fn slack_token(value: &str, prefix: &str) -> bool {
+    value.len() <= 4096
+        && value.strip_prefix(prefix).is_some_and(|rest| {
+            rest.bytes().any(|b| b.is_ascii_alphanumeric())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+}
+
+/// The bot scopes the Slack trigger needs: hear mentions and messages in
+/// public and private channels and direct messages, and reply in threads.
+pub(crate) const SLACK_BOT_SCOPES: [&str; 5] = [
+    "app_mentions:read",
+    "channels:history",
+    "groups:history",
+    "im:history",
+    "chat:write",
+];
+
+/// The bot events the Slack trigger listens to over Socket Mode.
+pub(crate) const SLACK_BOT_EVENTS: [&str; 4] = [
+    "app_mention",
+    "message.channels",
+    "message.groups",
+    "message.im",
+];
+
+/// The app manifest of a Slack app the Slack trigger works with: Socket
+/// Mode on (no public URL), the bot's scopes and events.
+pub(crate) fn slack_app_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "display_information": {
+            "name": "Chro",
+            "description": "Runs Chro automations from Slack mentions and messages.",
+        },
+        "features": {
+            "bot_user": {"display_name": "Chro", "always_online": true},
+        },
+        "oauth_config": {
+            "scopes": {"bot": SLACK_BOT_SCOPES},
+        },
+        "settings": {
+            "event_subscriptions": {"bot_events": SLACK_BOT_EVENTS},
+            "interactivity": {"is_enabled": false},
+            "org_deploy_enabled": false,
+            "socket_mode_enabled": true,
+            "token_rotation_enabled": false,
+        },
+    })
+}
+
+/// Slack's create-an-app page, filled in with [`slack_app_manifest`].
+pub(crate) fn slack_app_create_url() -> String {
+    let manifest = slack_app_manifest().to_string();
+    format!(
+        "https://api.slack.com/apps?new_app=1&manifest_json={}",
+        percent_encoding::utf8_percent_encode(&manifest, percent_encoding::NON_ALPHANUMERIC)
+    )
 }
 
 #[cfg(test)]
@@ -656,7 +1118,8 @@ mod tests {
             }),
             now(),
         )
-        .unwrap();
+        .unwrap()
+        .automation;
         assert_eq!(request.project_id, project());
         assert_eq!(request.prompt, "Check dependencies.");
         assert_eq!(
@@ -704,9 +1167,10 @@ mod tests {
                 reasoning_effort: None,
                 speed: None,
             });
-            let edit = draft_from_automation(&original, now());
-            let patch = update_request_from_draft(&edit, &original, now()).unwrap();
-            assert!(patch.is_empty(), "{patch:?}");
+            let settings = AutomationSettings::default();
+            let edit = draft_from_automation(&original, &settings, now());
+            let patch = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+            assert!(patch_is_empty(&patch), "{patch:?}");
         }
     }
 
@@ -714,13 +1178,15 @@ mod tests {
     fn an_edit_patches_only_what_changed() {
         let mut original = automation();
         original.prompt = "Check dependencies.".into();
-        let mut edit = draft_from_automation(&original, now());
+        let settings = AutomationSettings::default();
+        let mut edit = draft_from_automation(&original, &settings, now());
         edit.time = "10:00".into();
         edit.notify = AutomationNotify::Always;
         edit.precheck_command = "test -f go".into();
-        let patch = update_request_from_draft(&edit, &original, now()).unwrap();
+        let patch = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+        assert_eq!((patch.trigger, patch.safety), (None, None));
         assert_eq!(
-            patch,
+            patch.changes,
             UpdateAutomationRequest {
                 schedule: Some(AutomationSchedule::Weekdays {
                     time: "10:00".into()
@@ -729,6 +1195,325 @@ mod tests {
                 precheck_command: Some(Some("test -f go".into())),
                 ..Default::default()
             }
+        );
+    }
+
+    fn slack(draft: &mut AutomationDraft) {
+        draft.trigger.kind = Some(TriggerKind::Slack);
+        draft.trigger.slack_workspace = "T01".into();
+        draft.trigger.slack_channel = "eng-requests".into();
+        draft.trigger.allowed_senders = "U1, U2 U3".into();
+    }
+
+    #[test]
+    fn an_event_automation_sends_its_trigger_and_limits_but_no_schedule() {
+        let request = create_request_from_draft(
+            &with(|d| {
+                slack(d);
+                d.time = "not a time".into();
+                d.precheck_command = "git fetch".into();
+                d.trigger.max_minutes = "20".into();
+            }),
+            now(),
+        )
+        .expect("a schedule field does not hold an event back");
+        assert_eq!(
+            request.settings.trigger,
+            AutomationTrigger::SlackMention {
+                workspace: "T01".into(),
+                channel: "eng-requests".into(),
+                mention: Some("@chro".into()),
+                continue_thread: true,
+            }
+        );
+        let safety = &request.settings.safety;
+        assert_eq!((safety.max_minutes, safety.max_turns), (20, 40));
+        assert_eq!(safety.allowed_senders, ["U1", "U2", "U3"]);
+        assert!(safety.require_approval_for_external_writes);
+        let automation = &request.automation;
+        assert_eq!(
+            automation.schedule,
+            AutomationSchedule::Other(serde_json::Value::Null)
+        );
+        assert_eq!(automation.reuse_session, Some(false));
+        assert_eq!(automation.precheck_command, None);
+    }
+
+    #[test]
+    fn an_event_needs_its_conditions_and_positive_limits() {
+        let missing = with(|d| {
+            slack(d);
+            d.trigger.slack_channel = " ".into();
+            d.trigger.max_turns = "0".into();
+        });
+        assert_eq!(
+            validate_draft(&missing, now()),
+            vec![DraftError::TriggerIncomplete, DraftError::LimitInvalid]
+        );
+        let label = with(|d| {
+            d.trigger.kind = Some(TriggerKind::Github);
+            d.trigger.github_repository = "acme/demo".into();
+            d.trigger.github_event = GithubEventChoice::LabelAdded;
+        });
+        assert_eq!(
+            validate_draft(&label, now()),
+            vec![DraftError::TriggerIncomplete]
+        );
+        let pointer = with(|d| {
+            d.trigger.kind = Some(TriggerKind::Webhook);
+            d.trigger.webhook_key_id = "sentry".into();
+            d.trigger.webhook_pointer = "event".into();
+        });
+        assert_eq!(
+            validate_draft(&pointer, now()),
+            vec![DraftError::TriggerIncomplete]
+        );
+    }
+
+    #[test]
+    fn switching_kinds_keeps_each_kinds_fields() {
+        let mut draft = with(slack);
+        draft.trigger.kind = Some(TriggerKind::Webhook);
+        draft.trigger.kind = Some(TriggerKind::Slack);
+        assert_eq!(draft.trigger.slack_channel, "eng-requests");
+        draft.trigger.kind = Some(TriggerKind::Schedule);
+        assert!(!draft.trigger.is_external());
+        assert_eq!(
+            draft.trigger.safety(),
+            Some(AutomationSafetyPolicy::default()),
+            "a schedule takes only the default limits"
+        );
+    }
+
+    #[test]
+    fn an_edit_to_an_event_patches_its_trigger_and_limits_only_when_they_change() {
+        let mut original = automation();
+        original.prompt = "Check dependencies.".into();
+        original.reuse_session = false;
+        let settings = with(slack).trigger.settings().unwrap();
+        let edit = draft_from_automation(&original, &settings, now());
+        assert_eq!(edit.trigger.allowed_senders, "U1, U2, U3");
+        let unchanged = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+        assert!(patch_is_empty(&unchanged), "{unchanged:?}");
+
+        let mut tighter = edit.clone();
+        tighter.trigger.max_turns = "12".into();
+        let patch = update_request_from_draft(&tighter, &original, &settings, now()).unwrap();
+        assert_eq!(patch.trigger, None);
+        assert_eq!(patch.safety.map(|s| s.max_turns), Some(12));
+
+        let mut back = edit;
+        back.trigger.kind = Some(TriggerKind::Schedule);
+        let patch = update_request_from_draft(&back, &original, &settings, now()).unwrap();
+        assert_eq!(patch.trigger, Some(AutomationTrigger::Schedule));
+        assert_eq!(patch.safety, Some(AutomationSafetyPolicy::default()));
+    }
+
+    #[test]
+    fn a_trigger_from_a_newer_server_is_kept_as_it_is() {
+        let future = AutomationTrigger::Unknown(serde_json::json!({"kind": "future", "x": 1}));
+        let settings = AutomationSettings {
+            trigger: future.clone(),
+            safety: AutomationSafetyPolicy::default(),
+        };
+        let mut original = automation();
+        original.prompt = "Check dependencies.".into();
+        let edit = draft_from_automation(&original, &settings, now());
+        assert_eq!(edit.trigger.kind, None);
+        assert_eq!(edit.trigger.trigger(), Some(future));
+        let patch = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+        assert_eq!(patch.trigger, None);
+    }
+
+    #[test]
+    fn a_slack_connection_needs_both_tokens_and_leaves_the_workspace_to_the_server() {
+        let form = SlackConnectionForm {
+            app_token: "xapp-1-A0-abc\n".into(),
+            bot_token: "  xoxb-1-2 ".into(),
+        };
+        let request = form.request().unwrap();
+        assert_eq!(
+            request.workspace, "",
+            "the server reads it from the bot token"
+        );
+        assert_eq!(request.app_token, "xapp-1-A0-abc");
+        assert_eq!(request.bot_token.as_deref(), Some("xoxb-1-2"));
+        assert_eq!(
+            SlackConnectionForm::default().request().unwrap_err(),
+            vec![
+                CredentialFormError::AppTokenInvalid,
+                CredentialFormError::BotTokenInvalid
+            ]
+        );
+        let swapped = SlackConnectionForm {
+            app_token: "xoxb-1".into(),
+            bot_token: "xapp-1".into(),
+        };
+        assert_eq!(
+            swapped.request().unwrap_err(),
+            vec![
+                CredentialFormError::AppTokenInvalid,
+                CredentialFormError::BotTokenInvalid
+            ]
+        );
+    }
+
+    #[test]
+    fn the_slack_app_manifest_turns_socket_mode_on_with_the_triggers_scopes_and_events() {
+        let manifest = slack_app_manifest();
+        assert_eq!(manifest["settings"]["socket_mode_enabled"], true);
+        assert_eq!(
+            manifest["oauth_config"]["scopes"]["bot"],
+            serde_json::json!(SLACK_BOT_SCOPES)
+        );
+        assert_eq!(
+            manifest["settings"]["event_subscriptions"]["bot_events"],
+            serde_json::json!(SLACK_BOT_EVENTS)
+        );
+        let url = slack_app_create_url();
+        assert!(
+            ui_core::external_url::ExternalUrl::parse(&url).is_ok(),
+            "the link opens: {} bytes",
+            url.len()
+        );
+        let encoded = url
+            .strip_prefix("https://api.slack.com/apps?new_app=1&manifest_json=")
+            .expect("Slack's create-an-app page");
+        assert!(!encoded.contains(['{', '"', ' ', '&']), "{encoded}");
+        let decoded = percent_encoding::percent_decode_str(encoded)
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&decoded).unwrap(),
+            manifest
+        );
+    }
+
+    fn webhook(draft: &mut AutomationDraft) {
+        draft.trigger.kind = Some(TriggerKind::Webhook);
+    }
+
+    #[test]
+    fn a_new_webhook_comes_with_a_key_and_a_secret_of_its_own() {
+        let draft = with(webhook);
+        let trigger = &draft.trigger;
+        let key = trigger.webhook_key_id.strip_prefix("hook-").unwrap();
+        assert_eq!(key.len(), 32);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        let secret = trigger.webhook_secret.as_deref().unwrap();
+        let hex = secret.strip_prefix("whsec_").unwrap();
+        assert_eq!(hex.len(), 48);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(
+            with(webhook).trigger.webhook_secret.as_deref(),
+            Some(secret),
+            "each form makes its own"
+        );
+        let save = trigger.webhook_key_to_save().expect("the key to save");
+        assert_eq!(
+            (save.key_id.as_str(), save.secret.as_str()),
+            (trigger.webhook_key_id.as_str(), secret)
+        );
+        let request = create_request_from_draft(&draft, now()).unwrap();
+        assert_eq!(
+            request.settings.trigger,
+            AutomationTrigger::Webhook {
+                key_id: trigger.webhook_key_id.clone(),
+                payload_pointer: String::new(),
+            }
+        );
+        let schedule = with(|_| {});
+        assert!(
+            schedule.trigger.webhook_key_to_save().is_none(),
+            "no key is saved unless the webhook is the trigger"
+        );
+    }
+
+    #[test]
+    fn a_pasted_secret_is_trimmed_and_must_be_one_the_server_takes() {
+        let mut draft = with(webhook);
+        draft.trigger.webhook_secret = Some(" sentry-client-secret\n".into());
+        assert_eq!(
+            draft.trigger.webhook_key_to_save().unwrap().secret,
+            "sentry-client-secret"
+        );
+        for bad in ["short", "has a space", ""] {
+            draft.trigger.webhook_secret = Some(bad.into());
+            assert_eq!(
+                validate_draft(&draft, now()),
+                vec![DraftError::SecretInvalid],
+                "{bad:?}"
+            );
+            assert!(draft.trigger.webhook_key_to_save().is_none());
+        }
+        let key = draft.trigger.webhook_key_id.clone();
+        draft.trigger.webhook_secret = Some(key);
+        assert_eq!(
+            validate_draft(&draft, now()),
+            vec![DraftError::SecretInvalid],
+            "a secret inside its key id"
+        );
+        draft.trigger.kind = Some(TriggerKind::Slack);
+        assert!(
+            !validate_draft(&draft, now()).contains(&DraftError::SecretInvalid),
+            "another trigger does not care"
+        );
+    }
+
+    #[test]
+    fn editing_a_webhook_keeps_its_key_until_its_secret_changes() {
+        let mut original = automation();
+        original.prompt = "Check dependencies.".into();
+        original.reuse_session = false;
+        let settings = AutomationSettings {
+            trigger: AutomationTrigger::Webhook {
+                key_id: "hook-0123".into(),
+                payload_pointer: "/event".into(),
+            },
+            safety: AutomationSafetyPolicy::default(),
+        };
+        let edit = draft_from_automation(&original, &settings, now());
+        assert_eq!(edit.trigger.webhook_secret, None);
+        assert!(edit.trigger.webhook_key_to_save().is_none());
+        let unchanged = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+        assert!(patch_is_empty(&unchanged), "{unchanged:?}");
+
+        let mut regenerated = edit.clone();
+        regenerated.trigger.regenerate_webhook_secret();
+        assert_eq!(regenerated.trigger.webhook_key_id, "hook-0123");
+        let save = regenerated.trigger.webhook_key_to_save().unwrap();
+        assert_eq!(save.key_id, "hook-0123");
+        assert!(save.secret.starts_with("whsec_"));
+        let patch = update_request_from_draft(&regenerated, &original, &settings, now()).unwrap();
+        assert!(
+            patch_is_empty(&patch),
+            "the secret lives in the keychain only"
+        );
+
+        // A key from before the automation's own ones may be shared.
+        let shared = AutomationSettings {
+            trigger: AutomationTrigger::Webhook {
+                key_id: "sentry".into(),
+                payload_pointer: String::new(),
+            },
+            ..settings
+        };
+        let mut changed = draft_from_automation(&original, &shared, now());
+        changed.trigger.change_webhook_secret(String::new());
+        assert!(changed.trigger.webhook_key_id.starts_with("hook-"));
+        assert_eq!(
+            validate_draft(&changed, now()),
+            vec![DraftError::SecretInvalid],
+            "the secret to paste is still empty"
+        );
+        changed.trigger.webhook_secret = Some("pasted-from-sentry".into());
+        let patch = update_request_from_draft(&changed, &original, &shared, now()).unwrap();
+        assert_eq!(
+            patch.trigger,
+            Some(AutomationTrigger::Webhook {
+                key_id: changed.trigger.webhook_key_id.clone(),
+                payload_pointer: String::new(),
+            })
         );
     }
 }

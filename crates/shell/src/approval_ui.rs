@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use backend_protocol::{
-    ApprovalActor, ApprovalRecord, ApprovalResponse, ApprovalStatus, RunId, TimeLeft,
+    ApprovalActor, ApprovalRecord, ApprovalResponse, ApprovalStatus, AutomationId,
+    AutomationOrigin, RunId, TimeLeft,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -17,6 +18,12 @@ use ui_core::i18n::{Locale, MessageKey as M, TranslationKey as T};
 pub const QUESTIONS_SKIPPED_MESSAGE: &str = "User skipped questions - proceed with defaults";
 pub const QUESTIONS_TIMED_OUT_MESSAGE: &str = "Timed out";
 pub const MCP_APPROVAL_TOOL_NAME: &str = "codex.mcp_tool_call";
+/// The approval an automation started by an external event asks for before
+/// it writes outside chro (a push, a pull request, a reply in the thread).
+pub const EXTERNAL_WRITE_TOOL_NAME: &str = "ExternalWrite";
+/// Sent with a declined write when the owner will say what to change.
+pub const EXTERNAL_WRITE_REVISE_MESSAGE: &str =
+    "The user declined this write and will send instructions for changes next.";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct QuestionOption {
@@ -323,10 +330,105 @@ pub enum GuardedRequest {
     },
     /// Any other tool: its name and its input as sent.
     Tool { name: String, details: String },
+    /// An automation's write outside chro, held for the owner.
+    ExternalWrite(Box<ExternalWrite>),
+}
+
+/// What an automation proposes to write outside chro, and where its run came
+/// from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalWrite {
+    pub automation_id: Option<AutomationId>,
+    pub origin: Option<AutomationOrigin>,
+    /// What it does: "push", "PR を作成", "Slack に返信".
+    pub action: String,
+    /// Where: a branch and remote, a repository, a thread.
+    pub destination: String,
+    /// What it writes.
+    pub contents: String,
+}
+
+impl ExternalWrite {
+    /// `{"automation_id", "origin", "proposal": {"action", "destination",
+    /// "contents"}}`, as the server holds the write. `None` without the
+    /// three proposal fields.
+    pub fn from_tool_input(input: &Value) -> Option<Self> {
+        let proposal = input.get("proposal")?;
+        let text = |key: &str| {
+            proposal
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            automation_id: input
+                .get("automation_id")
+                .cloned()
+                .and_then(|id| serde_json::from_value(id).ok()),
+            origin: input
+                .get("origin")
+                .cloned()
+                .and_then(|origin| serde_json::from_value(origin).ok()),
+            action: text("action")?,
+            destination: text("destination")?,
+            contents: text("contents")?,
+        })
+    }
+
+    /// The card's question: "「PR を作成」を実行しますか？".
+    pub fn title(&self, locale: Locale) -> String {
+        match locale {
+            Locale::Ja => format!("「{}」を実行しますか？", self.action),
+            Locale::En => format!("Run “{}”?", self.action),
+        }
+    }
+
+    /// The card's header: whose write it is.
+    pub fn header(&self, locale: Locale, automation_name: Option<&str>) -> String {
+        match (locale, automation_name) {
+            (Locale::Ja, Some(name)) => format!("承認が必要です · 自動実行「{name}」"),
+            (Locale::Ja, None) => "承認が必要です · 自動実行".to_owned(),
+            (Locale::En, Some(name)) => format!("Approval needed · Automation “{name}”"),
+            (Locale::En, None) => "Approval needed · Automation".to_owned(),
+        }
+    }
+
+    /// Why the card is there at all.
+    pub fn reason(locale: Locale) -> &'static str {
+        match locale {
+            Locale::Ja => "外部への書き込みは、この自動実行の設定で常に承認を待ちます。",
+            Locale::En => "This automation always waits for approval before writing outside chro.",
+        }
+    }
+
+    /// The table's rows: label and value.
+    pub fn rows(&self, locale: Locale) -> [(&'static str, &str); 3] {
+        let ja = locale == Locale::Ja;
+        [
+            (if ja { "操作" } else { "Action" }, &self.action),
+            (if ja { "宛先" } else { "Destination" }, &self.destination),
+            (if ja { "内容" } else { "Contents" }, &self.contents),
+        ]
+    }
+
+    /// The card's three decisions, in its order.
+    pub fn decision_labels(locale: Locale) -> [&'static str; 3] {
+        match locale {
+            Locale::Ja => ["却下", "修正を指示", "承認して実行"],
+            Locale::En => ["Decline", "Ask for changes", "Approve and run"],
+        }
+    }
 }
 
 impl GuardedRequest {
     pub fn from_tool(name: &str, input: &Value) -> Self {
+        if name == EXTERNAL_WRITE_TOOL_NAME {
+            if let Some(write) = ExternalWrite::from_tool_input(input) {
+                return Self::ExternalWrite(Box::new(write));
+            }
+        }
         let text = |key: &str| {
             input
                 .get(key)
@@ -354,14 +456,17 @@ impl GuardedRequest {
             Self::Tool { name, .. } => locale
                 .original_text(T::CloudAllowTool)
                 .replace("{tool}", name),
+            Self::ExternalWrite(write) => write.title(locale),
         }
     }
 
-    /// The text in the card's box: the command, or the tool's input.
+    /// The text in the card's box: the command, the tool's input, or what
+    /// a write would write.
     pub fn body(&self) -> &str {
         match self {
             Self::Command { command, .. } => command,
             Self::Tool { details, .. } => details,
+            Self::ExternalWrite(write) => &write.contents,
         }
     }
 
@@ -369,7 +474,7 @@ impl GuardedRequest {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Command { description, .. } => description.as_deref(),
-            Self::Tool { .. } => None,
+            Self::Tool { .. } | Self::ExternalWrite(_) => None,
         }
     }
 }
@@ -760,6 +865,72 @@ mod tests {
         finished.status = ApprovalStatus::Approved;
         assert!(pending_prompt(&finished, row.task_run_id).is_none());
         assert!(pending_prompt(&row, RunId::from_uuid(Uuid::nil())).is_none());
+    }
+
+    #[test]
+    fn an_external_write_reads_as_its_action_destination_and_contents() {
+        let row = approval(
+            EXTERNAL_WRITE_TOOL_NAME,
+            json!({
+                "automation_id": "00000000-0000-0000-0000-000000000001",
+                "origin": {
+                    "trigger": {"kind": "slack_mention", "workspace": "T", "channel": "C",
+                                "mention": "@chro", "continue_thread": true},
+                    "author": "U1", "channel": "eng-requests",
+                    "thread_url": "https://slack.com/archives/C/p1",
+                    "max_minutes": 30, "max_turns": 40,
+                    "require_approval_for_external_writes": true, "status": "admitted"
+                },
+                "proposal": {
+                    "action": "PR を作成",
+                    "destination": "acme/demo",
+                    "contents": "ログイン後の next パラメータを保持する"
+                }
+            }),
+        );
+        let Some(ApprovalPrompt::Guarded {
+            request: GuardedRequest::ExternalWrite(write),
+            ..
+        }) = pending_prompt(&row, row.task_run_id)
+        else {
+            panic!("an external write");
+        };
+        assert_eq!(
+            write.automation_id,
+            Some("00000000-0000-0000-0000-000000000001".parse().unwrap())
+        );
+        assert_eq!(write.origin.as_ref().unwrap().channel, "eng-requests");
+        assert_eq!(write.title(Locale::Ja), "「PR を作成」を実行しますか？");
+        assert_eq!(
+            write.header(Locale::Ja, Some("Slack の依頼に対応")),
+            "承認が必要です · 自動実行「Slack の依頼に対応」"
+        );
+        assert_eq!(
+            write.rows(Locale::Ja),
+            [
+                ("操作", "PR を作成"),
+                ("宛先", "acme/demo"),
+                ("内容", "ログイン後の next パラメータを保持する"),
+            ]
+        );
+        let revise = denied_response(EXTERNAL_WRITE_REVISE_MESSAGE);
+        assert!(matches!(
+            revise.status,
+            ApprovalStatus::Denied { reason: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn an_external_write_without_a_proposal_shows_as_a_plain_tool() {
+        let row = approval(
+            EXTERNAL_WRITE_TOOL_NAME,
+            json!({"proposal": {"action": "push"}}),
+        );
+        let Some(ApprovalPrompt::Guarded { request, .. }) = pending_prompt(&row, row.task_run_id)
+        else {
+            panic!("a guarded approval");
+        };
+        assert!(matches!(request, GuardedRequest::Tool { .. }));
     }
 
     #[test]
@@ -1180,6 +1351,37 @@ pub fn approval_native_focus(
 
 pub fn approval_shortcuts_enabled(text_input_focused: bool, modified: bool) -> bool {
     !text_input_focused && !modified
+}
+
+/// ⌘⏎ approves a held external write, the card's primary action, unless a
+/// text field has the keyboard (there ⌘⏎ sends what was typed).
+pub fn external_write_approve_shortcut(
+    key: &str,
+    platform: bool,
+    other_modifiers: bool,
+    text_input_focused: bool,
+) -> bool {
+    matches!(key, "enter" | "return") && platform && !other_modifiers && !text_input_focused
+}
+
+#[cfg(test)]
+mod external_write_shortcut_tests {
+    use super::external_write_approve_shortcut as shortcut;
+
+    #[test]
+    fn command_return_approves_only_outside_text_fields() {
+        assert!(shortcut("enter", true, false, false));
+        assert!(
+            !shortcut("enter", true, false, true),
+            "a field sends instead"
+        );
+        assert!(
+            !shortcut("enter", false, false, false),
+            "plain return is not it"
+        );
+        assert!(!shortcut("enter", true, true, false), "⇧⌘⏎ is not it");
+        assert!(!shortcut("y", true, false, false));
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.83
+
+- Add and manage SSH hosts in **Settings › Connections**. Pick a suggested host from `~/.ssh/config` and check the connection as you edit. Choose a host from the composer's location menu to run a session remotely
+- Connect **Linear** and **Jira** in **Settings › Connections**. Chro stores credentials in the system Keychain and uses your `gh` sign-in for **GitHub**. Browse assigned issues above the **New chat** composer or attach an issue with `⌘I` or the `@` menu
+- Trigger automations from **Slack**, **Linear**, **GitHub**, or **webhooks** signed with HMAC-SHA256. Set up Socket Mode with a Slack app manifest. Chro detects the workspace name automatically
+- Generate a `whsec_` signing secret in one click, edit it in a masked field, and copy the webhook path. Deleting an automation removes its dedicated key when no other automation uses it
+- Click variable chips to insert values into automation prompts and set time and turn limits for each run. External requests appear as plain text in user messages. Review and approve proposed changes on a card before Chro writes to an external service
+- On desktop and iPhone, completed turns now group thinking, tool calls, and progress updates before the answer into one expandable **Worked for** row. Jumping to a search match inside the row opens it automatically
+- The session browser in the right dock now follows the latest step and keeps the current action visible. Navigating to another site clears the previous site's screenshot
+- Select text within desktop Markdown table cells, including across padding and wrapped lines. Double-click or triple-click to expand the selection, or drag across rows and columns to copy as TSV. Dragging across a link selects text without opening it
+- Fixed repeated macOS screen capture prompts after you denied access and left System Settings open. Once you grant access, you can retry immediately without restarting Chro
+
 ## 0.1.82
 
 - Local sessions can keep running when you close the window or restart Chro. Check active sessions in the Mac menu bar. Updates wait for running turns to finish before replacing the local runtime

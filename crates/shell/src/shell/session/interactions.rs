@@ -789,6 +789,9 @@ impl ChroShell {
         let load_skills = state.skills.is_empty();
         state.loading = should_request;
         self.composer_popovers.insert(tab_id, state);
+        if reopened && kind == ComposerSuggestionKind::At {
+            self.prepare_issue_mentions(tab_id, cx);
+        }
         if !should_request {
             cx.notify();
             return;

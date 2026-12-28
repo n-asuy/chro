@@ -238,6 +238,9 @@ fn push_turn(
     run_times: &HashMap<String, RunTime>,
     relatives: &[Relative],
 ) {
+    // The message actions appear once the turn has finished, and so does its
+    // folded work.
+    let turn = if shows_actions { turn.settled() } else { turn };
     let run = turn.run_id().map(str::to_owned);
     let delegated = run
         .as_ref()

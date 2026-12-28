@@ -6,6 +6,7 @@ use backend_protocol::{Automation, ExecutorProfileId, TaskId};
 use super::super::*;
 use super::panel::automation_menu_item;
 use crate::automations::format::{full_run_time, notify_label, schedule_detail_label};
+use crate::automations::intake::{localized, trigger_summary, TriggerKind};
 use crate::automations::list::schedule_chip_label;
 
 impl ChroShell {
@@ -40,6 +41,10 @@ impl ChroShell {
         let context = self.automation_context(&automation.timezone);
         let open = self.automations.chip_menu == Some(task);
         let running = automation.enabled || automation.completed;
+        let settings = self.automations.store.settings(automation.id);
+        let kind = settings
+            .and_then(|settings| TriggerKind::of(&settings.trigger))
+            .unwrap_or(TriggerKind::Schedule);
         let chip = div()
             .id(SharedString::from(format!("automation-chip-{task}")))
             .flex_none()
@@ -62,13 +67,16 @@ impl ChroShell {
                     (shell.automations.chip_menu != Some(task)).then_some(task);
                 cx.notify();
             }))
-            .child(icon(
-                if running { "calendar-check" } else { "pause" },
-                12.0,
-                p::text(),
-            ))
+            .child(if !running {
+                icon("pause", 12.0, p::text()).into_any_element()
+            } else if kind.is_external() {
+                super::trigger_icon(kind, 12.0)
+            } else {
+                icon("calendar-check", 12.0, p::text()).into_any_element()
+            })
             .child(div().min_w_0().ellipsize().child(schedule_chip_label(
                 automation,
+                settings,
                 self.utc_now(),
                 &context,
             )))
@@ -92,13 +100,45 @@ impl ChroShell {
             None if automation.completed => self.text(T::AutomationsGroupCompleted).to_owned(),
             None => self.text(T::AutomationPaused).to_owned(),
         };
-        let mut rows: Vec<(&'static str, String, bool)> = vec![
-            (
-                self.text(T::AutomationFieldRepeat),
-                schedule_detail_label(&automation.schedule, &context),
-                false,
-            ),
-            (self.text(T::AutomationFieldNext), next, false),
+        let settings = self.automations.store.settings(automation.id);
+        let event = settings.and_then(|settings| {
+            trigger_summary(&settings.trigger, self.locale()).map(|summary| (summary, settings))
+        });
+        let locale = self.locale();
+        let mut rows: Vec<(&'static str, String, bool)> = match &event {
+            // An event's automation waits for the event; its limits matter
+            // where a schedule's next run would.
+            Some((summary, settings)) => vec![
+                (
+                    localized(locale, "トリガー", "Trigger"),
+                    summary.clone(),
+                    false,
+                ),
+                (
+                    localized(locale, "1 回の実行上限", "Limit per run"),
+                    match locale {
+                        Locale::Ja => format!(
+                            "{} 分 · {} ターン",
+                            settings.safety.max_minutes, settings.safety.max_turns
+                        ),
+                        Locale::En => format!(
+                            "{} min · {} turns",
+                            settings.safety.max_minutes, settings.safety.max_turns
+                        ),
+                    },
+                    false,
+                ),
+            ],
+            None => vec![
+                (
+                    self.text(T::AutomationFieldRepeat),
+                    schedule_detail_label(&automation.schedule, &context),
+                    false,
+                ),
+                (self.text(T::AutomationFieldNext), next, false),
+            ],
+        };
+        rows.extend([
             (
                 self.text(T::AutomationFieldAgent),
                 self.automation_agent_detail(automation.executor_profile.as_ref(), cx),
@@ -114,7 +154,7 @@ impl ChroShell {
                 .to_owned(),
                 false,
             ),
-        ];
+        ]);
         if let Some(command) = &automation.precheck_command {
             rows.push((self.text(T::AutomationFieldCheck), command.clone(), true));
         }

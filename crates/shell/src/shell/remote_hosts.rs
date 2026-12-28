@@ -7,15 +7,16 @@ use super::native_button;
 use super::settings::settings_card;
 use super::*;
 use crate::remote_hosts::{
-    choose_location, filter_options, fixed_agent, location_label, location_options,
-    reconnect_failure, reconnect_failure_text, status_line, status_text, FormSubmission, HostForm,
+    agent_label, choose_location, display_address, filter_options, fixed_agent, host_agent,
+    host_summary, location_label, location_options, location_text, protocol_label,
+    reconnect_failure, reconnect_failure_text, status_text, FormSubmission, HostForm,
     LocationLabel, LocationNote, LocationOption, RemoteHostRegistry, RemoteTurnNotice, StatusTone,
     TurnNoticeView, TurnPhase, BETA_KEY,
 };
 use crate::services::{RemoteHostAnswer, RemoteHostOperation, RemoteHostRequest};
 use backend_protocol::{
-    BaseCodingAgent, ExecutionLocation, NormalizedEntryType, RemoteHost, RemoteHostId,
-    UpdateRemoteHost,
+    BaseCodingAgent, ExecutionLocation, NormalizedEntryType, RemoteHost, RemoteHostDetails,
+    RemoteHostId, RemoteHostProtocol, SshAgent, UpdateRemoteHost, UpdateRemoteHostRequest,
 };
 
 /// How often a running turn on a host is asked about its connection.
@@ -25,7 +26,7 @@ const TURN_POLL: Duration = Duration::from_secs(3);
 /// added from the CLI or another window show up and statuses stay current.
 const LIST_REFRESH: Duration = Duration::from_secs(60);
 
-const DIALOG_WIDTH: f32 = 440.0;
+const DIALOG_WIDTH: f32 = 480.0;
 
 /// The prompt 再試行 sends: a new turn on the host that picks the work up.
 const RETRY_PROMPT: &str = "The previous turn lost its connection to the remote host before it finished. Continue from where you left off.";
@@ -78,9 +79,19 @@ pub(super) struct HostDialog {
     saving: bool,
     error: Option<String>,
     revision: u64,
+    candidates: SshCandidates,
     name: Entity<TextInput>,
     address: Entity<TextInput>,
+    remote_dir: Entity<TextInput>,
+    identity_file: Entity<TextInput>,
     key: Entity<PromptInput>,
+}
+
+/// The `~/.ssh/config` aliases a new SSH host can start from.
+enum SshCandidates {
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
 }
 
 /// Which dialog field a text input writes.
@@ -88,6 +99,8 @@ pub(super) struct HostDialog {
 enum FormField {
     Name,
     Address,
+    RemoteDir,
+    IdentityFile,
 }
 
 impl ChroShell {
@@ -165,6 +178,23 @@ impl ChroShell {
         self.cloud_submission_location(tab, cx)
             .and_then(fixed_agent)
             .map(|_| &self.remote_hosts.hermes)
+    }
+
+    /// The agent an SSH host runs for this tab's session, started or about to
+    /// start there. The composer shows it in place of the Hermes profile the
+    /// turn carries on the wire.
+    pub(super) fn remote_host_agent_for_tab(&self, tab: TabId, cx: &App) -> Option<SshAgent> {
+        if !self.remote_hosts_enabled() {
+            return None;
+        }
+        let location = match self.task_id_for_tab(tab) {
+            Some(task) => self.session_location(task),
+            None => self.cloud_submission_location(tab, cx),
+        }?;
+        self.remote_hosts
+            .registry
+            .host(location.remote_host()?)
+            .and_then(host_agent)
     }
 
     // -- sync ---------------------------------------------------------------
@@ -349,9 +379,25 @@ impl ChroShell {
                 }
                 self.refresh_list_later(cx);
             }
+            RemoteHostOperation::SshCandidates => {
+                let Some(dialog) = self.remote_hosts.dialog.as_mut() else {
+                    return;
+                };
+                dialog.candidates = match result {
+                    Ok(RemoteHostAnswer::SshCandidates(candidates)) => SshCandidates::Ready(
+                        candidates
+                            .into_iter()
+                            .map(|candidate| candidate.alias)
+                            .collect(),
+                    ),
+                    Ok(_) => return,
+                    Err(error) => SshCandidates::Failed(error),
+                };
+                cx.notify();
+            }
             RemoteHostOperation::Add(_) | RemoteHostOperation::Update(..) => {
                 let enabled_toggle = match &request.operation {
-                    RemoteHostOperation::Update(id, update) if update.enabled.is_some() => {
+                    RemoteHostOperation::Update(id, update) if update.host.enabled.is_some() => {
                         self.remote_hosts.saving_enabled.remove(id);
                         true
                     }
@@ -393,7 +439,7 @@ impl ChroShell {
             }
             RemoteHostOperation::Check(id) => {
                 let result = match result {
-                    Ok(RemoteHostAnswer::Status(status)) => Ok(status),
+                    Ok(RemoteHostAnswer::Probe(probe)) => Ok(probe),
                     Err(error) => Err(error),
                     _ => return,
                 };
@@ -513,7 +559,9 @@ impl ChroShell {
             return None;
         }
         let location = self.cloud_submission_location(tab, cx).unwrap_or_default();
-        let label = location_label(location, &self.remote_hosts.registry);
+        let registry = &self.remote_hosts.registry;
+        let label_icon = location_label(location, registry).icon();
+        let label = location_text(location, registry, self.locale());
         let open = self
             .execution_menu
             .is_some_and(|menu| menu.tab_id == tab && menu.view == ExecutionMenuView::Location);
@@ -542,8 +590,8 @@ impl ChroShell {
                         }
                     }),
                 )
-                .child(icon(label.icon(), 16.0, p::muted()))
-                .child(div().min_w_0().truncate().child(label.text(self.locale())))
+                .child(icon(label_icon, 16.0, p::muted()))
+                .child(div().min_w_0().truncate().child(label))
                 .into_any_element(),
         )
     }
@@ -575,8 +623,9 @@ impl ChroShell {
                     LocationNote::ComputerOnly(agent) => {
                         format!("{agent}: {}", self.text(T::CloudAgentComputerOnly))
                     }
+                    LocationNote::Agent(agent) => agent_label(agent).to_string(),
                 });
-                let label = option.label.text(self.locale());
+                let label = option.text(self.locale());
                 let row_icon = option.label.icon();
                 let click_option = option.clone();
                 div()
@@ -644,7 +693,8 @@ impl ChroShell {
 
     // -- session header, refs and notice --------------------------------------
 
-    /// The header chip of a session on a host, in the place of its branch.
+    /// The quiet header badge of a session on a host ("SSH · spark"), in the
+    /// place of its branch; its tooltip names the address.
     pub(super) fn remote_host_header_chip(
         &self,
         tab: TabId,
@@ -652,12 +702,13 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let task = task?;
-        let name = self.session_host_name(task)?;
-        let address = self
-            .session_location(task)
-            .and_then(ExecutionLocation::remote_host)
+        self.session_host_name(task)?;
+        let location = self.session_location(task)?;
+        let name = location_text(location, &self.remote_hosts.registry, self.locale());
+        let address = location
+            .remote_host()
             .and_then(|id| self.remote_hosts.registry.host(id))
-            .map(|host| host.base_url.clone());
+            .map(|details| display_address(details.host.protocol, &details.host.base_url));
         Some(
             div()
                 .id(SharedString::from(format!("remote-host-chip-{tab}")))
@@ -807,10 +858,6 @@ impl ChroShell {
             .flex()
             .flex_col()
             .gap(px(crate::settings_view::SETTINGS_SECTION_GAP))
-            .child(crate::settings_view::settings_page_header(
-                self.text(T::SettingsTabsConnections),
-                None,
-            ))
             .child(
                 div()
                     .w_full()
@@ -873,10 +920,11 @@ impl ChroShell {
     fn remote_host_row(
         &self,
         index: usize,
-        host: &RemoteHost,
+        details: &RemoteHostDetails,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (tone, status) = status_line(self.locale(), host);
+        let host = &details.host;
+        let (tone, summary) = host_summary(self.locale(), details);
         let dot = match tone {
             StatusTone::Connected => p::added(),
             StatusTone::Offline => p::quiet_text(),
@@ -886,6 +934,7 @@ impl ChroShell {
         let enabled = host.enabled;
         let menu_open = self.remote_hosts.row_menu == Some(id);
         let saving = self.remote_hosts.saving_enabled.contains(&id);
+        let checking = self.remote_hosts.registry.checking(id);
         div()
             .id(("remote-host-row", index))
             .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
@@ -896,7 +945,14 @@ impl ChroShell {
             .when(index > 0, |row| {
                 row.border_t_1().border_color(p::card_border_alpha(0.3))
             })
-            .child(icon("server", 16.0, p::icon_fg()))
+            .child(icon(
+                match host.protocol {
+                    RemoteHostProtocol::Ssh => "terminal",
+                    RemoteHostProtocol::HermesApi => "server",
+                },
+                16.0,
+                p::icon_fg(),
+            ))
             .child(
                 div()
                     .min_w_0()
@@ -906,23 +962,44 @@ impl ChroShell {
                     .gap(px(1.0))
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
-                            .line_height(px(crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p::text())
-                            .child(host.name.clone()),
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
+                                    .line_height(px(
+                                        crate::settings_view::SETTINGS_ROW_TITLE_LINE_HEIGHT,
+                                    ))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p::text())
+                                    .child(host.name.clone()),
+                            )
+                            .child(protocol_badge(host.protocol)),
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE))
                             .line_height(px(16.0))
                             .text_color(p::quiet_text())
-                            .child(div().size(px(6.0)).flex_none().rounded_full().bg(dot))
-                            .child(status),
+                            .child(if checking {
+                                crate::icons::spinner(10.0, p::muted()).into_any_element()
+                            } else {
+                                div()
+                                    .size(px(6.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(dot)
+                                    .into_any_element()
+                            })
+                            .child(div().min_w_0().truncate().child(summary)),
                     ),
             )
             .child(
@@ -959,7 +1036,8 @@ impl ChroShell {
                     )
                     .when(menu_open, |anchor| {
                         anchor.child(
-                            gpui::deferred(self.remote_host_row_menu(host, cx)).with_priority(50),
+                            gpui::deferred(self.remote_host_row_menu(details, cx))
+                                .with_priority(50),
                         )
                     }),
             )
@@ -974,12 +1052,17 @@ impl ChroShell {
             .into_any_element()
     }
 
-    fn remote_host_row_menu(&self, host: &RemoteHost, cx: &mut Context<Self>) -> AnyElement {
-        let edit_host = host.clone();
-        let remove_host = host.clone();
-        let item = |id: &'static str, label: &'static str| {
+    fn remote_host_row_menu(
+        &self,
+        details: &RemoteHostDetails,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = details.host.id;
+        let edit_host = details.clone();
+        let remove_host = details.host.clone();
+        let item = |element_id: &'static str, label: &'static str| {
             div()
-                .id(id)
+                .id(element_id)
                 .h(px(28.0))
                 .px(px(8.0))
                 .flex()
@@ -990,6 +1073,7 @@ impl ChroShell {
                 .hover(|style| style.bg(p::hover()))
                 .child(label)
         };
+        let ja = self.locale() == Locale::Ja;
         div()
             .id("remote-host-row-menu")
             .occlude()
@@ -1009,6 +1093,22 @@ impl ChroShell {
                 shell.remote_hosts.row_menu = None;
                 cx.notify();
             }))
+            .child(
+                item(
+                    "remote-host-recheck",
+                    if ja {
+                        "接続を再確認"
+                    } else {
+                        "Check again"
+                    },
+                )
+                .on_click(cx.surface_listener(
+                    move |shell, _event, _window, cx| {
+                        shell.remote_hosts.row_menu = None;
+                        shell.recheck_remote_host(id, cx);
+                    },
+                )),
+            )
             .child(
                 item("remote-host-edit", self.text(T::RemoteHostEdit)).on_click(
                     cx.surface_listener(move |shell, _event, window, cx| {
@@ -1030,6 +1130,14 @@ impl ChroShell {
             .into_any_element()
     }
 
+    /// Probes a host again; its row shows a spinner until the answer.
+    pub(super) fn recheck_remote_host(&mut self, id: RemoteHostId, cx: &mut Context<Self>) {
+        if self.remote_hosts.registry.begin_check(id) {
+            self.remote_host_request(0, RemoteHostOperation::Check(id));
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_remote_host_enabled(
         &mut self,
         id: RemoteHostId,
@@ -1043,9 +1151,12 @@ impl ChroShell {
             0,
             RemoteHostOperation::Update(
                 id,
-                UpdateRemoteHost {
-                    enabled: Some(enabled),
-                    ..UpdateRemoteHost::default()
+                UpdateRemoteHostRequest {
+                    host: UpdateRemoteHost {
+                        enabled: Some(enabled),
+                        ..UpdateRemoteHost::default()
+                    },
+                    ..UpdateRemoteHostRequest::default()
                 },
             ),
         );
@@ -1096,7 +1207,7 @@ impl ChroShell {
 
     pub(super) fn open_remote_host_dialog(
         &mut self,
-        editing: Option<&RemoteHost>,
+        editing: Option<&RemoteHostDetails>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1107,6 +1218,7 @@ impl ChroShell {
         let field = |cx: &mut Context<Self>, field: FormField, value: &str, placeholder: &str| {
             let input = crate::input_chrome::build_text_input(cx, placeholder.to_owned());
             let change = shell.clone();
+            let submit = shell.clone();
             let value = value.to_owned();
             input.update(cx, |input, cx| {
                 input.set_content(value, cx);
@@ -1114,23 +1226,31 @@ impl ChroShell {
                     let value = value.to_owned();
                     let _ = change.update(cx, |shell, cx| {
                         if let Some(dialog) = shell.remote_hosts.dialog.as_mut() {
-                            match field {
-                                FormField::Name => dialog.form.name = value,
-                                FormField::Address => dialog.form.address = value,
-                            }
+                            let target = match field {
+                                FormField::Name => &mut dialog.form.name,
+                                FormField::Address => &mut dialog.form.address,
+                                FormField::RemoteDir => &mut dialog.form.remote_dir,
+                                FormField::IdentityFile => &mut dialog.form.identity_file,
+                            };
+                            *target = value;
                         }
                         cx.notify();
                     });
                 });
+                input.set_on_submit(move |_value, _window, cx| {
+                    let _ = submit.update(cx, |shell, cx| shell.submit_remote_host_dialog(cx));
+                });
             });
             input
         };
-        let name = field(cx, FormField::Name, &form.name, "build-01");
-        let address = field(
+        let name = field(cx, FormField::Name, &form.name, "spark");
+        let address = field(cx, FormField::Address, &form.address, "");
+        let remote_dir = field(cx, FormField::RemoteDir, &form.remote_dir, "~");
+        let identity_file = field(
             cx,
-            FormField::Address,
-            &form.address,
-            "http://100.64.0.2:8642",
+            FormField::IdentityFile,
+            &form.identity_file,
+            "~/.ssh/id_ed25519",
         );
         let key_placeholder = if editing.is_some() {
             self.text(T::RemoteHostKeyUnchangedPlaceholder)
@@ -1167,6 +1287,14 @@ impl ChroShell {
                 });
             });
         }
+        // A new host starts from the aliases of ~/.ssh/config; the server
+        // reads them without connecting to any host.
+        let candidates = if editing.is_none() {
+            self.remote_host_request(0, RemoteHostOperation::SshCandidates);
+            SshCandidates::Loading
+        } else {
+            SshCandidates::Ready(Vec::new())
+        };
         window.focus(&name.read(cx).focus_handle(), cx);
         self.remote_hosts.row_menu = None;
         self.remote_hosts.dialog = Some(HostDialog {
@@ -1175,8 +1303,11 @@ impl ChroShell {
             saving: false,
             error: None,
             revision: 0,
+            candidates,
             name,
             address,
+            remote_dir,
+            identity_file,
             key,
         });
         cx.notify();
@@ -1185,6 +1316,46 @@ impl ChroShell {
     pub(super) fn close_remote_host_dialog(&mut self, cx: &mut Context<Self>) {
         // Dropping the dialog drops the typed key with it.
         self.remote_hosts.dialog = None;
+        cx.notify();
+    }
+
+    /// The protocol of a new host. An existing host keeps its protocol.
+    pub(super) fn set_remote_host_dialog_protocol(
+        &mut self,
+        protocol: RemoteHostProtocol,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.remote_hosts.dialog.as_mut() {
+            if dialog.form.editing.is_none() && dialog.form.protocol != protocol {
+                dialog.form.protocol = protocol;
+                dialog.attempted = false;
+                dialog.error = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn set_remote_host_dialog_agent(&mut self, agent: SshAgent, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.remote_hosts.dialog.as_mut() {
+            dialog.form.agent = agent;
+            cx.notify();
+        }
+    }
+
+    /// A candidate chip fills the destination, and the name unless the
+    /// person typed one.
+    pub(super) fn use_remote_host_candidate(&mut self, alias: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = self.remote_hosts.dialog.as_mut() else {
+            return;
+        };
+        dialog.form.use_candidate(alias);
+        let (name, address) = (dialog.form.name.clone(), dialog.form.address.clone());
+        dialog
+            .name
+            .update(cx, |input, cx| input.set_content(name, cx));
+        dialog
+            .address
+            .update(cx, |input, cx| input.set_content(address, cx));
         cx.notify();
     }
 
@@ -1223,7 +1394,9 @@ impl ChroShell {
         let Some(dialog) = self.remote_hosts.dialog.as_ref() else {
             return div().into_any_element();
         };
+        let ja = self.locale() == Locale::Ja;
         let editing = dialog.form.editing.is_some();
+        let ssh = dialog.form.protocol == RemoteHostProtocol::Ssh;
         let errors = if dialog.attempted {
             dialog
                 .form
@@ -1246,114 +1419,259 @@ impl ChroShell {
                 .bg(p::canvas())
                 .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
                 .child(content)
+                .into_any_element()
         };
-        let labeled = |label: &'static str, control: AnyElement| {
+        let text_field = |input: &Entity<TextInput>, cx: &App| {
+            field_box(input.clone().into_any_element(), input_chrome(input, cx))
+        };
+        let labeled = |label: &str, hint: Option<&str>, control: AnyElement| {
             div()
+                .min_w_0()
+                .flex_1()
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
                 .child(
                     div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.0))
                         .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(p::muted())
-                        .child(label),
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p::muted())
+                                .child(label.to_owned()),
+                        )
+                        .when_some(hint, |row, hint| {
+                            row.child(div().text_color(p::quiet_text()).child(hint.to_owned()))
+                        }),
                 )
                 .child(control)
+                .into_any_element()
         };
-        let saving = dialog.saving;
-        let body =
+        let optional = if ja { "任意" } else { "Optional" };
+        let title = if editing {
+            self.text(T::RemoteHostEdit).to_string()
+        } else if ja {
+            "ホストを追加".to_string()
+        } else {
+            "Add host".to_string()
+        };
+        let description = match (ssh, ja) {
+            (true, true) => "SSH でログインできるマシンで Codex か Claude Code を動かします。API キーは不要です。",
+            (true, false) => "Run Codex or Claude Code on a machine you can log in to over SSH. No API key is needed.",
+            (false, true) => "Hermes エージェントの HTTP API に API キーで接続します。",
+            (false, false) => "Connect to a Hermes agent's HTTP API with its API key.",
+        };
+        let mut body = div().flex().flex_col().gap(px(12.0)).child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(15.0))
                         .line_height(px(24.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(self.text(if editing {
-                            T::RemoteHostEdit
-                        } else {
-                            T::RemoteHostDialogAddTitle
-                        })),
+                        .child(title),
                 )
-                .child(labeled(
-                    self.text(T::RemoteHostFieldName),
-                    field_box(
-                        dialog.name.clone().into_any_element(),
-                        input_chrome(&dialog.name, cx),
-                    )
-                    .into_any_element(),
-                ))
-                .child(labeled(
-                    self.text(T::RemoteHostFieldAddress),
-                    field_box(
-                        dialog.address.clone().into_any_element(),
-                        input_chrome(&dialog.address, cx),
-                    )
-                    .into_any_element(),
-                ))
-                .child(labeled(
-                    self.text(T::RemoteHostFieldKey),
-                    field_box(
-                        dialog.key.clone().into_any_element(),
-                        input_chrome(&dialog.key, cx),
-                    )
-                    .into_any_element(),
-                ))
-                .when(!errors.is_empty() || dialog.error.is_some(), |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .text_size(px(12.0))
-                            .text_color(p::error_text())
-                            .children(errors.into_iter().map(|error| {
-                                div().child(self.text(error.key())).into_any_element()
-                            }))
-                            .when_some(dialog.error.clone(), |list, error| {
-                                list.child(
-                                    div().child(
-                                        self.text(T::RemoteHostSaveFailed)
-                                            .replace("{error}", &error),
-                                    ),
-                                )
-                            }),
-                    )
-                })
                 .child(
                     div()
-                        .mt(px(4.0))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(p::muted())
+                        .child(description),
+                ),
+        );
+        if !editing {
+            body = body.child(labeled(
+                if ja { "接続方法" } else { "Connection" },
+                None,
+                segmented(vec![
+                    dialog_segment(
+                        "remote-host-protocol-ssh",
+                        if ja {
+                            "SSH（推奨）"
+                        } else {
+                            "SSH (recommended)"
+                        },
+                        ssh,
+                        cx.surface_listener(|shell, _event, _window, cx| {
+                            shell.set_remote_host_dialog_protocol(RemoteHostProtocol::Ssh, cx)
+                        }),
+                    ),
+                    dialog_segment(
+                        "remote-host-protocol-hermes",
+                        self.text(T::RemoteHostProtocolHermesApi),
+                        !ssh,
+                        cx.surface_listener(|shell, _event, _window, cx| {
+                            shell.set_remote_host_dialog_protocol(RemoteHostProtocol::HermesApi, cx)
+                        }),
+                    ),
+                ]),
+            ));
+        }
+        if ssh && !editing {
+            body = body.child(self.remote_host_candidates(&dialog.candidates, &dialog.form, cx));
+        }
+        body = body.child(
+            div()
+                .flex()
+                .gap(px(12.0))
+                .child(labeled(
+                    self.text(T::RemoteHostFieldName),
+                    None,
+                    text_field(&dialog.name, cx),
+                ))
+                .child(labeled(
+                    if ssh {
+                        if ja {
+                            "接続先"
+                        } else {
+                            "Destination"
+                        }
+                    } else {
+                        self.text(T::RemoteHostFieldAddress)
+                    },
+                    ssh.then_some(if ja {
+                        "エイリアスか user@host[:port]"
+                    } else {
+                        "alias or user@host[:port]"
+                    }),
+                    text_field(&dialog.address, cx),
+                )),
+        );
+        if ssh {
+            body = body
+                .child(
+                    div()
                         .flex()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(native_button(
-                            "remote-host-dialog-cancel",
-                            self.text(T::CancelButtonLabel),
-                            false,
-                            false,
-                            ui_core::ButtonVariant::Outline,
-                            cx.surface_listener(|shell, _event, _window, cx| {
-                                shell.close_remote_host_dialog(cx)
-                            }),
-                        ))
-                        .child(native_button(
-                            "remote-host-dialog-save",
-                            self.text(if editing {
-                                T::RemoteHostSave
+                        .gap(px(12.0))
+                        .child(labeled(
+                            if ja {
+                                "リモート作業ディレクトリ"
                             } else {
-                                T::RemoteHostAdd
-                            }),
-                            false,
-                            saving,
-                            ui_core::ButtonVariant::Primary,
-                            cx.surface_listener(|shell, _event, _window, cx| {
-                                shell.submit_remote_host_dialog(cx)
-                            }),
+                                "Remote working directory"
+                            },
+                            Some(optional),
+                            text_field(&dialog.remote_dir, cx),
+                        ))
+                        .child(labeled(
+                            if ja { "鍵ファイル" } else { "Key file" },
+                            Some(optional),
+                            text_field(&dialog.identity_file, cx),
                         )),
-                );
+                )
+                .child(labeled(
+                    if ja {
+                        "使用するエージェント"
+                    } else {
+                        "Agent"
+                    },
+                    None,
+                    segmented(
+                        [SshAgent::Codex, SshAgent::Claude]
+                            .into_iter()
+                            .map(|agent| {
+                                dialog_segment(
+                                    match agent {
+                                        SshAgent::Codex => "remote-host-agent-codex",
+                                        SshAgent::Claude => "remote-host-agent-claude",
+                                    },
+                                    agent_label(agent),
+                                    dialog.form.agent == agent,
+                                    cx.surface_listener(move |shell, _event, _window, cx| {
+                                        shell.set_remote_host_dialog_agent(agent, cx)
+                                    }),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ));
+        } else {
+            body = body.child(labeled(
+                self.text(T::RemoteHostFieldKey),
+                None,
+                field_box(
+                    dialog.key.clone().into_any_element(),
+                    input_chrome(&dialog.key, cx),
+                ),
+            ));
+        }
+        let saving = dialog.saving;
+        let locale = self.locale();
+        let body = body
+            .when(!errors.is_empty() || dialog.error.is_some(), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .text_size(px(12.0))
+                        .text_color(p::error_text())
+                        .children(
+                            errors
+                                .into_iter()
+                                .map(|error| div().child(error.text(locale)).into_any_element()),
+                        )
+                        .when_some(dialog.error.clone(), |list, error| {
+                            list.child(
+                                div().child(
+                                    self.text(T::RemoteHostSaveFailed)
+                                        .replace("{error}", &error),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .when(saving && ssh, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(p::muted())
+                        .child(crate::icons::spinner(12.0, p::muted()))
+                        .child(if ja {
+                            "SSH で接続を確認しています…"
+                        } else {
+                            "Checking the SSH connection…"
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(native_button(
+                        "remote-host-dialog-cancel",
+                        self.text(T::CancelButtonLabel),
+                        false,
+                        false,
+                        ui_core::ButtonVariant::Outline,
+                        cx.surface_listener(|shell, _event, _window, cx| {
+                            shell.close_remote_host_dialog(cx)
+                        }),
+                    ))
+                    .child(native_button(
+                        "remote-host-dialog-save",
+                        self.text(if editing {
+                            T::RemoteHostSave
+                        } else {
+                            T::RemoteHostAdd
+                        }),
+                        false,
+                        saving,
+                        ui_core::ButtonVariant::Primary,
+                        cx.surface_listener(|shell, _event, _window, cx| {
+                            shell.submit_remote_host_dialog(cx)
+                        }),
+                    )),
+            );
         div()
             .id("remote-host-dialog-backdrop")
             .absolute()
@@ -1393,5 +1711,373 @@ impl ChroShell {
                     .dialog_content_motion(),
             )
             .into_any_element()
+    }
+
+    /// The candidate chips of the add dialog: one per unregistered alias of
+    /// `~/.ssh/config`; the chip in use is marked.
+    fn remote_host_candidates(
+        &self,
+        candidates: &SshCandidates,
+        form: &HostForm,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ja = self.locale() == Locale::Ja;
+        let content = match candidates {
+            SshCandidates::Loading => div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(p::muted())
+                .child(crate::icons::spinner(11.0, p::muted()))
+                .child(if ja {
+                    "~/.ssh/config を読んでいます…"
+                } else {
+                    "Reading ~/.ssh/config…"
+                })
+                .into_any_element(),
+            SshCandidates::Failed(error) => div()
+                .text_color(p::error_text())
+                .child(if ja {
+                    format!("~/.ssh/config を読めませんでした: {error}")
+                } else {
+                    format!("Couldn't read ~/.ssh/config: {error}")
+                })
+                .into_any_element(),
+            SshCandidates::Ready(aliases) if aliases.is_empty() => div()
+                .text_color(p::quiet_text())
+                .child(if ja {
+                    "~/.ssh/config に未登録のホストはありません。"
+                } else {
+                    "~/.ssh/config has no hosts that aren't added yet."
+                })
+                .into_any_element(),
+            SshCandidates::Ready(aliases) => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(aliases.iter().enumerate().map(|(index, alias)| {
+                    let chosen = form.address.trim() == alias;
+                    let click = alias.clone();
+                    div()
+                        .id(("remote-host-candidate", index))
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if chosen {
+                            p::primary_alpha(0.5)
+                        } else {
+                            p::card_border()
+                        })
+                        .when(chosen, |chip| chip.bg(p::primary_alpha(0.08)))
+                        .text_size(px(12.0))
+                        .font_family(p::MONO_FONT)
+                        .text_color(p::text())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p::hover()))
+                        .on_click(cx.surface_listener(move |shell, _event, _window, cx| {
+                            shell.use_remote_host_candidate(&click, cx)
+                        }))
+                        .child(icon(
+                            if chosen { "check" } else { "plus" },
+                            12.0,
+                            p::muted(),
+                        ))
+                        .child(alias.clone())
+                        .into_any_element()
+                }))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p::muted())
+                    .child(if ja {
+                        "~/.ssh/config の候補"
+                    } else {
+                        "From ~/.ssh/config"
+                    }),
+            )
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The execution picker's last row: Settings › 接続, where hosts are added.
+    pub(super) fn location_menu_manage_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.remote_hosts_enabled() {
+            return None;
+        }
+        Some(
+            div()
+                .id("execution-location-manage-hosts")
+                .h(px(31.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .text_size(px(13.0))
+                .text_color(p::muted())
+                .cursor_pointer()
+                .hover(|style| style.bg(p::hover()).text_color(p::text()))
+                .on_click(
+                    cx.surface_listener(|shell, event: &ClickEvent, _window, cx| {
+                        if event.standard_click() {
+                            cx.stop_propagation();
+                            shell.open_remote_host_settings(cx);
+                        }
+                    }),
+                )
+                .child(icon("settings", 16.0, p::muted()))
+                .child(if self.locale() == Locale::Ja {
+                    "ホストを管理…"
+                } else {
+                    "Manage hosts…"
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn open_remote_host_settings(&mut self, cx: &mut Context<Self>) {
+        self.execution_menu = None;
+        self.settings_state.settings_section = crate::settings_view::SettingsSection::Connections;
+        self.open_settings(cx);
+    }
+}
+
+/// The small "SSH" / "Hermes" badge beside a host's name.
+fn protocol_badge(protocol: RemoteHostProtocol) -> AnyElement {
+    div()
+        .flex_none()
+        .h(px(18.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(p::card_border())
+        .text_size(px(11.0))
+        .line_height(px(14.0))
+        .text_color(p::muted())
+        .child(protocol_label(protocol))
+        .into_any_element()
+}
+
+/// One choice of a two-way control in the host dialog.
+fn dialog_segment(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .cursor_pointer()
+        .when(on, |segment| {
+            segment
+                .bg(p::card_bg())
+                .text_color(p::text())
+                .shadow(p::raised_shadows())
+        })
+        .when(!on, |segment| {
+            segment
+                .text_color(p::muted())
+                .hover(|style| style.text_color(p::text()))
+        })
+        .on_click(listener)
+        .child(label)
+        .into_any_element()
+}
+
+fn segmented(segments: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p::card_border())
+        .bg(p::surface_secondary())
+        .children(segments)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::shell::host::ManualClock;
+    use crate::shell::test_host::open_window;
+    use backend_protocol::{RemoteHostStatus, SshHostCandidate, SshOptions};
+
+    fn take_requests(
+        shell: &Entity<ChroShell>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<RemoteHostOperation> {
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .api
+                .take_remote_host_requests()
+                .into_iter()
+                .map(|request| request.operation)
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn the_add_dialog_fills_an_ssh_config_candidate_and_adds_an_ssh_host(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut cx) = open_window(Rc::new(ManualClock::new()), Default::default(), cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_remote_host_dialog(None, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let requests = take_requests(&shell, &mut cx);
+        assert!(
+            matches!(requests.as_slice(), [RemoteHostOperation::SshCandidates]),
+            "{requests:?}"
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_remote_host_answer(
+                    RemoteHostRequest {
+                        revision: 0,
+                        operation: RemoteHostOperation::SshCandidates,
+                    },
+                    Ok(RemoteHostAnswer::SshCandidates(vec![
+                        SshHostCandidate {
+                            alias: "alice-work".into(),
+                        },
+                        SshHostCandidate {
+                            alias: "spark".into(),
+                        },
+                    ])),
+                    cx,
+                );
+                shell.use_remote_host_candidate("alice-work", cx);
+                shell.set_remote_host_dialog_agent(SshAgent::Claude, cx);
+                shell.submit_remote_host_dialog(cx);
+            })
+        });
+        cx.run_until_parked();
+        let (name, address) = cx.update(|_, cx| {
+            let dialog = shell.read(cx).remote_hosts.dialog.as_ref().unwrap();
+            assert!(
+                matches!(&dialog.candidates, SshCandidates::Ready(aliases) if aliases.len() == 2)
+            );
+            (
+                dialog.name.read(cx).content().to_string(),
+                dialog.address.read(cx).content().to_string(),
+            )
+        });
+        assert_eq!(
+            (name.as_str(), address.as_str()),
+            ("alice-work", "alice-work")
+        );
+        let requests = take_requests(&shell, &mut cx);
+        let [RemoteHostOperation::Add(add)] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(add.protocol, RemoteHostProtocol::Ssh);
+        assert_eq!(
+            (add.host.base_url.as_str(), add.host.key.as_str()),
+            ("alice-work", "")
+        );
+        assert_eq!(add.ssh.agent, SshAgent::Claude);
+
+        // The saved host closes the dialog and appears with its agent.
+        let saved = RemoteHostDetails {
+            host: RemoteHost {
+                id: RemoteHostId::from_uuid(uuid::Uuid::from_u128(5)),
+                name: "alice-work".into(),
+                base_url: "alice-work".into(),
+                protocol: RemoteHostProtocol::Ssh,
+                enabled: true,
+                status: RemoteHostStatus::Connected,
+            },
+            ssh: Some(SshOptions {
+                agent: SshAgent::Claude,
+                ..SshOptions::default()
+            }),
+            environment: None,
+        };
+        let revision = cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .remote_hosts
+                .dialog
+                .as_ref()
+                .unwrap()
+                .revision
+        });
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.apply_remote_host_answer(
+                    RemoteHostRequest {
+                        revision,
+                        operation: RemoteHostOperation::Add(add.clone()),
+                    },
+                    Ok(RemoteHostAnswer::Saved(saved.clone())),
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert!(shell.remote_hosts.dialog.is_none());
+            let hosts = shell.remote_hosts.registry.hosts();
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(host_agent(&hosts[0]), Some(SshAgent::Claude));
+        });
+    }
+
+    #[gpui::test]
+    fn switching_to_hermes_asks_for_a_key_and_an_http_address(cx: &mut gpui::TestAppContext) {
+        let (shell, mut cx) = open_window(Rc::new(ManualClock::new()), Default::default(), cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_remote_host_dialog(None, window, cx);
+                shell.set_remote_host_dialog_protocol(RemoteHostProtocol::HermesApi, cx);
+                shell.use_remote_host_candidate("spark", cx);
+                shell.submit_remote_host_dialog(cx);
+            })
+        });
+        cx.run_until_parked();
+        let requests = take_requests(&shell, &mut cx);
+        assert!(
+            matches!(requests.as_slice(), [RemoteHostOperation::SshCandidates]),
+            "an invalid Hermes form sends nothing: {requests:?}"
+        );
+        cx.update(|_, cx| {
+            let dialog = shell.read(cx).remote_hosts.dialog.as_ref().unwrap();
+            assert!(dialog.attempted);
+            assert_eq!(
+                dialog.form.validate(&[]).unwrap_err(),
+                vec![
+                    crate::remote_hosts::FormError::AddressInvalid,
+                    crate::remote_hosts::FormError::KeyMissing
+                ]
+            );
+        });
     }
 }

@@ -1242,9 +1242,10 @@ impl ChroShell {
             "settings.remote-host:add",
             NodeState::default(),
         );
-        for (index, host) in self.remote_hosts.registry.hosts().iter().enumerate() {
+        for (index, details) in self.remote_hosts.registry.hosts().iter().enumerate() {
+            let host = &details.host;
             let row_y = y + 80.0 + index as f64 * 58.0;
-            let (_, status) = crate::remote_hosts::status_line(self.locale(), host);
+            let (_, status) = crate::remote_hosts::host_summary(self.locale(), details);
             tree.add_toggle(
                 parent,
                 format!("{key}.remote-hosts.{}", host.id),
@@ -4829,7 +4830,7 @@ impl ChroShell {
                     .registry
                     .hosts()
                     .iter()
-                    .find(|host| host.id.to_string() == target)
+                    .find(|details| details.host.id.to_string() == target)
                     .cloned()
                 {
                     self.open_remote_host_dialog(Some(&host), window, cx);
@@ -4842,8 +4843,8 @@ impl ChroShell {
                     .registry
                     .hosts()
                     .iter()
-                    .find(|host| host.id.to_string() == target)
-                    .cloned()
+                    .find(|details| details.host.id.to_string() == target)
+                    .map(|details| details.host.clone())
                 {
                     self.set_remote_host_enabled(host.id, !host.enabled, cx);
                 }

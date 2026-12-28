@@ -78,6 +78,28 @@ paths = ['''^docs/parity/captures/.*\.json$''']
 regexTarget = "secret"
 regexes = ['''^(?:[0-9a-f]{40}|[0-9a-f]{64})$''']
 
+# Fixed webhook signing examples in credential serialization and storage tests.
+[[rules.allowlists]]
+condition = "AND"
+description = "Webhook client serialization fixture"
+paths = ['''^crates/shell/src/automations/client\.rs$''']
+regexTarget = "secret"
+regexes = ['''^whsec_0123456789$''']
+
+[[rules.allowlists]]
+condition = "AND"
+description = "Webhook credential storage fixture"
+paths = ['''^crates/server/src/routes/rpc/automations\.rs$''']
+regexTarget = "secret"
+regexes = ['''^private-1234$''']
+
+[[rules.allowlists]]
+condition = "AND"
+description = "Former signing key form whitespace fixture"
+paths = ['''^crates/shell/src/automations/draft\.rs$''']
+regexTarget = "secret"
+regexes = ['''^0123456789abcdef$''']
+
 # Three commits of 2026-12-05 picked up test servers' temporary data dirs,
 # whose host key file holds a key pair generated for that test run only. The
 # dirs are no longer tracked and are ignored; only those commits are excused.

@@ -22,8 +22,12 @@ pub fn spawn_automation_scheduler(runtime: LocalRuntime) {
         }
         let mut interval = time::interval(TICK);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut sockets = std::collections::HashMap::new();
         loop {
             interval.tick().await;
+            if let Err(err) = service.refresh_slack(&mut sockets).await {
+                warn!(error = %err, "refreshing Slack automations failed");
+            }
             // On its own: a tick lasts as long as its slowest precheck, and
             // what falls due meanwhile must not wait for it.
             let runtime = runtime.clone();

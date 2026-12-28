@@ -938,6 +938,7 @@ impl ChroShell {
             session_ui: session::SessionUi::default(),
             session_cards: session_cards::SessionCards::default(),
             automations: automations::AutomationsUi::default(),
+            issues: Default::default(),
             inbox_panel: session_cards::InboxPanelState {
                 open: false,
                 pager: Default::default(),
@@ -3529,7 +3530,8 @@ impl ChroShell {
                 return false;
             }
         }
-        if !self.submit_prompt_draft(origin_tab, draft, &upload_items, cx) {
+        let issues = self.attached_issues(origin_tab).to_vec();
+        if !self.submit_prompt(origin_tab, draft, &upload_items, &issues, cx) {
             return false;
         }
         self.clear_sent_composer(origin_tab, cx);
@@ -3542,6 +3544,7 @@ impl ChroShell {
         }
         self.composer_drafts.remove(&origin_tab);
         self.image_uploads.remove(&origin_tab);
+        self.clear_attached_issues(origin_tab);
         // The sent prompt leaves the composer however it was sent. Deferred,
         // because the composer itself may be the one submitting.
         if let Some(input) = self.composers.get(&origin_tab).cloned() {
@@ -3561,6 +3564,20 @@ impl ChroShell {
         origin_tab: TabId,
         draft: StoredPromptDraft,
         upload_items: &[ImageUploadItem],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.submit_prompt(origin_tab, draft, upload_items, &[], cx)
+    }
+
+    /// Sends a prompt with the issues its composer carries: their context
+    /// joins the prompt's context block. Issues alone send the default
+    /// instruction under the first issue's title.
+    fn submit_prompt(
+        &mut self,
+        origin_tab: TabId,
+        mut draft: StoredPromptDraft,
+        upload_items: &[ImageUploadItem],
+        issues: &[crate::issues::ProjectIssue],
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((task_id, _selected_run_id)) =
@@ -3592,6 +3609,13 @@ impl ChroShell {
         }
         // The original send handler checks editor emptiness before building an
         // image-aware payload, so images by themselves cannot start a run.
+        let issues_only = draft.is_empty() && !issues.is_empty();
+        if issues_only {
+            draft.set_text_content(
+                crate::issues::default_instruction(self.locale()),
+                self.now_millis(),
+            );
+        }
         if draft.is_empty() {
             return false;
         }
@@ -3619,15 +3643,19 @@ impl ChroShell {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let Some(prepared) = draft.prepare_with_images(&uploaded_images) else {
+        let Some(mut prepared) = draft.prepare_with_images(&uploaded_images) else {
             return false;
         };
+        prepared.prompt = crate::issues::attach_issue_context(&prepared.prompt, issues);
         // Capture the same per-composer destination used by the availability
         // gate and execution tray before promoting a draft into a real tab.
         let destination = self.composer_project_context(origin_tab, cx);
         self.promote_empty_pane_draft(origin_tab);
         self.force_conversation_to_bottom(origin_tab, cx);
-        let title = infer_task_title(&draft.text_content(), self.utc_now());
+        let title = match issues.first().filter(|_| issues_only) {
+            Some(issue) => infer_task_title(&crate::issues::issue_title(issue), self.utc_now()),
+            None => infer_task_title(&draft.text_content(), self.utc_now()),
+        };
         let optimistic = [
             server_contract::image_lines(
                 uploaded_images
@@ -7261,6 +7289,13 @@ impl ChroShell {
         if self.handle_blocking_confirmation_key(&key, window, cx) {
             return;
         }
+        if self.issues.picker_open()
+            && self.handle_issue_picker_key(&key, modifiers.secondary(cx), window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.sidebar_search.open
             && self.sidebar_customize.is_none()
             && self
@@ -7949,6 +7984,9 @@ impl ChroShell {
             }
             GlobalWorkspaceShortcut::Palette => {
                 self.open_command_palette(window, cx);
+            }
+            GlobalWorkspaceShortcut::Issues => {
+                self.open_issue_picker_for_active_tab(window, cx);
             }
         }
         window.prevent_default();
@@ -9000,6 +9038,10 @@ impl ChroShell {
     }
 
     pub(super) fn runtime_pill_labels(&self, tab_id: TabId, cx: &App) -> (String, Option<String>) {
+        // An SSH host runs its own agent and model; the pill names that agent.
+        if let Some(agent) = self.remote_host_agent_for_tab(tab_id, cx) {
+            return (crate::remote_hosts::agent_label(agent).into(), None);
+        }
         match self.agents.read(cx).catalog() {
             ExecutorCatalogState::Loading => (self.text(T::LoadingMessage).into(), None),
             ExecutorCatalogState::Failed(_) => ("Unavailable".into(), None),

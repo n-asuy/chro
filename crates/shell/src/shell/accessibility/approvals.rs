@@ -189,13 +189,22 @@ impl ChroShell {
                         &[],
                         None,
                     );
-                    for (suffix, label) in
-                        [("allow", T::McpApprovalAllow), ("deny", T::McpApprovalDeny)]
-                    {
+                    let buttons: Vec<(&str, &str)> = match &request {
+                        GuardedRequest::ExternalWrite(_) => {
+                            let [decline, revise, approve] =
+                                crate::approval_ui::ExternalWrite::decision_labels(self.locale());
+                            vec![("allow", approve), ("revise", revise), ("deny", decline)]
+                        }
+                        _ => vec![
+                            ("allow", self.text(T::McpApprovalAllow)),
+                            ("deny", self.text(T::McpApprovalDeny)),
+                        ],
+                    };
+                    for (suffix, label) in buttons {
                         tree.add_button(
                             group,
                             format!("{key}:{suffix}"),
-                            self.text(label),
+                            label,
                             bounds,
                             format!("{key}:{suffix}"),
                             NodeState {
@@ -266,6 +275,7 @@ impl ChroShell {
             "forward" | "action" => self.run_question_action(id, cx),
             "allow" => self.decide_guarded_approval(id, true, cx),
             "deny" => self.decide_guarded_approval(id, false, cx),
+            "revise" => self.revise_external_write(id, window, cx),
             _ => {
                 let row = action
                     .strip_prefix("row:")

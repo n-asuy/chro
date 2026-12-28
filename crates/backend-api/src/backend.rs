@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use backend_protocol::client::RemoteHostSource;
 use backend_protocol::types::{
     EnsureProjectRequest, ImageEnvelope, ImageMetadataResponse, ImageUploadMultipart,
     MetadataQuery, Project, ProjectEntriesEnvelope, ProjectEntriesQuery, ProjectEnvelope,
@@ -158,6 +159,19 @@ pub fn resource_path(build: impl FnOnce(&str) -> Result<String>) -> Option<Strin
     url.strip_prefix(RELATIVE_ORIGIN)
         .filter(|path| path.starts_with('/'))
         .map(str::to_owned)
+}
+
+/// Each provider lookup is bounded by the server at ten seconds and they run
+/// in parallel; leave room for the merge and the response.
+const ISSUES_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn issue_account_path(provider: server_contract::IssueProvider) -> String {
+    let name = match provider {
+        server_contract::IssueProvider::Github => "github",
+        server_contract::IssueProvider::Linear => "linear",
+        server_contract::IssueProvider::Jira => "jira",
+    };
+    format!("/rpc/issue-accounts/{name}")
 }
 
 /// Routes the server's path table does not name.
@@ -2304,17 +2318,54 @@ impl<A: HttpAdapter> Backend<A> {
 
     /// The configured remote hosts, each probed for its status.
     pub async fn remote_hosts(&self) -> Result<Vec<backend_protocol::RemoteHost>> {
-        self.json_response(get(paths::REMOTE_HOSTS), "remote_hosts")
-            .await
+        Ok(self
+            .remote_host_details()
+            .await?
+            .into_iter()
+            .map(|details| details.host)
+            .collect())
     }
 
-    /// Adds a remote host; the server probes it with the key before saving.
+    /// The configured remote hosts with each SSH host's options and the
+    /// environment its probe found.
+    pub async fn remote_host_details(&self) -> Result<Vec<backend_protocol::RemoteHostDetails>> {
+        self.json_response(
+            get(RemoteHostSource::Registered.list_path()),
+            "remote_host_details",
+        )
+        .await
+    }
+
+    /// The concrete `~/.ssh/config` aliases no SSH host uses yet. The server
+    /// reads its local files only; no host is contacted.
+    pub async fn ssh_host_candidates(&self) -> Result<Vec<backend_protocol::SshHostCandidate>> {
+        self.json_response(
+            get(RemoteHostSource::SshConfig.list_path()),
+            "ssh_host_candidates",
+        )
+        .await
+    }
+
+    /// Adds a Hermes API host; the server probes it with the key before saving.
     pub async fn add_remote_host(
         &self,
         host: &backend_protocol::AddRemoteHost,
     ) -> Result<backend_protocol::RemoteHost> {
         self.json_response(post(paths::REMOTE_HOSTS).json(host), "add_remote_host")
             .await
+    }
+
+    /// Adds a host of either protocol. An SSH host carries no key; the server
+    /// connects to it before saving and answers with what the probe found.
+    pub async fn register_remote_host(
+        &self,
+        request: &backend_protocol::AddRemoteHostRequest,
+    ) -> Result<backend_protocol::RemoteHostDetails> {
+        self.json_response(
+            post(paths::REMOTE_HOSTS).json(request),
+            "register_remote_host",
+        )
+        .await
     }
 
     pub async fn update_remote_host(
@@ -2325,6 +2376,20 @@ impl<A: HttpAdapter> Backend<A> {
         self.json_response(
             patch(format!("{}/{id}", paths::REMOTE_HOSTS)).json(update),
             "update_remote_host",
+        )
+        .await
+    }
+
+    /// Changes a host of either protocol, SSH options included. A changed
+    /// SSH address or option is probed before it is saved.
+    pub async fn configure_remote_host(
+        &self,
+        id: backend_protocol::RemoteHostId,
+        request: &backend_protocol::UpdateRemoteHostRequest,
+    ) -> Result<backend_protocol::RemoteHostDetails> {
+        self.json_response(
+            patch(format!("{}/{id}", paths::REMOTE_HOSTS)).json(request),
+            "configure_remote_host",
         )
         .await
     }
@@ -2341,13 +2406,74 @@ impl<A: HttpAdapter> Backend<A> {
         &self,
         id: backend_protocol::RemoteHostId,
     ) -> Result<backend_protocol::RemoteHostStatus> {
-        let check: backend_protocol::RemoteHostCheck = self
-            .json_response(
-                post(format!("{}/{id}/check", paths::REMOTE_HOSTS)),
-                "check_remote_host",
-            )
-            .await?;
-        Ok(check.status)
+        Ok(self.probe_remote_host(id).await?.status)
+    }
+
+    /// Probes a host now: its status and, for SSH, the environment found.
+    pub async fn probe_remote_host(
+        &self,
+        id: backend_protocol::RemoteHostId,
+    ) -> Result<backend_protocol::RemoteHostProbe> {
+        self.json_response(
+            post(format!("{}/{id}/check", paths::REMOTE_HOSTS)),
+            "check_remote_host",
+        )
+        .await
+    }
+
+    /// A project's issues from GitHub (through `gh`), Linear and Jira, merged
+    /// newest first, with one account status for each provider asked.
+    pub async fn project_issues(
+        &self,
+        project_id: ProjectId,
+        query: &server_contract::ProjectIssuesQuery,
+    ) -> Result<server_contract::ProjectIssuesResponse> {
+        self.json_response(
+            get(format!("/rpc/projects/{project_id}/issues"))
+                .query(query)
+                .timeout(ISSUES_TIMEOUT),
+            "project_issues",
+        )
+        .await
+    }
+
+    /// Whether a provider is connected, and as whom.
+    pub async fn issue_account(
+        &self,
+        provider: server_contract::IssueProvider,
+    ) -> Result<server_contract::IssueAccountStatus> {
+        self.json_response(
+            get(issue_account_path(provider)).timeout(ISSUES_TIMEOUT),
+            "issue_account",
+        )
+        .await
+    }
+
+    /// Connects Linear or Jira; the server verifies the credentials with the
+    /// provider before it keeps them. GitHub belongs to `gh` and is refused.
+    pub async fn save_issue_account(
+        &self,
+        provider: server_contract::IssueProvider,
+        request: &server_contract::SaveIssueAccountRequest,
+    ) -> Result<server_contract::IssueAccountStatus> {
+        self.json_response(
+            put(issue_account_path(provider))
+                .json(request)
+                .timeout(ISSUES_TIMEOUT),
+            "save_issue_account",
+        )
+        .await
+    }
+
+    pub async fn disconnect_issue_account(
+        &self,
+        provider: server_contract::IssueProvider,
+    ) -> Result<server_contract::IssueAccountStatus> {
+        self.json_response(
+            delete(issue_account_path(provider)),
+            "disconnect_issue_account",
+        )
+        .await
     }
 
     /// Whether a running remote turn still has its host's event stream;
@@ -2914,5 +3040,129 @@ impl<A: HttpAdapter> Backend<A> {
             }
             rt::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod issue_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use server_contract::{IssueProvider, ProjectIssuesQuery, SaveIssueAccountRequest};
+    use ui_core::host::{
+        FeedFrame, Handle, HostError, HostFuture, HostStream, Method, Request, Response, Transport,
+    };
+
+    use super::Backend;
+
+    struct Recorder {
+        requests: RefCell<Vec<Request>>,
+        body: &'static str,
+    }
+
+    impl Transport for Recorder {
+        fn request(&self, request: Request) -> HostFuture<Response> {
+            self.requests.borrow_mut().push(request);
+            let body = self.body.as_bytes().to_vec();
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    revision: None,
+                    body,
+                })
+            })
+        }
+        fn subscribe(&self, _: String) -> HostFuture<HostStream<FeedFrame>> {
+            Box::pin(async { Err(HostError::Unsupported) })
+        }
+        fn send(&self, _: Handle, _: FeedFrame) -> HostFuture<()> {
+            Box::pin(async { Err(HostError::Unsupported) })
+        }
+        fn connect(&self, _: String) -> HostFuture<(Handle, HostStream<FeedFrame>)> {
+            Box::pin(async { Err(HostError::Unsupported) })
+        }
+        fn asset(&self, _: String) -> HostFuture<Response> {
+            Box::pin(async { Err(HostError::Unsupported) })
+        }
+        fn submit_feedback(&self, _: serde_json::Value) -> HostFuture<Response> {
+            Box::pin(async { Err(HostError::Unsupported) })
+        }
+    }
+
+    fn recorder(body: &'static str) -> Rc<Recorder> {
+        Rc::new(Recorder {
+            requests: RefCell::default(),
+            body,
+        })
+    }
+
+    #[test]
+    fn project_issues_send_the_filter_as_a_query_and_decode_issues_with_statuses() {
+        let mut runtime = crate::test_support::TestRuntime::new();
+        let transport = recorder(
+            r#"{"issues":[{"provider":"linear","id":"u1","display_key":"ENG-412","title":"Constant-time compare","body_preview":"Use subtle","url":"https://linear.app/x/issue/ENG-412","state":"Todo","labels":[],"assignee":"Me","assigned_to_me":true,"repository_or_team":"ENG","updated_at":"2026-12-27T10:00:00Z"}],"providers":[{"provider":"github","connected":false,"account_label":null},{"provider":"linear","connected":true,"account_label":"Me"}]}"#,
+        );
+        let client = Backend::new(transport.clone());
+        let project = "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        let query = ProjectIssuesQuery {
+            provider: Some(IssueProvider::Linear),
+            q: Some("ENG 4".into()),
+            assigned_to_me: true,
+            limit: Some(4),
+        };
+        let response = runtime
+            .pool
+            .run_until(client.project_issues(project, &query))
+            .unwrap();
+        assert_eq!(response.issues[0].display_key, "ENG-412");
+        assert!(response.providers[1].connected);
+        let request = &transport.requests.borrow()[0];
+        assert_eq!(request.method, Method::Get);
+        assert_eq!(
+            request.path_and_query,
+            "/rpc/projects/00000000-0000-0000-0000-000000000003/issues?provider=linear&q=ENG+4&assigned_to_me=true&limit=4"
+        );
+    }
+
+    #[test]
+    fn issue_accounts_use_one_route_per_provider_for_read_save_and_disconnect() {
+        let mut runtime = crate::test_support::TestRuntime::new();
+        let transport =
+            recorder(r#"{"provider":"jira","connected":true,"account_label":"Ops Bot"}"#);
+        let client = Backend::new(transport.clone());
+        let save = SaveIssueAccountRequest {
+            token: "secret".into(),
+            site_url: Some("https://org.atlassian.net".into()),
+            email: Some("me@example.org".into()),
+        };
+        runtime.pool.run_until(async {
+            client.issue_account(IssueProvider::Github).await.unwrap();
+            let saved = client
+                .save_issue_account(IssueProvider::Jira, &save)
+                .await
+                .unwrap();
+            assert_eq!(saved.account_label.as_deref(), Some("Ops Bot"));
+            client
+                .disconnect_issue_account(IssueProvider::Linear)
+                .await
+                .unwrap();
+        });
+        let requests = transport.requests.borrow();
+        let routes: Vec<_> = requests
+            .iter()
+            .map(|r| (r.method, r.path_and_query.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                (Method::Get, "/rpc/issue-accounts/github"),
+                (Method::Put, "/rpc/issue-accounts/jira"),
+                (Method::Delete, "/rpc/issue-accounts/linear"),
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(body["site_url"], "https://org.atlassian.net");
+        assert_eq!(body["token"], "secret");
     }
 }

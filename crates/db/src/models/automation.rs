@@ -93,12 +93,20 @@ pub struct Automation {
 
 impl Automation {
     pub async fn insert(&self, pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+        self.insert_configured(pool, None).await
+    }
+
+    pub async fn insert_configured(
+        &self,
+        pool: &Pool<Sqlite>,
+        intake: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO automations (id, project_id, name, prompt, rrule, dtstart, timezone, \
                  executor_profile, use_worktree, reuse_session, session_id, precheck_command, \
                  precheck_timeout_secs, notify, missed_run_grace_minutes, enabled, completed, \
-                 next_run_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 next_run_at, created_at, updated_at, intake) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(self.id)
         .bind(self.project_id)
@@ -120,6 +128,7 @@ impl Automation {
         .bind(self.next_run_at)
         .bind(self.created_at)
         .bind(self.updated_at)
+        .bind(intake)
         .execute(pool)
         .await?;
         Ok(())
@@ -129,13 +138,28 @@ impl Automation {
     /// scheduler's columns (`next_run_at`, `completed`, `session_id`) alone:
     /// see [`Self::reschedule`], [`Self::claim`] and [`Self::bind_session`].
     pub async fn save(&mut self, pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+        self.save_configured(pool, None, false).await
+    }
+
+    /// Update the definition and its scheduler state in one statement. An
+    /// omitted configuration preserves any external trigger.
+    pub async fn save_configured(
+        &mut self,
+        pool: &Pool<Sqlite>,
+        intake: Option<&str>,
+        reset_clock: bool,
+    ) -> Result<(), sqlx::Error> {
+        let previous = self.updated_at;
         self.updated_at = Utc::now();
-        sqlx::query(
+        if sqlx::query(
             "UPDATE automations SET name = ?, prompt = ?, rrule = ?, dtstart = ?, timezone = ?, \
                  executor_profile = ?, use_worktree = ?, reuse_session = ?, \
                  precheck_command = ?, precheck_timeout_secs = ?, notify = ?, \
-                 missed_run_grace_minutes = ?, enabled = ?, updated_at = ? \
-             WHERE id = ?",
+                 missed_run_grace_minutes = ?, enabled = ?, updated_at = ?, intake = NULLIF(COALESCE(?, intake), '{}'), \
+                 next_run_at = CASE WHEN ? THEN ? ELSE next_run_at END, \
+                 completed = CASE WHEN ? THEN 0 ELSE completed END, \
+                 session_id = CASE WHEN ? THEN NULL ELSE session_id END \
+             WHERE id = ? AND updated_at = ?",
         )
         .bind(&self.name)
         .bind(&self.prompt)
@@ -151,9 +175,17 @@ impl Automation {
         .bind(self.missed_run_grace_minutes)
         .bind(self.enabled)
         .bind(self.updated_at)
+        .bind(intake)
+        .bind(reset_clock)
+        .bind(self.next_run_at)
+        .bind(reset_clock)
+        .bind(intake.is_some())
         .bind(self.id)
+        .bind(previous)
         .execute(pool)
-        .await?;
+        .await?.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound);
+        }
         Ok(())
     }
 
@@ -259,6 +291,9 @@ pub struct AutomationRun {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub trigger: AutomationTrigger,
+    #[sqlx(json(nullable))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<server_contract::AutomationOrigin>,
     pub outcome: AutomationOutcome,
     pub session_id: Option<Uuid>,
     pub task_run_id: Option<Uuid>,
@@ -282,6 +317,7 @@ impl AutomationRun {
             started_at: None,
             finished_at: outcome.is_final().then_some(now),
             trigger,
+            external: None,
             outcome,
             session_id: None,
             task_run_id: None,

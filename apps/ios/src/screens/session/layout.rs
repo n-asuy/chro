@@ -24,6 +24,13 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// The turn once it has finished: its answer under one folded timeline
+    /// that stands for all the work before it; see [`settle`].
+    pub fn settled(mut self) -> Self {
+        self.segments = settle(self.segments);
+        self
+    }
+
     /// The run the turn is; None for one the phone shows before its run exists.
     pub fn run_id(&self) -> Option<&str> {
         let first = match self.segments.first() {
@@ -55,7 +62,8 @@ impl Segment {
 }
 
 /// A run of consecutive working entries (thinking, tool calls, the working
-/// sentinel) drawn as one collapsible timeline.
+/// sentinel) drawn as one collapsible timeline. A settled turn's timeline
+/// also holds the interim replies and notices that came between its steps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Steps {
     pub id: String,
@@ -202,6 +210,81 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
         }
     }
     segments
+}
+
+/// The rows a settled turn leaves outside its timeline: the trailing run of
+/// non-empty replies, with any error or system notice among it.
+fn is_outcome(segment: &Segment) -> bool {
+    match segment {
+        Segment::Entry(entry) => match &entry.kind {
+            EntryKind::Assistant(text) => !text.trim().is_empty(),
+            EntryKind::Error { .. } | EntryKind::System(_) => true,
+            _ => false,
+        },
+        Segment::Steps(_) => false,
+    }
+}
+
+/// A finished turn reads as its answer under one `Worked for …` timeline that
+/// folds reasoning, tool calls and interim replies alike, in their order.
+/// Left as separate timelines, every interim reply would split the work in
+/// two, each half titled with the same duration.
+///
+/// A turn with a live timeline (working or waiting for approval) is left as
+/// it is, and so is one with no working step before its answer. A turn that
+/// never answered folds entirely.
+pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
+    let live = segments
+        .iter()
+        .any(|segment| matches!(segment, Segment::Steps(steps) if steps.is_live));
+    let answer = segments
+        .iter()
+        .rposition(|segment| !is_outcome(segment))
+        .map_or(0, |index| index + 1);
+    let has_work = segments[..answer]
+        .iter()
+        .any(|segment| matches!(segment, Segment::Steps(_)));
+    if live || !has_work {
+        return segments;
+    }
+    let outcome = segments.split_off(answer);
+    let entries: Vec<Entry> = segments
+        .into_iter()
+        .flat_map(|segment| match segment {
+            Segment::Entry(entry) => vec![entry],
+            Segment::Steps(steps) => steps.entries,
+        })
+        .filter(
+            |entry| !matches!(&entry.kind, EntryKind::Assistant(text) if text.trim().is_empty()),
+        )
+        .collect();
+    let label = entries
+        .iter()
+        .rev()
+        .filter(|entry| matches!(entry.kind, EntryKind::Thinking(_)))
+        .find_map(|entry| step_summary(&entry.kind))
+        .or_else(|| {
+            entries
+                .iter()
+                .rev()
+                .find_map(|entry| step_summary(&entry.kind))
+        });
+    let steps = Steps {
+        // Its own id: what the reader opened while the turn ran does not
+        // keep the finished turn open.
+        id: format!("work:{}", entries[0].id),
+        latest_plan: entries
+            .iter()
+            .rposition(|entry| super::activity::todos(entry).is_some()),
+        entries,
+        running: false,
+        is_live: false,
+        awaiting_approval: false,
+        label,
+    };
+    std::iter::once(Segment::Steps(steps))
+        .chain(outcome)
+        .collect()
 }
 
 /// The one-line label of a working entry; None when it has nothing to show.

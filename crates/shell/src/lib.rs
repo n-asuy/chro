@@ -34,6 +34,7 @@ pub mod hydration;
 pub mod icons;
 pub mod inbox;
 pub mod input_chrome;
+pub mod issues;
 pub mod json_editor;
 pub mod mcp_settings;
 pub mod mermaid;

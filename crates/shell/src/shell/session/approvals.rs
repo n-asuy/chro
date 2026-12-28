@@ -1134,6 +1134,26 @@ impl ChroShell {
         };
         let approval_id = prompt.approval_id().to_string();
         let focused = self.approval_focused_control(&approval_id, window);
+        let external_write = matches!(
+            &prompt,
+            ApprovalPrompt::Guarded {
+                request: GuardedRequest::ExternalWrite(_),
+                ..
+            }
+        );
+        if external_write
+            && !self.session_ui.approval_submitting.contains(&approval_id)
+            && crate::approval_ui::external_write_approve_shortcut(
+                &event.keystroke.key.to_lowercase(),
+                modifiers.platform,
+                modifiers.shift || modifiers.alt || modifiers.control,
+                self.native_text_input_focused(window, cx)
+                    || self.fluid_text_input_focused(window, cx),
+            )
+        {
+            self.decide_guarded_approval(&approval_id, true, cx);
+            return true;
+        }
         if !crate::approval_ui::approval_shortcuts_enabled(
             self.native_text_input_focused(window, cx)
                 || self.fluid_text_input_focused(window, cx)
@@ -1187,6 +1207,10 @@ impl ChroShell {
                 true
             }
             ApprovalPrompt::Guarded { .. } => match key.as_str() {
+                "enter" | "return" | "space" if focused.as_deref() == Some("revise") => {
+                    self.revise_external_write(&approval_id, window, cx);
+                    true
+                }
                 "enter" | "return" | "space"
                     if focused.as_deref() == Some("allow")
                         || focused.as_deref() == Some("deny") =>
@@ -1503,6 +1527,43 @@ impl ChroShell {
         };
         let response = crate::approval_ui::tool_response(allow);
         self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
+    }
+
+    /// Declines a held external write so the owner can say what to change:
+    /// the agent is told instructions follow, and the composer takes the
+    /// keyboard for them.
+    pub(in crate::shell) fn revise_external_write(
+        &mut self,
+        approval_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((
+            task_id,
+            ApprovalPrompt::Guarded {
+                request: GuardedRequest::ExternalWrite(_),
+                ..
+            },
+        )) = self.approval_prompt_by_id(approval_id, cx)
+        else {
+            return;
+        };
+        let response =
+            crate::approval_ui::denied_response(crate::approval_ui::EXTERNAL_WRITE_REVISE_MESSAGE);
+        self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
+        let tab = self.surface_tabs().into_iter().find_map(|tab| {
+            matches!(
+                tab.kind,
+                TabKind::Session {
+                    task_id: Some(candidate),
+                    ..
+                } if candidate == task_id
+            )
+            .then_some(tab.id)
+        });
+        if let Some(composer) = tab.and_then(|tab| self.composers.get(&tab).cloned()) {
+            window.focus(&composer.read(cx).focus_handle(), cx);
+        }
     }
 }
 

@@ -80,6 +80,15 @@ pub(in crate::shell) fn message_copy(entries: &[backend_protocol::DisplayEntry])
         .collect()
 }
 
+/// How a work section presents itself to find, mirroring its render.
+#[derive(Clone, Copy)]
+pub(in crate::shell) struct WorkSectionState {
+    pub(in crate::shell) live: bool,
+    pub(in crate::shell) awaiting_approval: bool,
+    pub(in crate::shell) latest_plan: Option<usize>,
+    pub(in crate::shell) settled: bool,
+}
+
 impl ChroShell {
     pub(in crate::shell) fn with_conversation_search_prefix(
         &self,
@@ -124,6 +133,7 @@ impl ChroShell {
                 join_row_segments(&self.row_selectable_segments(
                     row,
                     plan::latest_in_row(&rows, i),
+                    settled_work_section(&rows, i),
                     cx,
                 ))
             })
@@ -171,11 +181,15 @@ impl ChroShell {
         parts.join("\n\n")
     }
 
-    /// The segments one row claims while it renders, in claim order.
+    /// The segments one row claims while it renders, in claim order. A
+    /// settled turn's work section claims its whole body even while folded,
+    /// so find reaches the work it hides and the match count stays the same
+    /// once a jump unfolds it.
     pub(in crate::shell) fn row_selectable_segments(
         &self,
         row: &RichConversationRow,
         latest_plan: Option<usize>,
+        settled: bool,
         cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
         match &row.kind {
@@ -204,9 +218,12 @@ impl ChroShell {
                 let mut parts = self.work_section_selectable_segments(
                     key,
                     entries,
-                    *live,
-                    *awaiting_approval,
-                    latest_plan,
+                    WorkSectionState {
+                        live: *live,
+                        awaiting_approval: *awaiting_approval,
+                        latest_plan,
+                        settled,
+                    },
                     cx,
                 );
                 if *live {
@@ -331,11 +348,15 @@ impl ChroShell {
         &self,
         key: &str,
         entries: &[backend_protocol::DisplayEntry],
-        live: bool,
-        awaiting_approval: bool,
-        latest_plan: Option<usize>,
+        state: WorkSectionState,
         cx: &App,
     ) -> Vec<(String, SegmentJoin)> {
+        let WorkSectionState {
+            live,
+            awaiting_approval,
+            latest_plan,
+            settled,
+        } = state;
         let locale = self.locale();
         let mut segments = Vec::new();
         // A running heading shimmers letter by letter and claims nothing.
@@ -344,8 +365,8 @@ impl ChroShell {
                 work_section_summary(live, self.work_section_elapsed(entries, cx), locale);
             segments.extend(new_line(&label_text));
         }
-        let expanded =
-            self.work_section_expanded(key, awaiting_approval, !live && latest_plan.is_some());
+        let expanded = settled
+            || self.work_section_expanded(key, awaiting_approval, !live && latest_plan.is_some());
         if !expanded {
             if let Some(index) = latest_plan.filter(|_| !live) {
                 segments.extend(self.activity_step_selectable_segments(&entries[index], false));
@@ -355,6 +376,12 @@ impl ChroShell {
         for run in activity_runs(entries) {
             let group = &entries[run.start..run.end];
             if run.kind == ActivityRunKind::Browser {
+                continue;
+            }
+            if run.kind == ActivityRunKind::Message {
+                for entry in group {
+                    segments.extend(self.entry_selectable_segments(entry));
+                }
                 continue;
             }
             if run.grouped() {
@@ -567,7 +594,33 @@ impl ChroShell {
             state.has_navigated = true;
             state.matches[state.active_index]
         };
+        self.unfold_settled_work_section(tab_id, row, cx);
         self.position_conversation_row(tab_id, row, true, cx);
+    }
+
+    /// A match inside a settled turn's folded work opens that work, as a plan
+    /// jump does, so the reader lands on the text instead of its heading.
+    fn unfold_settled_work_section(&mut self, tab_id: TabId, row: usize, cx: &App) {
+        let rows = self.rich_conversation_rows(
+            &self.projected_conversation_entries(tab_id, cx),
+            true,
+            self.conversation_timeline(tab_id).as_ref(),
+            cx,
+        );
+        if !settled_work_section(&rows, row) {
+            return;
+        }
+        let RichConversationRowKind::ThinkingSteps { key, .. } = &rows[row].kind else {
+            return;
+        };
+        let views = &mut self.conversation_views;
+        if views
+            .work_disclosure
+            .borrow_mut()
+            .set_pinned_open(key, true)
+        {
+            views.thinking_disclosure_transitions.remove(key);
+        }
     }
 
     pub(in crate::shell) fn active_conversation_find_row(&self, tab_id: TabId) -> Option<usize> {

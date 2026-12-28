@@ -26,12 +26,12 @@ jobs:
       - name: Check out chro-gpui
         uses: actions/checkout@v4
 
-      - name: Check out chro-origin for drift audit
+      - name: Check out example-source for drift audit
         if: github.event_name == 'push'
         uses: actions/checkout@v4
         with:
-          repository: n-asuy/chro-origin
-          path: chro-origin
+          repository: example/source
+          path: example-source
           fetch-depth: 0
 
       - name: Configure vorpal repository key

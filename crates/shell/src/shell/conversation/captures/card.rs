@@ -105,7 +105,7 @@ impl ChroShell {
             }
             Shape::Pill => {
                 let (host, pages) = journal.pages(index);
-                self.finished_pill(tab, task, key, frame_step, host, pages, cx)
+                self.finished_pill(tab, key, frame_step, host, pages, cx)
             }
             Shape::Line => {
                 let verb = if presence == Presence::Live {
@@ -115,9 +115,9 @@ impl ChroShell {
                 };
                 line(self.text(verb), step.page())
                     .id(SharedString::from(format!("capture-line-{key}")))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
+                    .on_click(cx.listener(|shell, _, _, cx| {
                         cx.stop_propagation();
-                        shell.show_capture(task, Some(key.clone()), cx)
+                        shell.open_captures(cx)
                     }))
                     .into_any_element()
             }
@@ -191,9 +191,9 @@ impl ChroShell {
         icon_button("panel-right")
             .id(SharedString::from(format!("capture-side-{task}")))
             .tooltip_text(cx, self.text(T::CaptureOpen), ui_core::MOTION.tooltip_delay)
-            .on_click(cx.listener(move |shell, _, _, cx| {
+            .on_click(cx.listener(|shell, _, _, cx| {
                 cx.stop_propagation();
-                shell.show_capture(task, None, cx)
+                shell.open_captures(cx)
             }))
     }
 
@@ -333,11 +333,9 @@ impl ChroShell {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finished_pill(
         &self,
         tab: TabId,
-        task: TaskId,
         key: String,
         frame_step: &Step,
         host: &str,
@@ -407,9 +405,9 @@ impl ChroShell {
             )
             .child(icon("panel-right", 15., p::quiet_text()))
             .tooltip_text(cx, self.text(T::CaptureOpen), ui_core::MOTION.tooltip_delay)
-            .on_click(cx.listener(move |shell, _, _, cx| {
+            .on_click(cx.listener(|shell, _, _, cx| {
                 cx.stop_propagation();
-                shell.show_capture(task, Some(key.clone()), cx)
+                shell.open_captures(cx)
             }));
         div().w_full().flex().child(pill).into_any_element()
     }

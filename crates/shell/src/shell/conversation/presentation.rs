@@ -1463,6 +1463,8 @@ pub(in crate::shell) enum ActivityRunKind {
     Standalone,
     Exploration,
     Tools,
+    /// Interim commentary or a notice a settled turn folded in with its work.
+    Message,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1515,7 +1517,8 @@ pub(in crate::shell) fn activity_runs(
                     _ => ActivityRunKind::Tools,
                 }
             }
-            _ => ActivityRunKind::Tools,
+            Some(NormalizedEntryType::Loading) => ActivityRunKind::Tools,
+            _ => ActivityRunKind::Message,
         };
         match runs.last_mut() {
             Some(run) if run.kind == kind && kind != ActivityRunKind::Thought => {
@@ -1529,6 +1532,35 @@ pub(in crate::shell) fn activity_runs(
         }
     }
     runs
+}
+
+/// Whether the work section at `row` stands for its whole settled turn: no
+/// section of the same turn is still live. The segmenter folds a settled
+/// turn's work into one section, so a non-live section beside a live one is
+/// an earlier stretch of a turn that is still running.
+pub(in crate::shell) fn settled_work_section(rows: &[RichConversationRow], row: usize) -> bool {
+    let Some(RichConversationRow {
+        group_key,
+        kind: RichConversationRowKind::ThinkingSteps { live: false, .. },
+        ..
+    }) = rows.get(row)
+    else {
+        return false;
+    };
+    let start = rows[..row]
+        .iter()
+        .rposition(|other| &other.group_key != group_key)
+        .map_or(0, |index| index + 1);
+    let end = rows[row..]
+        .iter()
+        .position(|other| &other.group_key != group_key)
+        .map_or(rows.len(), |index| row + index);
+    !rows[start..end].iter().any(|other| {
+        matches!(
+            other.kind,
+            RichConversationRowKind::ThinkingSteps { live: true, .. }
+        )
+    })
 }
 
 /// Heading for the whole work section: `Worked for 19s` once the run has
@@ -1684,6 +1716,96 @@ pub(in crate::shell) fn shell_command_text(
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
+
+    fn normalized(
+        key: &str,
+        entry_type: backend_protocol::NormalizedEntryType,
+    ) -> backend_protocol::DisplayEntry {
+        backend_protocol::DisplayEntry {
+            key: key.into(),
+            run_id: backend_protocol::RunId::from_uuid(uuid::Uuid::nil()),
+            source_index: 0,
+            kind: Arc::new(backend_protocol::DisplayEntryKind::Normalized(Box::new(
+                backend_protocol::NormalizedEntry {
+                    timestamp: None,
+                    entry_type,
+                    content: "text".into(),
+                    metadata: None,
+                },
+            ))),
+            wire: Arc::new(serde_json::Value::Null),
+        }
+    }
+
+    fn work_row(group: &str, live: bool) -> RichConversationRow {
+        RichConversationRow {
+            group_key: group.into(),
+            kind: RichConversationRowKind::ThinkingSteps {
+                key: format!("steps:{group}"),
+                entries: Vec::new(),
+                live,
+                awaiting_approval: false,
+                label: None,
+            },
+            search_text: String::new(),
+            spacing_after: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_work_section_is_settled_only_when_nothing_in_its_turn_is_live() {
+        let rows = [
+            work_row("done", false),
+            work_row("running", false),
+            work_row("running", true),
+            work_row("next", false),
+        ];
+        assert!(settled_work_section(&rows, 0));
+        assert!(
+            !settled_work_section(&rows, 1),
+            "an earlier stretch of a running turn"
+        );
+        assert!(!settled_work_section(&rows, 2));
+        assert!(settled_work_section(&rows, 3));
+        assert!(!settled_work_section(&rows, 4));
+    }
+
+    #[test]
+    fn folded_interim_commentary_keeps_its_place_between_tool_runs() {
+        use backend_protocol::NormalizedEntryType;
+        let command = |key: &str| {
+            normalized(
+                key,
+                NormalizedEntryType::ToolUse {
+                    tool_name: "Bash".into(),
+                    action_type: Box::new(backend_protocol::ActionType::CommandRun {
+                        command: "cargo test".into(),
+                        description: None,
+                        result: None,
+                    }),
+                    status: backend_protocol::NormalizedToolStatus::Success,
+                },
+            )
+        };
+        let entries = [
+            command("c0"),
+            command("c1"),
+            normalized("a", NormalizedEntryType::AssistantMessage),
+            command("c2"),
+        ];
+        let runs = activity_runs(&entries)
+            .into_iter()
+            .map(|run| (run.kind, run.start, run.end))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            runs,
+            [
+                (ActivityRunKind::Tools, 0, 2),
+                (ActivityRunKind::Message, 2, 3),
+                (ActivityRunKind::Tools, 3, 4),
+            ]
+        );
+    }
 
     #[test]
     fn file_paths_read_relative_to_the_workspace_then_the_home_directory() {

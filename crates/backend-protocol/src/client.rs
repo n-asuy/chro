@@ -118,6 +118,25 @@ impl GitScope {
     }
 }
 
+/// Which hosts `GET /rpc/remote-hosts` lists: the registered hosts with
+/// their probed status, or the unregistered aliases of the local
+/// `~/.ssh/config`. Listing the aliases reads local files only; it never
+/// connects to a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteHostSource {
+    Registered,
+    SshConfig,
+}
+
+impl RemoteHostSource {
+    pub fn list_path(self) -> String {
+        match self {
+            Self::Registered => paths::REMOTE_HOSTS.to_owned(),
+            Self::SshConfig => format!("{}?source=ssh_config", paths::REMOTE_HOSTS),
+        }
+    }
+}
+
 /// Direct loopback URL for binary content in an exact checkout/worktree.
 /// Building it through `Url::query_pairs_mut` preserves the original
 /// `relative_path` query contract for spaces, Unicode, `#`, `?`, and `&`.
@@ -255,6 +274,18 @@ mod tests {
             .query_pairs()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.into_owned())
+    }
+
+    #[test]
+    fn remote_host_sources_name_the_list_route_and_its_ssh_config_query() {
+        assert_eq!(
+            RemoteHostSource::Registered.list_path(),
+            "/rpc/remote-hosts"
+        );
+        assert_eq!(
+            RemoteHostSource::SshConfig.list_path(),
+            "/rpc/remote-hosts?source=ssh_config"
+        );
     }
 
     #[test]

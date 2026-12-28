@@ -1,6 +1,7 @@
 //! Task-scoped browser journal and its two views: one card per turn in the
-//! conversation and the browser preview in the right pane. Replacements use
-//! the run-local display key, even if loading older turns moves every step.
+//! conversation and the browser preview in the right pane, which always
+//! follows the latest step. Replacements use the run-local display key, even
+//! if loading older turns moves every step.
 use super::*;
 use backend_protocol::{DisplayEntry, NormalizedEntryType};
 mod card;
@@ -18,12 +19,9 @@ use step::{Step, Verb};
 #[derive(Default)]
 pub(super) struct Journal {
     steps: Arc<Vec<Step>>,
-    selected: Option<String>,
     guard: Guard,
     /// The sign-in request the user took over, so it is not asked again.
     resumed: Option<String>,
-    /// The right pane lists every step under the preview.
-    steps_open: bool,
 }
 
 impl Journal {
@@ -149,16 +147,27 @@ impl Presence {
 }
 
 impl Journal {
-    // Commands such as "get title" do not take a new screenshot. Keep
-    // the most recent frame of this turn, with its own overlay.
+    /// The step whose screen stands for `index`. Commands such as
+    /// "get title" take no screenshot, so the turn's most recent frame of the
+    /// same host is kept, with its own overlay. Another site's frame never
+    /// stands in: a step on a new host without a capture of its own is
+    /// returned as is, without an image.
     fn card_frame(&self, index: usize) -> &Step {
         let step = &self.steps[index];
+        let host = step.host();
+        let same_site = |s: &&Step| host.is_empty() || s.host().is_empty() || s.host() == host;
         self.steps[..=index]
             .iter()
             .rev()
             .take(step.count)
-            .find(|s| s.image.is_some())
+            .take_while(same_site)
+            .find(|s| s.image.is_some() && (host.is_empty() || s.host() == host))
             .unwrap_or(step)
+    }
+
+    /// The step the right pane shows: always the latest.
+    fn latest(&self) -> Option<usize> {
+        self.steps.len().checked_sub(1)
     }
 
     /// The steps of the turn that ends at `index`.
@@ -206,19 +215,6 @@ impl Journal {
         }
     }
 
-    fn position(&self) -> Option<usize> {
-        match self.selected.as_ref() {
-            Some(key) => self.steps.iter().position(|s| s.key == *key),
-            None => self.steps.len().checked_sub(1),
-        }
-    }
-
-    fn select(&mut self, key: Option<String>) {
-        if !self.guard.paused {
-            self.selected = key.filter(|k| self.steps.last().is_none_or(|s| s.key != *k));
-        }
-    }
-
     /// Take over a sign-in (`Some(request)`) or hand the browser back.
     /// Taking over stops recording before the user types anything.
     fn set_manual(&mut self, request: Option<String>) {
@@ -255,6 +251,7 @@ fn login_prompt(prompt: &ApprovalPrompt) -> bool {
                 description,
             } => login(command) || description.as_deref().is_some_and(login),
             GuardedRequest::Tool { name, details } => login(name) || login(details),
+            GuardedRequest::ExternalWrite(write) => login(&write.action) || login(&write.contents),
         },
     }
 }
@@ -291,29 +288,6 @@ impl ChroShell {
         self.captures_visible() && self.active_surface_tab().is_some_and(|t| t.id == tab)
     }
 
-    fn select_capture(&mut self, task: TaskId, key: Option<String>, cx: &mut Context<Self>) {
-        self.conversation_model.update(cx, |model, _| {
-            if let Some(j) = model.journals.get_mut(&task) {
-                j.select(key)
-            }
-        });
-        cx.notify()
-    }
-
-    fn show_capture(&mut self, task: TaskId, key: Option<String>, cx: &mut Context<Self>) {
-        self.select_capture(task, key, cx);
-        self.open_captures(cx);
-    }
-
-    fn toggle_capture_steps(&mut self, task: TaskId, cx: &mut Context<Self>) {
-        self.conversation_model.update(cx, |model, _| {
-            if let Some(j) = model.journals.get_mut(&task) {
-                j.steps_open = !j.steps_open
-            }
-        });
-        cx.notify()
-    }
-
     fn set_capture_manual(
         &mut self,
         task: TaskId,
@@ -342,19 +316,6 @@ impl ChroShell {
         Some(match self.locale() {
             Locale::Ja => time.format("%H:%M").to_string(),
             Locale::En => time.format("%-I:%M %p").to_string(),
-        })
-    }
-
-    fn verb_text(&self, verb: Verb) -> &'static str {
-        self.text(match verb {
-            Verb::Open => T::CaptureVerbOpen,
-            Verb::Capture => T::CaptureVerbCapture,
-            Verb::Click => T::CaptureVerbClick,
-            Verb::Type => T::CaptureVerbType,
-            Verb::Read => T::CaptureVerbRead,
-            Verb::Scroll => T::CaptureVerbScroll,
-            Verb::Wait => T::CaptureVerbWait,
-            Verb::Other => T::CaptureVerbOther,
         })
     }
 

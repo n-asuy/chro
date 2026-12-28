@@ -40,6 +40,7 @@ use crate::{format_system_time, ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .merge(issues::router(issues::Sources::default()))
         .route("/projects", get(list_projects))
         .route("/projects/ensure", post(ensure_project))
         .route("/projects/general", post(ensure_general_project))
@@ -774,6 +775,947 @@ async fn reveal_in_finder(
     .map_err(ApiError::Filesystem)?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+mod issues {
+    use super::*;
+    use axum::{extract::rejection::JsonRejection, Extension};
+    use chrono::{DateTime, Utc};
+    use local_runtime::credentials::{CredentialIdentity, CredentialStore, KeychainCredentials};
+    use reqwest::{Client, Url};
+    use serde_json::{json, Value};
+    use server_contract::{
+        IssueAccountRequest, IssueAccountStatus, IssueProvider, ProjectIssue, ProjectIssuesQuery,
+        ProjectIssuesResponse, SaveIssueAccountRequest,
+    };
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const PAGE_SIZE: usize = 100;
+    const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+    const PROVIDERS: [IssueProvider; 3] = [
+        IssueProvider::Github,
+        IssueProvider::Linear,
+        IssueProvider::Jira,
+    ];
+
+    pub(super) fn router(sources: Sources) -> Router<AppState> {
+        Router::new()
+            .route("/projects/:project_id/issues", get(list))
+            .route(
+                "/issue-accounts/:provider",
+                get(status).put(save).delete(disconnect),
+            )
+            .layer(Extension(sources))
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Sources {
+        credentials: Arc<dyn CredentialStore>,
+        linear_url: String,
+        #[cfg(test)]
+        jira_url: Option<String>,
+        #[cfg(test)]
+        gh_path: Option<PathBuf>,
+    }
+
+    impl Default for Sources {
+        fn default() -> Self {
+            Self {
+                credentials: Arc::new(KeychainCredentials),
+                linear_url: "https://api.linear.app/graphql".into(),
+                #[cfg(test)]
+                jira_url: None,
+                #[cfg(test)]
+                gh_path: None,
+            }
+        }
+    }
+
+    fn http() -> Option<&'static Client> {
+        static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+        HTTP.get_or_init(|| {
+            Client::builder()
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+    }
+
+    fn keychain_error() -> ApiError {
+        ApiError::Internal("issue account keychain operation failed".into())
+    }
+
+    impl Sources {
+        async fn keychain<T: Send + 'static>(
+            &self,
+            provider: IssueProvider,
+            action: impl FnOnce(&dyn CredentialStore, &CredentialIdentity) -> anyhow::Result<T>
+                + Send
+                + 'static,
+        ) -> Result<T, ApiError> {
+            let account = match provider {
+                IssueProvider::Linear => "linear",
+                IssueProvider::Jira => "jira",
+                IssueProvider::Github => {
+                    return Err(ApiError::BadRequest("GitHub is managed by gh".into()))
+                }
+            };
+            let store = self.credentials.clone();
+            tokio::task::spawn_blocking(move || {
+                let key = CredentialIdentity::current("chro-issue-accounts", account)?;
+                action(store.as_ref(), &key)
+            })
+            .await
+            .map_err(|_| keychain_error())?
+            .map_err(|_| keychain_error())
+        }
+
+        async fn load(&self, provider: IssueProvider) -> Option<SaveIssueAccountRequest> {
+            let body = self
+                .keychain(provider, |store, key| {
+                    Ok(serde_json::from_str(&store.load(key)?)?)
+                })
+                .await
+                .ok()?;
+            validate(provider, body).ok()
+        }
+    }
+
+    fn invalid_account() -> ApiError {
+        ApiError::BadRequest("invalid issue account credentials".into())
+    }
+
+    fn validate(
+        provider: IssueProvider,
+        mut body: SaveIssueAccountRequest,
+    ) -> Result<SaveIssueAccountRequest, ApiError> {
+        body.token = body.token.trim().to_owned();
+        if body.token.is_empty() || body.token.contains(char::is_control) {
+            return Err(invalid_account());
+        }
+        match provider {
+            IssueProvider::Github => {
+                return Err(ApiError::BadRequest("GitHub is managed by gh".into()))
+            }
+            IssueProvider::Linear => {
+                body.site_url = None;
+                body.email = None;
+            }
+            IssueProvider::Jira => {
+                let email = body.email.as_deref().unwrap_or_default().trim();
+                let site = Url::parse(body.site_url.as_deref().unwrap_or_default().trim())
+                    .map_err(|_| invalid_account())?;
+                if !email.contains('@')
+                    || email.contains([':', '\r', '\n'])
+                    || site.scheme() != "https"
+                    || site.host_str().is_none()
+                    || !site.username().is_empty()
+                    || site.password().is_some()
+                    || site.path() != "/"
+                    || site.query().is_some()
+                    || site.fragment().is_some()
+                {
+                    return Err(invalid_account());
+                }
+                body.email = Some(email.to_owned());
+                body.site_url = Some(site.origin().ascii_serialization());
+            }
+        }
+        Ok(body)
+    }
+
+    fn account(provider: IssueProvider, account_label: Option<String>) -> IssueAccountStatus {
+        IssueAccountStatus {
+            provider,
+            connected: account_label.is_some(),
+            account_label,
+        }
+    }
+
+    async fn save(
+        Extension(sources): Extension<Sources>,
+        Path(IssueAccountRequest { provider }): Path<IssueAccountRequest>,
+        payload: Result<Json<SaveIssueAccountRequest>, JsonRejection>,
+    ) -> Result<Json<IssueAccountStatus>, ApiError> {
+        let body = validate(provider, payload.map_err(|_| invalid_account())?.0)?;
+        // Verify before replacing a working account. Never forward service or store errors.
+        let (label, _) = sources
+            .external(provider, &body, None)
+            .await
+            .ok_or_else(invalid_account)?;
+        sources
+            .keychain(provider, move |store, key| {
+                store.save(key, &serde_json::to_string(&body)?)
+            })
+            .await?;
+        Ok(Json(account(provider, Some(label))))
+    }
+
+    async fn disconnect(
+        Extension(sources): Extension<Sources>,
+        Path(IssueAccountRequest { provider }): Path<IssueAccountRequest>,
+    ) -> Result<Json<IssueAccountStatus>, ApiError> {
+        sources
+            .keychain(provider, |store, key| store.delete(key))
+            .await?;
+        Ok(Json(account(provider, None)))
+    }
+
+    async fn status(
+        Extension(sources): Extension<Sources>,
+        Path(IssueAccountRequest { provider }): Path<IssueAccountRequest>,
+    ) -> Json<IssueAccountStatus> {
+        Json(sources.lookup(provider, None).await.0)
+    }
+
+    async fn list(
+        State(state): State<AppState>,
+        Extension(sources): Extension<Sources>,
+        Path(identifier): Path<String>,
+        Query(mut query): Query<ProjectIssuesQuery>,
+    ) -> Result<Json<ProjectIssuesResponse>, ApiError> {
+        let project = ProjectRecord::get_by_identifier(state.pool(), &identifier).await?;
+        query.q = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_owned);
+        let selected = PROVIDERS
+            .into_iter()
+            .filter(|p| query.provider.is_none_or(|filter| filter == *p));
+        let results = futures::future::join_all(
+            selected.map(|p| sources.lookup(p, Some((&project.git_repo_path, &query)))),
+        )
+        .await;
+        let mut providers = Vec::new();
+        let mut issues = Vec::new();
+        for (status, batch) in results {
+            providers.push(status);
+            issues.extend(batch);
+        }
+        let needle = query.q.as_deref().unwrap_or_default().to_lowercase();
+        issues.retain(|i| {
+            (!query.assigned_to_me || i.assigned_to_me)
+                && (needle.is_empty()
+                    || i.display_key.to_lowercase().contains(&needle)
+                    || i.title.to_lowercase().contains(&needle))
+        });
+        issues.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
+        issues.truncate(query.limit.unwrap_or(30).min(PAGE_SIZE));
+        Ok(Json(ProjectIssuesResponse { issues, providers }))
+    }
+
+    type Batch = (String, Vec<ProjectIssue>);
+
+    impl Sources {
+        async fn lookup(
+            &self,
+            provider: IssueProvider,
+            request: Option<(&str, &ProjectIssuesQuery)>,
+        ) -> (IssueAccountStatus, Vec<ProjectIssue>) {
+            let fetch = async {
+                if provider == IssueProvider::Github {
+                    return self.github(request).await;
+                }
+                let body = self.load(provider).await?;
+                self.external(provider, &body, request.map(|(_, query)| query))
+                    .await
+            };
+            match tokio::time::timeout(TIMEOUT, fetch).await {
+                Ok(Some((label, issues))) => (account(provider, Some(label)), issues),
+                _ => (account(provider, None), Vec::new()),
+            }
+        }
+
+        async fn external(
+            &self,
+            provider: IssueProvider,
+            body: &SaveIssueAccountRequest,
+            query: Option<&ProjectIssuesQuery>,
+        ) -> Option<Batch> {
+            match provider {
+                IssueProvider::Linear => self.linear(&body.token, query).await,
+                IssueProvider::Jira => self.jira(body, query).await,
+                IssueProvider::Github => None,
+            }
+        }
+
+        async fn gh(&self, repo: Option<&str>, args: &[&str]) -> Option<Value> {
+            let mut cmd = process::tokio_command("gh");
+            if let Some(dir) = repo {
+                cmd.current_dir(dir);
+            }
+            #[cfg(test)]
+            if let Some(path) = &self.gh_path {
+                cmd.env("PATH", path);
+            }
+            let mut child = cmd
+                .args(args)
+                .env_remove("GH_REPO")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("GH_PAGER", "cat")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let mut bytes = Vec::new();
+            child
+                .stdout
+                .take()?
+                .take(MAX_RESPONSE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .ok()?;
+            if bytes.len() > MAX_RESPONSE_BYTES || !child.wait().await.ok()?.success() {
+                return None;
+            }
+            serde_json::from_slice(&bytes).ok()
+        }
+
+        async fn github(&self, request: Option<(&str, &ProjectIssuesQuery)>) -> Option<Batch> {
+            let user = self
+                .gh(request.map(|(repo, _)| repo), &["api", "user"])
+                .await?;
+            let login = user["login"].as_str()?.to_owned();
+            let Some((repo, query)) = request else {
+                return Some((login, vec![]));
+            };
+            let number = query
+                .q
+                .as_deref()
+                .and_then(|q| q.trim_start_matches('#').parse::<u64>().ok());
+            let mut search = "sort:updated-desc".to_owned();
+            if let Some(term) = query.q.as_ref().filter(|_| number.is_none()) {
+                let term = term.trim_start_matches('#').replace(['"', '\\'], " ");
+                search.push_str(&format!(" \"{term}\" in:title"));
+            }
+            let limit = PAGE_SIZE.to_string();
+            let fields = "number,title,body,url,state,labels,assignees,updatedAt";
+            let mut args = vec![
+                "issue", "list", "--json", fields, "--limit", &limit, "--search", &search,
+            ];
+            if query.assigned_to_me {
+                args.extend(["--assignee", "@me"]);
+            }
+            let data = self.gh(Some(repo), &args).await?;
+            let mut issues: Vec<_> = data
+                .as_array()?
+                .iter()
+                .filter_map(|row| github_issue(row, &login))
+                .collect();
+            // A title search does not match issue numbers. Fetch an older
+            // exact match directly when it falls outside the recent page.
+            if let Some(number) = number {
+                let id = number.to_string();
+                if !issues.iter().any(|issue| issue.id == id) {
+                    if let Some(row) = self
+                        .gh(Some(repo), &["issue", "view", &id, "--json", fields])
+                        .await
+                    {
+                        issues.extend(github_issue(&row, &login));
+                    }
+                }
+            }
+            Some((login, issues))
+        }
+    }
+
+    fn names(nodes: &Value) -> Vec<String> {
+        nodes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn preview(body: &Value) -> String {
+        body.as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(280)
+            .collect()
+    }
+
+    fn github_issue(row: &Value, login: &str) -> Option<ProjectIssue> {
+        let url = row["url"].as_str()?;
+        let repo = url.rsplit_once("/issues/")?.0.rsplit('/').next()?;
+        let number = row["number"].as_u64()?;
+        let mut users = row["assignees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| u["login"].as_str());
+        let assignee = users.clone().next();
+        let mine = users.any(|u| u.eq_ignore_ascii_case(login));
+        Some(ProjectIssue {
+            provider: IssueProvider::Github,
+            id: number.to_string(),
+            display_key: format!("#{number}"),
+            title: row["title"].as_str()?.into(),
+            body_preview: preview(&row["body"]),
+            url: url.into(),
+            state: row["state"].as_str()?.into(),
+            labels: names(&row["labels"]),
+            assignee: if mine { Some(login) } else { assignee }.map(str::to_owned),
+            assigned_to_me: mine,
+            repository_or_team: repo.into(),
+            updated_at: row["updatedAt"].as_str()?.parse().ok()?,
+        })
+    }
+
+    async fn read_json(request: reqwest::RequestBuilder) -> Option<Value> {
+        let mut response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    const LINEAR_ISSUES: &str = r#"
+        query ProjectIssues($first: Int!, $filter: IssueFilter!) {
+            viewer { id name }
+            issues(first: $first, orderBy: updatedAt, filter: $filter) {
+                nodes {
+                    id identifier title description url updatedAt
+                    state { name } labels(first: 10) { nodes { name } }
+                    assignee { id name } team { key }
+                }
+            }
+        }"#;
+
+    fn linear_filter(query: &ProjectIssuesQuery) -> Value {
+        let mut filter = json!({});
+        if query.assigned_to_me {
+            filter["assignee"] = json!({"isMe":{"eq":true}});
+        }
+        if let Some(q) = &query.q {
+            let mut terms = vec![json!({"title":{"containsIgnoreCase":q}})];
+            let suffix = q.rsplit('-').next().unwrap_or(q);
+            if let Ok(number) = suffix.parse::<u32>() {
+                terms.push(json!({"number":{"eq":number}}));
+            } else {
+                terms.push(json!({"team":{"key":{"containsIgnoreCase":q}}}));
+            }
+            filter["or"] = Value::Array(terms);
+        }
+        filter
+    }
+
+    impl Sources {
+        async fn linear(&self, token: &str, query: Option<&ProjectIssuesQuery>) -> Option<Batch> {
+            let payload = match query {
+                None => json!({"query":"query { viewer { id name } }"}),
+                Some(q) => {
+                    json!({"query":LINEAR_ISSUES, "variables":{"first":PAGE_SIZE, "filter":linear_filter(q)}})
+                }
+            };
+            let mut auth = reqwest::header::HeaderValue::from_str(token).ok()?;
+            auth.set_sensitive(true);
+            let response = read_json(
+                http()?
+                    .post(&self.linear_url)
+                    .header(reqwest::header::AUTHORIZATION, auth)
+                    .json(&payload),
+            )
+            .await?;
+            if response["errors"]
+                .as_array()
+                .is_some_and(|errors| !errors.is_empty())
+            {
+                return None;
+            }
+            let data = &response["data"];
+            let viewer = data["viewer"]["id"].as_str()?;
+            let label = data["viewer"]["name"].as_str().unwrap_or(viewer).to_owned();
+            let issues = if query.is_some() {
+                data["issues"]["nodes"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|row| linear_issue(row, viewer))
+                    .collect()
+            } else {
+                vec![]
+            };
+            Some((label, issues))
+        }
+
+        async fn jira(
+            &self,
+            body: &SaveIssueAccountRequest,
+            query: Option<&ProjectIssuesQuery>,
+        ) -> Option<Batch> {
+            let site = body.site_url.as_deref()?;
+            #[cfg(test)]
+            let site = self.jira_url.as_deref().unwrap_or(site);
+            let email = body.email.as_deref()?;
+            let client = http()?;
+            let user = read_json(
+                client
+                    .get(format!("{site}/rest/api/3/myself"))
+                    .basic_auth(email, Some(&body.token)),
+            )
+            .await?;
+            let viewer = user["accountId"].as_str()?;
+            let label = user["displayName"].as_str().unwrap_or(viewer).to_owned();
+            let Some(query) = query else {
+                return Some((label, vec![]));
+            };
+            let payload = json!({
+                "jql":jira_jql(query), "maxResults":PAGE_SIZE,
+                "fields":["summary","description","status","labels","assignee","project","updated"]
+            });
+            let data = read_json(
+                client
+                    .post(format!("{site}/rest/api/3/search/jql"))
+                    .basic_auth(email, Some(&body.token))
+                    .json(&payload),
+            )
+            .await?;
+            let issues = data["issues"]
+                .as_array()?
+                .iter()
+                .filter_map(|row| jira_issue(row, viewer, site))
+                .collect();
+            Some((label, issues))
+        }
+    }
+
+    fn linear_issue(row: &Value, viewer: &str) -> Option<ProjectIssue> {
+        Some(ProjectIssue {
+            provider: IssueProvider::Linear,
+            id: row["id"].as_str()?.into(),
+            display_key: row["identifier"].as_str()?.into(),
+            title: row["title"].as_str()?.into(),
+            body_preview: preview(&row["description"]),
+            url: row["url"].as_str()?.into(),
+            state: row["state"]["name"].as_str()?.into(),
+            labels: names(&row["labels"]["nodes"]),
+            assignee: row["assignee"]["name"].as_str().map(str::to_owned),
+            assigned_to_me: row["assignee"]["id"].as_str() == Some(viewer),
+            repository_or_team: row["team"]["key"].as_str()?.into(),
+            updated_at: row["updatedAt"].as_str()?.parse().ok()?,
+        })
+    }
+
+    fn jira_jql(query: &ProjectIssuesQuery) -> String {
+        // Enhanced search requires a bounded query. Never splice raw search syntax into JQL.
+        let mut jql = if query.assigned_to_me {
+            "assignee = currentUser()".to_owned()
+        } else {
+            "created >= \"1970-01-01\"".to_owned()
+        };
+        if let Some(term) = &query.q {
+            if term.split_once('-').is_some_and(|(team, number)| {
+                team.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && team.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !number.is_empty()
+                    && number.chars().all(|c| c.is_ascii_digit())
+            }) {
+                jql.push_str(&format!(" AND key = \"{term}\""));
+            } else if !term.chars().all(|c| c.is_ascii_digit()) {
+                let words = term
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !words.is_empty() {
+                    jql.push_str(&format!(" AND summary ~ \"{words}\""));
+                }
+            }
+        }
+        format!("{jql} ORDER BY updated DESC")
+    }
+
+    // Jira v3 descriptions are Atlassian Document Format trees.
+    fn jira_preview(node: &Value) -> String {
+        fn collect<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+            if let Some(text) = node["text"].as_str().or_else(|| node.as_str()) {
+                out.push(text);
+            }
+            if let Some(children) = node["content"].as_array() {
+                for child in children {
+                    collect(child, out);
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        collect(node, &mut parts);
+        parts.join(" ").trim().chars().take(280).collect()
+    }
+
+    fn jira_issue(row: &Value, viewer: &str, site: &str) -> Option<ProjectIssue> {
+        let fields = &row["fields"];
+        let key = row["key"].as_str()?;
+        let updated = fields["updated"].as_str()?;
+        let updated_at = updated
+            .parse::<DateTime<Utc>>()
+            .or_else(|_| {
+                DateTime::parse_from_str(updated, "%Y-%m-%dT%H:%M:%S%.f%z").map(|t| t.to_utc())
+            })
+            .ok()?;
+        Some(ProjectIssue {
+            provider: IssueProvider::Jira,
+            id: row["id"].as_str()?.into(),
+            display_key: key.into(),
+            title: fields["summary"].as_str()?.into(),
+            body_preview: jira_preview(&fields["description"]),
+            url: format!("{site}/browse/{key}"),
+            state: fields["status"]["name"].as_str()?.into(),
+            labels: fields["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+            assignee: fields["assignee"]["displayName"]
+                .as_str()
+                .map(str::to_owned),
+            assigned_to_me: fields["assignee"]["accountId"].as_str() == Some(viewer),
+            repository_or_team: fields["project"]["key"]
+                .as_str()
+                .or_else(|| key.split_once('-').map(|(team, _)| team))?
+                .into(),
+            updated_at,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::test_support::{self, MemoryCredentials};
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        fn isolated(app: &test_support::TestApp) -> Sources {
+            Sources {
+                credentials: Arc::new(MemoryCredentials::default()),
+                gh_path: Some(app.dir.path().to_owned()),
+                ..Sources::default()
+            }
+        }
+
+        async fn rpc(
+            router: &Router,
+            method: &str,
+            uri: &str,
+            payload: Value,
+            expected: StatusCode,
+        ) -> Value {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for secret in [
+                "private-linear",
+                "private-jira",
+                "dev@example.org",
+                "acme.atlassian.net",
+            ] {
+                assert!(!text.contains(secret));
+            }
+            if expected.is_success() {
+                serde_json::from_slice(&bytes).unwrap()
+            } else {
+                Value::Null
+            }
+        }
+
+        async fn get_json(router: &Router, uri: &str) -> Value {
+            rpc(router, "GET", uri, Value::Null, StatusCode::OK).await
+        }
+
+        #[cfg(unix)]
+        fn stub(app: &test_support::TestApp, script: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let file = app.dir.path().join("gh");
+            std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn github_uses_project_path_and_matches_me_and_search() {
+            let app = test_support::app().await;
+            let project = app.project("repo").await;
+            let router = router(isolated(&app)).with_state(app.state.clone());
+            stub(
+                &app,
+                r##"
+                [ -d .git ] || exit 1
+                if [ "$*" = "api user" ]; then echo '{"login":"Alice"}'; exit; fi
+                [ "$1 $2 $3" = "issue list --json" ] || exit 1
+                echo "$*" >> calls
+                echo '[{"number":1482,"title":"Fix Login","body":"redirect","url":"https://github.com/org/repo/issues/1482","state":"OPEN","labels":[{"name":"bug"}],"assignees":[{"login":"other"},{"login":"alice"}],"updatedAt":"2026-12-10T10:00:00Z"},
+                       {"number":7,"title":"Other","url":"https://github.com/org/repo/issues/7","state":"OPEN","assignees":[{"login":"other"}],"updatedAt":"2026-12-11T10:00:00Z"}]'
+            "##,
+            );
+            let uri = format!("/projects/{}/issues?provider=github", project.id);
+            let mine = get_json(&router, &format!("{uri}&assigned_to_me=true")).await;
+            assert_eq!(
+                mine["providers"],
+                json!([{"provider":"github","connected":true,"account_label":"Alice"}])
+            );
+            assert_eq!(mine["issues"].as_array().unwrap().len(), 1);
+            let issue = &mine["issues"][0];
+            assert_eq!(issue["display_key"], "#1482");
+            assert_eq!(issue["repository_or_team"], "repo");
+            assert_eq!(issue["assigned_to_me"], true);
+            assert_eq!(issue["labels"], json!(["bug"]));
+            assert_eq!(get_json(&router, &format!("{uri}&q=LOGIN")).await, mine);
+            assert_eq!(get_json(&router, &format!("{uri}&q=%231482")).await, mine);
+            let calls = std::fs::read_to_string(app.dir.path().join("repo/calls")).unwrap();
+            assert!(calls.contains("--assignee @me"));
+            assert!(calls.contains("--search") && calls.contains("LOGIN"));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn missing_gh_auth_or_remote_and_absent_credentials_are_disconnected() {
+            let app = test_support::app().await;
+            let project = app.project("repo").await;
+            let router = router(isolated(&app)).with_state(app.state.clone());
+            for script in [
+                None,
+                Some("exit 4"),
+                Some(r#"if [ "$1" = api ]; then echo '{"login":"me"}'; else exit 1; fi"#),
+            ] {
+                if let Some(script) = script {
+                    stub(&app, script);
+                }
+                let data = get_json(&router, &format!("/projects/{}/issues", project.id)).await;
+                assert_eq!(data["issues"], json!([]));
+                let statuses = data["providers"].as_array().unwrap();
+                assert_eq!(statuses.len(), 3);
+                assert!(statuses
+                    .iter()
+                    .all(|s| s["connected"] == false && s["account_label"].is_null()));
+            }
+        }
+
+        async fn linear_mock(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+            if headers["authorization"] != "private-linear" {
+                return Json(json!({"errors":[{"message":"private-linear rejected"}]}));
+            }
+            let mut data = json!({"viewer":{"id":"me","name":"Dev"}});
+            if body["query"].as_str().unwrap().contains("issues(") {
+                if body["variables"]["filter"]["or"][0]["title"]["containsIgnoreCase"] == "reject" {
+                    return Json(json!({"errors":[{"message":"private-linear rejected"}]}));
+                }
+                data["issues"] = json!({"nodes":[{"id":"a","identifier":"ENG-412","title":"Fix webhook",
+                    "description":"Verify signature","url":"https://linear.app/org/issue/ENG-412",
+                    "state":{"name":"Todo"},"team":{"key":"ENG"},"labels":{"nodes":[{"name":"security"}]},
+                    "assignee":{"id":"me","name":"Dev"},"updatedAt":"2026-12-10T10:00:00Z"}]});
+            }
+            Json(json!({"data":data}))
+        }
+
+        fn jira_auth(headers: &HeaderMap) {
+            use base64::Engine as _;
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode("dev@example.org:private-jira");
+            assert_eq!(headers["authorization"], format!("Basic {basic}"));
+        }
+
+        async fn jira_search(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+            jira_auth(&headers);
+            assert!(body["jql"]
+                .as_str()
+                .unwrap()
+                .ends_with("ORDER BY updated DESC"));
+            Json(json!({"issues": [{
+                "id": "77", "key": "OPS-88",
+                "fields": {
+                    "summary": "Invoice date",
+                    "description": {"type":"doc","content":[
+                        {"type":"paragraph","content":[{"type":"text","text":"Check UTC"}]}
+                    ]},
+                    "labels": ["pdf"], "project": {"key":"OPS"}, "status": {"name":"Doing"},
+                    "assignee": {"displayName":"Person","accountId":"123"},
+                    "updated": "2026-12-10T20:00:00.000+0900"
+                }
+            }]}))
+        }
+
+        async fn mock_sources(app: &test_support::TestApp) -> Sources {
+            let mock = Router::new()
+                .route("/graphql", post(linear_mock))
+                .route(
+                    "/rest/api/3/myself",
+                    get(|headers: HeaderMap| async move {
+                        jira_auth(&headers);
+                        Json(json!({"accountId":"123","displayName":"Person"}))
+                    }),
+                )
+                .route("/rest/api/3/search/jql", post(jira_search));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            Sources {
+                linear_url: format!("{url}/graphql"),
+                jira_url: Some(url),
+                ..isolated(app)
+            }
+        }
+
+        #[test]
+        fn external_filters_scope_assignment_and_keep_search_text_out_of_syntax() {
+            let mut query = ProjectIssuesQuery {
+                q: Some("OPS-88".into()),
+                assigned_to_me: true,
+                ..Default::default()
+            };
+            assert_eq!(linear_filter(&query)["assignee"]["isMe"]["eq"], true);
+            assert_eq!(linear_filter(&query)["or"][1]["number"]["eq"], 88);
+            assert_eq!(
+                jira_jql(&query),
+                r#"assignee = currentUser() AND key = "OPS-88" ORDER BY updated DESC"#
+            );
+            query.q = Some(r#"invoice" OR "x"#.into());
+            assert_eq!(
+                jira_jql(&query),
+                r#"assignee = currentUser() AND summary ~ "invoice OR x" ORDER BY updated DESC"#
+            );
+        }
+
+        #[tokio::test]
+        async fn external_accounts_round_trip_and_merge_by_instant() {
+            let app = test_support::app().await;
+            let project = app.project("repo").await;
+            let sources = mock_sources(&app).await;
+            let router = router(sources.clone()).with_state(app.state.clone());
+            for (path, body) in [
+                ("/issue-accounts/linear", json!({"token":"private-linear"})),
+                (
+                    "/issue-accounts/jira",
+                    json!({"token":"private-jira","site_url":"https://acme.atlassian.net/","email":"dev@example.org"}),
+                ),
+            ] {
+                let saved = rpc(&router, "PUT", path, body, StatusCode::OK).await;
+                assert_eq!(saved["connected"], true);
+                assert_eq!(get_json(&router, path).await, saved);
+            }
+            let saved = sources.load(IssueProvider::Jira).await.unwrap();
+            assert_eq!(
+                saved.site_url.as_deref(),
+                Some("https://acme.atlassian.net")
+            );
+            for file in ["chro.sqlite", "chro.sqlite-wal"] {
+                let path = app.dir.path().join(file);
+                if path.exists() {
+                    let bytes = std::fs::read(path).unwrap();
+                    for secret in [
+                        "private-linear",
+                        "private-jira",
+                        "dev@example.org",
+                        "acme.atlassian.net",
+                    ] {
+                        assert!(!bytes
+                            .windows(secret.len())
+                            .any(|window| window == secret.as_bytes()));
+                    }
+                }
+            }
+            let uri = format!("/projects/{}/issues", project.id);
+            let result = get_json(&router, &uri).await;
+            assert_eq!(result["providers"][1]["account_label"], "Dev");
+            assert_eq!(result["providers"][2]["account_label"], "Person");
+            let rows = result["issues"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["display_key"], "OPS-88");
+            assert_eq!(rows[0]["body_preview"], "Check UTC");
+            assert_eq!(rows[0]["updated_at"], "2026-12-10T11:00:00Z");
+            assert_eq!(rows[1]["display_key"], "ENG-412");
+            assert_eq!(rows[1]["labels"], json!(["security"]));
+            assert!(rows.iter().all(|i| i["assigned_to_me"] == true));
+            assert_eq!(
+                get_json(&router, &format!("{uri}?limit=1")).await["issues"],
+                json!([rows[0]])
+            );
+            assert_eq!(
+                get_json(&router, &format!("{uri}?q=WeBhOoK")).await["issues"],
+                json!([rows[1]])
+            );
+            let rejected = get_json(&router, &format!("{uri}?q=reject")).await;
+            assert_eq!(rejected["providers"][1]["connected"], false);
+            assert_eq!(rejected["providers"][2]["connected"], true);
+            for path in ["/issue-accounts/linear", "/issue-accounts/jira"] {
+                let deleted = rpc(&router, "DELETE", path, Value::Null, StatusCode::OK).await;
+                assert_eq!(deleted["connected"], false);
+                assert_eq!(get_json(&router, path).await, deleted);
+            }
+            assert_eq!(get_json(&router, &uri).await["issues"], json!([]));
+        }
+
+        #[tokio::test]
+        async fn rejected_credentials_never_echo_or_replace_the_saved_account() {
+            let app = test_support::app().await;
+            let router = router(mock_sources(&app).await).with_state(app.state.clone());
+            let path = "/issue-accounts/linear";
+            let saved = rpc(
+                &router,
+                "PUT",
+                path,
+                json!({"token":"private-linear"}),
+                StatusCode::OK,
+            )
+            .await;
+            rpc(
+                &router,
+                "PUT",
+                path,
+                json!({"token":"wrong"}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            assert_eq!(get_json(&router, path).await, saved);
+            let insecure = json!({
+                "token": "private-jira",
+                "site_url": "http://acme.atlassian.net",
+                "email": "dev@example.org"
+            });
+            rpc(
+                &router,
+                "PUT",
+                "/issue-accounts/jira",
+                insecure,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+            rpc(
+                &router,
+                "DELETE",
+                "/issue-accounts/github",
+                Value::Null,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]

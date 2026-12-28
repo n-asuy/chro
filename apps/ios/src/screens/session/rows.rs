@@ -732,8 +732,28 @@ pub fn entry_row(
     _: &mut Window,
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(GUTTER))
+        .pb(px(8.))
+        .flex()
+        .flex_col()
+        .child(entry_body(screen, row, entry, cx))
+        .when_some(actions, |column, actions| {
+            column.child(message_actions(screen, &entry.id, actions, cx))
+        })
+        .into_any_element()
+}
+
+/// What an entry outside the steps timeline shows, without its row's inset.
+fn entry_body(
+    screen: &SessionScreen,
+    row: usize,
+    entry: &Entry,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
     let p = cx.palette().clone();
-    let body = match &entry.kind {
+    match &entry.kind {
         EntryKind::Assistant(text) => {
             let extras = screen.reply_extras(row, &entry.id, text, cx);
             div()
@@ -762,18 +782,7 @@ pub fn entry_row(
         | EntryKind::Thinking(_)
         | EntryKind::Loading(_)
         | EntryKind::Tool(_) => div().into_any_element(),
-    };
-    div()
-        .w_full()
-        .px(px(GUTTER))
-        .pb(px(8.))
-        .flex()
-        .flex_col()
-        .child(body)
-        .when_some(actions, |column, actions| {
-            column.child(message_actions(screen, &entry.id, actions, cx))
-        })
-        .into_any_element()
+    }
 }
 
 /// `.runwith`: "Run with  Haiku 5.5  reasoning effort:  High".
@@ -1085,7 +1094,8 @@ pub fn steps(
                         .text_ellipsis()
                         .text_style(TextStyle::new(14.).weight(if open { 500. } else { 400. }))
                         .text_color(if open { p.fg } else { p.t300 })
-                        .child(if pinned.is_some() {
+                        // A finished turn is titled by how long it took.
+                        .child(if pinned.is_some() || !steps.running {
                             steps
                                 .entries
                                 .first()
@@ -1142,7 +1152,10 @@ pub fn steps(
             };
             column.children(activity::groups(entries).map(|group| {
                 let entry = &group[0];
-                if activity::explores(entry) {
+                if !entry.kind.is_step() {
+                    // An interim reply or notice a finished turn folded in.
+                    entry_body(screen, row, entry, cx)
+                } else if activity::explores(entry) {
                     activity::exploration(screen, row, group, cx)
                 } else if let Some(items) = activity::todos(entry) {
                     activity::plan(

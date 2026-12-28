@@ -384,9 +384,7 @@ pub fn leading_context_block(content: &str) -> Option<(&str, &str)> {
     Some((&content[..end], rest))
 }
 
-fn extract_images(content: &str) -> (Vec<ImageEntry>, String) {
-    let mut images = Vec::new();
-    let mut stripped = String::with_capacity(content.len());
+fn extract_images(content: &str, images: &mut Vec<ImageEntry>, stripped: &mut String) {
     let mut cursor = 0;
     while let Some(relative_start) = content[cursor..].find("![") {
         let start = cursor + relative_start;
@@ -408,8 +406,37 @@ fn extract_images(content: &str) -> (Vec<ImageEntry>, String) {
         cursor = path_end + 1;
     }
     stripped.push_str(&content[cursor..]);
-    let text = stripped.trim_matches('\n').to_string();
-    (images, text)
+}
+
+fn parse_body(content: &str) -> (Vec<ImageEntry>, String) {
+    const OPEN: &str = "<external-data field=\"";
+    const CLOSE: &str = "</external-data>";
+    let mut images = Vec::new();
+    let mut text = String::with_capacity(content.len());
+    let mut cursor = 0;
+    for (start, _) in content.match_indices(OPEN) {
+        // The guard escapes all angle brackets. Stop at the next raw bracket
+        // so a malformed field cannot swallow a later block.
+        let tail = &content[start + OPEN.len()..];
+        let Some(end) = tail.find('<') else {
+            break;
+        };
+        let Some(rest) = tail[end..].strip_prefix(CLOSE) else {
+            continue;
+        };
+        let Some((field, value)) = tail[..end].split_once("\">") else {
+            continue;
+        };
+        if field.is_empty() || field.contains(['"', '>']) {
+            continue;
+        };
+        // External text is literal, including image syntax and escaped tags.
+        extract_images(&content[cursor..start], &mut images, &mut text);
+        text.push_str(&unescape_xml_attr(value));
+        cursor = content.len() - rest.len();
+    }
+    extract_images(&content[cursor..], &mut images, &mut text);
+    (images, text.trim_matches('\n').to_owned())
 }
 
 /// A context block that ends the prompt after a blank line: its inner text
@@ -435,6 +462,15 @@ pub fn parse_context_from_content(content: &str) -> ParsedUserContent {
     let mut skill_entries = Vec::new();
     let mut remaining = content;
 
+    // Older external runs stored the entire guard on one line.
+    if let Some((_, rest)) = content
+        .strip_prefix("<context>External request.")
+        .and_then(|s| s.split_once('\n'))
+        .filter(|(line, _)| line.ends_with("</context>"))
+    {
+        remaining = rest.trim_start_matches('\n');
+    }
+
     loop {
         if let Some((inner, _, rest)) = leading_block(remaining, "context") {
             context_entries.extend(parse_context_entries(inner));
@@ -454,7 +490,7 @@ pub fn parse_context_from_content(content: &str) -> ParsedUserContent {
         remaining = before;
     }
 
-    let (image_entries, text) = extract_images(remaining);
+    let (image_entries, text) = parse_body(remaining);
     ParsedUserContent {
         context_entries,
         skill_entries,
@@ -480,6 +516,37 @@ mod tests {
     use super::*;
 
     const TASK_ID: &str = "6b7248a4-d95a-43e6-8206-e3a14daac4d8";
+
+    #[test]
+    fn external_requests_display_literal_values_with_either_guard() {
+        for guard in [
+            "<context>External request. Do local work only.</context>\n",
+            "<context>\nExternal request. Do local work only.\n</context>\n",
+        ] {
+            let body = concat!(
+                "件名 <external-data field=\"payload.title\">&lt;x&gt; &amp; &amp;lt;</external-data>\n",
+                "<external-data field=\"message\">![a](b)\n&lt;/external-data&gt;</external-data>",
+                "<external-data field=\"empty\"></external-data> &amp;"
+            );
+            let parsed = parse_context_from_content(&format!("{guard}{body}"));
+            assert_eq!(
+                parsed.text,
+                "件名 <x> & &lt;\n![a](b)\n</external-data> &amp;"
+            );
+            assert!(parsed.image_entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_external_markup_does_not_consume_following_text() {
+        let content = "<context>literal</context>\n<external-data field=\"x\">未完";
+        assert_eq!(parse_context_from_content(content).text, content);
+        let nested = format!("{content}<external-data field=\"y\">内</external-data>後");
+        assert_eq!(
+            parse_context_from_content(&nested).text,
+            format!("{content}内後")
+        );
+    }
 
     #[test]
     fn plain_text_is_unchanged() {

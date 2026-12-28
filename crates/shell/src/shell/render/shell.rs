@@ -28,6 +28,8 @@ impl ChroShell {
             || self.automations.deleting.is_some()
             || self.remote_hosts.dialog.is_some()
             || self.remote_hosts.removing.is_some()
+            || self.issues.picker_open()
+            || self.issues.dialog_open()
             || self.resident.stop_confirm
             || self.resident.quit_confirm.is_some()
             || [
@@ -44,6 +46,8 @@ impl ChroShell {
                 "automation-delete",
                 "remote-host-dialog",
                 "remote-host-remove",
+                "issue-picker",
+                "account-dialog",
                 "backend-stop",
                 "backend-quit",
             ]
@@ -595,6 +599,18 @@ impl Render for ChroShell {
                     self.settings_state.settings_modal_open.then_some(()),
                     DIALOG_DURATION,
                     |()| self.settings_modal(cx),
+                ))
+                .children(self.surfaces.render(
+                    "issue-picker",
+                    self.issues.picker_open().then_some(()),
+                    DIALOG_DURATION,
+                    |()| self.issue_picker(window, cx),
+                ))
+                .children(self.surfaces.render(
+                    "account-dialog",
+                    self.issues.dialog_open().then_some(()),
+                    DIALOG_DURATION,
+                    |()| self.account_dialog(cx),
                 ))
                 .children(self.surfaces.render_overlay(
                     "sidebar-customize",

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use backend_protocol::{Automation, AutomationRun, TaskId};
+use backend_protocol::{Automation, AutomationOrigin, AutomationRun, AutomationSettings, TaskId};
 use chrono::{DateTime, Utc};
 use ui_core::i18n::TranslationKey as T;
 
@@ -11,6 +11,7 @@ use super::format::{
     outcome_label, outcome_tone, relative_run_time, run_day_label, schedule_label, FormatContext,
     OutcomeTone,
 };
+use super::intake::{intake_status_label, localized, trigger_summary, IntakeTone};
 
 /// The automations tab's groups, as indices into the list.
 pub(crate) struct AutomationGroups {
@@ -136,10 +137,16 @@ pub(crate) fn automation_row_state(automation: &Automation) -> AutomationRowStat
     }
 }
 
-/// The row's "next" column: when it runs next, that it is paused, or, once
-/// completed, when it ran.
+/// Whether an automation waits for an event rather than a time.
+pub(crate) fn is_external(settings: Option<&AutomationSettings>) -> bool {
+    settings.is_some_and(|settings| !settings.trigger.is_schedule())
+}
+
+/// The row's "next" column: when it runs next, that it is waiting for its
+/// event, that it is paused, or, once completed, when it ran.
 pub(crate) fn automation_next_label(
     automation: &Automation,
+    settings: Option<&AutomationSettings>,
     now: DateTime<Utc>,
     context: &FormatContext,
 ) -> String {
@@ -153,21 +160,39 @@ pub(crate) fn automation_next_label(
     if !automation.enabled {
         return context.t(T::AutomationPaused);
     }
+    if is_external(settings) {
+        return localized(context.locale, "待機中", "Listening").to_owned();
+    }
     automation
         .next_run_at
         .map(|next| relative_run_time(next, now, context))
         .unwrap_or_default()
 }
 
-/// The row's last-result column: "報告あり · 今日".
+/// The row's last-result column: "報告あり · 今日", or what became of an
+/// external request ("承認待ち · 4分前", a safety limit) when that is what
+/// the owner needs to see. `origin` is the last run's.
 pub(crate) fn automation_last_result(
     automation: &Automation,
+    origin: Option<&AutomationOrigin>,
     now: DateTime<Utc>,
     context: &FormatContext,
 ) -> Option<(OutcomeTone, String)> {
     let run = automation.last_run.as_ref()?;
-    let label = outcome_label(&run.outcome, context.locale);
-    let tone = outcome_tone(&run.outcome);
+    let (tone, label) = match origin.and_then(|o| intake_status_label(o.status, context.locale)) {
+        Some((tone, label)) => (
+            match tone {
+                IntakeTone::Attention => OutcomeTone::Attention,
+                IntakeTone::Stopped => OutcomeTone::Failed,
+                IntakeTone::Quiet => OutcomeTone::Quiet,
+            },
+            label,
+        ),
+        None => (
+            outcome_tone(&run.outcome),
+            outcome_label(&run.outcome, context.locale),
+        ),
+    };
     // A completed row already shows when it ran in the next column.
     if automation.completed {
         return Some((tone, label.to_owned()));
@@ -176,19 +201,27 @@ pub(crate) fn automation_last_result(
     Some((tone, format!("{label} · {day}")))
 }
 
-/// The row's second line: schedule, where it runs, which agent, and what is
-/// not the default (a precheck, a fresh session every run).
+/// The row's second line: its schedule or what event it listens for, where
+/// it runs, which agent, and what is not the default (a precheck, a fresh
+/// session every run).
 pub(crate) fn automation_subtitle(
     automation: &Automation,
+    settings: Option<&AutomationSettings>,
     context: &FormatContext,
     project: &str,
     agent: &str,
 ) -> String {
+    let trigger = settings.and_then(|settings| trigger_summary(&settings.trigger, context.locale));
+    let external = trigger.is_some();
     let mut parts = vec![
-        schedule_label(&automation.schedule, context),
+        trigger.unwrap_or_else(|| schedule_label(&automation.schedule, context)),
         project.to_owned(),
         agent.to_owned(),
     ];
+    if external {
+        parts.retain(|part| !part.is_empty());
+        return parts.join(" · ");
+    }
     if automation.precheck_command.is_some() {
         parts.push(context.t(T::AutomationPrecheck));
     }
@@ -202,9 +235,20 @@ pub(crate) fn automation_subtitle(
 /// The session header chip: "平日 9:00 · 次回 月 9:00", paused, or done.
 pub(crate) fn schedule_chip_label(
     automation: &Automation,
+    settings: Option<&AutomationSettings>,
     now: DateTime<Utc>,
     context: &FormatContext,
 ) -> String {
+    // An event's automation has no next run: its chip names the event.
+    if let Some(summary) =
+        settings.and_then(|settings| trigger_summary(&settings.trigger, context.locale))
+    {
+        return if automation.enabled {
+            summary
+        } else {
+            context.t_with(T::AutomationChipPaused, &[("schedule", &summary)])
+        };
+    }
     let schedule = schedule_label(&automation.schedule, context);
     if automation.completed {
         return context.t_with(T::AutomationChipCompleted, &[("schedule", &schedule)]);
@@ -428,24 +472,30 @@ pub(crate) mod tests {
     #[test]
     fn the_next_column_shows_the_next_run_paused_or_when_it_ran() {
         assert_eq!(
-            automation_next_label(&automation(), now(), &ja()),
+            automation_next_label(&automation(), None, now(), &ja()),
             "明日 9:00"
         );
         let mut paused = automation();
         paused.enabled = false;
         paused.next_run_at = None;
-        assert_eq!(automation_next_label(&paused, now(), &ja()), "一時停止中");
+        assert_eq!(
+            automation_next_label(&paused, None, now(), &ja()),
+            "一時停止中"
+        );
         let mut done = automation();
         done.completed = true;
         done.next_run_at = None;
         done.last_run.as_mut().unwrap().started_at = Some(at("2026-11-27T09:00:00Z"));
-        assert_eq!(automation_next_label(&done, now(), &ja()), "11/27 18:00");
+        assert_eq!(
+            automation_next_label(&done, None, now(), &ja()),
+            "11/27 18:00"
+        );
     }
 
     #[test]
     fn the_last_result_carries_its_day_except_once_completed() {
         assert_eq!(
-            automation_last_result(&automation(), now(), &ja()),
+            automation_last_result(&automation(), None, now(), &ja()),
             Some((OutcomeTone::Reported, "報告あり · 今日".into()))
         );
         let mut skipped = automation();
@@ -454,24 +504,98 @@ pub(crate) mod tests {
         run.started_at = None;
         run.scheduled_for = at("2026-11-17T00:00:00Z");
         assert_eq!(
-            automation_last_result(&skipped, now(), &ja()),
-            Some((OutcomeTone::Quiet, "とばした · 11/17".into()))
+            automation_last_result(&skipped, None, now(), &ja()),
+            Some((OutcomeTone::Quiet, "スキップ · 11/17".into()))
         );
         let mut done = automation();
         done.completed = true;
         assert_eq!(
-            automation_last_result(&done, now(), &ja()),
+            automation_last_result(&done, None, now(), &ja()),
             Some((OutcomeTone::Reported, "報告あり".into()))
         );
         let mut never = automation();
         never.last_run = None;
-        assert_eq!(automation_last_result(&never, now(), &ja()), None);
+        assert_eq!(automation_last_result(&never, None, now(), &ja()), None);
+    }
+
+    fn slack_settings() -> AutomationSettings {
+        AutomationSettings {
+            trigger: AutomationTrigger::SlackMention {
+                workspace: "T1".into(),
+                channel: "eng-requests".into(),
+                mention: Some("@chro".into()),
+                continue_thread: true,
+            },
+            safety: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_external_row_listens_and_names_its_event() {
+        let settings = slack_settings();
+        let mut listening = automation();
+        listening.precheck_command = Some("git fetch -q".into());
+        assert_eq!(
+            automation_next_label(&listening, Some(&settings), now(), &ja()),
+            "待機中"
+        );
+        assert_eq!(
+            automation_subtitle(&listening, Some(&settings), &ja(), "chro", "Claude Code"),
+            "Slack · #eng-requests で @chro · chro · Claude Code",
+            "schedule-only details stay off an event's line"
+        );
+        listening.enabled = false;
+        assert_eq!(
+            automation_next_label(&listening, Some(&settings), now(), &ja()),
+            "一時停止中"
+        );
+        assert!(
+            schedule_chip_label(&listening, Some(&settings), now(), &ja())
+                .starts_with("Slack · #eng-requests で @chro")
+        );
+        listening.enabled = true;
+        listening.next_run_at = None;
+        assert_eq!(
+            schedule_chip_label(&listening, Some(&settings), now(), &ja()),
+            "Slack · #eng-requests で @chro",
+            "an event's chip names the event, not an inert schedule"
+        );
+    }
+
+    #[test]
+    fn a_held_sender_or_a_limit_reads_over_the_outcome() {
+        let origin = |status| AutomationOrigin {
+            trigger: slack_settings().trigger,
+            author: "U1".into(),
+            channel: "eng-requests".into(),
+            thread_url: String::new(),
+            max_minutes: 30,
+            max_turns: 40,
+            require_approval_for_external_writes: true,
+            status,
+        };
+        let held = origin(backend_protocol::IntakeStatus::AccessPending);
+        assert_eq!(
+            automation_last_result(&automation(), Some(&held), now(), &ja()),
+            Some((OutcomeTone::Attention, "承認待ち · 今日".into()))
+        );
+        let stopped = origin(backend_protocol::IntakeStatus::TurnLimit);
+        assert_eq!(
+            automation_last_result(&automation(), Some(&stopped), now(), &ja())
+                .map(|(tone, _)| tone),
+            Some(OutcomeTone::Failed)
+        );
+        let admitted = origin(backend_protocol::IntakeStatus::Admitted);
+        assert_eq!(
+            automation_last_result(&automation(), Some(&admitted), now(), &ja()),
+            Some((OutcomeTone::Reported, "報告あり · 今日".into()))
+        );
     }
 
     #[test]
     fn the_subtitle_adds_what_differs_from_the_defaults() {
         assert_eq!(
-            automation_subtitle(&automation(), &ja(), "chro-orig", "Codex"),
+            automation_subtitle(&automation(), None, &ja(), "chro-orig", "Codex"),
             "平日 9:00 · chro-orig · Codex"
         );
         let mut custom = automation();
@@ -481,7 +605,7 @@ pub(crate) mod tests {
         custom.precheck_command = Some("git fetch -q".into());
         custom.reuse_session = false;
         assert_eq!(
-            automation_subtitle(&custom, &ja(), "chro-orig", "Codex"),
+            automation_subtitle(&custom, None, &ja(), "chro-orig", "Codex"),
             "毎日 2:00 · chro-orig · Codex · 実行前チェック · 毎回新しいセッション"
         );
     }
@@ -489,14 +613,14 @@ pub(crate) mod tests {
     #[test]
     fn the_chip_reads_the_schedule_with_the_next_run_paused_or_done() {
         assert_eq!(
-            schedule_chip_label(&automation(), now(), &ja()),
+            schedule_chip_label(&automation(), None, now(), &ja()),
             "平日 9:00 · 次回 明日 9:00"
         );
         let mut paused = automation();
         paused.enabled = false;
         paused.next_run_at = None;
         assert_eq!(
-            schedule_chip_label(&paused, now(), &ja()),
+            schedule_chip_label(&paused, None, now(), &ja()),
             "平日 9:00 · 一時停止中"
         );
         let mut done = automation();
@@ -505,7 +629,10 @@ pub(crate) mod tests {
         };
         done.completed = true;
         done.next_run_at = None;
-        assert_eq!(schedule_chip_label(&done, now(), &ja()), "1 回だけ · 完了");
+        assert_eq!(
+            schedule_chip_label(&done, None, now(), &ja()),
+            "1 回だけ · 完了"
+        );
     }
 
     #[test]

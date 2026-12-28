@@ -1,7 +1,7 @@
 //! The session header: Back, the title over its project's name, and one
 //! capsule with the artifacts, the right panel and the rest (find, past
 //! messages, rename, icon); and the find bar over the conversation.
-use super::{find, relations, FindState, SessionScreen};
+use super::{find, relations, FindState, Row, SessionScreen};
 use crate::screens::connecting::connecting_label;
 use crate::screens::dock::{self, DockContext};
 use crate::screens::sessions::sheets::SessionIconSheet;
@@ -345,7 +345,13 @@ impl SessionScreen {
             self.reveal_pending = false;
             return;
         };
-        let Some(row) = self.rows.iter().position(|r| r.key() == active.entry_id) else {
+        let active = active.clone();
+        let Some(row) = self
+            .rows
+            .iter()
+            .position(|r| r.key() == active.entry_id)
+            .or_else(|| self.unfold_steps_holding(&active.entry_id))
+        else {
             return;
         };
         let viewport = self.list.viewport_bounds().size.height;
@@ -371,6 +377,21 @@ impl SessionScreen {
             item_ix: row,
             offset_in_item: offset,
         });
+    }
+
+    /// Opens the timeline a finished turn folded `entry_id` into, the way the
+    /// reader would to see it, and returns its row.
+    fn unfold_steps_holding(&mut self, entry_id: &str) -> Option<usize> {
+        let (row, id) = self.rows.iter().enumerate().find_map(|(row, r)| match r {
+            Row::Steps { steps, .. } if steps.entries.iter().any(|e| e.id == entry_id) => {
+                Some((row, steps.id.clone()))
+            }
+            _ => None,
+        })?;
+        if self.memory.steps_open.insert(id, true) != Some(true) {
+            self.list.remeasure_items(row..row + 1);
+        }
+        Some(row)
     }
 
     /// `.findbar` (conversation-find-bar.tsx).

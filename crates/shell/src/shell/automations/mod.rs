@@ -1,17 +1,24 @@
-//! Scheduled automations in the shell: the automations tab, the create/edit
-//! dialog, the session header's schedule chip, the conversation's run
-//! dividers, and the rules that keep quiet runs out of the inbox.
+//! Automations in the shell: the automations tab, the create/edit dialog
+//! (a schedule or an external event as the trigger), the session header's
+//! schedule chip, the conversation's run dividers and origin lines, holding
+//! and releasing a sender's request, and the rules that keep quiet runs out
+//! of the inbox.
 //!
 //! The list is the server's word: it is fetched once, again whenever a
-//! session's run starts or ends, and after every change made here.
+//! session's run starts or ends, and after every change made here. So are
+//! the Slack workspaces and webhook signing keys event triggers name: they
+//! are fetched when Settings › Connections or the dialog first needs them,
+//! and again after every change.
 
 mod chip;
 mod conversation;
 mod dialog;
 mod panel;
+mod trigger_icon;
 
 pub(super) use conversation::{AutomationTimelineRow, AutomationTimelineRows};
 pub(super) use dialog::AutomationDialog;
+pub(in crate::shell) use trigger_icon::trigger_icon;
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,7 +31,8 @@ use super::*;
 use crate::automations::format::FormatContext;
 use crate::automations::read::automations_to_mark_read;
 use crate::automations::store::{
-    AutomationsState, QuietCheck, REFRESH_DEBOUNCE, SETTLE_ATTEMPTS, SETTLE_RETRY,
+    AutomationsState, Connector, ConnectorCredentials, QuietCheck, REFRESH_DEBOUNCE,
+    SETTLE_ATTEMPTS, SETTLE_RETRY,
 };
 use crate::automations::timeline::session_timeline_runs;
 use crate::task_notifications::TaskNotification;
@@ -76,6 +84,10 @@ pub(super) struct AutomationsUi {
     /// The tab's rows and scroll position, derived again only when the
     /// list's revision moves. Rendering derives on a miss, hence the cell.
     tab_list: RefCell<Option<panel::AutomationTabList>>,
+    /// Saved Slack workspaces and webhook signing keys.
+    pub(super) connectors: ConnectorCredentials,
+    /// A draw asked for the first fetch, which is about to start.
+    connectors_scheduled: Cell<bool>,
 }
 
 /// How long a read mark the server refused waits before it is sent again.
@@ -140,7 +152,7 @@ impl ChroShell {
             self.automations.store.refresh_gate().finish();
             return;
         };
-        let request = async move { backend.automations().await };
+        let request = crate::automations::client::list(backend);
         cx.spawn(async move |shell, cx| {
             let result = request.await.map_err(|error| format!("{error:#}"));
             let _ = shell.update(cx, |shell, cx| {
@@ -330,12 +342,16 @@ impl ChroShell {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let patch = UpdateAutomationRequest {
-            enabled: Some(enabled),
-            ..Default::default()
+        let patch = backend_protocol::AutomationPatch {
+            changes: UpdateAutomationRequest {
+                enabled: Some(enabled),
+                ..Default::default()
+            },
+            trigger: None,
+            safety: None,
         };
         self.automation_request(
-            move |client| async move { client.update_automation(id, &patch).await.map(drop) },
+            move |client| crate::automations::client::update(client, id, patch),
             |shell, result, cx| {
                 if let Err(error) = result {
                     shell.report_automation_failure(&error, cx);
@@ -343,6 +359,39 @@ impl ChroShell {
             },
             cx,
         );
+    }
+
+    /// Admit or turn down the request an automation holds for the owner's
+    /// approval: its last run, while that run is held.
+    pub(super) fn decide_automation_access(
+        &mut self,
+        id: AutomationId,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.pending_automation_access(id) else {
+            return;
+        };
+        self.automation_request(
+            move |client| crate::automations::client::decide_access(client, id, run, approve),
+            move |shell, result, cx| match result {
+                Ok(run) => {
+                    shell.automations.store.record_runs(vec![run]);
+                }
+                Err(error) => shell.report_automation_failure(&error, cx),
+            },
+            cx,
+        );
+    }
+
+    /// The run of `id` held for the owner's approval, if its last run is.
+    pub(super) fn pending_automation_access(&self, id: AutomationId) -> Option<AutomationRunId> {
+        let run = self.automations.store.automation(id)?.last_run.as_ref()?;
+        self.automations
+            .store
+            .origin(run.id)
+            .is_some_and(|origin| origin.status == backend_protocol::IntakeStatus::AccessPending)
+            .then_some(run.id)
     }
 
     pub(super) fn delete_automation(&mut self, id: AutomationId, cx: &mut Context<Self>) {
@@ -451,14 +500,15 @@ impl ChroShell {
             self.automations.runs_reload.insert(id);
             return;
         }
-        let request = async move { backend.automation(id).await };
+        let request = crate::automations::client::detail(backend, id);
         cx.spawn(async move |shell, cx| {
             let result = request.await;
             let _ = shell.update(cx, |shell, cx| {
                 shell.automations.runs_loading.remove(&id);
                 match result {
                     Ok(detail) => {
-                        shell.automations.runs.insert(id, detail.runs);
+                        let runs = shell.automations.store.record_runs(detail.runs);
+                        shell.automations.runs.insert(id, runs);
                     }
                     failure => {
                         tracing::warn!(target: "automations", ?failure, "runs failed to load");
@@ -539,5 +589,86 @@ impl ChroShell {
                 cx.notify();
             }
         }
+    }
+}
+
+// -- Connector credentials ----------------------------------------------------
+
+impl ChroShell {
+    /// Fetch the saved workspaces and keys once, the first time a surface
+    /// showing them draws.
+    pub(super) fn ensure_automation_connectors(&self, cx: &mut Context<Self>) {
+        if self.automations.connectors.loaded()
+            || self.automations.connectors_scheduled.replace(true)
+        {
+            return;
+        }
+        let shell = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |shell, cx| shell.refresh_automation_connectors(cx));
+        });
+    }
+
+    /// Fetch both lists now; a fetch in flight runs once more after it.
+    pub(super) fn refresh_automation_connectors(&mut self, cx: &mut Context<Self>) {
+        if self.automations.connectors.refresh_gate().begin() {
+            self.fetch_automation_connectors(cx);
+        }
+    }
+
+    fn fetch_automation_connectors(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend() else {
+            // The next draw asks again.
+            self.automations.connectors.refresh_gate().finish();
+            self.automations.connectors_scheduled.set(false);
+            return;
+        };
+        let slack = crate::automations::client::slack_connections(backend.clone());
+        let keys = crate::automations::client::webhook_keys(backend);
+        cx.spawn(async move |shell, cx| {
+            let (slack, keys) = futures::join!(slack, keys);
+            let reason = |error: anyhow::Error| {
+                let error = format!("{error:#}");
+                tracing::warn!(target: "automations", %error, "connector list failed");
+                error
+            };
+            let (slack, keys) = (slack.map_err(reason), keys.map_err(reason));
+            let _ = shell.update(cx, |shell, cx| {
+                shell.automations.connectors.apply(slack, keys);
+                if shell.automations.connectors.refresh_gate().finish() {
+                    shell.fetch_automation_connectors(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Forget a saved workspace or key, then fetch both lists again.
+    pub(super) fn remove_automation_connector(
+        &mut self,
+        connector: Connector,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend() else {
+            return;
+        };
+        if !self.automations.connectors.begin_removal(connector.clone()) {
+            return;
+        }
+        cx.notify();
+        let request = crate::automations::client::delete_connector(backend, connector.clone());
+        cx.spawn(async move |shell, cx| {
+            let result = request.await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.automations.connectors.finish_removal(&connector);
+                if let Err(error) = result {
+                    shell.report_automation_failure(&format!("{error:#}"), cx);
+                }
+                shell.refresh_automation_connectors(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

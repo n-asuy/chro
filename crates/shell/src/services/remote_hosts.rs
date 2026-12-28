@@ -2,15 +2,17 @@
 //! added or edited key travels inside its request only until it is sent.
 use super::*;
 use backend_protocol::{
-    AddRemoteHost, RemoteHost, RemoteHostId, RemoteHostStatus, RemoteTurnConnection,
-    UpdateRemoteHost,
+    AddRemoteHostRequest, RemoteHostDetails, RemoteHostId, RemoteHostProbe, RemoteTurnConnection,
+    SshHostCandidate, UpdateRemoteHostRequest,
 };
 
 #[derive(Clone, Debug)]
 pub enum RemoteHostOperation {
     List,
-    Add(AddRemoteHost),
-    Update(RemoteHostId, UpdateRemoteHost),
+    /// The `~/.ssh/config` aliases no SSH host uses yet.
+    SshCandidates,
+    Add(AddRemoteHostRequest),
+    Update(RemoteHostId, UpdateRemoteHostRequest),
     Remove(RemoteHostId),
     Check(RemoteHostId),
     /// Whether a running turn on a host still has the host's event stream.
@@ -26,10 +28,11 @@ pub struct RemoteHostRequest {
 }
 
 pub enum RemoteHostAnswer {
-    Hosts(Vec<RemoteHost>),
-    Saved(RemoteHost),
+    Hosts(Vec<RemoteHostDetails>),
+    SshCandidates(Vec<SshHostCandidate>),
+    Saved(RemoteHostDetails),
     Removed,
-    Status(RemoteHostStatus),
+    Probe(RemoteHostProbe),
     Turn(Option<RemoteTurnConnection>),
     Reconnected,
 }
@@ -58,6 +61,12 @@ impl SharedApiState {
     pub fn take_remote_host_results(&self) -> Vec<RemoteHostResult> {
         std::mem::take(&mut self.inner.lock().unwrap().remote_hosts.results)
     }
+
+    /// The requests queued for the backend, taken before they are sent.
+    #[cfg(test)]
+    pub fn take_remote_host_requests(&self) -> Vec<RemoteHostRequest> {
+        std::mem::take(&mut self.inner.lock().unwrap().remote_hosts.pending)
+    }
 }
 
 async fn execute(
@@ -65,19 +74,22 @@ async fn execute(
     operation: &RemoteHostOperation,
 ) -> anyhow::Result<RemoteHostAnswer> {
     Ok(match operation {
-        RemoteHostOperation::List => RemoteHostAnswer::Hosts(client.remote_hosts().await?),
-        RemoteHostOperation::Add(host) => {
-            RemoteHostAnswer::Saved(client.add_remote_host(host).await?)
+        RemoteHostOperation::List => RemoteHostAnswer::Hosts(client.remote_host_details().await?),
+        RemoteHostOperation::SshCandidates => {
+            RemoteHostAnswer::SshCandidates(client.ssh_host_candidates().await?)
         }
-        RemoteHostOperation::Update(id, update) => {
-            RemoteHostAnswer::Saved(client.update_remote_host(*id, update).await?)
+        RemoteHostOperation::Add(request) => {
+            RemoteHostAnswer::Saved(client.register_remote_host(request).await?)
+        }
+        RemoteHostOperation::Update(id, request) => {
+            RemoteHostAnswer::Saved(client.configure_remote_host(*id, request).await?)
         }
         RemoteHostOperation::Remove(id) => {
             client.remove_remote_host(*id).await?;
             RemoteHostAnswer::Removed
         }
         RemoteHostOperation::Check(id) => {
-            RemoteHostAnswer::Status(client.check_remote_host(*id).await?)
+            RemoteHostAnswer::Probe(client.probe_remote_host(*id).await?)
         }
         RemoteHostOperation::Turn(_, run) => {
             RemoteHostAnswer::Turn(client.remote_turn_connection(*run).await?)
@@ -203,6 +215,67 @@ mod tests {
     }
 
     #[::tokio::test]
+    async fn ssh_candidates_hosts_and_probes_read_their_routes() {
+        let _drivers = crate::services::rt::testing::install_tokio();
+        let id = "00000000-0000-0000-0000-000000000009";
+        let (client, server) = fake(vec![
+            (
+                "GET /rpc/remote-hosts?source=ssh_config ",
+                200,
+                r#"[{"alias":"spark"},{"alias":"alice-work"}]"#,
+            ),
+            (
+                "GET /rpc/remote-hosts ",
+                200,
+                r#"[{"id":"00000000-0000-0000-0000-000000000009","name":"spark","base_url":"spark","protocol":"ssh","enabled":true,"status":"connected","agent":"claude","remote_dir":"~/work","environment":{"os":"Linux","arch":"aarch64","git":true,"claude":true,"codex":false,"python3":true}}]"#,
+            ),
+            (
+                "POST /rpc/remote-hosts/00000000-0000-0000-0000-000000000009/check ",
+                200,
+                r#"{"status":"connected","environment":{"os":"Linux","arch":"aarch64","git":true,"claude":true,"codex":false,"python3":true}}"#,
+            ),
+        ])
+        .await;
+        let RemoteHostAnswer::SshCandidates(candidates) =
+            execute(&client, &RemoteHostOperation::SshCandidates)
+                .await
+                .unwrap()
+        else {
+            panic!("candidates");
+        };
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.alias.as_str())
+                .collect::<Vec<_>>(),
+            ["spark", "alice-work"]
+        );
+        let RemoteHostAnswer::Hosts(hosts) =
+            execute(&client, &RemoteHostOperation::List).await.unwrap()
+        else {
+            panic!("hosts");
+        };
+        assert_eq!(
+            hosts[0].host.protocol,
+            backend_protocol::RemoteHostProtocol::Ssh
+        );
+        let ssh = hosts[0].ssh.as_ref().unwrap();
+        assert_eq!(ssh.agent, backend_protocol::SshAgent::Claude);
+        assert_eq!(ssh.remote_dir.as_deref(), Some("~/work"));
+        assert_eq!(hosts[0].environment.as_ref().unwrap().os, "Linux");
+        let RemoteHostAnswer::Probe(probe) =
+            execute(&client, &RemoteHostOperation::Check(id.parse().unwrap()))
+                .await
+                .unwrap()
+        else {
+            panic!("probe");
+        };
+        assert_eq!(probe.status, backend_protocol::RemoteHostStatus::Connected);
+        assert_eq!(probe.environment.unwrap().arch, "aarch64");
+        server.await.unwrap();
+    }
+
+    #[::tokio::test]
     async fn a_refused_key_reports_the_servers_reason() {
         let _drivers = crate::services::rt::testing::install_tokio();
         let (client, server) = fake(vec![(
@@ -213,10 +286,14 @@ mod tests {
         .await;
         let error = execute(
             &client,
-            &RemoteHostOperation::Add(backend_protocol::AddRemoteHost {
-                name: "build-01".into(),
-                base_url: "http://127.0.0.1:9".into(),
-                key: "fixture-key".into(),
+            &RemoteHostOperation::Add(backend_protocol::AddRemoteHostRequest {
+                host: backend_protocol::AddRemoteHost {
+                    name: "build-01".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    key: "fixture-key".into(),
+                },
+                protocol: backend_protocol::RemoteHostProtocol::HermesApi,
+                ssh: Default::default(),
             }),
         )
         .await

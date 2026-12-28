@@ -9,7 +9,7 @@
 //! itself is stored as `(row, segment, byte)` coordinates that survive
 //! re-renders, scrolling, and streaming updates to unrelated rows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -17,8 +17,8 @@ use std::rc::Rc;
 use ::workspace::TabId;
 use gpui::prelude::*;
 use gpui::{
-    canvas, AnyElement, App, Bounds, ClipboardItem, Context, HighlightStyle, MouseDownEvent,
-    Pixels, Point, SharedString, StyledText, TextLayout,
+    canvas, div, px, AnyElement, App, Bounds, ClipboardItem, Context, HighlightStyle,
+    MouseDownEvent, Pixels, Point, SharedString, StyledText, TextLayout,
 };
 use render_gpui::LineTextHit;
 
@@ -145,7 +145,14 @@ impl ConversationSelection {
     }
 }
 
+struct PendingSegment {
+    key: SegmentKey,
+    layout: TextLayout,
+    cell: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+}
+
 struct PaintedSegment {
+    cell: Option<Bounds<Pixels>>,
     layout: TextLayout,
     frame: u64,
 }
@@ -160,6 +167,22 @@ pub(in crate::shell) enum SegmentJoin {
     NewLine,
     /// Continues the previous segment's line, one space along.
     SameLine,
+    TableRow,
+    TableCell,
+}
+
+impl SegmentJoin {
+    fn separator(self) -> char {
+        match self {
+            Self::NewLine | Self::TableRow => '\n',
+            Self::SameLine => ' ',
+            Self::TableCell => '\t',
+        }
+    }
+
+    fn is_table(self) -> bool {
+        matches!(self, Self::TableRow | Self::TableCell)
+    }
 }
 
 struct Segment {
@@ -190,7 +213,7 @@ enum PaintLayer {
 struct RowCursor {
     row: usize,
     next_segment: usize,
-    pending: Vec<(SegmentKey, TextLayout)>,
+    pending: Vec<PendingSegment>,
 }
 
 pub(in crate::shell) type SharedSelectionRegistry = Rc<RefCell<SelectionRegistry>>;
@@ -247,7 +270,11 @@ impl SelectionRegistry {
             segment: cursor.next_segment,
         };
         cursor.next_segment += 1;
-        cursor.pending.push((key, layout));
+        cursor.pending.push(PendingSegment {
+            key,
+            layout,
+            cell: None,
+        });
         match self.texts.get_mut(&key) {
             Some(segment) => {
                 if segment.text.as_ref() != text {
@@ -266,6 +293,53 @@ impl SelectionRegistry {
             }
         }
         Some(key)
+    }
+
+    /// Attach the cell's full prepaint bounds to its inline pieces. The row
+    /// probe snapshots them with the layouts, in the same frame and layer.
+    pub(super) fn table_cell_probe(
+        &mut self,
+        first: SegmentKey,
+        column: usize,
+    ) -> Option<AnyElement> {
+        let join = if column == 0 {
+            SegmentJoin::TableRow
+        } else {
+            SegmentJoin::TableCell
+        };
+        // Even an empty or image-only cell needs a caret and a TSV field.
+        let empty = (self.next_key()? == first).then(|| {
+            let text = StyledText::new("");
+            self.claim("", join, text.layout().clone());
+            text
+        });
+        let cursor = self.cursor.as_mut()?;
+        let cell = Rc::new(Cell::new(None));
+        for pending in cursor
+            .pending
+            .iter_mut()
+            .rev()
+            .take_while(|item| item.key >= first)
+        {
+            pending.cell = Some(cell.clone());
+            self.texts.get_mut(&pending.key)?.join = if pending.key == first {
+                join
+            } else {
+                SegmentJoin::SameLine
+            };
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .children(empty)
+                .child(
+                    canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Finish the row and return the probe element that records its painted
@@ -309,7 +383,7 @@ impl SelectionRegistry {
 
     fn probe(
         registry: &SharedSelectionRegistry,
-        pending: Vec<(SegmentKey, TextLayout)>,
+        pending: Vec<PendingSegment>,
         layer: PaintLayer,
     ) -> Option<AnyElement> {
         if pending.is_empty() {
@@ -329,9 +403,9 @@ impl SelectionRegistry {
         )
     }
 
-    fn record_painted(&mut self, layouts: Vec<(SegmentKey, TextLayout)>, layer: PaintLayer) {
+    fn record_painted(&mut self, layouts: Vec<PendingSegment>, layer: PaintLayer) {
         let frame = self.frame;
-        for (key, layout) in layouts {
+        for PendingSegment { key, layout, cell } in layouts {
             // The painted glyphs are the copy source of record; the render-time
             // text is only a fallback for rows that never reached the screen.
             let painted_text = layout.text();
@@ -352,7 +426,14 @@ impl SelectionRegistry {
                 PaintLayer::Transcript => &mut self.painted,
                 PaintLayer::PinnedHeader => &mut self.pinned_painted,
             };
-            painted.insert(key, PaintedSegment { layout, frame });
+            painted.insert(
+                key,
+                PaintedSegment {
+                    layout,
+                    frame,
+                    cell: cell.and_then(|cell| cell.get()),
+                },
+            );
         }
     }
 
@@ -389,28 +470,35 @@ impl SelectionRegistry {
     }
 
     fn painted_layouts(&self) -> impl Iterator<Item = (SegmentKey, &TextLayout)> {
-        Self::current(&self.painted, self.frame)
+        Self::current(&self.painted, self.frame).map(|(key, painted)| (key, &painted.layout))
     }
 
     fn current(
         painted: &BTreeMap<SegmentKey, PaintedSegment>,
         frame: u64,
-    ) -> impl Iterator<Item = (SegmentKey, &TextLayout)> {
+    ) -> impl Iterator<Item = (SegmentKey, &PaintedSegment)> {
         painted
             .iter()
             .filter(move |(_, painted)| painted.frame == frame)
-            .map(|(key, painted)| (*key, &painted.layout))
+            .map(|(key, painted)| (*key, painted))
     }
 
     /// The layouts a pointer at `position` can land on: the pinned copy's
     /// while it is over the pinned header, the transcript's everywhere else.
-    fn layouts_at(&self, position: Point<Pixels>) -> Vec<(SegmentKey, &TextLayout)> {
-        match self.sticky_row_at(position) {
+    fn layouts_at(&self, position: Point<Pixels>) -> Vec<(SegmentKey, &PaintedSegment)> {
+        let mut layouts: Vec<_> = match self.sticky_row_at(position) {
             Some(row) => Self::current(&self.pinned_painted, self.frame)
                 .filter(|(key, _)| key.row == row)
                 .collect(),
-            None => self.painted_layouts().collect(),
+            None => Self::current(&self.painted, self.frame).collect(),
+        };
+        if let Some(cell) = layouts
+            .iter()
+            .find_map(|(_, painted)| painted.cell.filter(|bounds| bounds.contains(&position)))
+        {
+            layouts.retain(|(_, painted)| painted.cell == Some(cell));
         }
+        layouts
     }
 
     /// Window bounds and byte length of every segment painted this frame.
@@ -423,22 +511,11 @@ impl SelectionRegistry {
     }
 
     pub(in crate::shell) fn all_text(&self) -> String {
-        let mut text = String::new();
-        let mut previous_row = None;
-        for (key, segment) in &self.texts {
-            if !text.is_empty() {
-                text.push_str(if previous_row != Some(key.row) {
-                    "\n\n"
-                } else if segment.join == SegmentJoin::SameLine {
-                    " "
-                } else {
-                    "\n"
-                });
-            }
-            text.push_str(&segment.text);
-            previous_row = Some(key.row);
-        }
-        text
+        join_segments(
+            self.texts
+                .iter()
+                .map(|(key, segment)| (key.row, segment.text.as_ref(), segment.join)),
+        )
     }
 
     /// Map a window position to the nearest text position among the segments
@@ -447,13 +524,24 @@ impl SelectionRegistry {
     /// drag past the viewport edge needs.
     pub(in crate::shell) fn resolve(&self, position: Point<Pixels>) -> Option<TextPosition> {
         let mut best: Option<(Candidate, TextPosition)> = None;
-        for (key, layout) in self.layouts_at(position) {
+        for (key, painted) in self.layouts_at(position) {
+            let layout = &painted.layout;
             let bounds = layout.bounds();
             let candidate = Candidate::rank(bounds, position);
             if best.as_ref().is_some_and(|(rank, _)| *rank <= candidate) {
                 continue;
             }
-            let byte = if candidate.vertical == Pixels::ZERO {
+            let byte = if layout.len() == 0 {
+                0
+            } else if painted.cell.is_some_and(|cell| cell.contains(&position)) {
+                let mut hit = position;
+                hit.y = hit
+                    .y
+                    .clamp(bounds.top(), (bounds.bottom() - px(0.5)).max(bounds.top()));
+                match layout.closest_index_for_position(hit) {
+                    Ok(index) | Err(index) => index,
+                }
+            } else if candidate.vertical == Pixels::ZERO {
                 match layout.index_for_position(position) {
                     Ok(index) | Err(index) => index,
                 }
@@ -478,40 +566,24 @@ impl SelectionRegistry {
         self.texts.get(&key).map_or(0, |segment| segment.text.len())
     }
 
-    /// Text between two positions in reading order. Segments join by how they
-    /// were painted: beside each other with a space, stacked with a newline;
-    /// rows join with a blank line, mirroring the projection used by Select
-    /// All.
+    /// Slice the two ends at character boundaries before joining the selected fields.
     pub(in crate::shell) fn text_between(&self, start: TextPosition, end: TextPosition) -> String {
-        let mut out = String::new();
-        let mut previous_row = None;
-        for (key, segment) in self.texts.range(start.key()..=end.key()) {
+        let segments = self.texts.range(start.key()..=end.key());
+        join_segments(segments.filter_map(|(key, segment)| {
             let text = segment.text.as_ref();
-            let from = if *key == start.key() { start.byte } else { 0 };
+            let from = if *key == start.key() {
+                floor_char_boundary(text, start.byte)
+            } else {
+                0
+            };
             let to = if *key == end.key() {
-                end.byte
+                floor_char_boundary(text, end.byte)
             } else {
                 text.len()
             };
-            let from = floor_char_boundary(text, from.min(text.len()));
-            let to = floor_char_boundary(text, to.min(text.len()));
-            if from >= to {
-                continue;
-            }
-            match previous_row {
-                None => {}
-                Some(row) if row == key.row => {
-                    out.push(match segment.join {
-                        SegmentJoin::SameLine => ' ',
-                        SegmentJoin::NewLine => '\n',
-                    });
-                }
-                Some(_) => out.push_str("\n\n"),
-            }
-            out.push_str(&text[from..to]);
-            previous_row = Some(key.row);
-        }
-        out
+            // A zero-width endpoint in a nonempty segment is outside the selection.
+            (from < to || text.is_empty()).then(|| (key.row, &text[from..to], segment.join))
+        }))
     }
 }
 
@@ -533,15 +605,28 @@ pub(in crate::shell) fn selection_after_context_click(
 /// [`SelectionRegistry::text_between`] joins them, so the Select All
 /// projection and a pointer selection over the same row agree.
 pub(in crate::shell) fn join_row_segments(segments: &[(String, SegmentJoin)]) -> String {
+    join_segments(
+        segments
+            .iter()
+            .map(|(text, join)| (0, text.as_str(), *join)),
+    )
+}
+
+fn join_segments<'a>(segments: impl Iterator<Item = (usize, &'a str, SegmentJoin)>) -> String {
     let mut out = String::new();
-    for (text, join) in segments.iter().filter(|(text, _)| !text.is_empty()) {
-        if !out.is_empty() {
-            out.push(match join {
-                SegmentJoin::SameLine => ' ',
-                SegmentJoin::NewLine => '\n',
-            });
+    let mut previous_row = None;
+    for (row, text, join) in segments {
+        // Empty table fields still occupy a column, even at the start of a row.
+        if text.is_empty() && !join.is_table() {
+            continue;
+        }
+        match previous_row {
+            None => {}
+            Some(previous) if previous == row => out.push(join.separator()),
+            Some(_) => out.push_str("\n\n"),
         }
         out.push_str(text);
+        previous_row = Some(row);
     }
     out
 }
@@ -802,16 +887,32 @@ impl ChroShell {
                         },
                     }
                 }
-                count if count >= 3 => ConversationSelection::Range {
-                    anchor: TextPosition {
-                        byte: 0,
-                        ..position
-                    },
-                    head: TextPosition {
-                        byte: registry.segment_len(key),
-                        ..position
-                    },
-                },
+                count if count >= 3 => {
+                    // Inline images can split one cell into multiple text runs.
+                    let layouts = registry.layouts_at(event.position);
+                    let (first, last) = match layouts.as_slice() {
+                        [(first, painted), .., (last, _)]
+                            if painted
+                                .cell
+                                .is_some_and(|cell| cell.contains(&event.position)) =>
+                        {
+                            (*first, *last)
+                        }
+                        _ => (key, key),
+                    };
+                    ConversationSelection::Range {
+                        anchor: TextPosition {
+                            byte: 0,
+                            segment: first.segment,
+                            ..position
+                        },
+                        head: TextPosition {
+                            byte: registry.segment_len(last),
+                            segment: last.segment,
+                            ..position
+                        },
+                    }
+                }
                 _ => ConversationSelection::collapsed(position),
             }
         };
@@ -986,6 +1087,204 @@ mod tests {
     }
 
     #[test]
+    fn table_copy_preserves_empty_fields_and_omits_outer_separators() {
+        use SegmentJoin::{TableCell, TableRow};
+        let cells = [
+            ("", TableRow),
+            ("@932bmchk", TableCell),
+            ("", TableCell),
+            ("反映済み設定", TableRow),
+            ("", TableCell),
+            ("URL", TableCell),
+        ];
+        let mut registry = SelectionRegistry::default();
+        registry.begin_row(0);
+        for (text, join) in cells {
+            registry.claim(text, join, TextLayout::default());
+        }
+        let expected = "\t@932bmchk\t\n反映済み設定\t\tURL";
+        assert_eq!(registry.all_text(), expected);
+        assert_eq!(registry.text_between(at(0, 0, 0), at(0, 5, 3)), expected);
+        assert_eq!(
+            join_row_segments(&cells.map(|(text, join)| (text.into(), join))),
+            expected
+        );
+        assert_eq!(registry.text_between(at(0, 1, 1), at(0, 1, 4)), "932");
+        assert_eq!(registry.text_between(at(0, 3, 0), at(0, 3, 6)), "反映");
+    }
+
+    #[gpui::test]
+    fn markdown_table_pointer_selection_and_link_click(cx: &mut gpui::TestAppContext) {
+        use crate::shell::host::ManualClock;
+        use crate::shell::test_host::{open_fixture_project, open_window_with_surfaces};
+        use gpui::{point, MouseButton::Left};
+
+        let url = "https://lin.ee/uJnaQjG";
+        let wrapped = "A long description that wraps over several lines and keeps the neighbouring cells tall enough for a drag below their text.";
+        let content = format!(
+            "| ID | Link | Notes |\n| --- | --- | --- |\n| `@932bmchk` | [`{url}`]({url}) | {wrapped} |\n| Next | | Done |"
+        );
+        // Mount the read-only surface directly. Opening a local .md file
+        // normally gives the native editor first refusal.
+        struct Preview {
+            shell: gpui::Entity<ChroShell>,
+            tab: TabId,
+            content: String,
+        }
+        impl Render for Preview {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.shell.update(cx, |shell, cx| {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, _, cx| {
+                            shell.extend_text_selection(event.position, cx);
+                        }))
+                        .on_mouse_up(
+                            Left,
+                            cx.listener(|shell, _, _, cx| {
+                                shell.finish_text_selection(cx);
+                            }),
+                        )
+                        .child(shell.standalone_markdown_surface(
+                            self.tab,
+                            "table-preview",
+                            &self.content,
+                            Default::default(),
+                            cx,
+                        ))
+                })
+            }
+        }
+        let (shell, mut cx, _host) = open_window_with_surfaces(Rc::new(ManualClock::new()), cx);
+        open_fixture_project(&shell, &mut cx);
+        let tab = cx.update(|window, cx| {
+            let tab = shell.read(cx).active_surface_tab().unwrap().id;
+            window.replace_root(cx, |_, _| Preview {
+                shell: shell.clone(),
+                tab,
+                content,
+            });
+            window.draw(cx).clear(cx);
+            tab
+        });
+        cx.run_until_parked();
+        let registry = cx.update(|_, cx| shell.read(cx).conversation_views.selection_registry(tab));
+        let cell = |i| {
+            let registry = registry.borrow();
+            let painted = &registry.painted[&key(0, i)];
+            (painted.cell.unwrap(), painted.layout.clone())
+        };
+        let (id, code) = cell(3);
+        let (link, address) = cell(4);
+        let (_, notes) = cell(5);
+        assert!(notes.bounds().size.height >= code.bounds().size.height * 2.0);
+        assert_eq!(address.bounds().size.height, code.bounds().size.height);
+        assert_eq!(
+            registry.borrow().resolve(cell(7).0.center()),
+            Some(at(0, 7, 0))
+        );
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let shell = shell.read(cx);
+                assert_eq!(shell.conversation_views.selection_drag, None);
+                assert_eq!(shell.active_surface_tab().unwrap().id, tab);
+                shell.conversation_selected_text(tab, cx)
+            })
+        };
+        let drag = |cx: &mut gpui::VisualTestContext, from, to| {
+            cx.simulate_mouse_down(from, Left, Default::default());
+            cx.simulate_mouse_move(to, Left, Default::default());
+            cx.simulate_mouse_up(to, Left, Default::default());
+            selected(cx)
+        };
+        let x = |byte| code.position_for_index(byte).unwrap().x;
+        for y in [id.top() + px(3.0), id.bottom() - px(3.0)] {
+            assert_eq!(drag(&mut cx, point(x(1), y), point(x(4), y)), "932");
+            assert_eq!(
+                drag(
+                    &mut cx,
+                    point(id.right() - px(2.0), y),
+                    point(id.left() + px(2.0), y)
+                ),
+                "@932bmchk"
+            );
+        }
+        for (click_count, expected) in [(2, "932bmchk"), (3, "@932bmchk")] {
+            let position = point(x(3), id.bottom() - px(4.0));
+            cx.simulate_event(MouseDownEvent {
+                position,
+                button: Left,
+                click_count,
+                ..Default::default()
+            });
+            cx.simulate_mouse_up(position, Left, Default::default());
+            assert_eq!(selected(&mut cx), expected);
+        }
+        let start = point(id.left() + px(3.0), id.top() + px(3.0));
+        assert_eq!(
+            drag(
+                &mut cx,
+                start,
+                point(link.right() - px(3.0), link.bottom() - px(3.0))
+            ),
+            format!("@932bmchk\t{url}")
+        );
+        let end = cell(8).0;
+        assert_eq!(
+            drag(
+                &mut cx,
+                start,
+                point(end.right() - px(3.0), end.bottom() - px(3.0))
+            ),
+            format!("@932bmchk\t{url}\t{wrapped}\nNext\t\tDone")
+        );
+        let on_url = |byte| address.position_for_index(byte).unwrap() + point(px(0.0), px(6.0));
+        assert_eq!(drag(&mut cx, on_url(8), on_url(14)), "lin.ee");
+        cx.simulate_click(on_url(10), Default::default());
+        cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            assert_ne!(shell.active_surface_tab().unwrap().id, tab);
+            assert_eq!(shell.conversation_views.selection_drag, None);
+        });
+    }
+
+    #[test]
+    fn table_cell_hits_follow_the_painted_layer_frame_and_row() {
+        use gpui::point;
+
+        let mut registry = SelectionRegistry::default();
+        registry.begin_frame();
+        let bounds = Bounds::from_corners(point(px(0.0), px(0.0)), point(px(80.0), px(40.0)));
+        let frame = registry.frame;
+        let painted = |cell| PaintedSegment {
+            cell,
+            layout: TextLayout::default(),
+            frame,
+        };
+        registry.painted.insert(key(1, 0), painted(None));
+        registry.painted.insert(key(2, 0), painted(Some(bounds)));
+        registry.painted.insert(key(2, 1), painted(Some(bounds)));
+        registry.pinned_painted.insert(key(1, 0), painted(None));
+        let hits = |registry: &SelectionRegistry| {
+            registry
+                .layouts_at(bounds.center())
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(&registry), [key(2, 0), key(2, 1)]);
+        registry.set_sticky_header(1, bounds);
+        assert_eq!(hits(&registry), [key(1, 0)]);
+        registry.invalidate_rows(2..3);
+        assert_eq!(registry.painted_layouts().count(), 1);
+        registry.painted.insert(key(2, 0), painted(Some(bounds)));
+        registry.begin_frame();
+        assert!(hits(&registry).is_empty());
+    }
+
+    #[test]
     fn header_probe_keeps_prefix_segment_ordinals_and_copy_text() {
         let registry = Rc::new(RefCell::new(SelectionRegistry::default()));
         registry.borrow_mut().begin_row(0);
@@ -1012,6 +1311,7 @@ mod tests {
         registry.begin_frame();
         let frame = registry.frame;
         let painted = || PaintedSegment {
+            cell: None,
             layout: TextLayout::default(),
             frame,
         };

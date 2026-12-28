@@ -20,7 +20,18 @@ pub use model::PrivacyPane;
 #[cfg(target_os = "macos")]
 pub fn open(pane: PrivacyPane, cx: &mut gpui::App) -> bool {
     cx.open_url(pane.url());
-    mac::follow(pane, cx)
+    mac::follow(pane, model::Watch::default(), cx)
+}
+
+/// Follow Settings only if the user opens it from the system prompt.
+#[cfg(target_os = "macos")]
+pub fn after_prompt(pane: PrivacyPane, cx: &mut gpui::App) {
+    mac::follow(pane, model::Watch::after_prompt(), cx);
+}
+
+#[cfg(target_os = "macos")]
+pub fn dismiss(cx: &mut gpui::App) {
+    mac::dismiss(cx);
 }
 
 #[cfg(target_os = "macos")]
@@ -30,14 +41,14 @@ mod native;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::time::Duration;
-
-    use crate::host::capture::ScreenCapture;
+    use std::time::{Duration, Instant};
 
     use gpui::{
         point, px, size, App, AppContext, Bounds, Context, Entity, Global, Task,
         WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
     };
+
+    use objc2_app_kit::NSWorkspace;
 
     use super::card::GuideCard;
     use super::model::{guide_frame, PrivacyPane, Rect, Step, Watch};
@@ -48,11 +59,17 @@ mod mac {
     /// How often permission status is rechecked while the guide is open.
     const PERMISSION_POLL: Duration = Duration::from_secs(1);
 
-    pub fn follow(pane: PrivacyPane, cx: &mut App) -> bool {
+    pub fn dismiss(cx: &mut App) {
+        if let Some(global) = cx.try_global::<GlobalGuide>() {
+            global.0.clone().update(cx, |guide, cx| guide.end(cx));
+        }
+    }
+
+    pub fn follow(pane: PrivacyPane, watch: Watch, cx: &mut App) -> bool {
         if guide_native::app_bundle().is_none() {
             return false;
         }
-        guide(cx).update(cx, |guide, cx| guide.start(pane, cx));
+        guide(cx).update(cx, |guide, cx| guide.start(pane, watch, cx));
         true
     }
 
@@ -90,30 +107,35 @@ mod mac {
             self.pane
         }
 
-        fn start(&mut self, pane: PrivacyPane, cx: &mut Context<Self>) {
+        fn start(&mut self, pane: PrivacyPane, mut watch: Watch, cx: &mut Context<Self>) {
             self.pane = Some(pane);
             cx.notify();
-            let mut watch = Watch::default();
-            // A pending system prompt must not suspend tracking the settings
-            // window. Keep at most one permission query in flight.
+            // Listing shareable content can itself open a TCC prompt. Only
+            // the silent preflight is safe to repeat while following Settings.
             self.permission = Some(cx.spawn(async move |guide, cx| loop {
                 cx.background_executor().timer(PERMISSION_POLL).await;
-                let granted = match ScreenCapture::probe().await {
-                    Ok(()) => true,
-                    Err(ui_core::host::HostError::Unsupported) => {
-                        pane.granted(speech_to_text::privacy::access(pane.privacy()))
-                    }
-                    Err(_) => false,
-                };
-                if granted {
+                if pane.granted(speech_to_text::privacy::access(pane.privacy())) {
                     let _ = guide.update(cx, |guide, cx| guide.end(cx));
                     break;
                 }
             }));
+            let mut last = Instant::now();
             self.poll = Some(cx.spawn(async move |guide, cx| loop {
                 cx.background_executor().timer(POLL).await;
-                let observation = cx.background_spawn(async { guide_native::observe() }).await;
-                let step = watch.step(observation, POLL.as_millis() as u64);
+                let mut observation = cx.background_spawn(async { guide_native::observe() }).await;
+                // With only a floating bar, Settings can own the first ordinary
+                // window even while Chro (or another panel) is still active.
+                if observation.settings_window.is_some()
+                    && !NSWorkspace::sharedWorkspace()
+                        .frontmostApplication()
+                        .and_then(|app| app.bundleIdentifier())
+                        .is_some_and(|id| id.to_string() == "com.apple.systempreferences")
+                {
+                    observation.settings_window = None;
+                }
+                let now = Instant::now();
+                let step = watch.step(observation, (now - last).as_millis() as u64);
+                last = now;
                 if guide.update(cx, |guide, cx| guide.apply(step, cx)).is_err() || step == Step::End
                 {
                     break;

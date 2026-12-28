@@ -7,7 +7,6 @@ use serde_json::Value;
 pub(super) struct Step {
     pub key: String,
     pub action: String,
-    pub target: String,
     pub title: String,
     pub url: String,
     pub profile: String,
@@ -226,12 +225,6 @@ impl Step {
                                 if action == "screenshot" {
                                     step.set_image(arg)
                                 }
-                                if matches!(
-                                    action,
-                                    "click" | "hover" | "fill" | "type" | "select" | "check"
-                                ) {
-                                    step.target = arg.into()
-                                }
                             }
                             break;
                         }
@@ -299,15 +292,6 @@ impl Step {
     pub(super) fn host(&self) -> &str {
         let page = self.page();
         page.split('/').next().unwrap_or(page)
-    }
-
-    /// The element a step acted on, or else the page it was on.
-    pub(super) fn subject(&self) -> &str {
-        if self.target.is_empty() {
-            self.page()
-        } else {
-            &self.target
-        }
     }
 
     fn set_url(&mut self, s: &str) {
@@ -408,11 +392,6 @@ impl Step {
                 .as_u64()
                 .and_then(|p| p.try_into().ok())
                 .or_else(|| p.as_str()?.parse().ok())
-        }
-        if let Some(s) = field(v, &["target", "element", "selector", "ref"])
-            .or_else(|| field(&v["target"], &["label", "name", "selector"]))
-        {
-            self.target = s.into()
         }
         if let Some(s) = field(
             v,

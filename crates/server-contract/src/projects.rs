@@ -311,3 +311,92 @@ impl AssetQuery {
         matches!(self.preview_bridge.as_deref(), Some("1") | Some("true"))
     }
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueProvider {
+    Github,
+    Linear,
+    Jira,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectIssue {
+    pub provider: IssueProvider,
+    pub id: String,
+    pub display_key: String,
+    pub title: String,
+    pub body_preview: String,
+    pub url: String,
+    pub state: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub assigned_to_me: bool,
+    pub repository_or_team: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// GET /rpc/projects/:project_id/issues
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProjectIssuesQuery {
+    pub provider: Option<IssueProvider>,
+    pub q: Option<String>,
+    /// When true, return only issues assigned to the signed-in account.
+    pub assigned_to_me: bool,
+    /// Applied after merging and sorting. Defaults to 30, capped at 100.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectIssuesResponse {
+    pub issues: Vec<ProjectIssue>,
+    /// One status for each requested provider, including failed lookups.
+    pub providers: Vec<IssueAccountStatus>,
+}
+
+/// Path parameters for GET, PUT and DELETE /rpc/issue-accounts/:provider.
+/// GitHub is read-only here. Its credentials belong to gh.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueAccountRequest {
+    pub provider: IssueProvider,
+}
+
+/// PUT body. Jira requires both site_url and email. Never include these
+/// credentials in a response or diagnostic.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaveIssueAccountRequest {
+    pub token: String,
+    pub site_url: Option<String>,
+    pub email: Option<String>,
+}
+
+impl std::fmt::Debug for SaveIssueAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveIssueAccountRequest([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueAccountStatus {
+    pub provider: IssueProvider,
+    pub connected: bool,
+    pub account_label: Option<String>,
+}
+
+#[cfg(test)]
+mod issue_tests {
+    use super::*;
+
+    #[test]
+    fn issue_query_defaults_and_account_secrets_are_private() {
+        let query: ProjectIssuesQuery = serde_json::from_str(r#"{"provider":"github"}"#).unwrap();
+        assert_eq!(query.provider, Some(IssueProvider::Github));
+        assert!(!query.assigned_to_me);
+        let body: SaveIssueAccountRequest = serde_json::from_str(
+            r#"{"token":"private-key","site_url":"https://org.atlassian.net","email":"me@example.org"}"#,
+        ).unwrap();
+        assert_eq!(format!("{body:?}"), "SaveIssueAccountRequest([redacted])");
+    }
+}

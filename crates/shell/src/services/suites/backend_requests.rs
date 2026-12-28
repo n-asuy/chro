@@ -631,6 +631,32 @@ fn remote_host_requests_match_the_native_client() {
         ));
         same_wire!(|c| c.remove_remote_host(host()));
         same_wire!(|c| c.check_remote_host(host()));
+        same_wire!(|c| c.remote_host_details());
+        same_wire!(|c| c.ssh_host_candidates());
+        same_wire!(
+            |c| c.register_remote_host(&backend_protocol::AddRemoteHostRequest {
+                host: backend_protocol::AddRemoteHost {
+                    name: "spark".into(),
+                    base_url: "spark".into(),
+                    key: String::new(),
+                },
+                protocol: backend_protocol::RemoteHostProtocol::Ssh,
+                ssh: backend_protocol::SshOptions {
+                    agent: backend_protocol::SshAgent::Claude,
+                    remote_dir: Some("~/work".into()),
+                    identity_file: None,
+                },
+            })
+        );
+        same_wire!(|c| c.configure_remote_host(
+            host(),
+            &backend_protocol::UpdateRemoteHostRequest {
+                agent: Some(backend_protocol::SshAgent::Codex),
+                remote_dir: Some(String::new()),
+                ..Default::default()
+            }
+        ));
+        same_wire!(|c| c.probe_remote_host(host()));
         same_wire!(|c| c.remote_turn_connection(run()));
         same_wire!(|c| c.reconnect_remote_turn(run()));
     });

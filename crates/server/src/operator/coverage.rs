@@ -78,6 +78,26 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ),
     (
         "routes/rpc/automations.rs",
+        "/automation-slack-connections",
+        Excluded("only the person manages automation connector credentials"),
+    ),
+    (
+        "routes/rpc/automations.rs",
+        "/automation-slack-connections/:workspace",
+        Excluded("only the person manages automation connector credentials"),
+    ),
+    (
+        "routes/rpc/automations.rs",
+        "/automation-webhook-keys",
+        Excluded("only the person manages automation connector credentials"),
+    ),
+    (
+        "routes/rpc/automations.rs",
+        "/automation-webhook-keys/:key_id",
+        Excluded("only the person manages automation connector credentials"),
+    ),
+    (
+        "routes/rpc/automations.rs",
         "/automations",
         Operator(routes::AUTOMATION_CREATE.template),
     ),
@@ -437,6 +457,16 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
         Operator(routes::PROJECT_ENSURE.template),
     ),
     ("routes/rpc/projects.rs", "/projects/general", Internal),
+    (
+        "routes/rpc/projects.rs",
+        "/projects/:project_id/issues",
+        Excluded("the issue picker reads the person's external accounts"),
+    ),
+    (
+        "routes/rpc/projects.rs",
+        "/issue-accounts/:provider",
+        Excluded("only the person manages issue tracker credentials"),
+    ),
     (
         "routes/rpc/projects.rs",
         "/projects/:project_id",

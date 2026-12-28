@@ -1,18 +1,20 @@
 //! How an automation's runs divide the conversation of the session they ran
-//! in: a divider before each run, runs with nothing to say folded into one
-//! row (unfolded while searching), and a row for a run that failed before it
-//! could start a turn.
+//! in: a divider before each run, a quiet line naming where a run an
+//! external event started came from, runs with nothing to say folded into
+//! one row (unfolded while searching), and a row for a run that failed
+//! before it could start a turn.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use backend_protocol::{AutomationRun, AutomationRunId, ConversationGroup};
+use backend_protocol::{AutomationOrigin, AutomationRun, AutomationRunId, ConversationGroup};
 
 use super::super::conversation::{RichConversationRow, RichConversationRowKind};
 use super::super::*;
 use crate::automations::format::{
     quiet_runs_label, run_divider_label, run_range_label, FormatContext,
 };
+use crate::automations::intake::{origin_line, origin_link, TriggerKind};
 use crate::automations::timeline::{arrange_timeline, TimelineBlock, TimelineTurn};
 
 /// Everything the conversation needs to place a session's automation runs.
@@ -20,6 +22,8 @@ pub(in crate::shell) struct AutomationTimelineRows {
     pub(in crate::shell) context: FormatContext,
     /// This session's runs, oldest first.
     runs: Vec<AutomationRun>,
+    /// Where each of those runs an external event started came from.
+    origins: HashMap<AutomationRunId, AutomationOrigin>,
     watched: HashSet<AutomationRunId>,
     unfolded: HashSet<String>,
     /// Show the runs the timeline would fold, so a search reaches them.
@@ -31,6 +35,13 @@ pub(in crate::shell) struct AutomationTimelineRows {
 /// A row an automation's runs add to the conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum AutomationTimelineRow {
+    /// Above a run an external event started: where it came from, and the
+    /// thread to open when there is one.
+    Origin {
+        kind: TriggerKind,
+        text: String,
+        link: Option<OriginLink>,
+    },
     /// The line above a run: when it was due and how it went.
     Divider { label: String },
     /// A run that failed before it could ask the agent anything.
@@ -45,6 +56,13 @@ pub(in crate::shell) enum AutomationTimelineRow {
     },
 }
 
+/// The link after an origin line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct OriginLink {
+    pub(in crate::shell) label: &'static str,
+    pub(in crate::shell) url: String,
+}
+
 impl ChroShell {
     /// The timeline of the session a tab shows, once its runs are loaded.
     pub(in crate::shell) fn conversation_timeline(
@@ -56,6 +74,13 @@ impl ChroShell {
         let unfold_all = self.conversation_views.find_open(tab_id);
         let watched = self.automations.watched.clone();
         let unfolded = self.automations.unfolded.clone();
+        let origins: HashMap<AutomationRunId, AutomationOrigin> = runs
+            .iter()
+            .filter_map(|run| {
+                let origin = self.automations.store.origin(run.id)?;
+                Some((run.id, origin.clone()))
+            })
+            .collect();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
             automation.id,
@@ -74,6 +99,7 @@ impl ChroShell {
         Some(AutomationTimelineRows {
             context,
             runs,
+            origins,
             watched,
             unfolded,
             unfold_all,
@@ -125,6 +151,25 @@ impl ChroShell {
                     turns,
                 } => {
                     if let Some(run) = &run {
+                        if let Some(origin) = timeline.origins.get(&run.id) {
+                            let text = origin_line(origin, context.locale);
+                            let link =
+                                origin_link(origin, context.locale).map(|label| OriginLink {
+                                    label,
+                                    url: origin.thread_url.clone(),
+                                });
+                            rows.push(row(
+                                format!("run-origin:{}", run.id),
+                                AutomationTimelineRow::Origin {
+                                    kind: TriggerKind::of(&origin.trigger)
+                                        .unwrap_or(TriggerKind::Webhook),
+                                    text: text.clone(),
+                                    link,
+                                },
+                                text,
+                                0.0,
+                            ));
+                        }
                         rows.push(divider(run));
                     }
                     for index in turns {
@@ -208,6 +253,39 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
+            AutomationTimelineRow::Origin { kind, text, link } => {
+                let mut line = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .pt(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(super::trigger_icon(*kind, 13.0))
+                    .child(div().min_w_0().child(text.clone()));
+                if let Some(link) = link {
+                    let url = link.url.clone();
+                    line = line.child("·").child(
+                        div()
+                            .id(SharedString::from(format!("run-origin-link-{url}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .cursor_pointer()
+                            .text_color(p::blue())
+                            .hover(|style| style.underline())
+                            .on_click(cx.surface_listener(move |shell, _event, _window, cx| {
+                                shell.open_external_url(&url, cx)
+                            }))
+                            .child(link.label)
+                            .child(icon("external-link", 11.0, p::blue())),
+                    );
+                }
+                line.into_any_element()
+            }
             AutomationTimelineRow::Divider { label } => run_divider(label.clone()),
             AutomationTimelineRow::Failed { label } => div()
                 .py(px(6.0))

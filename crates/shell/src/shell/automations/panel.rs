@@ -1,14 +1,17 @@
 //! The automations tab: every automation across projects, scheduled ones
-//! (paused included) above completed one-offs. A row opens the session it
-//! runs in; its menu runs, pauses, edits or deletes it. Also the left panel's
-//! automations row and the delete confirmation.
+//! and those waiting for an event (paused included) above completed
+//! one-offs. A row opens the session it runs in; its menu runs, pauses,
+//! edits or deletes it, copies a webhook's path, and for a sender's request
+//! held for approval admits or declines it. Also the left panel's automations row and the delete
+//! confirmation.
 
-use backend_protocol::{Automation, AutomationId, ExecutorProfileId};
+use backend_protocol::{Automation, AutomationId, AutomationSettings, ExecutorProfileId};
 
 use gpui::{Div, Rgba, Stateful};
 
 use super::super::*;
 use crate::automations::format::OutcomeTone;
+use crate::automations::intake::{localized, webhook_path, TriggerKind};
 use crate::automations::list::{
     automation_last_result, automation_list_entries, automation_next_label, automation_row_state,
     automation_session_id, automation_subtitle, AutomationListEntry, AutomationRowState,
@@ -16,6 +19,10 @@ use crate::automations::list::{
 
 const ROW_MENU_WIDTH: f32 = 176.0;
 const ROW_MENU_HEIGHT: f32 = 150.0;
+/// The two decisions a held request adds above the menu's actions.
+const ROW_MENU_ACCESS_HEIGHT: f32 = 70.0;
+/// A webhook's menu adds copying its path.
+const ROW_MENU_ITEM_HEIGHT: f32 = 28.0;
 /// The tab's reading column.
 const PANEL_MAX_WIDTH: f32 = 720.0;
 const PANEL_PADDING_Y: f32 = 22.0;
@@ -228,8 +235,11 @@ impl ChroShell {
                 .child(self.text(label))
                 .into_any_element(),
             AutomationListEntry::Automation(index) => {
-                match self.automations.store.automations().get(index) {
-                    Some(automation) => self.automation_row(automation, cx),
+                let store = &self.automations.store;
+                match store.automations().get(index) {
+                    Some(automation) => {
+                        self.automation_row(automation, store.settings_at(index), cx)
+                    }
                     None => div().into_any_element(),
                 }
             }
@@ -293,7 +303,12 @@ impl ChroShell {
             })
     }
 
-    fn automation_row(&self, automation: &Automation, cx: &mut Context<Self>) -> AnyElement {
+    fn automation_row(
+        &self,
+        automation: &Automation,
+        settings: Option<&AutomationSettings>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let now = self.utc_now();
         let context = self.automation_context(&automation.timezone);
         let state = automation_row_state(automation);
@@ -303,18 +318,29 @@ impl ChroShell {
             .row_menu
             .is_some_and(|(open, _)| open == id);
         let dim = state != AutomationRowState::Scheduled;
+        let kind = settings
+            .and_then(|settings| TriggerKind::of(&settings.trigger))
+            .unwrap_or(TriggerKind::Schedule);
         let leading = match state {
-            AutomationRowState::Paused => icon("pause", 14.0, p::muted()),
-            AutomationRowState::Completed => icon("calendar-check", 14.0, p::muted()),
-            AutomationRowState::Scheduled => icon("calendar-check", 14.0, p::quiet_text()),
+            AutomationRowState::Paused => icon("pause", 14.0, p::muted()).into_any_element(),
+            AutomationRowState::Completed => {
+                icon("calendar-check", 14.0, p::muted()).into_any_element()
+            }
+            AutomationRowState::Scheduled => super::trigger_icon(kind, 14.0),
         };
         let subtitle = automation_subtitle(
             automation,
+            settings,
             &context,
             &self.automation_project_label(automation, cx),
             &self.automation_agent_label(automation.executor_profile.as_ref()),
         );
-        let result = match automation_last_result(automation, now, &context) {
+        let origin = automation
+            .last_run
+            .as_ref()
+            .and_then(|run| self.automations.store.origin(run.id));
+        let held = self.pending_automation_access(id).is_some();
+        let result = match automation_last_result(automation, origin, now, &context) {
             Some((tone, label)) => div()
                 .flex()
                 .min_w_0()
@@ -348,9 +374,18 @@ impl ChroShell {
             .text_size(px(13.0))
             .when(menu_open, |row| row.bg(p::hover()))
             .hover(|style| style.bg(p::hover()))
-            .on_click(cx.surface_listener(move |shell, _event, window, cx| {
-                shell.open_automation_row(id, window, cx)
-            }))
+            .on_click(
+                cx.surface_listener(move |shell, event: &ClickEvent, window, cx| {
+                    // A held request has no session yet: its row asks for the
+                    // decision instead.
+                    if held {
+                        shell.automations.row_menu = Some((id, event.position()));
+                        cx.notify();
+                    } else {
+                        shell.open_automation_row(id, window, cx)
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.surface_listener(move |shell, event: &MouseDownEvent, _window, cx| {
@@ -389,17 +424,17 @@ impl ChroShell {
             )
             .child(
                 div()
-                    .w(px(150.0))
+                    .w(px(112.0))
                     .flex_none()
                     .min_w_0()
                     .ellipsize()
                     .text_size(px(12.5))
                     .text_color(if dim { p::muted() } else { p::icon_fg() })
-                    .child(automation_next_label(automation, now, &context)),
+                    .child(automation_next_label(automation, settings, now, &context)),
             )
             .child(
                 div()
-                    .w(px(140.0))
+                    .w(px(178.0))
                     .flex_none()
                     .min_w_0()
                     .text_size(px(12.5))
@@ -445,6 +480,10 @@ impl ChroShell {
         };
         let completed = automation.completed;
         let enabled = automation.enabled;
+        let held = self.pending_automation_access(id).is_some();
+        let webhook = self.automations.store.settings(id).is_some_and(|settings| {
+            TriggerKind::of(&settings.trigger) == Some(TriggerKind::Webhook)
+        });
         let viewport = window.viewport_size();
         let placement = place_pointer_overlay(
             f32::from(viewport.width),
@@ -452,8 +491,11 @@ impl ChroShell {
             f32::from(position.x),
             f32::from(position.y),
             ROW_MENU_WIDTH,
-            ROW_MENU_HEIGHT,
+            ROW_MENU_HEIGHT
+                + if held { ROW_MENU_ACCESS_HEIGHT } else { 0.0 }
+                + if webhook { ROW_MENU_ITEM_HEIGHT } else { 0.0 },
         );
+        let locale = self.locale();
         let mut menu = div()
             .id("automation-row-menu")
             .occlude()
@@ -472,18 +514,50 @@ impl ChroShell {
             .on_mouse_down_out(cx.surface_listener(|shell, _event, _window, cx| {
                 shell.automations.row_menu = None;
                 cx.notify();
-            }))
-            .child(automation_menu_item(
-                "automation-menu-run",
-                "play",
-                self.text(T::AutomationRunNow),
-                !completed,
-                false,
-                cx.surface_listener(move |shell, _event, _window, cx| {
-                    shell.automations.row_menu = None;
-                    shell.run_automation_now(id, cx);
-                }),
-            ));
+            }));
+        if held {
+            menu = menu
+                .child(automation_menu_item(
+                    "automation-menu-access-approve",
+                    "circle-check",
+                    localized(locale, "承認して実行", "Approve and run"),
+                    true,
+                    false,
+                    cx.surface_listener(move |shell, _event, _window, cx| {
+                        shell.automations.row_menu = None;
+                        shell.decide_automation_access(id, true, cx);
+                    }),
+                ))
+                .child(automation_menu_item(
+                    "automation-menu-access-decline",
+                    "circle-x",
+                    localized(locale, "却下", "Decline"),
+                    true,
+                    false,
+                    cx.surface_listener(move |shell, _event, _window, cx| {
+                        shell.automations.row_menu = None;
+                        shell.decide_automation_access(id, false, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .mx(px(4.0))
+                        .my(px(4.0))
+                        .h(px(1.0))
+                        .bg(p::card_border()),
+                );
+        }
+        menu = menu.child(automation_menu_item(
+            "automation-menu-run",
+            "play",
+            self.text(T::AutomationRunNow),
+            !completed,
+            false,
+            cx.surface_listener(move |shell, _event, _window, cx| {
+                shell.automations.row_menu = None;
+                shell.run_automation_now(id, cx);
+            }),
+        ));
         if !completed {
             menu = menu.child(automation_menu_item(
                 "automation-menu-pause",
@@ -501,7 +575,7 @@ impl ChroShell {
                 }),
             ));
         }
-        menu.child(automation_menu_item(
+        menu = menu.child(automation_menu_item(
             "automation-menu-edit",
             "pencil",
             self.text(T::AutomationEdit),
@@ -511,8 +585,21 @@ impl ChroShell {
                 shell.automations.row_menu = None;
                 shell.open_automation_edit(id, window, cx);
             }),
-        ))
-        .child(
+        ));
+        if webhook {
+            menu = menu.child(automation_menu_item(
+                "automation-menu-copy-webhook-path",
+                "copy",
+                localized(locale, "Webhook パスをコピー", "Copy webhook path"),
+                true,
+                false,
+                cx.surface_listener(move |shell, _event, _window, cx| {
+                    shell.automations.row_menu = None;
+                    shell.copy_automation_webhook_path(id, cx);
+                }),
+            ));
+        }
+        menu.child(
             div()
                 .mx(px(4.0))
                 .my(px(4.0))
@@ -537,6 +624,22 @@ impl ChroShell {
             PopupSide::Right
         })
         .into_any_element()
+    }
+
+    /// The path a sender delivers the webhook to, on the clipboard.
+    pub(in crate::shell) fn copy_automation_webhook_path(
+        &mut self,
+        id: AutomationId,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(webhook_path(Some(id))));
+        let copied = localized(
+            self.locale(),
+            "Webhook パスをコピーしました",
+            "Copied the webhook path",
+        );
+        self.show_toast(copied.into(), false, cx);
+        cx.notify();
     }
 
     /// Confirms deleting an automation. Its sessions are kept.
@@ -569,7 +672,7 @@ pub(in crate::shell) fn outcome_dot(tone: OutcomeTone) -> Rgba {
     match tone {
         OutcomeTone::Reported | OutcomeTone::Running => p::blue(),
         OutcomeTone::Quiet => p::muted(),
-        OutcomeTone::Failed => p::failed_marker(),
+        OutcomeTone::Failed | OutcomeTone::Attention => p::failed_marker(),
     }
 }
 
@@ -588,6 +691,7 @@ pub(in crate::shell) fn automation_menu_item(
     };
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -645,11 +749,14 @@ mod tests {
             .collect();
         cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
-                shell.automations.store.apply(AutomationList {
-                    automations,
-                    quiet_session_ids: Vec::new(),
-                    session_runs: Vec::new(),
-                });
+                shell
+                    .automations
+                    .store
+                    .apply(crate::automations::store::configured(AutomationList {
+                        automations,
+                        quiet_session_ids: Vec::new(),
+                        session_runs: Vec::new(),
+                    }));
                 shell.open_automations(cx);
             })
         });
@@ -689,11 +796,14 @@ mod tests {
         cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
                 let same = shell.automations.store.automations().to_vec();
-                shell.automations.store.apply(AutomationList {
-                    automations: same,
-                    quiet_session_ids: Vec::new(),
-                    session_runs: Vec::new(),
-                });
+                shell
+                    .automations
+                    .store
+                    .apply(crate::automations::store::configured(AutomationList {
+                        automations: same,
+                        quiet_session_ids: Vec::new(),
+                        session_runs: Vec::new(),
+                    }));
                 cx.notify();
             })
         });
@@ -703,5 +813,124 @@ mod tests {
             let tab = shell.automations.tab_list.borrow();
             assert!(Rc::ptr_eq(&tab.as_ref().unwrap().entries, &entries));
         });
+    }
+
+    /// A sender's request held for approval reads as such on its row, and
+    /// its menu leads with the two decisions.
+    #[gpui::test]
+    fn a_held_request_offers_approve_and_decline(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) =
+            crate::shell::test_host::open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        crate::shell::test_host::open_fixture_project(&shell, cx);
+        let mut list = crate::automations::store::configured(AutomationList {
+            automations: vec![automation()],
+            quiet_session_ids: Vec::new(),
+            session_runs: Vec::new(),
+        });
+        let view = &mut list.automations[0];
+        view.settings.trigger = backend_protocol::AutomationTrigger::SlackMention {
+            workspace: "T1".into(),
+            channel: "eng-requests".into(),
+            mention: Some("@chro".into()),
+            continue_thread: true,
+        };
+        view.automation.last_run.as_mut().unwrap().external =
+            Some(backend_protocol::AutomationOrigin {
+                trigger: view.settings.trigger.clone(),
+                author: "U1".into(),
+                channel: "eng-requests".into(),
+                thread_url: String::new(),
+                max_minutes: 30,
+                max_turns: 40,
+                require_approval_for_external_writes: true,
+                status: backend_protocol::IntakeStatus::AccessPending,
+            });
+        let held = view.automation.last_run.as_ref().unwrap().run.id;
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.automations.store.apply(list);
+                shell.open_automations(cx);
+                assert_eq!(shell.pending_automation_access(id(1)), Some(held));
+                shell.automations.row_menu = Some((id(1), gpui::point(px(200.0), px(200.0))));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let row: &'static str =
+            Box::leak(format!("automation-row-{}", id::<AutomationId>(1)).into_boxed_str());
+        assert!(cx.debug_bounds(row).is_some(), "the held row is drawn");
+        for item in [
+            "automation-menu-access-approve",
+            "automation-menu-access-decline",
+            "automation-menu-run",
+        ] {
+            assert!(cx.debug_bounds(item).is_some(), "{item} is in the menu");
+        }
+        let approve = cx.debug_bounds("automation-menu-access-approve").unwrap();
+        let run = cx.debug_bounds("automation-menu-run").unwrap();
+        assert!(approve.origin.y < run.origin.y, "the decisions lead");
+    }
+
+    /// A webhook's menu copies the path its sender delivers to; another
+    /// trigger's menu has no such item.
+    #[gpui::test]
+    fn a_webhook_rows_menu_copies_its_path(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) =
+            crate::shell::test_host::open_window(clock, Default::default(), cx);
+        let cx = &mut window_cx;
+        crate::shell::test_host::open_fixture_project(&shell, cx);
+        let mut list = crate::automations::store::configured(AutomationList {
+            automations: vec![automation()],
+            quiet_session_ids: Vec::new(),
+            session_runs: Vec::new(),
+        });
+        list.automations[0].settings.trigger = backend_protocol::AutomationTrigger::Webhook {
+            key_id: "hook-0123".into(),
+            payload_pointer: String::new(),
+        };
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.automations.store.apply(list);
+                shell.open_automations(cx);
+                shell.automations.row_menu = Some((id(1), gpui::point(px(200.0), px(200.0))));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx
+            .debug_bounds("automation-menu-copy-webhook-path")
+            .is_some());
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.copy_automation_webhook_path(id(1), cx)
+            })
+        });
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(
+            copied,
+            Some(format!(
+                "/rpc/automations/{}/webhook",
+                id::<AutomationId>(1)
+            ))
+        );
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let schedule = crate::automations::store::configured(AutomationList {
+                    automations: vec![automation()],
+                    quiet_session_ids: Vec::new(),
+                    session_runs: Vec::new(),
+                });
+                shell.automations.store.apply(schedule);
+                shell.automations.row_menu = Some((id(1), gpui::point(px(200.0), px(200.0))));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx
+            .debug_bounds("automation-menu-copy-webhook-path")
+            .is_none());
     }
 }

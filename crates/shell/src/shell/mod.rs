@@ -821,6 +821,7 @@ enum ComposerPopoverView {
     Skills,
     Files,
     Sessions,
+    Issues,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1104,6 +1105,7 @@ const WORKSPACE_LEADER_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GlobalWorkspaceShortcut {
     Palette,
+    Issues,
     FileSearch,
     NewChat,
     CloseTab,
@@ -1207,6 +1209,7 @@ fn match_global_workspace_shortcut(
     }
     match key.to_ascii_lowercase().as_str() {
         "k" | "p" => Some(GlobalWorkspaceShortcut::Palette),
+        "i" => Some(GlobalWorkspaceShortcut::Issues),
         "n" => Some(GlobalWorkspaceShortcut::NewChat),
         "w" => Some(GlobalWorkspaceShortcut::CloseTab),
         _ => None,
@@ -1482,6 +1485,7 @@ enum ComposerPopoverItem {
     Skill(SkillSummary),
     Session(composer::PopoverSession),
     File(ProjectSearchResult),
+    Issue(Box<crate::issues::ProjectIssue>),
 }
 
 #[derive(Clone)]
@@ -2460,6 +2464,7 @@ pub struct ChroShell {
     session_cards: session_cards::SessionCards,
     inbox_panel: session_cards::InboxPanelState,
     automations: automations::AutomationsUi,
+    issues: issues::IssuesUi,
     session_icon_picker: Option<TaskId>,
     workspace_ui: WorkspaceUiState,
     workspace_ui_writer: persistence::WorkspaceUiWriter,
@@ -2617,6 +2622,7 @@ mod file_changes;
 mod file_render_support;
 mod helpers;
 pub mod host;
+mod issues;
 mod palette;
 #[path = "palette/render.rs"]
 mod palette_render;
