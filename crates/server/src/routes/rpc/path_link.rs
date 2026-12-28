@@ -2,6 +2,7 @@
 //! link. The batch endpoint makes link rendering truthful without one request
 //! per code span.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use server_contract::{PathProbe, PathProbeBatchResponse, PathProbeRequest};
@@ -50,6 +51,100 @@ fn split_position(raw: &str) -> (&str, Option<u32>, Option<u32>) {
         Some((head, second)) => (head, Some(second), Some(first)),
         None => (head, Some(first), None),
     }
+}
+
+fn fragment_position(fragment: &str) -> Option<(&str, Option<&str>)> {
+    fn coordinate(value: &str) -> Option<(&str, Option<&str>)> {
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (line, column) = match value.split_once('C') {
+            Some((line, column)) if number(column) => (line, Some(column)),
+            _ => (value, None),
+        };
+        number(line).then_some((line, column))
+    }
+    let start = match fragment.split_once("-L") {
+        Some((start, end)) => {
+            coordinate(end)?;
+            start
+        }
+        None => fragment,
+    };
+    coordinate(start)
+}
+
+/// Normalize once before both exact and indexed lookup. Clients also send
+/// already decoded filesystem paths, so only decode escapes inside URLs.
+fn probe_input(raw: &str) -> Option<Cow<'_, str>> {
+    let raw = raw.trim();
+    let (path, position) = raw
+        .rsplit_once("#L")
+        .and_then(|(path, fragment)| fragment_position(fragment).map(|pos| (path, Some(pos))))
+        .unwrap_or((raw, None));
+    let mut path = if path
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        let (authority, rest) = path[7..].split_once('/')?;
+        if (!authority.is_empty() && !authority.eq_ignore_ascii_case("localhost"))
+            || rest.starts_with(['/', '\\'])
+            || rest.contains(['?', '#'])
+        {
+            return None;
+        }
+        let url = reqwest::Url::parse(path).ok()?;
+        let file = url
+            .to_file_path()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        if file.starts_with(['/', '\\']) && file[1..].starts_with(['/', '\\']) {
+            return None;
+        }
+        Cow::Owned(file)
+    } else {
+        let (base, line, _) = split_position(path);
+        if line.is_some()
+            && [
+                "javascript",
+                "data",
+                "file",
+                "http",
+                "https",
+                "tel",
+                "mailto",
+            ]
+            .iter()
+            .any(|scheme| base.eq_ignore_ascii_case(scheme))
+        {
+            return None;
+        }
+        if let Some((scheme, rest)) = base.split_once(':') {
+            let drive = scheme.len() == 1 && rest.starts_with(['/', '\\']);
+            if !drive
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+            {
+                return None;
+            }
+        }
+        Cow::Borrowed(path)
+    };
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some((line, column)) = position {
+        let target = path.to_mut();
+        target.push(':');
+        target.push_str(line);
+        if let Some(column) = column {
+            target.push(':');
+            target.push_str(column);
+        }
+    }
+    Some(path)
 }
 
 async fn entry_kind(path: &Path, candidates: &[String]) -> Option<EntryKind> {
@@ -195,9 +290,13 @@ async fn probe_path(
     candidates: &[String],
     name_candidates: &[String],
 ) -> Result<PathProbe, ApiError> {
-    let probed = match probe_reference(raw, candidates).await {
-        Some(probed) => Some(probed),
-        None => probe_via_name_index(primary, state, raw, name_candidates).await?,
+    let probed = if let Some(input) = probe_input(raw) {
+        match probe_reference(&input, candidates).await {
+            Some(probed) => Some(probed),
+            None => probe_via_name_index(primary, state, &input, name_candidates).await?,
+        }
+    } else {
+        None
     };
     let Some(probed) = probed else {
         return Ok(PathProbe {
@@ -328,6 +427,46 @@ mod tests {
             ("C:/src/main.rs", None, None)
         );
         assert_eq!(split_position("note:draft"), ("note:draft", None, None));
+    }
+
+    #[tokio::test]
+    async fn local_file_urls_and_fragments_reach_the_scoped_probe() {
+        let app = crate::test_support::app().await;
+        let root = app.dir.path();
+        let file = root.join("main file.rs");
+        std::fs::write(&file, "").unwrap();
+        let url = reqwest::Url::from_file_path(&file).unwrap();
+        let local = url.as_str().replacen("file://", "file://localhost", 1);
+        let request = PathProbeRequest {
+            paths: vec![
+                format!("{url}#L12-L20"),
+                format!("{local}#L10C2-L20C4"),
+                "main file.rs#L7".into(),
+                "file://remote-host/share/main%20file.rs".into(),
+                "file:////host/share/main.rs".into(),
+                "file:///%2Fhost/share/main.rs".into(),
+                "file:///%5Chost/share/main.rs".into(),
+                "javascript:main.rs#L12".into(),
+                "javascript:123".into(),
+                "data:42".into(),
+                "data:text/plain,main.rs".into(),
+                "other://localhost/main.rs".into(),
+            ],
+        };
+        let batch = probe_paths(&app.state, request, &[root.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        for (probe, expected) in batch
+            .results
+            .iter()
+            .zip([(12, None), (10, Some(2)), (7, None)])
+        {
+            assert!(probe.exists);
+            assert_eq!(probe.relative_path.as_deref(), Some("main file.rs"));
+            assert_eq!((probe.line.unwrap(), probe.column), expected);
+        }
+        assert!(batch.results[3..].iter().all(|p| !p.exists));
+        assert!(batch.name_index.is_none());
     }
 
     #[tokio::test]

@@ -208,6 +208,7 @@ fn branches_response(
 fn current_branch_response(git_service: &GitService, path: &StdPath) -> CurrentBranchResponse {
     CurrentBranchResponse {
         branch: git_service.get_current_branch(path).ok(),
+        pull_request: None,
     }
 }
 
@@ -348,11 +349,10 @@ async fn list_branches(
 async fn get_current_branch(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
+    Query(query): Query<server_contract::CurrentBranchQuery>,
 ) -> Result<Json<CurrentBranchResponse>, ApiError> {
     let path = get_project_path(&state, &project_id).await?;
-    Ok(Json(
-        blocking_git(move |git| Ok(current_branch_response(&git, &path))).await?,
-    ))
+    branch_response(path, query).await
 }
 
 async fn stage_files(
@@ -498,11 +498,10 @@ async fn run_list_branches(
 async fn run_current_branch(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<server_contract::CurrentBranchQuery>,
 ) -> Result<Json<CurrentBranchResponse>, ApiError> {
     let path = get_run_path(&state, &id).await?;
-    Ok(Json(
-        blocking_git(move |git| Ok(current_branch_response(&git, &path))).await?,
-    ))
+    branch_response(path, query).await
 }
 
 async fn run_stage_files(
@@ -631,6 +630,267 @@ async fn run_generate_commit_message(
         .generate_commit_message(run.executor, context)
         .await?;
     Ok(Json(GenerateCommitMessageResponse { message }))
+}
+
+async fn branch_response(
+    path: PathBuf,
+    query: server_contract::CurrentBranchQuery,
+) -> Result<Json<CurrentBranchResponse>, ApiError> {
+    let checkout = path.clone();
+    let mut response =
+        blocking_git(move |git| Ok(current_branch_response(&git, &checkout))).await?;
+    if query.include_pull_request && response.branch.is_some() {
+        response.pull_request = github::read(path).await;
+    }
+    Ok(Json(response))
+}
+
+mod github {
+    use super::*;
+    use serde_json::Value;
+    use server_contract::{
+        CheckDiagnostic, GitPullRequest, PullRequestCheck, PullRequestComment, PullRequestThread,
+    };
+    use std::{process::Stdio, time::Duration};
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    // Let gh resolve the checked-out branch and the base repository, including
+    // fork PRs. Use the node ID for both queries so a checkout change between
+    // calls can't mix checks and threads from two PRs.
+    const CHECKS: &str = r#"query($id: ID!, $endCursor: String) {
+      node(id: $id) { ... on PullRequest {
+        commits(last: 1) { nodes { commit { statusCheckRollup {
+          contexts(first: 50, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun { id name status conclusion detailsUrl title summary text
+                annotations(first: 30) { nodes { annotationLevel path location { start { line } } message } }
+              }
+              ... on StatusContext { id context state targetUrl description }
+            }
+          }
+        } } } }
+      } }
+    }"#;
+    const THREADS: &str = r#"query($id: ID!, $endCursor: String) {
+      node(id: $id) { ... on PullRequest {
+        reviewThreads(first: 50, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { id isResolved isOutdated path line diffSide
+            comments(first: 30) { nodes { author { login } body url } }
+          }
+        }
+      } }
+    }"#;
+
+    // Bound both latency and memory. Dropping the future on timeout kills gh.
+    async fn gh(path: &StdPath, args: &[&str]) -> Option<Vec<u8>> {
+        let mut child = process::tokio_command("gh")
+            .args(args)
+            .current_dir(path)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_PAGER", "cat")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        child
+            .stdout
+            .take()?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        (bytes.len() as u64 <= LIMIT && child.wait().await.ok()?.success()).then_some(bytes)
+    }
+
+    async fn pages(path: &StdPath, id: &str, query: &str) -> Option<Vec<Value>> {
+        let raw = gh(
+            path,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "-f",
+                &format!("id={id}"),
+                "-f",
+                &format!("query={query}"),
+            ],
+        )
+        .await?;
+        serde_json::Deserializer::from_slice(&raw)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .ok()
+    }
+
+    fn excerpt(s: &str) -> String {
+        let mut chars = s.trim().chars();
+        let mut result: String = chars.by_ref().take(4000).collect();
+        if chars.next().is_some() {
+            result.push('…');
+        }
+        result
+    }
+
+    fn check(node: &Value) -> Option<PullRequestCheck> {
+        let text = |field: &str| node[field].as_str().filter(|s| !s.trim().is_empty());
+        let annotations = node["annotations"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["annotationLevel"] != "NOTICE")
+            .filter_map(|a| {
+                Some(CheckDiagnostic {
+                    path: a["path"].as_str()?.into(),
+                    line: a["location"]["start"]["line"].as_u64()? as usize,
+                    message: excerpt(a["message"].as_str()?),
+                })
+            })
+            .collect();
+        Some(PullRequestCheck {
+            id: text("id")?.into(),
+            name: text("name").or_else(|| text("context"))?.into(),
+            status: text("conclusion")
+                .or_else(|| text("state"))
+                .or_else(|| text("status"))?
+                .into(),
+            url: text("detailsUrl")
+                .or_else(|| text("targetUrl"))
+                .map(String::from),
+            summary: excerpt(
+                &["title", "summary", "text", "description"]
+                    .into_iter()
+                    .filter_map(text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            annotations,
+        })
+    }
+
+    fn thread(node: &Value) -> Option<PullRequestThread> {
+        let comments: Vec<_> = node["comments"]["nodes"]
+            .as_array()?
+            .iter()
+            .filter_map(|c| {
+                Some(PullRequestComment {
+                    author: c["author"]["login"].as_str().unwrap_or("ghost").into(),
+                    body: excerpt(c["body"].as_str()?),
+                    url: c["url"].as_str()?.into(),
+                })
+            })
+            .collect();
+        if comments.is_empty() {
+            return None;
+        }
+        Some(PullRequestThread {
+            id: node["id"].as_str()?.into(),
+            resolved: node["isResolved"].as_bool()?,
+            outdated: node["isOutdated"].as_bool()?,
+            path: node["path"].as_str()?.into(),
+            line: node["line"].as_u64().map(|n| n as usize),
+            side: node["diffSide"].as_str()?.into(),
+            comments,
+        })
+    }
+
+    fn parse(header: Value, checks: &[Value], threads: &[Value]) -> Option<GitPullRequest> {
+        let mut pr: GitPullRequest = serde_json::from_value(header).ok()?;
+        for page in checks {
+            let nodes = &page["data"]["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+                ["contexts"]["nodes"];
+            pr.checks
+                .extend(nodes.as_array().into_iter().flatten().filter_map(check));
+        }
+        for page in threads {
+            let nodes = &page["data"]["node"]["reviewThreads"]["nodes"];
+            pr.threads
+                .extend(nodes.as_array().into_iter().flatten().filter_map(thread));
+        }
+        Some(pr)
+    }
+
+    async fn fetch(path: &StdPath) -> Option<GitPullRequest> {
+        let header: Value = serde_json::from_slice(
+            &gh(path, &["pr", "view", "--json", "id,number,title,url,state"]).await?,
+        )
+        .ok()?;
+        let id = header["id"].as_str()?;
+        let (checks, threads) = tokio::join!(pages(path, id, CHECKS), pages(path, id, THREADS));
+        let mut pr = parse(header, &checks?, &threads?)?;
+        // Actions often supplies neither a summary nor a useful diagnostic.
+        // Only ask for the failed steps of the specific job, never a whole run.
+        let missing = pr
+            .checks
+            .iter_mut()
+            .filter(|c| c.status == "FAILURE" && c.summary.is_empty() && c.annotations.is_empty())
+            .take(5);
+        let logs = futures::future::join_all(missing.map(|c| async move {
+            let job = c
+                .url
+                .as_deref()?
+                .split_once("/job/")?
+                .1
+                .split(['?', '#'])
+                .next()?;
+            let job = job.parse::<u64>().ok()?.to_string();
+            let raw = gh(path, &["run", "view", "--job", &job, "--log-failed"]).await?;
+            let tail = &raw[raw.len().saturating_sub(4000)..];
+            c.summary = String::from_utf8_lossy(tail).trim().to_owned();
+            Some(())
+        }));
+        let _ = timeout(Duration::from_secs(4), logs).await;
+        Some(pr)
+    }
+
+    pub(super) async fn read(path: PathBuf) -> Option<GitPullRequest> {
+        timeout(Duration::from_secs(20), fetch(&path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn reads_annotations_legacy_statuses_replies_and_resolved_threads() {
+            let header = json!({"number":421,"title":"Fix","url":"https://github.com/a/b/pull/421","state":"OPEN"});
+            let nodes = json!([
+                {"id":"c","name":"lint","status":"COMPLETED","conclusion":"FAILURE","annotations":{"nodes":[{"annotationLevel":"FAILURE","location":{"start":{"line":42}},"path":"a.rs","message":"broken"}]}},
+                {"id":"s","context":"test","state":"PENDING"},
+                {"id":"b","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}
+            ]);
+            let checks = json!({"data":{"node":{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":nodes}}}}]}}}});
+            let page = |resolved| json!({"data":{"node":{"reviewThreads":{"nodes":[{"id":"x","isResolved":resolved,"isOutdated":false,"path":"b","line":4,"diffSide":"LEFT","comments":{"nodes":[{"author":{"login":"amy"},"body":"fix","url":"u"},{"author":null,"body":"reply","url":"r"}]}}]}}}});
+            let pr = parse(header, &[checks], &[page(false), page(true)]).unwrap();
+            assert_eq!(pr.checks[0].status, "FAILURE");
+            assert_eq!(pr.checks[0].annotations[0].line, 42);
+            assert_eq!(pr.checks[1].status, "PENDING");
+            assert_eq!(pr.checks[2].status, "SUCCESS");
+            assert_eq!(pr.threads[0].comments[1].author, "ghost");
+            assert!(!pr.threads[0].resolved);
+            assert!(pr.threads[1].resolved);
+            assert_eq!(pr.threads[0].side, "LEFT");
+            assert!(parse(Value::Null, &[], &[]).is_none());
+        }
+
+        #[tokio::test]
+        async fn inaccessible_checkout_is_quiet() {
+            assert_eq!(
+                read(PathBuf::from("/missing/chro-test-checkout")).await,
+                None
+            );
+        }
+    }
 }
 
 #[cfg(test)]

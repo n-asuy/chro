@@ -9,6 +9,21 @@
 - If a command reports `runtime_not_running`, run `chro open` and retry. If it reports `unreachable` after a command that changes something, run the command in `error.next`: it repeats the request with the same request id, so it cannot act twice.
 - `chro schema` lists every command, flag, selector, error code and exit code. Use it instead of guessing a flag.
 
+## Resident backend
+
+`chro backend status` shows the server identity, uptime, running turns and WebSocket connections even when the desktop window is closed. Only the user can read server logs or manage the process. An agent session token cannot perform those operations.
+
+```bash
+chro backend status --json
+chro backend logs --lines 100 --human
+chro backend drain
+chro backend stop
+chro backend restart
+chro backend restart --now
+```
+
+Logs default to 200 lines and return up to 2000. Drain schedules shutdown at the first idle point and keeps accepting turns until then. Stop interrupts active turns. Restart waits for drain (or requests stop with `--now`) and reports how to start the next server if the launcher has not already replaced it.
+
 ## Selectors
 
 - Session: `self`, `parent`, a slug (`ab12cd34`), a unique slug prefix of 3+ characters, or a full id.

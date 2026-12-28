@@ -11,10 +11,10 @@ use ::shell::prompt_input::PromptInput;
 #[cfg(target_os = "macos")]
 use futures::FutureExt as _;
 #[cfg(target_os = "macos")]
-use ui_core::host::{Media as _, VoiceCommand};
+use ui_core::host::{HostError, Media as _, VoiceCommand};
 
 #[cfg(target_os = "macos")]
-type Screenshot = futures::future::Shared<gpui::Task<Result<Vec<u8>, String>>>;
+type Screenshot = futures::future::Shared<gpui::Task<Result<Vec<u8>, HostError>>>;
 
 #[cfg(target_os = "macos")]
 thread_local! {static CAPTURE:std::cell::Cell<Option<gpui::WindowHandle<Capture>>>=const {std::cell::Cell::new(None)};}
@@ -95,7 +95,10 @@ pub struct Capture {
 #[derive(Clone)]
 pub enum Purpose {
     Edge(Target),
-    Attachment { full: bool },
+    Attachment {
+        full: bool,
+        bar: gpui::AnyWindowHandle,
+    },
 }
 
 pub fn open(
@@ -111,23 +114,6 @@ pub fn open(
             crate::host::capture::ScreenCapture::supported(),
             "Region capture requires macOS 14 or later."
         );
-        if !super::native::screen_access(false) {
-            let guided = crate::host::privacy_guide::open(
-                crate::host::privacy_guide::PrivacyPane::ScreenRecording,
-                cx,
-            );
-            let ja = matches!(
-                crate::native_menu::current_locale(),
-                ui_core::i18n::Locale::Ja
-            );
-            let message = match (guided, ja) {
-                (true, true) => "システム設定で Chro を画面収録へドラッグしてください。",
-                (true, false) => "Drag Chro into Screen Recording in System Settings.",
-                (false, true) => "システム設定で画面収録を許可してから、もう一度お試しください。",
-                (false, false) => "Allow Screen Recording in System Settings, then try again.",
-            };
-            anyhow::bail!(message);
-        }
         let edge_number = super::native::ns_window(edge_window)
             .map(|ns| ns.windowNumber() as u32)
             .unwrap_or(0);
@@ -207,13 +193,26 @@ pub fn open(
             if matches!(capture.purpose, Purpose::Edge(_)) {
                 capture.follow_voice(window, cx);
             }
+            // A full-screen shot requests content immediately itself.
+            if !matches!(capture.purpose, Purpose::Attachment { full: true, .. }) {
+                cx.spawn_in(window, async move |capture, cx| {
+                    if let Err(HostError::Denied) =
+                        crate::host::capture::ScreenCapture::probe().await
+                    {
+                        let _ = capture.update_in(cx, |capture, window, cx| {
+                            capture.denied(window, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
             capture.life.page_load();
             let ready = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = ready.update(cx, |capture, cx| {
                     let step = capture.life.report(LayerReport::Ready);
                     if step == Step::Show {
-                        if matches!(capture.purpose, Purpose::Attachment { full: true }) {
+                        if matches!(capture.purpose, Purpose::Attachment { full: true, .. }) {
                             let size = window.viewport_size();
                             capture.attach(
                                 Rect {
@@ -227,6 +226,7 @@ pub fn open(
                             );
                             return;
                         }
+                        ::shell::activation::app(cx);
                         super::native::show(window, true);
                         ::shell::activation::window(window);
                     }
@@ -305,12 +305,8 @@ impl Capture {
             },
         }));
         self.shot = Some(
-            cx.spawn(async move |_, _| {
-                shot.await
-                    .map(|blob| blob.bytes)
-                    .map_err(|error| error.to_string())
-            })
-            .shared(),
+            cx.spawn(async move |_, _| shot.await.map(|blob| blob.bytes))
+                .shared(),
         );
     }
     fn attach(&mut self, rect: Rect, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,14 +315,51 @@ impl Capture {
         let shot = self.shot.take();
         cx.spawn_in(window, async move |capture, cx| {
             let result = match shot {
-                Some(shot) => shot.await.map(Some).map_err(|_| ()),
-                None => Err(()),
+                Some(shot) => shot.await,
+                None => Err(HostError::Disconnected),
             };
-            let _ = capture.update_in(cx, |capture, window, cx| {
-                capture.dismiss(window, cx, result)
+            let _ = capture.update_in(cx, |capture, window, cx| match result {
+                Ok(bytes) => capture.dismiss(window, cx, Ok(Some(bytes))),
+                Err(HostError::Denied) => capture.denied(window, cx),
+                Err(error) => {
+                    tracing::warn!(%error, "capture attachment failed");
+                    capture.close(window, cx);
+                }
             });
         })
         .detach();
+    }
+
+    fn denied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        super::native::request_screen_access_once();
+        let edge = matches!(self.purpose, Purpose::Edge(_));
+        let shell = self.shell.clone();
+        self.dismiss(window, cx, Err(()));
+        // Open Settings after the bar's deferred activation so the card
+        // can follow the frontmost Settings window.
+        cx.defer(move |cx| {
+            let guided = crate::host::privacy_guide::open(
+                crate::host::privacy_guide::PrivacyPane::ScreenRecording,
+                cx,
+            );
+            if edge {
+                let ja = matches!(
+                    crate::native_menu::current_locale(),
+                    ui_core::i18n::Locale::Ja
+                );
+                let message = match (guided, ja) {
+                    (true, true) => "システム設定で Chro を画面収録へドラッグしてください。",
+                    (true, false) => "Drag Chro into Screen Recording in System Settings.",
+                    (false, true) => {
+                        "システム設定で画面収録を許可してから、もう一度お試しください。"
+                    }
+                    (false, false) => "Allow Screen Recording in System Settings, then try again.",
+                };
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.edge_capture_failed(message.into(), cx)
+                });
+            }
+        });
     }
 
     fn fail(
@@ -336,7 +369,8 @@ impl Capture {
         cx: &mut Context<Self>,
     ) {
         if matches!(self.purpose, Purpose::Attachment { .. }) {
-            self.dismiss(window, cx, Err(()));
+            tracing::warn!("{}", failure.reason());
+            self.close(window, cx);
             return;
         }
         let _ = self.shell.update(cx, |shell, cx| {
@@ -362,7 +396,16 @@ impl Capture {
         }
         let _ = self.shell.update(cx, |shell, cx| match self.purpose {
             Purpose::Edge(_) => shell.edge_capture_closed(cx),
-            Purpose::Attachment { .. } => shell.focus_capture_result(result, cx),
+            Purpose::Attachment { bar, .. } => {
+                shell.focus_capture_result(result, cx);
+                cx.defer(move |cx| {
+                    let _ = bar.update(cx, |_, window, cx| {
+                        ::shell::activation::app(cx);
+                        super::native::show(window, true);
+                        ::shell::activation::window(window);
+                    });
+                });
+            }
         });
         window.remove_window();
     }
@@ -533,7 +576,7 @@ impl Capture {
             cx.spawn_in(window, async move |capture, cx| {
                 let image = match shot {
                     Some(shot) => shot.await,
-                    None => Err("The capture screen is no longer available.".into()),
+                    None => Err(HostError::Disconnected),
                 };
                 let _ = capture.update_in(cx, |capture, window, cx| match image {
                     Ok(bytes) => {
@@ -551,9 +594,10 @@ impl Capture {
                             cx.notify();
                         }
                     }
+                    Err(HostError::Denied) => capture.denied(window, cx),
                     Err(error) => {
                         capture.sending = false;
-                        capture.error = Some(error);
+                        capture.error = Some(error.to_string());
                         cx.notify();
                     }
                 });

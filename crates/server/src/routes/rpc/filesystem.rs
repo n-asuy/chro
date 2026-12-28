@@ -188,7 +188,10 @@ async fn stream_workspace_file_events(
 ) -> Result<impl IntoResponse, ApiError> {
     let abs_path = resolve_workspace_root(&query.abs_path)?;
     let events = state.runtime().subscribe_workspace_file_events(abs_path);
-    Ok(ws.on_upgrade(move |socket| handle_file_events_ws(socket, events)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _client = state.backend.connected();
+        handle_file_events_ws(socket, events).await
+    }))
 }
 
 /// Read a binary file from any absolute workspace root.

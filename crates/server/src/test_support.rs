@@ -332,3 +332,52 @@ pub(crate) async fn fake_remote_host(key: &'static str, output: &'static str) ->
     });
     url
 }
+
+struct HeldRun(std::sync::Arc<tokio::sync::Notify>);
+
+impl local_runtime::RunDriver for HeldRun {
+    fn drive<'a>(
+        &'a self,
+        run: &'a local_runtime::RunContext,
+    ) -> futures::future::BoxFuture<'a, local_runtime::RunEnd> {
+        Box::pin(async move {
+            self.0.notified().await;
+            local_runtime::RunEnd::reported(if run.stop.is_cancelled() {
+                executors::RunOutcome::Cancelled
+            } else {
+                executors::RunOutcome::Succeeded
+            })
+        })
+    }
+}
+
+pub(crate) async fn hold(
+    app: &crate::test_support::TestApp,
+    run: &db::models::TaskRun,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    let profile = db::models::AgentProfile::ensure_default_desktop_profile(app.pool())
+        .await
+        .unwrap();
+    let mut session = db::models::TaskSession::new(run.task_id, profile, Some("turn".into()));
+    session.task_run_id = Some(run.id);
+    session.insert(app.pool()).await.unwrap();
+    let cue = std::sync::Arc::new(tokio::sync::Notify::new());
+    app.state
+        .runtime()
+        .start_run_with(
+            local_runtime::ExecutionStartParams {
+                wake_reports: Vec::new(),
+                task_run_id: run.id,
+                executor_session_id: session.id,
+                prompt: "turn".into(),
+                workspace_path: app.dir.path().to_path_buf(),
+                resume_session_id: None,
+                fork_session: false,
+                session_title_request: None,
+            },
+            Box::new(HeldRun(cue.clone())),
+        )
+        .await
+        .unwrap();
+    cue
+}

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.82
+
+- Local sessions can keep running when you close the window or restart Chro. Check active sessions in the Mac menu bar. Updates wait for running turns to finish before replacing the local runtime
+- **Settings › General** now includes **Show in menu bar**, **Launch at login**, and **Prevent sleep while running**. Under **When quitting (⌘Q)**, choose whether Chro asks about active sessions, keeps them running, or stops them all
+- Choose where sessions run in **Settings › Connections** and inspect the local runtime in **Settings › Developer**. The new `chro backend` commands are `status`, `drain`, `stop`, `restart`, and `logs`
+- File edits in desktop and iPhone conversations now show syntax highlighting, line numbers, a `+`/`−` gutter, and subtle separators between changes. Cards shorten long paths and omit raw `---` and `+++` headers. Highlighting now covers more file types, including `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, and `.toml`
+- Comment on a line or a range in **Split** and **Unified** diffs. Failed GitHub pull request checks and unresolved review threads appear in the right dock and beside the affected lines. Collect them with your comments in **Review drafts**, pick a session, and send the agent feedback with file and line references. Fixed column alignment in Split view
+- Opening the session browser in the right dock collapses the inline preview. Chro pauses recording while you sign in manually and folds completed browsing into a compact row of thumbnails
+- SVG file previews and expanded diagrams in conversations now fit the viewport at 100%. Pinch or use keyboard shortcuts to zoom from 25% to 500%. Scrolling up past images and diagrams no longer jumps
+- Markdown links in conversations now open local `file://` URLs, including paths with `%20` spaces and `#L` line numbers
+- On macOS, Chro now checks screen capture permission directly with ScreenCaptureKit. One click on the composer camera or the redesigned floating focus bar starts region selection
+- On desktop and iPhone, long options in `AskUserQuestion` cards now wrap across lines and **Recommended** appears as a small monochrome badge
+- SSH sessions can discover hosts from `~/.ssh/config`, stream replies live, and reconnect after a dropped connection. Canceling a turn stops its remote process group
+- Connect an MCP client to Chro Docs to search and read the public documentation through the hosted endpoint or the standalone `chro-mcp` server
+
 ## 0.1.81
 
 - Desktop and iPhone conversations now render agent plan updates as clean cards with normalized completion states, collapse consecutive file reads and searches into a single expandable summary line, show changed line counts beside edited file pills, keep a live step progress indicator above the composer, and retain the final plan card when finished work folds

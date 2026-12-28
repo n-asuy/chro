@@ -94,12 +94,8 @@ fn link_action(target: &str) -> Option<ConversationLinkAction> {
         })
     } else if let Some(url) = safe_external_url(target) {
         Some(ConversationLinkAction::External(url))
-    } else if looks_like_conversation_file_path(target) {
-        Some(ConversationLinkAction::File(
-            normalize_conversation_file_path_href(target),
-        ))
     } else {
-        None
+        conversation_file_target(target).map(ConversationLinkAction::File)
     }
 }
 
@@ -136,7 +132,7 @@ pub(super) fn inline_pieces(source: &str) -> Vec<ConversationInlinePiece> {
                 ..
             }) => {
                 let action = if matches!(link_type, pulldown_cmark::LinkType::WikiLink { .. }) {
-                    Some(ConversationLinkAction::File(dest_url.to_string()))
+                    local_path(&dest_url).map(ConversationLinkAction::File)
                 } else {
                     link_action(&dest_url)
                 };
@@ -184,15 +180,14 @@ pub(super) fn inline_pieces(source: &str) -> Vec<ConversationInlinePiece> {
                 }
             }
             Event::Code(value) => {
-                let action = code_web_url(&value)
-                    .map(ConversationLinkAction::External)
-                    .or_else(|| {
-                        looks_like_conversation_file_path(&value).then(|| {
-                            ConversationLinkAction::File(normalize_conversation_file_path_href(
-                                &value,
-                            ))
-                        })
-                    });
+                let action = match links.last() {
+                    Some(action) => action.clone(),
+                    None => code_web_url(&value)
+                        .map(ConversationLinkAction::External)
+                        .or_else(|| {
+                            conversation_file_target(&value).map(ConversationLinkAction::File)
+                        }),
+                };
                 push_text(&mut inline, &value, ConversationInlineStyle::Code, action);
             }
             Event::SoftBreak | Event::HardBreak => {

@@ -127,6 +127,16 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if process_args
+        .get(1)
+        .is_some_and(|arg| arg == settings::BACKEND_LOGIN_ARG)
+    {
+        if let Err(error) = host::services::start_at_login() {
+            eprintln!("Chro backend login failed: {error:#}");
+            std::process::exit(4);
+        }
+        return;
+    }
     let _single_instance = match single_instance::claim_or_forward(&process_args) {
         Ok(single_instance::Claim::Primary(guard)) => Some(guard),
         Ok(single_instance::Claim::Forwarded) => return,
@@ -154,14 +164,31 @@ fn main() {
 
     let metrics = host::perf_reports::launch_metrics(process_started);
     metrics.mark("process_start_ms");
-    // Boot the embedded server beside GPUI start-up and the first window,
-    // not after them. Legacy data has been migrated above, and this process
-    // owns the single-instance claim, so it is the server's only owner.
+    // Start local supervision alongside GPUI. Only remote endpoints need the platform keychain.
     // One clock for the process: shared UI and every window's service drivers
     // read ticks from the same origin, the moment the process started.
     let process_clock = host::clock::DesktopClock::new(process_started);
     let backend_broker = BackendBroker::new(process_clock.clone());
-    backend_broker.start_supervision(metrics.clone());
+    let backend_settings = settings::BackendSettings::load();
+    let remote = match &backend_settings {
+        Ok(preferences) => {
+            if let Err(error) = host::services::backend::sync_login(preferences) {
+                tracing::warn!(%error, "failed to sync backend login item");
+            }
+            match &preferences.endpoint {
+                settings::BackendEndpointConfig::Local => {
+                    backend_broker
+                        .start_supervision(metrics.clone(), backend_client::Endpoint::Local);
+                    None
+                }
+                settings::BackendEndpointConfig::Remote { url } => Some(url.clone()),
+            }
+        }
+        Err(error) => {
+            backend_broker.fail(format!("Cannot read backend settings: {error}"));
+            None
+        }
+    };
 
     let origin_broker = backend_broker.clone();
     let http_client = http_client::GpuiHttpClient::new(Box::new(move || {
@@ -184,6 +211,19 @@ fn main() {
     });
     application.run(move |cx: &mut App| {
         metrics.mark("gpui_app_created_ms");
+        if let Some(url) = remote {
+            let credential = cx.read_credentials(&settings::backend_token_key(&url));
+            let broker = backend_broker.clone();
+            let launch = metrics.clone();
+            cx.spawn(async move |_| {
+                match credential.await.and_then(settings::read_backend_token) {
+                    Ok(token) => broker
+                        .start_supervision(launch, backend_client::Endpoint::Remote { url, token }),
+                    Err(error) => broker.fail(format!("Cannot read backend credential: {error}")),
+                }
+            })
+            .detach();
+        }
         #[cfg(target_os = "macos")]
         cx.register_url_scheme("chro").detach();
         if let Err(error) = cx
@@ -212,9 +252,10 @@ fn main() {
             cx,
         );
         native_menu::init(cx);
-        cx.on_app_quit(|cx| {
+        let quit_broker = backend_broker.clone();
+        cx.on_app_quit(move |cx| {
             ui_events::flush();
-            windowing::flush_writes_for_quit(cx)
+            windowing::on_app_quit(cx, quit_broker.clone())
         })
         .detach();
         cx.set_menus(native_menu::menus());
@@ -248,6 +289,7 @@ fn main() {
             }),
             cx,
         );
+        host::services::backend::install_backend(cx, backend_settings.unwrap_or_default());
         // Phase 1 — first window. macOS overlays its traffic lights; other
         // platforms retain the native caption buttons and drag region.
         let initial_window_bounds = window_state::initial_window_bounds(cx);
@@ -294,6 +336,7 @@ fn main() {
             // The task is dropped with the app, so the loop ends with it.
             cx.update(|cx| {
                 updates.check_updates(false, cx);
+                windowing::sync_running_turns(updates.broker.running_turns(), cx);
                 let tray_reopen = tray::apply_actions(cx);
                 let window_count = windowing::window_count();
                 let no_windows = window_count == 0;

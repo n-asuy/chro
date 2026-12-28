@@ -12,6 +12,9 @@ pub(super) struct HeaderFrame {
     pub(super) offsets: RefCell<HashMap<usize, Pixels>>,
     header_layouts: RefCell<HashMap<usize, LayoutId>>,
     row_layouts: RefCell<HashMap<usize, LayoutId>>,
+    upward_input: Cell<Pixels>,
+    first_row: Cell<Option<Bounds<Pixels>>>,
+    previous_heights: RefCell<HashMap<usize, Pixels>>,
 }
 
 pub(super) struct UserHeader {
@@ -101,11 +104,29 @@ impl Element for MeasuredRow {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
+        // A wheel event can move the logical top during list prepaint.
+        // Only the first painted row owns that offset. Earlier measurements
+        // change the scrollbar range but do not move the visible rows.
+        if let Some(content) = self.frame.first_row.take() {
+            if let Some(&old) = self.frame.previous_heights.borrow().get(&self.row) {
+                let delta = bounds.size.height - old;
+                if delta != Pixels::ZERO && bounds.top() + old < self.frame.viewport.get().bottom()
+                {
+                    // Ask List to retry prepaint in this frame. Moving the
+                    // content viewport by the height change keeps this row's
+                    // bottom (and hence its visible successor) in place.
+                    window.request_autoscroll(Bounds::new(
+                        content.origin + point(Pixels::ZERO, delta),
+                        content.size,
+                    ));
+                }
+            }
+        }
         self.element.prepaint(window, cx);
     }
     fn paint(
@@ -142,6 +163,53 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
+    fn prepare_scroll_anchor(&self, bounds: Bounds<Pixels>, resized: bool, cx: &App) {
+        let mut travel = self.frame.upward_input.take();
+        self.frame.first_row.set(None);
+        if resized || self.reset_scroll_baseline.get() || self.state.is_scrollbar_dragging() {
+            return;
+        }
+        // The list is mutably borrowed during row prepaint. Snapshot only
+        // the heights that can reach its top, including the current row for
+        // a metadata notification between wheel events. Elastic scrolling
+        // consumes its pending input inside prepaint, scroll_by before it.
+        let top = self.state.logical_scroll_top();
+        let mut heights = self.frame.previous_heights.borrow_mut();
+        heights.clear();
+        travel -= top.offset_in_item;
+        for row in (0..=top.item_ix).rev() {
+            let Some(Some(height)) = self.state.measured_heights(row..row + 1).first().copied()
+            else {
+                break;
+            };
+            if let RichConversationRowKind::AssistantBlock {
+                entry, block_index, ..
+            } = &self.content.0[row].kind
+            {
+                let raw = &self.shell.read(cx).conversation_views.diagram_raw_blocks;
+                if raw.is_empty()
+                    || !block_index.is_some_and(|i| {
+                        raw.contains(&format!("{}-{}-{i}", entry.run_id, entry.key))
+                    })
+                {
+                    heights.insert(row, height);
+                }
+            }
+            if row != top.item_ix {
+                travel -= height;
+            }
+            if travel <= Pixels::ZERO {
+                break;
+            }
+        }
+        if !heights.is_empty() {
+            self.frame.first_row.set(Some(Bounds::new(
+                bounds.origin + point(Pixels::ZERO, self.top_padding),
+                size(bounds.size.width, bounds.size.height - self.padding),
+            )));
+        }
+    }
+
     fn notify_list(&self, cx: &mut App) {
         let shell = self.shell.clone();
         let tab_id = self.tab_id;
@@ -210,6 +278,7 @@ impl Element for Transcript {
             pin_conversation_list_to_bottom(&self.state);
         }
         self.frame.headers.borrow_mut().clear();
+        self.prepare_scroll_anchor(bounds, viewport_changed, cx);
         self.element.prepaint(window, cx);
         // Read after list prepaint: its callback runs under a mutable borrow and
         // its visible range still describes the previous painted position.
@@ -478,8 +547,11 @@ impl Element for Transcript {
             .cloned();
         let shell = self.shell.clone();
         let tab_id = self.tab_id;
+        let frame = self.frame.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
             if phase == gpui::DispatchPhase::Capture && bounds.contains(&event.position) {
+                let up = event.delta.pixel_delta(px(20.)).y.max(Pixels::ZERO);
+                frame.upward_input.set(frame.upward_input.get() + up);
                 shell.update(cx, |shell, _cx| shell.end_latest_prompt_landing(tab_id));
                 if let Some(view) = &view {
                     view.update(cx, |view, _cx| {

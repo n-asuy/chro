@@ -51,13 +51,18 @@ pub fn read(path: &Path) -> io::Result<RuntimeFile> {
 /// client never reads a half-written token.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write(path: &Path, file: &RuntimeFile) -> io::Result<()> {
+    write_private_json(path, file)
+}
+
+/// Publish a credential-bearing discovery record by atomic replacement.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_private_json(path: &Path, file: &impl Serialize) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", file.pid));
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     let body = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-    write_private(&tmp, &body)?;
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = write_private(&tmp, &body).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -87,8 +92,7 @@ fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .mode(0o600)
         .open(path)?;

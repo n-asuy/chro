@@ -178,6 +178,24 @@ fn choice_box(id: impl Into<ElementId>, selected: bool, mark: Mark, cx: &App) ->
         })
 }
 
+/// The recommended note beside an option label: a small neutral chip, so
+/// it reads as a note on the option rather than as a status color.
+fn recommended_chip(cx: &App) -> Div {
+    div()
+        .flex_none()
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .bg(fill(cx))
+        .text_style(TextStyle::new(11.).weight(500.).line_height(1.2))
+        .text_color(cx.palette().t300)
+        .whitespace_nowrap()
+        .debug_selector(|| "choice-recommended".into())
+        .child("Recommended")
+}
+
 /// A choice as a full-width button, or as a row with its control and description.
 pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Div> {
     let p = cx.palette();
@@ -189,7 +207,6 @@ pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Di
         Choice { selected: true, .. } if is_button => p.primary,
         _ => p.fg,
     };
-    let emerald = emerald(cx);
     choice_box(id, choice.selected, choice.mark, cx)
         .when(choice.detail.is_none(), |row| row.items_center())
         .active(|s| s.opacity(0.7))
@@ -223,27 +240,17 @@ pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Di
                                     }
                                 })
                                 .text_color(label_color)
+                                .debug_selector(|| "choice-label".into())
                                 .child(choice.label.to_owned()),
                         )
-                        .when(choice.recommended, |line| {
-                            line.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.5))
-                                    .rounded(px(6.))
-                                    .bg(emerald.opacity(0.12))
-                                    .text_style(TextStyle::new(10.5).weight(700.))
-                                    .text_color(emerald)
-                                    .child("Recommended"),
-                            )
-                        }),
+                        .when(choice.recommended, |line| line.child(recommended_chip(cx))),
                 )
                 .when_some(choice.detail, |column, detail| {
                     column.child(
                         div()
                             .text_style(TextStyle::new(12.5).line_height(1.5))
                             .text_color(p.t300)
+                            .debug_selector(|| "choice-detail".into())
                             .child(detail.to_owned()),
                     )
                 }),
@@ -668,4 +675,63 @@ fn footer<H: QuestionHost>(flow: &QuestionFlow, cx: &mut Context<H>) -> AnyEleme
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{size, Bounds};
+
+    struct LongChoice;
+
+    impl Render for LongChoice {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(393.)).px(px(16.)).child(
+                choice(
+                    "long-choice",
+                    Choice {
+                        label: "LobeHub / mcpservers.org / mcp.so / Smithery / Glama にも登録を進める",
+                        recommended: true,
+                        detail: Some("既存の公開リポジトリと同じ MCP レジストリ被リンク導線を作り、あわせて日次の参照元統計ページも追加する"),
+                        selected: false,
+                        placeholder: false,
+                        mark: Mark::Radio,
+                    },
+                    cx,
+                )
+                .debug_selector(|| "choice-row".into()),
+            )
+        }
+    }
+
+    fn contains(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+        inner.left() >= outer.left()
+            && inner.right() <= outer.right()
+            && inner.top() >= outer.top()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    #[gpui::test]
+    fn a_long_recommended_choice_wraps_inside_its_row(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let window = cx.open_window(size(px(393.), px(852.)), |_, _| LongChoice);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let row = cx.debug_bounds("choice-row").unwrap();
+        let label = cx.debug_bounds("choice-label").unwrap();
+        let chip = cx.debug_bounds("choice-recommended").unwrap();
+        let detail = cx.debug_bounds("choice-detail").unwrap();
+        assert_eq!(row.size.width, px(361.));
+        for (name, part) in [("label", label), ("chip", chip), ("detail", detail)] {
+            assert!(contains(row, part), "{name} {part:?} stays inside {row:?}");
+        }
+        let line = px(14.5 * 1.4);
+        assert!(label.size.height >= line * 2., "the label wraps: {label:?}");
+        assert!(
+            detail.size.height > px(12.5 * 1.5),
+            "the detail wraps: {detail:?}"
+        );
+        assert_eq!(chip.size.height, px(18.), "the chip stays a small tag");
+        assert!(chip.top() >= label.top(), "the chip follows the label");
+    }
 }

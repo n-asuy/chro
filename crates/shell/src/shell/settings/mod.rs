@@ -2,6 +2,14 @@
 
 mod agent_store;
 mod agents;
+mod background;
+mod local_runtime;
+mod resident;
+mod run_location;
+pub(in crate::shell) use resident::{
+    app_version, backend_button, checkbox_mark, resident_control, ControlStyle, QuitConfirm,
+    ResidentBackendUi, ResidentDialog, DIALOG_WIDTH,
+};
 mod default_profile;
 mod domain_state;
 pub(in crate::shell) use agent_store::{AgentChanges, AgentStore};

@@ -64,6 +64,10 @@ impl Client {
         })
     }
 
+    pub(crate) fn target(&self) -> &Target {
+        &self.target
+    }
+
     pub fn call<Req: Serialize, Res: DeserializeOwned>(
         &self,
         route: &Route<Req, Res>,

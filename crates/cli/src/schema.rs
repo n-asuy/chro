@@ -142,6 +142,11 @@ mod tests {
         let paths: Vec<String> = schema.commands.iter().map(|c| c.path.join(" ")).collect();
         for expected in [
             "status",
+            "backend status",
+            "backend drain",
+            "backend stop",
+            "backend restart",
+            "backend logs",
             "session send",
             "session wait",
             "approval respond",

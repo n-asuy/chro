@@ -28,6 +28,8 @@ impl ChroShell {
             || self.automations.deleting.is_some()
             || self.remote_hosts.dialog.is_some()
             || self.remote_hosts.removing.is_some()
+            || self.resident.stop_confirm
+            || self.resident.quit_confirm.is_some()
             || [
                 "settings",
                 "palette",
@@ -42,6 +44,8 @@ impl ChroShell {
                 "automation-delete",
                 "remote-host-dialog",
                 "remote-host-remove",
+                "backend-stop",
+                "backend-quit",
             ]
             .iter()
             .any(|key| self.surfaces.is_mounted(key))
@@ -658,6 +662,18 @@ impl Render for ChroShell {
                     self.remote_hosts.removing.clone(),
                     DIALOG_DURATION,
                     |host| self.remote_host_remove_confirmation(host, cx),
+                ))
+                .children(self.surfaces.render(
+                    "backend-stop",
+                    self.resident.stop_confirm.then_some(()),
+                    DIALOG_DURATION,
+                    |()| self.resident_stop_dialog(cx),
+                ))
+                .children(self.surfaces.render(
+                    "backend-quit",
+                    self.resident.quit_confirm.is_some().then_some(()),
+                    DIALOG_DURATION,
+                    |()| self.resident_quit_dialog(cx),
                 ))
                 .children(self.surfaces.render(
                     "file-delete",

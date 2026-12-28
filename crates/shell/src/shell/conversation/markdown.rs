@@ -446,12 +446,74 @@ pub(in crate::shell) fn conversation_quote_source(
         .join("\n")
 }
 
-pub(in crate::shell) fn normalize_conversation_file_path_href(value: &str) -> String {
-    let value = value.trim();
-    percent_encoding::percent_decode_str(value)
+/// Decode only the path. A local URL must have an empty or localhost
+/// authority, and decoding must never turn it into a network path.
+pub(super) fn local_path(value: &str) -> Option<String> {
+    let mut path = value.trim();
+    let file_url = path
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+    if file_url {
+        let rest = &path[7..];
+        let slash = rest.find('/')?;
+        if slash != 0 && !rest[..slash].eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        path = &rest[slash..];
+        if path.contains(['?', '#']) {
+            return None;
+        }
+    }
+    let decoded = percent_encoding::percent_decode_str(path)
         .decode_utf8()
-        .map(|decoded| decoded.into_owned())
-        .unwrap_or_else(|_| value.to_string())
+        .unwrap_or_else(|_| path.into());
+    let mut path = decoded.trim();
+    if file_url {
+        if path[1..].starts_with(['/', '\\']) {
+            return None;
+        }
+        if matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+            path = &path[1..];
+        }
+    }
+    (!path.is_empty()
+        && !path.chars().any(char::is_control)
+        && !has_unsupported_conversation_link_scheme(path))
+    .then(|| path.to_owned())
+}
+
+/// Explicit images want the file itself, without a source location.
+pub(in crate::shell) fn normalize_conversation_file_path_href(value: &str) -> String {
+    local_reference(value, false).unwrap_or_default()
+}
+
+pub(super) fn conversation_file_target(value: &str) -> Option<String> {
+    local_reference(value, true)
+}
+
+fn local_reference(value: &str, with_position: bool) -> Option<String> {
+    let value = value.trim();
+    let position = bare_file_position(value);
+    let mut target = local_path(position.map_or(value, |(path, _, _)| path))?;
+    // Do not mistake a numeric scheme payload for an extensionless file and line.
+    if position.is_some() && reserved_scheme(&target) {
+        return None;
+    }
+    if !with_position {
+        return Some(target);
+    }
+    if !is_file_candidate(&target) {
+        return None;
+    }
+    if let Some((_, line, column)) = position {
+        target.push(':');
+        target.push_str(line);
+        if let Some(column) = column {
+            target.push(':');
+            target.push_str(column);
+        }
+    }
+    Some(target)
 }
 
 pub(in crate::shell) fn conversation_links(
@@ -469,32 +531,20 @@ pub(in crate::shell) fn conversation_links(
                 .unwrap_or(link.target.as_str());
             let is_wikilink = source.starts_with("[[") || source.starts_with("![[");
             let action = match &link.target_syntax {
-                LinkTargetSyntax::ExternalUrl(url) => {
-                    safe_external_url(url).map(ConversationLinkAction::External)?
-                }
                 LinkTargetSyntax::VaultUri(_) => return None,
-                LinkTargetSyntax::NoteOrFile { raw, .. } => {
-                    let path_source = if is_wikilink {
-                        raw.as_str()
-                    } else {
-                        target_source
+                LinkTargetSyntax::NoteOrFile { raw, .. } if is_wikilink => {
+                    ConversationLinkAction::File(local_path(raw)?)
+                }
+                syntax => {
+                    let href = match syntax {
+                        LinkTargetSyntax::ExternalUrl(url) => url.as_str(),
+                        _ => target_source,
                     };
-                    if !is_wikilink {
-                        if let Some(url) = safe_external_url(path_source) {
-                            return Some(ConversationLink {
-                                hit_range: link
-                                    .display_range
-                                    .clone()
-                                    .unwrap_or_else(|| link.target_range.clone()),
-                                action: ConversationLinkAction::External(url),
-                            });
-                        }
-                    }
-                    if !is_wikilink && !looks_like_conversation_file_path(path_source) {
-                        return None;
-                    }
-                    let path = normalize_conversation_file_path_href(path_source);
-                    ConversationLinkAction::File(path)
+                    safe_external_url(href)
+                        .map(ConversationLinkAction::External)
+                        .or_else(|| {
+                            conversation_file_target(href).map(ConversationLinkAction::File)
+                        })?
                 }
             };
             let hit_range = link
@@ -521,8 +571,7 @@ pub(in crate::shell) fn conversation_links(
                         hit_range: span.range.clone(),
                         action: ConversationLinkAction::External(url),
                     });
-                } else if looks_like_conversation_file_path(value) {
-                    let path = normalize_conversation_file_path_href(value);
+                } else if let Some(path) = conversation_file_target(value) {
                     links.push(ConversationLink {
                         hit_range: span.range.clone(),
                         action: ConversationLinkAction::File(path),
@@ -670,22 +719,8 @@ fn bare_file_target(value: &str) -> Option<String> {
     {
         return None;
     }
-    if let Some((path, line, column)) = bare_file_position(value) {
-        if !safe_conversation_file_path(path) {
-            return None;
-        }
-        let mut target = normalize_conversation_file_path_href(path);
-        target.push(':');
-        target.push_str(line);
-        if let Some(column) = column {
-            target.push(':');
-            target.push_str(column);
-        }
-        return Some(target);
-    }
-    if value.contains(['/', '\\']) {
-        return looks_like_conversation_file_path(value)
-            .then(|| normalize_conversation_file_path_href(value));
+    if value.contains(['/', '\\']) || bare_file_position(value).is_some() {
+        return conversation_file_target(value);
     }
     let (stem, ext) = value.rsplit_once('.')?;
     // Calls (including foo.bar(...) and foo.bar()) cannot have a plain
@@ -713,7 +748,8 @@ fn bare_file_target(value: &str) -> Option<String> {
         || KNOWN
             .split_ascii_whitespace()
             .any(|s| ext.eq_ignore_ascii_case(s)))
-    .then(|| normalize_conversation_file_path_href(value))
+    .then_some(())?;
+    local_path(value)
 }
 
 /// Addresses written out in prose — `https://…`, `www.…`, `user@host.tld` —
@@ -982,7 +1018,10 @@ fn safe_conversation_file_path(value: &str) -> bool {
 }
 
 pub(in crate::shell) fn looks_like_conversation_file_path(value: &str) -> bool {
-    let value = value.trim();
+    conversation_file_target(value).is_some()
+}
+
+pub(super) fn is_file_candidate(value: &str) -> bool {
     if !safe_conversation_file_path(value) {
         return false;
     }
@@ -1008,9 +1047,27 @@ pub(in crate::shell) fn looks_like_conversation_file_path(value: &str) -> bool {
         })
 }
 
+fn reserved_scheme(name: &str) -> bool {
+    [
+        "javascript",
+        "data",
+        "file",
+        "http",
+        "https",
+        "tel",
+        "mailto",
+    ]
+    .iter()
+    .any(|scheme| name.eq_ignore_ascii_case(scheme))
+}
+
 pub(in crate::shell) fn has_unsupported_conversation_link_scheme(value: &str) -> bool {
-    if strip_file_line_column_suffix(value) != value {
+    if !value.contains(':') {
         return false;
+    }
+    let value = strip_file_line_column_suffix(value);
+    if reserved_scheme(&value) {
+        return true;
     }
     let Some(colon) = value.find(':') else {
         return false;
@@ -1164,6 +1221,11 @@ pub(in crate::shell) fn conversation_markdown_image_state(
     }
 
     let fallback_label = shortened_label(if alt.trim().is_empty() { url } else { alt });
+    if remote_image_source(url).is_none() && normalize_conversation_file_path_href(url).is_empty() {
+        return ConversationMarkdownImage::Missing {
+            label: fallback_label,
+        };
+    }
     let attachment = attached_image_path(url);
     let state = match &attachment {
         Some(path) => metadata.get(path),

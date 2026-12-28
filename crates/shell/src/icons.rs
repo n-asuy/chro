@@ -559,13 +559,18 @@ mod tests {
                     assert_eq!(image.format, ImageFormat::Png, "{agent}");
                     let pixels = image::load_from_memory(&image.bytes).unwrap().into_rgba8();
                     // Soft-edged marks (Antigravity is drawn through blur
-                    // filters) never reach full opacity.
-                    let distinct = pixels
-                        .pixels()
-                        .filter(|pixel| pixel.0[3] >= 0x80)
-                        .map(|pixel| [pixel.0[0], pixel.0[1], pixel.0[2]])
-                        .collect::<std::collections::HashSet<_>>();
-                    assert!(distinct.len() > 8, "{agent}: a multi-colour mark");
+                    // filters) never reach full opacity. A brand colour is
+                    // what tinting would lose: a one-hue mark like Claude's
+                    // still has to keep it.
+                    let chromatic =
+                        pixels
+                            .pixels()
+                            .filter(|pixel| pixel.0[3] >= 0x80)
+                            .any(|pixel| {
+                                let [r, g, b, _] = pixel.0;
+                                r.max(g).max(b) - r.min(g).min(b) > 0x20
+                            });
+                    assert!(chromatic, "{agent}: a mark in its brand colours");
                 }
             }
         }
@@ -592,8 +597,34 @@ mod tests {
     #[test]
     fn claude_mark_embeds_the_pinned_original_png() {
         let image = claude_image();
-        assert_eq!(image.bytes.len(), 6_297);
+        assert_eq!(image.bytes.len(), 5_759);
         assert_eq!(&image.bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            image.bytes.as_slice(),
+            include_bytes!("../../../apps/ios/assets/brand/agent-claude.png"),
+            "desktop and iPhone draw the same Claude mark"
+        );
+    }
+
+    #[test]
+    fn claude_mark_has_a_transparent_background() {
+        let mark =
+            image::load_from_memory_with_format(&claude_image().bytes, image::ImageFormat::Png)
+                .expect("the Claude mark decodes")
+                .into_rgba8();
+        let (w, h) = mark.dimensions();
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(
+                mark.get_pixel(x, y)[3],
+                0,
+                "corner ({x}, {y}) is see-through"
+            );
+        }
+        assert_eq!(
+            mark.get_pixel(w / 2, h / 2)[3],
+            255,
+            "the mark itself is opaque"
+        );
     }
 
     #[test]

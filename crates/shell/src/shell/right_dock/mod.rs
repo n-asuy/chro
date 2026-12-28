@@ -887,6 +887,7 @@ impl ChroShell {
         } else {
             ReviewAction::Stage(vec![path.clone()])
         };
+        let comment_count = self.review_drafts.count_in(scope, &row.path);
         let row_label = format!("{}, {}", row.path, review_change_label(change));
         let row_node = {
             let path = path.clone();
@@ -1000,6 +1001,9 @@ impl ChroShell {
             )))
             .group("review-file")
             .relative()
+            // Full width, so the path truncates and the counts, comment
+            // badge and status line up at the right edge.
+            .w_full()
             .h(px(REVIEW_ROW_HEIGHT))
             .flex()
             .items_center()
@@ -1054,6 +1058,7 @@ impl ChroShell {
                         )
                     }),
             )
+            .children(self.review_count_badge(comment_count))
             .when(row.additions > 0 || row.deletions > 0, |item| {
                 item.document_child(
                     div()
@@ -1588,6 +1593,7 @@ impl ChroShell {
                             super::accessibility::painted::PaintedNode::button(
                                 self.text(T::SourceControlRefresh),
                                 move |shell, _window, cx| {
+                                    shell.refresh_pr(refresh_scope, cx);
                                     shell.api.request_review_refresh(
                                         refresh_scope,
                                         crate::review_state::RefreshTrigger::User,
@@ -1619,6 +1625,7 @@ impl ChroShell {
                                             move |_shell, _event, _window, cx| {
                                                 // The shared bridge owns coalescing and
                                                 // stale-generation rejection.
+                                                _shell.refresh_pr(refresh_scope, cx);
                                                 _shell.api.request_review_refresh(
                                                     refresh_scope,
                                                     crate::review_state::RefreshTrigger::User,
@@ -1737,6 +1744,7 @@ impl ChroShell {
                             ),
                     ),
             )
+            .children(self.pull_request_panel(scope, cx))
             .document_child(self.review_branch_row(
                 BranchRowModel {
                     scope,

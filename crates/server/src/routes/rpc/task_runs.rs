@@ -1256,7 +1256,10 @@ async fn stream_task_run_file_events(
     let events = state
         .runtime()
         .subscribe_workspace_file_events(PathBuf::from(worktree));
-    Ok(ws.on_upgrade(move |socket| handle_file_events_ws(socket, events)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _client = state.backend.connected();
+        handle_file_events_ws(socket, events).await
+    }))
 }
 
 /// Resolve a worktree-relative path to its absolute location inside the run's

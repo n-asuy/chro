@@ -351,122 +351,9 @@ impl ChroShell {
                     .child(self.structured_tool_value(tab_id, &result.value))
                 })
                 .into_any_element(),
-            backend_protocol::ActionType::FileEdit { path, changes } => card
-                .children(changes.iter().enumerate().map(|(index, change)| {
-                    let header = file_change_header(path, change, self.locale());
-                    let body = match change {
-                        backend_protocol::FileChange::Write { content } => content.as_str(),
-                        backend_protocol::FileChange::Edit { unified_diff, .. } => {
-                            unified_diff.as_str()
-                        }
-                        _ => "",
-                    };
-                    let run_id = display.run_id;
-                    let target = self
-                        .run_by_id(run_id, cx)
-                        .and_then(|run| run.workspace_path.as_deref())
-                        .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
-                        .and_then(|relative| relative.to_str())
-                        .unwrap_or(path)
-                        .to_owned();
-                    let shell = cx.weak_entity();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_color(p::text())
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(self.selectable_styled_text(tab_id, &header)),
-                                )
-                                .children(edit_count_labels(std::slice::from_ref(change)))
-                                .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "review-{detail_key}-{index}"
-                                        )))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(8.0))
-                                        .h(px(24.0))
-                                        .rounded(px(5.0))
-                                        .font_family(p::FONT)
-                                        .text_size(px(12.0))
-                                        .text_color(p::muted())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(p::hover()))
-                                        .on_click(move |event: &ClickEvent, _, cx| {
-                                            if transcript_control_click(event) {
-                                                cx.stop_propagation();
-                                                let _ = shell.update(cx, |shell, cx| {
-                                                    if shell.is_edge() {
-                                                        shell.open_edge_changes(run_id, cx);
-                                                    } else {
-                                                        shell.capture_panel_open = false;
-                                                        let dock =
-                                                            &mut shell.workspace.chrome.right_dock;
-                                                        dock.active_panel =
-                                                            Some(RightDockPanel::SourceControl);
-                                                        dock.collapsed = false;
-                                                        shell.open_review_diff(
-                                                            backend_protocol::GitScope::Run(run_id),
-                                                            Some(target.clone()),
-                                                            cx,
-                                                        );
-                                                    }
-                                                });
-                                            }
-                                        })
-                                        .child(icon("file-diff", 12.0, p::muted()))
-                                        .child(if self.locale() == Locale::Ja {
-                                            "変更で開く"
-                                        } else {
-                                            "Open in Changes"
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "file-change-{detail_key}-{index}"
-                                )))
-                                .max_h(px(256.0))
-                                .overflow_scroll()
-                                .children(body.lines().map(|line| {
-                                    let color = if line.starts_with('+') && !line.starts_with("+++")
-                                    {
-                                        p::added()
-                                    } else if line.starts_with('-') && !line.starts_with("---") {
-                                        p::deleted()
-                                    } else if line.starts_with("@@") {
-                                        p::muted()
-                                    } else {
-                                        p::text()
-                                    };
-                                    div()
-                                        .text_color(color)
-                                        .when(color == p::added() || color == p::deleted(), |row| {
-                                            row.bg({
-                                                let mut bg = color;
-                                                bg.a = 0.1;
-                                                bg
-                                            })
-                                        })
-                                        .child(self.selectable_styled_text(tab_id, line))
-                                })),
-                        )
-                }))
-                .into_any_element(),
+            backend_protocol::ActionType::FileEdit { path, changes } => {
+                self.file_edit_card(tab_id, display, path, changes, cx)
+            }
             backend_protocol::ActionType::CommandRun {
                 command, result, ..
             } => {
@@ -528,6 +415,350 @@ impl ChroShell {
                 .into_any_element(),
         }
     }
+
+    /// The name the transcript gives a file a run's tool read or edited: see
+    /// [`display_file_path`].
+    pub(super) fn transcript_file_path(
+        &self,
+        run_id: backend_protocol::RunId,
+        path: &str,
+        cx: &App,
+    ) -> String {
+        let workspace = self
+            .run_by_id(run_id, cx)
+            .and_then(|run| run.workspace_path.as_deref());
+        display_file_path(path, workspace, home_directory())
+    }
+
+    /// An edit step's card: a heading with the file's name and the way into
+    /// the Changes view, then each change as numbered, coloured rows. The
+    /// step line above already shows the path and the counts.
+    fn file_edit_card(
+        &self,
+        tab_id: TabId,
+        display: &backend_protocol::DisplayEntry,
+        path: &str,
+        changes: &[backend_protocol::FileChange],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let detail_key = &display.key;
+        let run_id = display.run_id;
+        let workspace = self
+            .run_by_id(run_id, cx)
+            .and_then(|run| run.workspace_path.as_deref());
+        let target = workspace_relative_path(path, workspace)
+            .unwrap_or(path)
+            .to_owned();
+        let shell = cx.weak_entity();
+        let open_in_changes = div()
+            .id(SharedString::from(format!("review-{detail_key}")))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(8.0))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .text_color(p::muted())
+            .cursor_pointer()
+            .hover(|s| s.bg(p::hover()).text_color(p::text()))
+            .on_click(move |event: &ClickEvent, _, cx| {
+                if transcript_control_click(event) {
+                    cx.stop_propagation();
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.is_edge() {
+                            shell.open_edge_changes(run_id, cx);
+                        } else {
+                            shell.capture_panel_open = false;
+                            let dock = &mut shell.workspace.chrome.right_dock;
+                            dock.active_panel = Some(RightDockPanel::SourceControl);
+                            dock.collapsed = false;
+                            shell.open_review_diff(
+                                backend_protocol::GitScope::Run(run_id),
+                                Some(target.clone()),
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })
+            .child(icon("file-diff", 12.0, p::muted()))
+            .child(if self.locale() == Locale::Ja {
+                "変更で開く"
+            } else {
+                "Open in Changes"
+            });
+        let header = div()
+            .h(px(FILE_EDIT_HEADER_HEIGHT))
+            .pl(px(TERMINAL_CARD_PADDING_X))
+            .pr(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .font_family(p::FONT)
+            .text_size(px(12.0))
+            .text_color(p::muted())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.selectable_styled_text(tab_id, file_name_of(path))),
+            )
+            .child(div().flex_1())
+            .child(open_in_changes);
+        let dark = p::is_dark();
+        let several = changes.len() > 1;
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(TERMINAL_CARD_RADIUS))
+            .border_1()
+            .border_color(p::card_border())
+            .bg(p::card_bg())
+            .flex()
+            .flex_col()
+            .font_family(p::MONO_FONT)
+            .text_size(px(TERMINAL_FONT_SIZE))
+            .line_height(px(FILE_EDIT_LINE_HEIGHT))
+            .child(header)
+            .children(changes.iter().enumerate().map(|(index, change)| {
+                let body = match file_change_note(path, change, self.locale()) {
+                    Some(note) => div()
+                        .px(px(TERMINAL_CARD_PADDING_X))
+                        .py(px(4.0))
+                        .text_color(p::muted())
+                        .child(self.selectable_styled_text(tab_id, &note))
+                        .into_any_element(),
+                    None => {
+                        let hunks = self
+                            .diff_render_cache
+                            .borrow_mut()
+                            .patch(path, change, dark);
+                        self.patch_rows(
+                            tab_id,
+                            SharedString::from(format!("file-change-{detail_key}-{index}")),
+                            &hunks,
+                        )
+                    }
+                };
+                div()
+                    .border_t_1()
+                    .border_color(p::card_border())
+                    .when(several, |section| {
+                        section.child(
+                            div()
+                                .h(px(FILE_EDIT_LINE_HEIGHT))
+                                .px(px(TERMINAL_CARD_PADDING_X))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .font_family(p::FONT)
+                                .text_size(px(11.0))
+                                .text_color(p::quiet_text())
+                                .child(format!("{} / {}", index + 1, changes.len()))
+                                .children(edit_count_labels(std::slice::from_ref(change))),
+                        )
+                    })
+                    .child(body)
+            }))
+            .into_any_element()
+    }
+
+    /// A change's hunks as the Changes view draws rows: right-aligned line
+    /// numbers, a `+`/`−` gutter, tinted additions and deletions, code in its
+    /// syntax colours. Each hunk's code is one selectable text, so a copy
+    /// keeps its blank lines; rows scroll sideways instead of wrapping.
+    fn patch_rows(
+        &self,
+        tab_id: TabId,
+        id: SharedString,
+        hunks: &[crate::diff_model::HighlightedHunk],
+    ) -> AnyElement {
+        use crate::diff_model::DiffLineKind;
+        let widest = hunks
+            .iter()
+            .flat_map(|hunk| &hunk.hunk.lines)
+            .filter_map(|line| line.old_line.max(line.new_line))
+            .max();
+        let number_width = widest.map(|widest| {
+            let digits = widest.to_string().len().max(2) as f32;
+            digits * TERMINAL_FONT_SIZE * 0.62 + 16.0
+        });
+        // Rows are as wide as the widest line, so their tints reach the
+        // end of every line when the card scrolls sideways.
+        let columns = hunks
+            .iter()
+            .flat_map(|hunk| &hunk.hunk.lines)
+            .map(|line| crate::diff_model::code_columns(&line.text))
+            .max()
+            .unwrap_or(0);
+        let content_width = number_width.unwrap_or(0.0)
+            + FILE_EDIT_GUTTER_WIDTH
+            + columns as f32 * TERMINAL_FONT_SIZE * MONO_ADVANCE
+            + TERMINAL_CARD_PADDING_X
+            + 8.0;
+        let row = || div().h(px(FILE_EDIT_LINE_HEIGHT)).flex_none();
+        let rows = div()
+            .w_full()
+            .min_w(px(content_width))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .children(hunks.iter().enumerate().flat_map(|(index, hunk)| {
+                let divider = hunk.hunk.divided(index).then(|| {
+                    div()
+                        .w_full()
+                        .h(px(FILE_EDIT_LINE_HEIGHT))
+                        .pl(px(number_width.unwrap_or(0.0) + FILE_EDIT_GUTTER_WIDTH))
+                        .pr(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .bg(p::hover())
+                        .whitespace_nowrap()
+                        .text_color(p::quiet_text())
+                        .child("\u{22ef}")
+                        .children(
+                            hunk.hunk
+                                .heading
+                                .clone()
+                                .map(|heading| div().min_w_0().truncate().child(heading)),
+                        )
+                        .into_any_element()
+                });
+                let lines = &hunk.hunk.lines;
+                let tint = |kind: DiffLineKind| match kind {
+                    DiffLineKind::Addition => Some(p::success_alpha(0.11)),
+                    DiffLineKind::Deletion => Some(p::error_bg()),
+                    DiffLineKind::Context => None,
+                };
+                let runs = hunk
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        (
+                            span.range.clone(),
+                            HighlightStyle {
+                                color: Some(p::hex(span.color).into()),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect();
+                let block =
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        // Row tints behind the columns, as wide as the widest row.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .children(lines.iter().map(|line| {
+                                    row()
+                                        .w_full()
+                                        .when_some(tint(line.kind), |row, tint| row.bg(tint))
+                                })),
+                        )
+                        .when_some(number_width, |block, width| {
+                            block.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(width))
+                                    .flex()
+                                    .flex_col()
+                                    .text_color(p::quiet_text())
+                                    .children(lines.iter().map(|line| {
+                                        let number = match line.kind {
+                                            DiffLineKind::Deletion => line.old_line,
+                                            _ => line.new_line,
+                                        };
+                                        row().pr(px(8.0)).flex().justify_end().child(
+                                            number.map(|n| n.to_string()).unwrap_or_default(),
+                                        )
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(FILE_EDIT_GUTTER_WIDTH))
+                                .flex()
+                                .flex_col()
+                                .children(lines.iter().map(|line| {
+                                    let (marker, color) = match line.kind {
+                                        DiffLineKind::Addition => ("+", p::added()),
+                                        DiffLineKind::Deletion => ("\u{2212}", p::deleted()),
+                                        DiffLineKind::Context => ("", p::quiet_text()),
+                                    };
+                                    row()
+                                        .flex()
+                                        .justify_center()
+                                        .text_color(color)
+                                        .child(marker)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .pl(px(number_width.map_or(4.0, |_| 0.0)))
+                                .pr(px(TERMINAL_CARD_PADDING_X))
+                                .whitespace_nowrap()
+                                .text_color(p::text())
+                                .child(self.selectable_highlighted_text(tab_id, &hunk.text, runs)),
+                        )
+                        .into_any_element();
+                divider.into_iter().chain(std::iter::once(block))
+            }));
+        div()
+            .id(id)
+            .w_full()
+            // Code reads as typed: `!==` and `---` stay three characters.
+            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![
+                ("calt".into(), 0),
+                ("liga".into(), 0),
+            ])))
+            .max_h(px(FILE_EDIT_MAX_HEIGHT))
+            .overflow_scroll()
+            .child(rows)
+            .into_any_element()
+    }
+}
+
+/// Rows of an edit card: the Changes view's height, so a row reads the same in both.
+const FILE_EDIT_LINE_HEIGHT: f32 = 20.0;
+const FILE_EDIT_HEADER_HEIGHT: f32 = 30.0;
+const FILE_EDIT_GUTTER_WIDTH: f32 = 18.0;
+/// The monospace face's advance, in ems.
+const MONO_ADVANCE: f32 = 0.6;
+/// Past this the rows scroll inside the card instead of growing the transcript.
+const FILE_EDIT_MAX_HEIGHT: f32 = 320.0;
+
+/// The text an edit card claims for selection and find, in the order it
+/// paints it: the file's name, then each change's note or hunks.
+pub(super) fn file_edit_card_segments(
+    path: &str,
+    changes: &[backend_protocol::FileChange],
+    locale: Locale,
+) -> Vec<(String, SegmentJoin)> {
+    let mut segments = vec![(file_name_of(path).to_owned(), SegmentJoin::NewLine)];
+    for change in changes {
+        match file_change_note(path, change, locale) {
+            Some(note) => segments.push((note, SegmentJoin::NewLine)),
+            None => segments.extend(
+                crate::diff_model::file_change_hunks(change)
+                    .iter()
+                    .map(|hunk| (hunk.text(), SegmentJoin::NewLine)),
+            ),
+        }
+    }
+    segments
 }
 
 pub(super) fn edit_count_labels(changes: &[backend_protocol::FileChange]) -> [Div; 2] {

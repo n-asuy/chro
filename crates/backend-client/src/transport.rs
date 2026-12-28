@@ -38,8 +38,12 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// Transport for the backend at `base_url`, authenticated with the bearer
-    /// registered for that exact origin, if any.
+    /// A backend restart may reuse the exact same URL with a fresh bearer.
+    pub fn matches_current_auth(&self, url: &str) -> bool {
+        self.authorization == crate::auth::authorization_for_url(url)
+    }
+
+    /// Transport authenticated with the bearer registered for this exact origin.
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into();
         let authorization = crate::auth::authorization_for_url(&base_url);

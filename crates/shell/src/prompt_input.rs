@@ -77,6 +77,26 @@ const KEY_CONTEXT: &str = "ChroPromptInput";
 const LINE_HEIGHT: f32 = 20.0;
 const MIN_HEIGHT: f32 = 24.0;
 const MAX_HEIGHT: f32 = 192.0;
+/// The focus bar's one line is larger than the composer's, like a search
+/// field floating over the screen.
+const FOCUS_BAR_TEXT_SIZE: f32 = 17.0;
+const FOCUS_BAR_LINE_HEIGHT: f32 = 24.0;
+
+/// The focus bar's quiet secondary tone: its placeholder, pickers and icons.
+pub(crate) fn focus_bar_secondary() -> gpui::Rgba {
+    p::hex(if p::is_dark() { 0x848892 } else { 0x7b7d82 })
+}
+
+/// What the focus bar changes on the composer it borrows, restored when the
+/// composer returns to the main window.
+struct BeforeFocusBar {
+    single_line: bool,
+    submit_on_plain_enter: bool,
+    max_height: f32,
+    placeholder: SharedString,
+    text_size: f32,
+    line_height: f32,
+}
 const EDITOR_GUTTER_WIDTH: f32 = 44.0;
 
 fn input_key_context(control_submit: bool) -> &'static str {
@@ -341,7 +361,7 @@ pub struct PromptInput {
     submit_on_plain_enter: bool,
     submit_on_control_enter: bool,
     single_line: bool,
-    before_focus_bar: Option<(bool, bool, f32, SharedString)>,
+    before_focus_bar: Option<BeforeFocusBar>,
     disabled: bool,
     masked: bool,
     strip_zero_width_space: bool,
@@ -689,20 +709,28 @@ impl PromptInput {
         self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
         self.caret.reveal_pending = true;
         if active {
-            self.before_focus_bar = Some((
-                self.single_line,
-                self.submit_on_plain_enter,
-                self.max_height,
-                self.placeholder.clone(),
-            ));
+            if self.before_focus_bar.is_none() {
+                self.before_focus_bar = Some(BeforeFocusBar {
+                    single_line: self.single_line,
+                    submit_on_plain_enter: self.submit_on_plain_enter,
+                    max_height: self.max_height,
+                    placeholder: self.placeholder.clone(),
+                    text_size: self.text_size,
+                    line_height: self.line_height,
+                });
+            }
             self.set_single_line(true);
-            self.set_max_height(MIN_HEIGHT, cx);
+            self.text_size = FOCUS_BAR_TEXT_SIZE;
+            self.line_height = FOCUS_BAR_LINE_HEIGHT;
+            self.set_max_height(FOCUS_BAR_LINE_HEIGHT, cx);
             self.set_placeholder(hint, cx);
-        } else if let Some((single, submit, height, placeholder)) = self.before_focus_bar.take() {
-            self.set_single_line(single);
-            self.set_submit_on_plain_enter(submit);
-            self.set_max_height(height, cx);
-            self.set_placeholder(placeholder, cx);
+        } else if let Some(before) = self.before_focus_bar.take() {
+            self.set_single_line(before.single_line);
+            self.set_submit_on_plain_enter(before.submit_on_plain_enter);
+            self.text_size = before.text_size;
+            self.line_height = before.line_height;
+            self.set_max_height(before.max_height, cx);
+            self.set_placeholder(before.placeholder, cx);
         }
         cx.notify();
     }
@@ -2702,7 +2730,13 @@ impl Element for PromptTextElement {
         };
         let display_atoms = display.atoms;
         let content_color = p::text();
-        let placeholder_color = if dropping { p::blue() } else { p::muted() };
+        let placeholder_color = if dropping {
+            p::blue()
+        } else if single_line {
+            focus_bar_secondary()
+        } else {
+            p::muted()
+        };
         let marked_range = (!content.is_empty())
             .then(|| input.marked_range.clone())
             .flatten()
@@ -3295,6 +3329,49 @@ mod tests {
         assert_eq!(caret(&input, cx), 4..4, "up from line 3 lands on line 2");
         input.update_in(cx, |input, window, cx| input.up(&Up, window, cx));
         assert_eq!(caret(&input, cx), 0..0, "up from line 2 lands on line 1");
+    }
+
+    #[gpui::test]
+    fn the_focus_bar_enlarges_one_line_and_returns_the_composer_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let input = cx.update(|cx| {
+            let input = PromptInput::build(cx, "Ask anything");
+            input.update(cx, |input, cx| input.set_max_height(MAX_HEIGHT, cx));
+            input
+        });
+        let metrics = |input: &PromptInput| {
+            (
+                input.single_line,
+                input.text_size,
+                input.line_height,
+                input.max_height,
+                input.placeholder.clone(),
+            )
+        };
+        let before = input.read_with(cx, |input, _| metrics(input));
+        assert_eq!(before.1, 14.0);
+        assert_eq!(before.2, LINE_HEIGHT);
+        input.update(cx, |input, cx| {
+            input.set_focus_bar(true, "What should Chro look at?", cx);
+            // A second open must not record the focus bar's own metrics as
+            // the composer's.
+            input.set_focus_bar(true, "What should Chro look at?", cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |input, _| metrics(input)),
+            (
+                true,
+                FOCUS_BAR_TEXT_SIZE,
+                FOCUS_BAR_LINE_HEIGHT,
+                FOCUS_BAR_LINE_HEIGHT,
+                "What should Chro look at?".into()
+            )
+        );
+        input.update(cx, |input, cx| {
+            input.set_focus_bar(false, "Ask anything", cx)
+        });
+        assert_eq!(input.read_with(cx, |input, _| metrics(input)), before);
     }
 
     #[test]

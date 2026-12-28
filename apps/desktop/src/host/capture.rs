@@ -58,14 +58,23 @@ impl ScreenCapture {
         }
     }
 
+    /// Ask the same API that will supply the capture filter. Never gate
+    /// capture on CoreGraphics' cached preflight result.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn probe() -> Result<(), HostError> {
+        if !Self::supported() {
+            return Err(HostError::Unsupported);
+        }
+        platform::probe()
+            .await
+            .map_err(|_| HostError::Disconnected)?
+    }
+
     pub(crate) fn capture(&self, region: Option<ScreenRegion>) -> HostFuture<Blob> {
         #[cfg(target_os = "macos")]
         {
             if !Self::supported() {
                 return Box::pin(futures::future::ready(Err(HostError::Unsupported)));
-            }
-            if !crate::host::edge::native::screen_access(true) {
-                return Box::pin(futures::future::ready(Err(HostError::Denied)));
             }
             let target = match platform::capture_target(region) {
                 Ok(target) => target,
@@ -83,14 +92,11 @@ impl ScreenCapture {
                 excluded: self.excluded.borrow().clone(),
             };
             Box::pin(async move {
-                platform::screenshot(screen, rect)
-                    .await
-                    .map(|bytes| Blob {
-                        name: "Screen capture.png".into(),
-                        mime: "image/png".into(),
-                        bytes,
-                    })
-                    .map_err(|error| HostError::Io(format!("{error:#}")))
+                platform::screenshot(screen, rect).await.map(|bytes| Blob {
+                    name: "Screen capture.png".into(),
+                    mime: "image/png".into(),
+                    bytes,
+                })
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -106,9 +112,6 @@ impl ScreenCapture {
     pub(crate) fn preview(&self) -> Result<ui_core::host::ScreenPreview, HostError> {
         if !Self::supported() {
             return Err(HostError::Unsupported);
-        }
-        if !crate::host::edge::native::screen_access(true) {
-            return Err(HostError::Denied);
         }
         let main = platform::screens()
             .map_err(|e| HostError::Io(e.to_string()))?
@@ -129,14 +132,7 @@ impl ScreenCapture {
         };
         Ok(Box::new(move || {
             let screen = screen.clone();
-            Box::pin(async move {
-                if !crate::host::edge::native::screen_access(false) {
-                    return Err(HostError::Denied);
-                }
-                platform::screenshot(screen, rect)
-                    .await
-                    .map_err(|e| HostError::Io(e.to_string()))
-            })
+            Box::pin(platform::screenshot(screen, rect))
         }))
     }
 
@@ -203,10 +199,11 @@ mod platform {
         SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
     };
 
+    use ui_core::host::HostError;
+
     use super::{load_capture_framework, pixel_size, PickedRect, ScreenInfo};
 
-    /// Window level above the menu bar (the pop-up menu level).
-    const ABOVE_MENU_BAR: isize = 101;
+    use crate::host::edge::native::CAPTURE_LEVEL;
 
     pub fn supported() -> bool {
         load_capture_framework() && objc2::runtime::AnyClass::get(c"SCScreenshotManager").is_some()
@@ -312,7 +309,7 @@ mod platform {
         let pointer = Retained::into_raw(retained) as usize;
         dispatch::Queue::main().exec_async(move || {
             if let Some(panel) = unsafe { Retained::from_raw(pointer as *mut NSWindow) } {
-                panel.setLevel(ABOVE_MENU_BAR);
+                panel.setLevel(CAPTURE_LEVEL);
                 panel.setFrame_display(frame, true);
             }
         });
@@ -323,18 +320,53 @@ mod platform {
         ))
     }
 
-    type Reply = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<Vec<u8>>>>>>;
+    type Shot = Result<Vec<u8>, HostError>;
+    type Reply = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Shot>>>>;
 
-    fn answer(reply: &Reply, result: Result<Vec<u8>>) {
+    fn answer(reply: &Reply, result: Shot) {
         if let Some(tx) = reply.lock().ok().and_then(|mut tx| tx.take()) {
             let _ = tx.send(result);
         }
     }
 
-    fn error_text(error: *mut NSError) -> String {
-        unsafe { error.as_ref() }
-            .map(|e| e.localizedDescription().to_string())
-            .unwrap_or_else(|| "unknown error".into())
+    fn capture_error(operation: &str, error: Option<&NSError>) -> HostError {
+        if let Some(error) = error {
+            // SCStreamErrorUserDeclined. A detached display, internal error
+            // or missing callback must never send the user to Settings.
+            if error.code() == -3801
+                && error.domain().to_string() == "com.apple.ScreenCaptureKit.SCStreamErrorDomain"
+            {
+                return HostError::Denied;
+            }
+            HostError::Io(format!("{operation}: {}", error.localizedDescription()))
+        } else {
+            HostError::Io(format!("{operation}: unknown error"))
+        }
+    }
+
+    fn with_content(
+        handler: impl Fn(Result<&SCShareableContent, HostError>) + Send + Sync + 'static,
+    ) {
+        let block = RcBlock::new(
+            move |content: *mut SCShareableContent, error: *mut NSError| {
+                handler(
+                    unsafe { content.as_ref() }
+                        .ok_or_else(|| capture_error("list the screen", unsafe { error.as_ref() })),
+                );
+            },
+        );
+        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
+    }
+
+    pub fn probe() -> tokio::sync::oneshot::Receiver<Result<(), HostError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        with_content(move |result| {
+            if let Some(tx) = tx.lock().ok().and_then(|mut tx| tx.take()) {
+                let _ = tx.send(result.map(|_| ()));
+            }
+        });
+        rx
     }
 
     fn encode(image: &CGImage, preview: bool) -> Result<Vec<u8>> {
@@ -365,10 +397,14 @@ mod platform {
     }
 
     /// A single frame of `rect` on the screen, without the excluded windows.
-    pub async fn screenshot(screen: ScreenInfo, rect: PickedRect) -> Result<Vec<u8>> {
-        let rx = start_screenshot(screen, rect);
-        rx.await
-            .map_err(|_| anyhow!("capture the region: no answer"))?
+    pub async fn screenshot(screen: ScreenInfo, rect: PickedRect) -> Shot {
+        let result = start_screenshot(screen, rect)
+            .await
+            .map_err(|_| HostError::Disconnected)?;
+        if matches!(result, Err(HostError::Denied)) {
+            crate::host::edge::native::request_screen_access_once();
+        }
+        result
     }
 
     /// Start the capture. The blocks live only here (the system keeps its own
@@ -376,70 +412,90 @@ mod platform {
     fn start_screenshot(
         screen: ScreenInfo,
         rect: PickedRect,
-    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>>> {
+    ) -> tokio::sync::oneshot::Receiver<Shot> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let reply: Reply = Arc::new(Mutex::new(Some(tx)));
-        let on_content = {
-            let reply = reply.clone();
-            RcBlock::new(
-                move |content: *mut SCShareableContent, error: *mut NSError| {
-                    let Some(content) = (unsafe { content.as_ref() }) else {
-                        return answer(
-                            &reply,
-                            Err(anyhow!("list the screen: {}", error_text(error))),
-                        );
+        with_content(move |result| {
+            let content = match result {
+                Ok(content) => content,
+                Err(error) => return answer(&reply, Err(error)),
+            };
+            let displays = unsafe { content.displays() };
+            let Some(display) = displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == screen.display_id)
+            else {
+                return answer(
+                    &reply,
+                    Err(HostError::StaleHandle(ui_core::host::Handle(u64::from(
+                        screen.display_id,
+                    )))),
+                );
+            };
+            let excluded: Vec<Retained<SCWindow>> = unsafe { content.windows() }
+                .iter()
+                .filter(|w| screen.excluded.contains(&unsafe { w.windowID() }))
+                .collect();
+            let excluded = NSArray::from_retained_slice(&excluded);
+            let filter = unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &excluded,
+                )
+            };
+            let config = unsafe { SCStreamConfiguration::new() };
+            let (width, height) = pixel_size(rect, screen.scale);
+            unsafe {
+                config.setSourceRect(CGRect::new(
+                    CGPoint::new(rect.x, rect.y),
+                    CGSize::new(rect.width, rect.height),
+                ));
+                config.setWidth(width);
+                config.setHeight(height);
+                config.setShowsCursor(screen.preview);
+            }
+            let done = {
+                let reply = reply.clone();
+                RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+                    let result = match unsafe { image.as_ref() } {
+                        Some(image) => encode(image, screen.preview)
+                            .map_err(|error| HostError::Io(error.to_string())),
+                        None => Err(capture_error("capture the region", unsafe {
+                            error.as_ref()
+                        })),
                     };
-                    let displays = unsafe { content.displays() };
-                    let Some(display) = displays
-                        .iter()
-                        .find(|d| unsafe { d.displayID() } == screen.display_id)
-                    else {
-                        return answer(&reply, Err(anyhow!("the screen is no longer there")));
-                    };
-                    let excluded: Vec<Retained<SCWindow>> = unsafe { content.windows() }
-                        .iter()
-                        .filter(|w| screen.excluded.contains(&unsafe { w.windowID() }))
-                        .collect();
-                    let excluded = NSArray::from_retained_slice(&excluded);
-                    let filter = unsafe {
-                        SCContentFilter::initWithDisplay_excludingWindows(
-                            SCContentFilter::alloc(),
-                            &display,
-                            &excluded,
-                        )
-                    };
-                    let config = unsafe { SCStreamConfiguration::new() };
-                    let (width, height) = pixel_size(rect, screen.scale);
-                    unsafe {
-                        config.setSourceRect(CGRect::new(
-                            CGPoint::new(rect.x, rect.y),
-                            CGSize::new(rect.width, rect.height),
-                        ));
-                        config.setWidth(width);
-                        config.setHeight(height);
-                        config.setShowsCursor(screen.preview);
-                    }
-                    let done = {
-                        let reply = reply.clone();
-                        RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-                            let result = match unsafe { image.as_ref() } {
-                                Some(image) => encode(image, screen.preview),
-                                None => Err(anyhow!("capture the region: {}", error_text(error))),
-                            };
-                            answer(&reply, result);
-                        })
-                    };
-                    unsafe {
-                        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                            &filter,
-                            &config,
-                            Some(&done),
-                        );
-                    }
-                },
-            )
-        };
-        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&on_content) };
+                    answer(&reply, result);
+                })
+            };
+            unsafe {
+                SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                    &filter,
+                    &config,
+                    Some(&done),
+                );
+            }
+        });
         rx
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_user_declined_in_the_capture_domain_is_permission_denied() {
+            let classify = |domain: &str, code| {
+                let error = unsafe {
+                    NSError::errorWithDomain_code_userInfo(&NSString::from_str(domain), code, None)
+                };
+                capture_error("list", Some(&error))
+            };
+            let domain = "com.apple.ScreenCaptureKit.SCStreamErrorDomain";
+            assert_eq!(classify(domain, -3801), HostError::Denied);
+            assert!(matches!(classify(domain, -3811), HostError::Io(_)));
+            assert!(matches!(classify("other", -3801), HostError::Io(_)));
+            assert!(matches!(capture_error("list", None), HostError::Io(_)));
+        }
     }
 }

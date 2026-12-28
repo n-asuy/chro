@@ -35,6 +35,7 @@ async fn path_index_events(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |mut socket| async move {
+        let _client = state.backend.connected();
         let cache = state.runtime().file_search_cache();
         let mut updates = cache.subscribe_updates();
         let mut previous = None;
@@ -92,6 +93,7 @@ async fn project_tree_events(
     let project = ProjectRecord::get_by_identifier(state.pool(), &project_id).await?;
     let repo_path = PathBuf::from(project.git_repo_path);
     Ok(ws.on_upgrade(move |mut socket| async move {
+        let _client = state.backend.connected();
         let cache = state.runtime().file_search_cache();
         let mut updates = cache.subscribe_updates();
         let mut previous = None;

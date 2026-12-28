@@ -8,6 +8,7 @@
 mod agents;
 mod approvals;
 mod automations;
+mod backend;
 mod cloud_results;
 #[cfg(test)]
 mod coverage;
@@ -179,6 +180,8 @@ pub(crate) fn router(state: AppState) -> Router<AppState> {
 
     let reads = Router::new()
         .route(STATUS.template, get(status::show))
+        .route(BACKEND_STATUS.template, get(backend::status))
+        .route(BACKEND_LOGS.template, get(backend::logs))
         .route(PROJECTS.template, get(projects::list))
         .route(PROJECT.template, get(projects::show))
         .route(SESSIONS.template, get(sessions::list))
@@ -203,6 +206,8 @@ pub(crate) fn router(state: AppState) -> Router<AppState> {
         .route(DEVICES.template, get(devices::list));
 
     let writes = Router::new()
+        .route(BACKEND_DRAIN.template, post(backend::drain))
+        .route(BACKEND_STOP.template, post(backend::stop))
         .route(PROJECT_ENSURE.template, post(projects::ensure))
         .route(SESSION_CREATE.template, post(sessions::create))
         .route(SESSION_UPDATE.template, patch(sessions::update))

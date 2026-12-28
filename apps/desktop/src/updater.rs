@@ -386,15 +386,14 @@ fn decode_base64_text(value: &str, label: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("The update {label} is not UTF-8."))
 }
 
-/// Installation starts only after every window's write barrier and the
-/// backend shutdown complete. The UI handles successful completion with quit.
+/// Flush all windows before the platform-specific installation barrier.
 pub async fn prepare_install(
     writes: impl std::future::Future<Output = ()>,
-    stop: impl std::future::Future<Output = ()>,
+    platform_ready: impl std::future::Future<Output = Result<(), String>>,
     install: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     writes.await;
-    stop.await;
+    platform_ready.await?;
     install()
 }
 
@@ -506,9 +505,8 @@ fn install_macos_and_restart(package_path: &Path, expected_version: &str) -> Res
             ),
         });
     }
-    if let Err(error) = std::fs::remove_dir_all(&backup) {
-        tracing::warn!(path = %backup.display(), %error, "failed to remove pre-update app backup");
-    }
+    // The old server may be executing from the renamed bundle. Only a
+    // subsequent launch can safely collect it after the generation exits.
     if let Err(error) = std::fs::remove_file(package_path) {
         tracing::warn!(path = %package_path.display(), %error, "failed to remove staged update package");
     }
@@ -608,13 +606,28 @@ fn cleanup_stale_macos_backups() {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with(&prefix));
-            if is_backup {
+            if is_backup && !backup_in_use(&path) {
                 if let Err(error) = std::fs::remove_dir_all(&path) {
                     tracing::warn!(path = %path.display(), %error, "failed to remove stale app backup");
                 }
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn backup_in_use(backup: &Path) -> bool {
+    // Scan only when backups exist. This also covers another profile and
+    // the gap between retiring runtime.json and the server actually exiting.
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .any(|p| p.exe().is_some_and(|exe| exe.starts_with(backup)))
 }
 
 #[cfg(target_os = "macos")]
@@ -916,7 +929,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_waits_for_writes_and_sidecar_shutdown() {
+    async fn install_waits_for_writes_and_platform_barrier() {
         use std::sync::{Arc, Mutex};
         let events = Arc::new(Mutex::new(Vec::new()));
         let writes = events.clone();
@@ -927,7 +940,8 @@ mod tests {
                 writes.lock().unwrap().push("writes");
             },
             async move {
-                stop.lock().unwrap().push("stop");
+                stop.lock().unwrap().push("platform");
+                Ok(())
             },
             move || {
                 install.lock().unwrap().push("install");
@@ -936,7 +950,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(*events.lock().unwrap(), ["writes", "stop", "install"]);
+        assert_eq!(*events.lock().unwrap(), ["writes", "platform", "install"]);
+    }
+
+    #[tokio::test]
+    async fn failed_drain_never_launches_the_installer() {
+        let result = prepare_install(async {}, async { Err("drain failed".into()) }, || {
+            panic!("installer started")
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "drain failed");
     }
 
     async fn serve_once(

@@ -45,6 +45,11 @@ pub enum Commands {
     },
     /// Show which chro server this command talks to and who it acts as
     Status,
+    /// Inspect or stop the resident backend
+    Backend {
+        #[command(subcommand)]
+        command: crate::BackendCommand,
+    },
     /// Start the desktop app and wait until it accepts commands
     Open,
     /// Print every command, flag, selector, error code and exit code as JSON

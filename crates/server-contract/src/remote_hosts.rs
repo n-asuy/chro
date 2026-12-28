@@ -1,7 +1,7 @@
 //! Where a session runs its turns, and the remote hosts it can run them on.
 //!
 //! A remote host is a machine whose agent this computer drives over that
-//! agent's HTTP API. It is an execution location beside this computer and
+//! agent's HTTP API or SSH. It is an execution location beside this computer and
 //! Cloud; the API is how chro talks to it, not a location of its own.
 
 use std::{fmt, str::FromStr};
@@ -94,6 +94,8 @@ pub enum RemoteHostProtocol {
     /// The Hermes agent's HTTP API (`/v1/runs` and its event stream).
     #[default]
     HermesApi,
+    #[serde(alias = "Ssh")]
+    Ssh,
 }
 
 /// Whether a host answers, derived from a probe and never stored.
@@ -127,6 +129,7 @@ pub struct AddRemoteHost {
     pub name: String,
     pub base_url: String,
     /// The host's API key. Kept in the OS keychain, never echoed back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
 }
 
@@ -141,6 +144,89 @@ pub struct UpdateRemoteHost {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+/// SSH uses `base_url` for an OpenSSH alias or ssh://[user@]host[:port].
+/// The identity is a local file path, never the key's contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAgent {
+    #[default]
+    Codex,
+    Claude,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshOptions {
+    #[serde(default)]
+    pub agent: SshAgent,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "working_directory"
+    )]
+    pub remote_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "key_path")]
+    pub identity_file: Option<String>,
+}
+
+/// Extended RPC envelopes keep the original Rust struct literals usable.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddRemoteHostRequest {
+    #[serde(flatten)]
+    pub host: AddRemoteHost,
+    #[serde(default)]
+    pub protocol: RemoteHostProtocol,
+    #[serde(flatten)]
+    pub ssh: SshOptions,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateRemoteHostRequest {
+    #[serde(flatten)]
+    pub host: UpdateRemoteHost,
+    #[serde(default)]
+    pub protocol: Option<RemoteHostProtocol>,
+    #[serde(default)]
+    pub agent: Option<SshAgent>,
+    /// An empty string resets either path to its default.
+    #[serde(default, alias = "working_directory")]
+    pub remote_dir: Option<String>,
+    #[serde(default, alias = "key_path")]
+    pub identity_file: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshEnvironment {
+    pub os: String,
+    pub arch: String,
+    pub git: bool,
+    pub claude: bool,
+    pub codex: bool,
+    pub python3: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteHostDetails {
+    #[serde(flatten)]
+    pub host: RemoteHost,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SshEnvironment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteHostProbe {
+    pub status: RemoteHostStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SshEnvironment>,
+}
+
+/// A concrete, unregistered alias. Discovery does not connect to the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostCandidate {
+    pub alias: String,
 }
 
 /// Keys never reach logs through a derived `Debug`.
@@ -243,6 +329,23 @@ mod tests {
         assert_eq!(wire["protocol"], "hermes_api");
         assert_eq!(wire["status"], "needs_auth");
         assert_eq!(serde_json::from_value::<RemoteHost>(wire).unwrap(), host);
+    }
+
+    #[test]
+    fn legacy_hosts_default_to_http_and_ssh_needs_no_api_key() {
+        let legacy: RemoteHost = serde_json::from_value(json!({
+            "id": Uuid::nil(), "name":"box", "base_url":"https://box",
+            "status":"connected", "enabled":true
+        }))
+        .unwrap();
+        assert_eq!(legacy.protocol, RemoteHostProtocol::HermesApi);
+        let request: AddRemoteHostRequest = serde_json::from_value(json!({
+            "protocol":"ssh","name":"box","base_url":"ssh://me@box:22","remote_dir":"~/work"
+        }))
+        .unwrap();
+        assert_eq!(request.protocol, RemoteHostProtocol::Ssh);
+        assert_eq!(request.ssh.remote_dir.as_deref(), Some("~/work"));
+        assert!(request.host.key.is_empty());
     }
 
     #[test]

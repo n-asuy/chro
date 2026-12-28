@@ -164,8 +164,35 @@ mod platform {
         true
     }
 
-    /// Activating an AppKit window orders it front again.
-    pub fn reveal_window(_: &Window) {}
+    /// Ordering a hidden main window front can synchronously request a
+    /// GPUI frame. Wait for the current input dispatch to release the App.
+    pub fn reveal_window(window: &Window) {
+        if ::shell::activation::suppressed() {
+            return;
+        }
+        if let Some(ns) = ns_window(window).filter(|ns| !ns.isVisible()) {
+            on_next_turn(ns, |ns| {
+                ns.makeKeyAndOrderFront(None);
+                ns.orderFrontRegardless();
+            });
+        }
+    }
+
+    fn on_next_turn(ns: &NSWindow, apply: impl FnOnce(&NSWindow) + Send + 'static) {
+        // Retain and release on the main thread, transferring exactly one
+        // reference to the queued operation.
+        let Some(retained) =
+            (unsafe { objc2::rc::Retained::retain(ns as *const NSWindow as *mut NSWindow) })
+        else {
+            return;
+        };
+        let pointer = objc2::rc::Retained::into_raw(retained) as usize;
+        dispatch::Queue::main().exec_async(move || {
+            if let Some(ns) = unsafe { objc2::rc::Retained::from_raw(pointer as *mut NSWindow) } {
+                apply(&ns);
+            }
+        });
+    }
 
     pub fn ns_window(window: &Window) -> Option<&NSWindow> {
         let RawWindowHandle::AppKit(handle) =
@@ -234,7 +261,11 @@ mod platform {
             // the transparent content. The edge supplies all of its own chrome.
             ns.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
             ns.setOpaque(false);
-            ns.setLevel(if capture { 101 } else { RESTING_LEVEL });
+            ns.setLevel(if capture {
+                CAPTURE_LEVEL
+            } else {
+                RESTING_LEVEL
+            });
             ns.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -249,6 +280,8 @@ mod platform {
 
     /// NSFloatingWindowLevel: above ordinary windows of every app.
     const RESTING_LEVEL: isize = 3;
+    /// The focus bar and region picker share the pop-up menu level.
+    pub const CAPTURE_LEVEL: isize = 101;
     /// NSStatusWindowLevel: above other apps' floating panels and the Dock,
     /// still below the capture overlay and native menus.
     const ENGAGED_LEVEL: isize = 25;
@@ -328,16 +361,7 @@ mod platform {
         if ns.frame() != next {
             // AppKit synchronously calls GPUI's resize callback. Run after
             // the current App borrow ends so it can update the viewport.
-            // Retain the window until the queued operation completes.
-            let retained =
-                unsafe { objc2::rc::Retained::retain(ns as *const NSWindow as *mut NSWindow) }?;
-            let pointer = objc2::rc::Retained::into_raw(retained) as usize;
-            dispatch::Queue::main().exec_async(move || {
-                let ns = unsafe { objc2::rc::Retained::from_raw(pointer as *mut NSWindow) };
-                if let Some(ns) = ns {
-                    ns.setFrame_display(next, true);
-                }
-            });
+            on_next_turn(ns, move |ns| ns.setFrame_display(next, true));
         }
         Some((width as f32, area.size.height as f32))
     }
@@ -345,7 +369,8 @@ mod platform {
     pub fn show(window: &Window, visible: bool) {
         let _profile = ::shell::metrics::idle::detail("edge.native.visibility");
         if let Some(ns) = ns_window(window) {
-            if visible && !ns.isVisible() {
+            if visible && (!ns.isVisible() || ns.level() == CAPTURE_LEVEL) {
+                ns.setIgnoresMouseEvents(false);
                 ns.orderFrontRegardless();
             } else if !visible && ns.isVisible() {
                 ns.orderOut(None);
@@ -471,13 +496,17 @@ mod platform {
             escape: unsafe { CGEventSourceKeyState(0, 53) },
         })
     }
-    pub fn screen_access(request: bool) -> bool {
+    /// Register an undecided client with macOS after ScreenCaptureKit
+    /// refused access. Its result never overrides ScreenCaptureKit.
+    pub fn request_screen_access_once() {
+        static REQUEST: std::sync::Once = std::sync::Once::new();
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
-            fn CGPreflightScreenCaptureAccess() -> bool;
             fn CGRequestScreenCaptureAccess() -> bool;
         }
-        unsafe { CGPreflightScreenCaptureAccess() || (request && CGRequestScreenCaptureAccess()) }
+        REQUEST.call_once(|| unsafe {
+            CGRequestScreenCaptureAccess();
+        });
     }
 
     pub fn play_sound(name: &str) {

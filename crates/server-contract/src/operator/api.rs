@@ -30,6 +30,42 @@ pub struct StatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendStatusView {
+    pub status: String,
+    pub version: String,
+    pub contract_rev: String,
+    pub runtime_id: String,
+    pub pid: u32,
+    pub url: String,
+    pub started_at: DateTime<Utc>,
+    pub uptime_seconds: u64,
+    pub running_turns: u32,
+    pub draining: bool,
+    pub connected_clients: u32,
+    pub db_path: String,
+    pub log_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendDrainView {
+    pub status: String,
+    pub running_turns: u32,
+    pub draining: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendStopView {
+    pub status: String,
+    pub interrupted_turns: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendLogsView {
+    pub log_path: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectView {
     pub id: Uuid,
     pub slug: Option<String>,

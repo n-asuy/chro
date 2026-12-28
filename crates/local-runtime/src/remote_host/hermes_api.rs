@@ -102,9 +102,71 @@ pub struct StreamEvent {
     pub data: String,
 }
 
+/// The remote driver consumes one event dialect for both transports.
+/// Keep its existing type name at the driver boundary.
+pub type HermesApi = RemoteApi;
+
+#[derive(Clone, Debug)]
+pub enum RemoteApi {
+    Http(HttpApi),
+    Ssh(super::ssh::Ssh),
+}
+
+impl RemoteApi {
+    pub fn new(base_url: &str, key: &str, stale_stream: Duration) -> anyhow::Result<Self> {
+        HttpApi::new(base_url, key, stale_stream).map(Self::Http)
+    }
+
+    pub async fn probe(&self) -> RemoteHostStatus {
+        match self {
+            Self::Http(api) => api.probe().await,
+            Self::Ssh(ssh) => ssh.probe().await.status,
+        }
+    }
+
+    pub async fn start_run(&self, run: &StartRun, id: &str) -> Result<String, ApiError> {
+        match self {
+            Self::Http(api) => api.start_run(run, id).await,
+            Self::Ssh(ssh) => ssh.start_run(run, id).await,
+        }
+    }
+
+    pub async fn events(
+        &self,
+        id: &str,
+        after: Option<&str>,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ApiError>>, ApiError> {
+        match self {
+            Self::Http(api) => api.events(id, after).await,
+            Self::Ssh(ssh) => ssh.events(id, after).await,
+        }
+    }
+
+    pub async fn run_status(&self, id: &str) -> Result<Value, ApiError> {
+        match self {
+            Self::Http(api) => api.run_status(id).await,
+            Self::Ssh(_) => Err(ApiError::NotFound),
+        }
+    }
+
+    pub async fn answer_approval(&self, id: &str, answer: &ApprovalAnswer) -> Result<(), ApiError> {
+        match self {
+            Self::Http(api) => api.answer_approval(id, answer).await,
+            Self::Ssh(_) => Err(ApiError::NotFound),
+        }
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<(), ApiError> {
+        match self {
+            Self::Http(api) => api.stop(id).await,
+            Self::Ssh(ssh) => ssh.stop(id).await,
+        }
+    }
+}
+
 /// A connection to one host.
 #[derive(Clone)]
-pub struct HermesApi {
+pub struct HttpApi {
     client: Client,
     stream_client: Client,
     base: Url,
@@ -112,7 +174,7 @@ pub struct HermesApi {
 }
 
 /// Keys never reach logs through a derived `Debug`.
-impl fmt::Debug for HermesApi {
+impl fmt::Debug for HttpApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HermesApi")
             .field("base", &self.base.as_str())
@@ -141,7 +203,7 @@ pub fn validate_base_url(value: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-impl HermesApi {
+impl HttpApi {
     /// `stale_stream`: the event stream counts as dropped when no byte
     /// arrives for this long (the host sends a keepalive every 30 s).
     pub fn new(base_url: &str, key: &str, stale_stream: Duration) -> anyhow::Result<Self> {
@@ -458,6 +520,9 @@ mod tests {
     #[test]
     fn a_base_path_is_kept() {
         let api = HermesApi::new("http://h:1/hermes", "sk-secret", Duration::from_secs(1)).unwrap();
+        let HermesApi::Http(api) = api else {
+            unreachable!()
+        };
         assert_eq!(api.url("v1/runs").as_str(), "http://h:1/hermes/v1/runs");
         assert!(!format!("{api:?}").contains("sk-secret"));
     }

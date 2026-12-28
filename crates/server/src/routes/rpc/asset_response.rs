@@ -54,14 +54,87 @@ const PREVIEW_BRIDGE_SUFFIX: &str = concat!(
     "</script>\n"
 );
 
-/// Inline the SVG in an HTML document so the preview overlay has an HTML
-/// host and links, text and scripts share the preview's document. Without
-/// explicit dimensions the viewBox fits the viewport at its own aspect ratio.
+/// Keep the SVG inline and the annotation host at page scale. Only the root
+/// SVG's viewport changes, so selection, links, :target and client rects keep
+/// using the browser's own layout. Both native and framed previews use this.
 const SVG_PREVIEW_PREFIX: &str = r#"<!doctype html><meta charset="utf-8"><style>
-html,body{margin:0;height:100%}
-body>svg{display:block}
-body>svg[viewBox]:not([width]):not([height]){width:100%;height:100%}
-</style><body>"#;
+html,body{margin:0;height:100%;overflow-anchor:none}
+body>svg{display:block;position:absolute;width:100%;height:100%;max-width:none;max-height:none}
+</style><script>
+document.addEventListener('DOMContentLoaded', () => {
+  const svg = document.querySelector('body > svg');
+  if (!svg) return;
+  if (!svg.hasAttribute('viewBox')) {
+    const length = name => {
+      const value = (svg.getAttribute(name) || '').trim().replace(/px$/i, '');
+      return Number(value);
+    };
+    const w = length('width'), h = length('height');
+    if (w > 0 && h > 0 && Number.isFinite(w + h)) {
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    } else {
+      const box = svg.getBBox();
+      if (box.width > 0 && box.height > 0)
+        svg.setAttribute('viewBox', [box.x, box.y, box.width, box.height].join(' '));
+    }
+  }
+
+  let scale = 1;
+  function zoom(next, x = innerWidth / 2, y = innerHeight / 2) {
+    const box = svg.viewBox.baseVal;
+    if (!(box.width > 0 && box.height > 0 && innerWidth && innerHeight)) return;
+    const old = svg.getBoundingClientRect();
+    scale = Math.max(0.25, Math.min(5, next));
+    const fit = Math.min(innerWidth / box.width, innerHeight / box.height);
+    const width = box.width * fit * scale, height = box.height * fit * scale;
+    const left = Math.max(0, (innerWidth - width) / 2);
+    const top = Math.max(0, (innerHeight - height) / 2);
+    for (const [key, value] of Object.entries({width, height, left, top}))
+      svg.style.setProperty(key, value + 'px', 'important');
+    // Scroll only the overflowing axes. Keep the point under the fingers
+    // fixed even when one axis crosses from centered to scrollable.
+    window.scrollTo(width > innerWidth && old.width ? (x - old.left) * width / old.width - x : 0,
+                    height > innerHeight && old.height ? (y - old.top) * height / old.height - y : 0);
+  }
+  zoom(1);
+  window.addEventListener('resize', () => zoom(scale));
+  window.chroSvgZoom = factor => zoom(factor ? scale * factor : 1);
+  window.addEventListener('keydown', event => {
+    if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const factor = {'+': 1.25, '=': 1.25, '-': 0.8, '_': 0.8, '0': 0}[event.key];
+    if (factor === undefined) return;
+    event.preventDefault();
+    window.chroSvgZoom(factor);
+  });
+  window.addEventListener('dblclick', event => {
+    if (!event.defaultPrevented && !event.target.closest('a,text,tspan')) zoom(1);
+  });
+
+  // WebKit reports a cumulative gesture scale. Wheel deltas, in contrast,
+  // are incremental. Never apply both streams during the same gesture.
+  let gesture = null;
+  window.addEventListener('gesturestart', event => {
+    event.preventDefault();
+    gesture = scale;
+  }, {passive:false});
+  window.addEventListener('gesturechange', event => {
+    event.preventDefault();
+    if (gesture !== null && event.scale > 0)
+      zoom(gesture * event.scale, event.clientX, event.clientY);
+  }, {passive:false});
+  window.addEventListener('gestureend', event => {
+    event.preventDefault();
+    gesture = null;
+  }, {passive:false});
+  window.addEventListener('wheel', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.defaultPrevented) return;
+    event.preventDefault();
+    if (gesture !== null) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? innerHeight : 1;
+    zoom(scale * Math.exp(-event.deltaY * unit * 0.01), event.clientX, event.clientY);
+  }, {passive:false});
+});
+</script><body>"#;
 
 /// Whether a MIME type names an HTML document, ignoring parameters and case
 /// (`text/html; charset=utf-8`).
@@ -396,38 +469,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn svg_is_a_document_only_for_previews_and_only_frames_need_scripts() {
+    async fn svg_is_a_document_only_for_previews_and_only_frames_need_bridge_scripts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("map.svg");
-        let source = r#"<svg viewBox="0 0 8 4"><a href="note.md"><text>Go</text></a></svg>"#;
-        std::fs::write(&path, source).unwrap();
-        for mode in [None, Some("native"), Some("1")] {
-            let mut file = html_file(path.clone(), source.len() as u64);
-            file.relative_path = "map.svg".into();
-            file.mime_type = "image/svg+xml".into();
-            let response = stream_asset_response(file, &query(mode), &HeaderMap::new())
-                .await
-                .unwrap();
-            let (mime, expected) = match mode {
-                None => ("image/svg+xml", source.to_owned()),
-                Some(_) => {
-                    let tail = if mode == Some("1") {
-                        PREVIEW_BRIDGE_SUFFIX
-                    } else {
-                        ""
-                    };
-                    (
-                        "text/html; charset=utf-8",
-                        format!("{SVG_PREVIEW_PREFIX}{source}{tail}"),
-                    )
-                }
-            };
-            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
-            assert_eq!(
-                response.headers()[header::CONTENT_LENGTH],
-                expected.len().to_string()
+        for attrs in [
+            r#"width="1960" height="1910" viewBox="0 0 1960 1910""#,
+            r#"viewBox="0 0 1600 800""#,
+            r#"width="1200" height="800""#,
+        ] {
+            let source = format!(
+                r##"<svg {attrs}><a href="note.md"><text>Go</text></a><a href="#go"><text id="go">Here</text></a></svg>"##
             );
-            assert_eq!(body_string(response).await, expected);
+            std::fs::write(&path, &source).unwrap();
+            for mode in [None, Some("native"), Some("1")] {
+                let mut file = html_file(path.clone(), source.len() as u64);
+                file.relative_path = "map.svg".into();
+                file.mime_type = "image/svg+xml".into();
+                let response = stream_asset_response(file, &query(mode), &HeaderMap::new())
+                    .await
+                    .unwrap();
+                let (mime, expected) = match mode {
+                    None => ("image/svg+xml", source.to_owned()),
+                    Some(_) => {
+                        let tail = if mode == Some("1") {
+                            PREVIEW_BRIDGE_SUFFIX
+                        } else {
+                            ""
+                        };
+                        (
+                            "text/html; charset=utf-8",
+                            format!("{SVG_PREVIEW_PREFIX}{source}{tail}"),
+                        )
+                    }
+                };
+                assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    expected.len().to_string()
+                );
+                assert_eq!(body_string(response).await, expected);
+            }
         }
     }
 

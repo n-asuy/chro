@@ -30,7 +30,9 @@ mod native;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use crate::host::capture::ScreenCapture;
 
     use gpui::{
         point, px, size, App, AppContext, Bounds, Context, Entity, Global, Task,
@@ -47,9 +49,7 @@ mod mac {
     const PERMISSION_POLL: Duration = Duration::from_secs(1);
 
     pub fn follow(pane: PrivacyPane, cx: &mut App) -> bool {
-        if pane.granted(speech_to_text::privacy::access(pane.privacy()))
-            || guide_native::app_bundle().is_none()
-        {
+        if guide_native::app_bundle().is_none() {
             return false;
         }
         guide(cx).update(cx, |guide, cx| guide.start(pane, cx));
@@ -62,6 +62,7 @@ mod mac {
         creating: bool,
         shown: Option<Rect>,
         poll: Option<Task<()>>,
+        permission: Option<Task<()>>,
     }
 
     struct GlobalGuide(Entity<PrivacyGuide>);
@@ -78,6 +79,7 @@ mod mac {
             creating: false,
             shown: None,
             poll: None,
+            permission: None,
         });
         cx.set_global(GlobalGuide(guide.clone()));
         guide
@@ -92,16 +94,24 @@ mod mac {
             self.pane = Some(pane);
             cx.notify();
             let mut watch = Watch::default();
-            let mut last_permission_check = Instant::now();
+            // A pending system prompt must not suspend tracking the settings
+            // window. Keep at most one permission query in flight.
+            self.permission = Some(cx.spawn(async move |guide, cx| loop {
+                cx.background_executor().timer(PERMISSION_POLL).await;
+                let granted = match ScreenCapture::probe().await {
+                    Ok(()) => true,
+                    Err(ui_core::host::HostError::Unsupported) => {
+                        pane.granted(speech_to_text::privacy::access(pane.privacy()))
+                    }
+                    Err(_) => false,
+                };
+                if granted {
+                    let _ = guide.update(cx, |guide, cx| guide.end(cx));
+                    break;
+                }
+            }));
             self.poll = Some(cx.spawn(async move |guide, cx| loop {
                 cx.background_executor().timer(POLL).await;
-                if last_permission_check.elapsed() >= PERMISSION_POLL {
-                    last_permission_check = Instant::now();
-                    if pane.granted(speech_to_text::privacy::access(pane.privacy())) {
-                        let _ = guide.update(cx, |guide, cx| guide.end(cx));
-                        break;
-                    }
-                }
                 let observation = cx.background_spawn(async { guide_native::observe() }).await;
                 let step = watch.step(observation, POLL.as_millis() as u64);
                 if guide.update(cx, |guide, cx| guide.apply(step, cx)).is_err() || step == Step::End
@@ -126,6 +136,7 @@ mod mac {
                 return;
             }
             self.poll = None;
+            self.permission = None;
             self.hide(cx);
             cx.notify();
         }
@@ -180,6 +191,17 @@ mod mac {
                 let window = cx
                     .open_window(options, |window, cx| {
                         guide_native::configure_panel(window, cx);
+                        // configure_panel queues the initial floating level. Follow
+                        // it on the same executor, above the level-101 focus bar.
+                        let handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            let _ = handle.update(cx, |_, window, _| {
+                                if let Some(ns) = crate::host::edge::native::ns_window(window) {
+                                    ns.setLevel(crate::host::edge::native::CAPTURE_LEVEL + 1);
+                                }
+                            });
+                        })
+                        .detach();
                         cx.new(|cx| GuideCard::new(guide, cx))
                     })
                     .map_err(|error| tracing::warn!("privacy guide window: {error:#}"))

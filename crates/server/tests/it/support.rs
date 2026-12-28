@@ -72,6 +72,20 @@ impl Drop for Server {
     }
 }
 impl Server {
+    pub async fn expect_clean_exit(&mut self) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    assert_eq!(status.code(), Some(0));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server did not shut down");
+    }
+
     pub async fn start(
         directory: &Path,
         record_events: bool,
@@ -96,6 +110,8 @@ impl Server {
                 "--db-path",
             ])
             .arg(directory.join("db.sqlite"))
+            // Keep startup diagnostics independent of the runner's RUST_LOG.
+            .env("CHRO_LOG", "info")
             .env("CHRO_WEB_BUNDLE", directory.join("web"))
             .env("CHRO_CONFIG_PATH", directory.join("config.json"))
             .env("CHRO_ASSET_DIR", directory)

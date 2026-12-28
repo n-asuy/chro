@@ -41,13 +41,15 @@ pub enum ErrorCode {
     Timeout,
     /// Missing, expired, or unknown token.
     Unauthorized,
+    /// This credential cannot perform a user-only operation.
+    Forbidden,
     /// The CLI and the server were built from different contracts.
     ContractMismatch,
     Internal,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 18] = [
+    pub const ALL: [ErrorCode; 19] = [
         ErrorCode::Usage,
         ErrorCode::InvalidRequest,
         ErrorCode::InvalidSelector,
@@ -64,6 +66,7 @@ impl ErrorCode {
         ErrorCode::Unreachable,
         ErrorCode::Timeout,
         ErrorCode::Unauthorized,
+        ErrorCode::Forbidden,
         ErrorCode::ContractMismatch,
         ErrorCode::Internal,
     ];
@@ -82,7 +85,7 @@ impl ErrorCode {
             | ErrorCode::RequestInProgress => 4,
             ErrorCode::RuntimeNotRunning | ErrorCode::RuntimeStale | ErrorCode::Unreachable => 5,
             ErrorCode::Timeout => 6,
-            ErrorCode::Unauthorized | ErrorCode::ContractMismatch => 7,
+            ErrorCode::Unauthorized | ErrorCode::Forbidden | ErrorCode::ContractMismatch => 7,
         }
     }
 
@@ -92,7 +95,7 @@ impl ErrorCode {
         match self {
             ErrorCode::Usage | ErrorCode::InvalidRequest | ErrorCode::InvalidSelector => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::SelfResponseForbidden => 403,
+            ErrorCode::SelfResponseForbidden | ErrorCode::Forbidden => 403,
             ErrorCode::NotFound => 404,
             ErrorCode::Timeout => 408,
             ErrorCode::Ambiguous
@@ -125,6 +128,7 @@ impl ErrorCode {
             ErrorCode::Unreachable => "unreachable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::Unauthorized => "unauthorized",
+            ErrorCode::Forbidden => "forbidden",
             ErrorCode::ContractMismatch => "contract_mismatch",
             ErrorCode::Internal => "internal",
         }
@@ -213,6 +217,7 @@ mod tests {
             (ErrorCode::Unreachable, 5),
             (ErrorCode::Timeout, 6),
             (ErrorCode::Unauthorized, 7),
+            (ErrorCode::Forbidden, 7),
             (ErrorCode::ContractMismatch, 7),
         ];
         assert_eq!(expected.len(), ErrorCode::ALL.len());

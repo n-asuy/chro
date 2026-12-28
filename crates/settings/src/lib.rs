@@ -2,6 +2,10 @@
 //! Native services are feature gated; portable hosts inject persisted settings.
 
 #[cfg(feature = "native")]
+mod backend;
+#[cfg(feature = "native")]
+pub use backend::*;
+#[cfg(feature = "native")]
 mod legacy_data;
 #[cfg(feature = "native")]
 mod profile;
@@ -30,6 +34,24 @@ use serde::{Deserialize, Serialize};
 
 /// Environment override shared by the desktop and CLI binaries.
 pub const USER_DATA_DIR_ENV: &str = "CHRO_USER_DATA_DIR";
+
+/// What ⌘Q does while sessions are running. Quitting with nothing running
+/// always closes only the window and leaves the sessions' process resident.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuitBehavior {
+    /// Ask whether to keep the running sessions going or stop them.
+    #[default]
+    AskWhileRunning,
+    /// Close the window; running sessions continue in the background.
+    KeepRunning,
+    /// Stop every running session and quit.
+    StopAll,
+}
+
+impl QuitBehavior {
+    pub const ALL: [Self; 3] = [Self::AskWhileRunning, Self::KeepRunning, Self::StopAll];
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiSettings {

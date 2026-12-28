@@ -11,6 +11,7 @@ mod widgets;
 
 pub(super) use crate::motion::ViewportHeightLimit;
 pub(super) use cli_status::*;
+pub(super) use diff_rows::DiffRowsState;
 pub(super) use scrollbar::{
     center_list_row, list_scrollbar, reveal_horizontal_interval, scroll_handle_scrollbar,
 };
@@ -4793,6 +4794,7 @@ impl ChroShell {
                         ),
                     ),
             )
+            .children(self.resident_drain_notice(cx))
             .document_child(self.dock_resize_handle(DockSide::Left, cx))
             .into_any_element()
     }
@@ -6686,6 +6688,7 @@ impl ChroShell {
         let is_image = is_diff_image_path(&path);
         let additions = entry.diff.additions.unwrap_or(0);
         let deletions = entry.diff.deletions.unwrap_or(0);
+        let comment_count = self.review_drafts.count_in(scope, &path);
         let body = expanded.then(|| {
             if is_image {
                 let content = match scope {
@@ -6844,6 +6847,7 @@ impl ChroShell {
                             .text_color(p::muted())
                             .document_child(path),
                     )
+                    .children(self.review_count_badge(comment_count))
                     .when(is_image, |header| {
                         header.document_child(
                             div()
@@ -6913,12 +6917,38 @@ impl ChroShell {
             .filter(|tab| matches!(tab.kind, TabKind::Diff { .. } | TabKind::ProjectDiff { .. }))
             .map(|tab| tab.id);
         let refresh_scope = scope;
+        let review_tray = self.review_draft_tray(scope, cx);
         div()
+            .id(SharedString::from(format!(
+                "diff-panel-{}",
+                review_scope_key(scope)
+            )))
+            .track_focus(&self.review_panel_focus)
             .h_full()
             .min_h_0()
             .flex()
             .flex_col()
             .bg(p::card_bg())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _event, window, cx| {
+                    if !shell.review_panel_focus.contains_focused(window, cx) {
+                        shell.review_panel_focus.focus(window, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "enter"
+                    && keystroke.modifiers.secondary(cx)
+                    && shell.review_composer.is_none()
+                    && !shell.review_drafts.comments(scope).is_empty()
+                {
+                    shell.send_review_drafts(scope, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .document_child(
                 div()
                     .h(px(44.0))
@@ -7137,6 +7167,7 @@ impl ChroShell {
                         )
                     }),
             )
+            .children(review_tray)
             .into_any_element()
     }
 
@@ -7337,9 +7368,9 @@ impl ChroShell {
                         measurement,
                         dictation: self.dictation_settings(cx),
                         agents: self.agents_settings_content(cx),
-                        connections: self
-                            .remote_hosts_enabled()
-                            .then(|| self.connections_settings_content(cx)),
+                        background: self.background_settings_content(cx),
+                        connections: self.connections_page(cx),
+                        local_runtime: self.local_runtime_content(cx),
                         appearance_error: self.appearance_error_content(cx),
                         diagnostics: self.runtime_diagnostics_content(cx),
                         feature_flags: self.feature_flags_content(cx),

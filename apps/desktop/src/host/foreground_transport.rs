@@ -53,7 +53,9 @@ impl ForegroundTransport {
                     while let Some(job) = receiver.recv().await {
                         let backend = match base_url() {
                             Some(url) => {
-                                if current.as_ref().is_none_or(|(bound, _)| *bound != url) {
+                                if current.as_ref().is_none_or(|(bound, transport)| {
+                                    *bound != url || !transport.matches_current_auth(&url)
+                                }) {
                                     current = Some((url.clone(), Rc::new(HttpTransport::new(url))));
                                 }
                                 current.as_ref().map(|(_, transport)| transport.clone())
@@ -73,7 +75,7 @@ impl ForegroundTransport {
 
     /// Runs `work` on the I/O thread; its output crosses back on a channel.
     /// The work stops when the caller drops the returned future.
-    fn run<T: Send + 'static>(
+    pub(super) fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(
                 Option<Rc<HttpTransport>>,

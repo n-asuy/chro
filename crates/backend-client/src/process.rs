@@ -1,9 +1,4 @@
-//! Resolving and spawning the backend server binary.
-//!
-//! The server is launched exactly like the original desktop shell launches it
-//! as a sidecar: an explicit `--port`, an isolated `--db-path`, `--no-open`,
-//! and `CHRO_PARENT_PID` so the child self-terminates if the GUI dies without
-//! cleanup. `kill_on_drop` is the belt on top of that suspender.
+//! Launch policy for isolated children and independently resident servers.
 
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -108,22 +103,22 @@ pub struct LaunchSpec {
     pub dev_events_dir: Option<PathBuf>,
     pub auth_token: Arc<str>,
     pub discovery_path: PathBuf,
-    pub phone_port: PhonePort,
+    pub profile: BackendProfile,
     /// `--chats-dir`; `None` leaves the folder to the server.
     pub chats_dir: Option<PathBuf>,
 }
 
-/// Which port the server's phone listener takes. Paired phones dial the
+/// Process lifetime and phone listener are one policy. Paired phones dial the
 /// endpoint they were given at pairing, so the port must survive restarts for
 /// the database those phones belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PhonePort {
+pub enum BackendProfile {
     /// The server's own plan: the port remembered beside the database, then
     /// the default port and its fallbacks. For the user's own database.
-    Remembered,
+    User,
     /// Any free port, never remembered. For tests and isolated profiles, so
     /// they cannot take the ports phones paired with the user's database dial.
-    Ephemeral,
+    Isolated,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -138,7 +133,7 @@ impl std::fmt::Debug for LaunchSpec {
             .field("dev_events_dir", &self.dev_events_dir)
             .field("auth_token", &"<redacted>")
             .field("discovery_path", &self.discovery_path)
-            .field("phone_port", &self.phone_port)
+            .field("profile", &self.profile)
             .field("chats_dir", &self.chats_dir)
             .finish()
     }
@@ -161,7 +156,7 @@ impl LaunchSpec {
             "--port".into(),
             self.port.to_string(),
         ]);
-        if self.phone_port == PhonePort::Ephemeral {
+        if self.profile == BackendProfile::Isolated {
             args.extend(["--mobile-port".into(), "0".into()]);
         }
         args.extend([
@@ -182,13 +177,21 @@ impl LaunchSpec {
     }
 }
 
-/// A running server child. Dropping it kills the child; the child also watches
-/// `CHRO_PARENT_PID` and exits on its own if this process disappears.
-pub struct ServerProcess {
+/// An attached server outlives this handle. Only isolated children have a guard.
+pub enum ServerProcess {
+    Spawned(Box<SpawnedServer>),
+    Attached(Box<crate::resident::Attachment>),
+}
+
+pub struct SpawnedServer {
     child: Child,
+    guard: Option<IsolatedGuard>,
+    spec: LaunchSpec,
+}
+
+struct IsolatedGuard {
     watchdog: Child,
     stderr_task: tokio::task::JoinHandle<()>,
-    spec: LaunchSpec,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -210,15 +213,44 @@ impl ServerProcess {
                 .with_context(|| format!("create config dir {}", parent.display()))?;
         }
         let mut command = ::process::tokio_command(&spec.binary);
+        use std::process::Stdio;
+        let isolated = spec.profile == BackendProfile::Isolated;
         command
             .args(spec.args())
-            .env("CHRO_PARENT_PID", std::process::id().to_string())
-            .env(AUTH_TOKEN_ENV, spec.auth_token.as_ref())
             .env(DISCOVERY_PATH_ENV, &spec.discovery_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(isolated);
+        if isolated {
+            command
+                .env("CHRO_PARENT_PID", std::process::id().to_string())
+                .env(AUTH_TOKEN_ENV, spec.auth_token.as_ref())
+                .stderr(Stdio::piped());
+        } else {
+            // Let the server mint its own credential. Never inherit a launcher
+            // token from an unrelated session or keep a pipe to the UI.
+            command
+                .env_remove("CHRO_PARENT_PID")
+                .env_remove(AUTH_TOKEN_ENV)
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            // SAFETY: setsid is async-signal-safe. No allocations or locks
+            // between fork and exec.
+            unsafe {
+                unsafe extern "C" {
+                    fn setsid() -> i32;
+                }
+                command.pre_exec(|| {
+                    if setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            #[cfg(windows)]
+            command.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        }
         if std::env::var_os("RUST_LOG").is_none() {
             command.env("RUST_LOG", "info,tower_http=debug,server=debug,local_runtime=debug,runtime=debug,executors=debug");
         }
@@ -241,63 +273,106 @@ impl ServerProcess {
         let mut child = command
             .spawn()
             .with_context(|| format!("spawn {}", spec.binary.display()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("spawned backend server did not expose stderr")?;
-        let stderr_task = tokio::spawn(capture_sidecar_stderr(stderr));
-        let child_pid = child
-            .id()
-            .context("spawned backend server did not expose a process id")?;
-        let watchdog = spawn_watchdog(std::process::id(), child_pid)?;
-        crate::auth::register(&spec.base_url(), spec.auth_token.clone());
+        let guard = if isolated {
+            let stderr = child.stderr.take().context("missing isolated stderr")?;
+            let watchdog = spawn_watchdog(
+                std::process::id(),
+                child.id().context("missing backend pid")?,
+            )?;
+            crate::auth::register(&spec.base_url(), spec.auth_token.clone());
+            Some(IsolatedGuard {
+                watchdog,
+                stderr_task: tokio::spawn(capture_sidecar_stderr(stderr)),
+            })
+        } else {
+            None
+        };
         tracing::info!(
             target: "backend",
             binary = %spec.binary.display(),
             port = spec.port,
             "backend server spawned"
         );
-        Ok(ServerProcess {
+        Ok(Self::Spawned(Box::new(SpawnedServer {
             child,
-            watchdog,
-            stderr_task,
+            guard,
             spec,
-        })
+        })))
+    }
+
+    pub fn attachment(&self) -> Option<&crate::resident::Attachment> {
+        match self {
+            Self::Attached(server) => Some(server),
+            Self::Spawned(_) => None,
+        }
     }
 
     pub fn base_url(&self) -> String {
-        self.spec.base_url()
+        match self {
+            Self::Attached(server) => server.base_url().to_owned(),
+            Self::Spawned(server) => server.spec.base_url(),
+        }
     }
 
-    /// Publish only after authenticated health succeeds. The CLI therefore
-    /// never discovers a half-started or unauthenticated endpoint.
     pub fn publish_discovery(&self) -> Result<()> {
+        let Self::Spawned(server) = self else {
+            return Ok(());
+        };
+        if server.guard.is_none() {
+            return Ok(());
+        }
         let record = SidecarDiscovery {
             schema_version: 1,
-            pid: self
+            pid: server
                 .child
                 .id()
                 .context("running backend has no process id")?,
             base_url: self.base_url(),
-            token: self.spec.auth_token.to_string(),
+            token: server.spec.auth_token.to_string(),
         };
-        write_private_json(&self.spec.discovery_path, &record)
+        write_private_json(&server.spec.discovery_path, &record)
     }
 
-    /// True while the child has not reported an exit status.
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self {
+            Self::Spawned(server) => matches!(server.child.try_wait(), Ok(None)),
+            Self::Attached(server) => server.local_process_alive().unwrap_or(true),
+        }
     }
 
-    /// Stop the exact managed sidecar and companion watchdog, waiting until
-    /// both children have left the process table. Production ownership still
-    /// has the `Drop` safety net; this explicit path makes restart/upgrade
-    /// boundaries deterministic and testable.
-    pub async fn shutdown(&mut self) -> Result<()> {
-        self.stderr_task.abort();
-        stop_child(&mut self.child, "backend sidecar").await?;
-        stop_child(&mut self.watchdog, "sidecar watchdog").await?;
+    #[cfg(windows)]
+    pub async fn drain_isolated(&self) -> Result<()> {
+        let Self::Spawned(server) = self else {
+            bail!("not an isolated process")
+        };
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?
+            .post(format!("{}/v1/backend/drain", self.base_url()))
+            .header(
+                server_contract::operator::routes::HEADER_CONTRACT_REV,
+                server_contract::operator::CONTRACT_REV,
+            )
+            .bearer_auth(server.spec.auth_token.as_ref())
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        match self {
+            Self::Attached(server) => server.stop().await,
+            Self::Spawned(server) => {
+                stop_child(&mut server.child, "backend sidecar").await?;
+                if let Some(guard) = &mut server.guard {
+                    guard.stderr_task.abort();
+                    stop_child(&mut guard.watchdog, "sidecar watchdog").await?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -399,13 +474,14 @@ async fn stop_child(child: &mut Child, label: &str) -> Result<()> {
     Ok(())
 }
 
-impl Drop for ServerProcess {
+impl Drop for SpawnedServer {
     fn drop(&mut self) {
+        let Some(guard) = &mut self.guard else { return };
         remove_owned_discovery(&self.spec.discovery_path, &self.spec.auth_token);
         crate::auth::unregister(&self.spec.base_url(), &self.spec.auth_token);
         let _ = self.child.start_kill();
-        let _ = self.watchdog.start_kill();
-        self.stderr_task.abort();
+        let _ = guard.watchdog.start_kill();
+        guard.stderr_task.abort();
     }
 }
 
@@ -683,7 +759,7 @@ mod tests {
             dev_events_dir: Some(PathBuf::from("/data/dev-events/backend")),
             auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
             discovery_path: PathBuf::from("/data/sidecar-v1.json"),
-            phone_port: PhonePort::Ephemeral,
+            profile: BackendProfile::Isolated,
             chats_dir: None,
         };
         assert_eq!(
@@ -719,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn remembered_phone_port_leaves_the_choice_to_the_server() {
+    fn remembered_profile_leaves_the_choice_to_the_server() {
         // Without `--mobile-port` the server tries the port it remembered
         // beside the database first, so paired phones keep their endpoint
         // across launches.
@@ -732,7 +808,7 @@ mod tests {
             dev_events_dir: None,
             auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
             discovery_path: PathBuf::from("/data/sidecar-v1.json"),
-            phone_port: PhonePort::Remembered,
+            profile: BackendProfile::User,
             chats_dir: None,
         };
         assert_eq!(
@@ -761,7 +837,7 @@ mod tests {
             dev_events_dir: None,
             auth_token: Arc::from("test-sidecar-token-that-is-never-logged"),
             discovery_path: PathBuf::from("/data/sidecar-v1.json"),
-            phone_port: PhonePort::Remembered,
+            profile: BackendProfile::User,
             chats_dir: Some(PathBuf::from("/Users/me/Documents/Chro")),
         };
         assert_eq!(

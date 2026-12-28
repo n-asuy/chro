@@ -2098,6 +2098,7 @@ pub fn init(clock: Rc<dyn ui_core::host::Clock>, theme: ui_core::ThemeMode, cx: 
     );
     crate::session_grouping::set_collation_locale(&clock.environment().locale);
     ShellHost::install(cx, clock);
+    backend_lifecycle::intercept_quit_keys(cx);
     crate::motion::init(cx);
     crate::prompt_input::init(cx);
     p::install_fluid_font(cx);
@@ -2351,7 +2352,17 @@ pub struct ChroShell {
     unified_diff_scopes: HashSet<backend_protocol::GitScope>,
     diff_render_cache: RefCell<crate::diff_model::DiffCache>,
     expanded_diff_context: HashSet<(backend_protocol::GitScope, String, usize)>,
-    diff_line_list_states: RefCell<HashMap<(backend_protocol::GitScope, String), ListState>>,
+    diff_line_list_states:
+        RefCell<HashMap<(backend_protocol::GitScope, String), render::DiffRowsState>>,
+    /// Draft line comments per repository scope, until they are sent back.
+    review_drafts: review_comments::ReviewDrafts,
+    /// Diff lines being picked by a drag in the gutter.
+    review_selection: Option<review_comments::ReviewLineSelection>,
+    /// The open inline comment box.
+    review_composer: Option<review_comments::ReviewComposer>,
+    review_tray_collapsed: HashSet<backend_protocol::GitScope>,
+    /// Focus of the diff viewer, so its keyboard shortcuts reach it.
+    review_panel_focus: FocusHandle,
     diff_list_states: RefCell<HashMap<backend_protocol::GitScope, ListState>>,
     diff_reveal: Option<DiffRevealRequest>,
     diff_reveal_sequence: u64,
@@ -2407,6 +2418,9 @@ pub struct ChroShell {
     runtime_menu_reveal_active: Cell<bool>,
     cloud: crate::cloud_sessions::CloudUi,
     remote_hosts: remote_hosts::RemoteHostsUi,
+    /// The resident backend: Settings › Backend, the quit confirmation and
+    /// the update wait.
+    resident: settings::ResidentBackendUi,
     execution_options: HashMap<TabId, ExecutionOptionsState>,
     branch_search_inputs: HashMap<TabId, Entity<TextInput>>,
     execution_menu: Option<ExecutionMenuState>,
@@ -2577,6 +2591,7 @@ impl ChroShell {
 mod accessibility;
 mod archive_list;
 mod automations;
+mod backend_lifecycle;
 mod browser;
 mod cloud;
 mod composer;
@@ -2612,6 +2627,7 @@ mod polish;
 mod regions;
 pub(crate) use accessibility::painted::{laid_out, LaidOutScope, PaintedNodes};
 mod remote_hosts;
+mod review_comments;
 pub(crate) use regions::probe_region;
 mod render;
 mod right_dock;

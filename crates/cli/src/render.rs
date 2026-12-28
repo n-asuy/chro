@@ -801,6 +801,49 @@ impl Human for DeviceRevoked {
     }
 }
 
+impl Human for BackendStatusView {
+    fn human(&self) -> String {
+        let mut out = format!("chro {} {} at {}\n", self.version, self.status, self.url);
+        line(&mut out, "contract", &self.contract_rev);
+        line(
+            &mut out,
+            "runtime",
+            format!("{} (pid {})", self.runtime_id, self.pid),
+        );
+        line(&mut out, "started", self.started_at);
+        line(&mut out, "uptime", format!("{}s", self.uptime_seconds));
+        line(&mut out, "turns", self.running_turns);
+        line(&mut out, "clients", self.connected_clients);
+        line(&mut out, "database", &self.db_path);
+        line(&mut out, "log", &self.log_path);
+        out
+    }
+}
+
+impl Human for BackendDrainView {
+    fn human(&self) -> String {
+        format!(
+            "Backend {}. Running turns: {}",
+            self.status, self.running_turns
+        )
+    }
+}
+
+impl Human for BackendStopView {
+    fn human(&self) -> String {
+        format!(
+            "Backend {}. Interrupted turns: {}",
+            self.status, self.interrupted_turns
+        )
+    }
+}
+
+impl Human for BackendLogsView {
+    fn human(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

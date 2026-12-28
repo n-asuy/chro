@@ -857,6 +857,11 @@ impl ChroShell {
             diff_render_cache: RefCell::new(crate::diff_model::DiffCache::default()),
             expanded_diff_context: HashSet::new(),
             diff_line_list_states: RefCell::new(HashMap::new()),
+            review_drafts: review_comments::ReviewDrafts::default(),
+            review_selection: None,
+            review_composer: None,
+            review_tray_collapsed: HashSet::new(),
+            review_panel_focus: cx.focus_handle(),
             diff_list_states: RefCell::new(HashMap::new()),
             diff_reveal: None,
             diff_reveal_sequence: 0,
@@ -901,6 +906,7 @@ impl ChroShell {
             runtime_menu_reveal_active: Cell::new(false),
             cloud: Default::default(),
             remote_hosts: Default::default(),
+            resident: Default::default(),
             execution_options: HashMap::new(),
             branch_search_inputs: HashMap::new(),
             execution_menu: None,
@@ -1325,7 +1331,13 @@ impl ChroShell {
                 }
             }
             HostEvent::BackendStatus { phase, message } => {
-                self.apply_backend_status(BackendState::from_status(&phase, message))
+                let state = BackendState::from_status(&phase, message);
+                let ready = state == BackendState::Ready;
+                self.apply_backend_status(state);
+                // The resident backend's status decides what ⌘Q does.
+                if ready {
+                    self.refresh_resident_backend(cx);
+                }
             }
             HostEvent::NativeResult { operation, json } => {
                 self.apply_native_result(&operation, json, cx)
@@ -5869,6 +5881,7 @@ impl ChroShell {
                 // Entering the section probes every host again.
                 if refresh_agents {
                     self.ensure_remote_hosts_loaded();
+                    self.refresh_resident_backend(cx);
                 }
             }
             SettingsSection::Developer => {
@@ -5879,9 +5892,16 @@ impl ChroShell {
                 self.ensure_feature_flags_loaded(false, cx);
                 self.ensure_worktree_diagnostics_loaded(false, cx);
                 self.ensure_archived_limit(cx);
+                if refresh_agents {
+                    self.refresh_resident_backend(cx);
+                }
             }
-            SettingsSection::General
-            | SettingsSection::Appearance
+            SettingsSection::General => {
+                if refresh_agents {
+                    self.refresh_resident_backend(cx);
+                }
+            }
+            SettingsSection::Appearance
             | SettingsSection::Editor
             | SettingsSection::Notifications => {}
         }

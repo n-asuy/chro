@@ -79,6 +79,8 @@ pub enum SettingsMenu {
     DefaultAgent,
     DefaultModel,
     DefaultReasoning,
+    QuitBehavior,
+    RunLocation,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -92,7 +94,7 @@ pub enum SettingsSection {
     Mcp,
     Mobile,
     Agents,
-    /// Remote hosts; listed only while the `remote_hosts` beta is on.
+    /// Where sessions run, and the remote hosts while their beta is on.
     Connections,
     Developer,
 }
@@ -130,12 +132,19 @@ impl SettingsSection {
             .expect("registered settings pane")
     }
     pub fn from_control(control: &str) -> Option<Self> {
+        if control == LEGACY_BACKEND_KEY {
+            return Some(Self::Developer);
+        }
         Self::ALL
             .iter()
             .find(|(_, key, _)| *key == control)
             .map(|(section, _, _)| *section)
     }
 }
+
+/// `chro://settings/backend` and `settings:backend` from before the section
+/// was split up; they open Developer, where the runtime's status now lives.
+const LEGACY_BACKEND_KEY: &str = "backend";
 
 pub struct SettingsCallbacks {
     pub on_general: SettingsClick,
@@ -173,8 +182,12 @@ pub struct SettingsPanels {
     pub measurement: AnyElement,
     pub dictation: AnyElement,
     pub agents: AnyElement,
-    /// Settings › 接続; `None` hides the section while its beta is off.
-    pub connections: Option<AnyElement>,
+    /// Settings › 一般 › バックグラウンドと起動.
+    pub background: AnyElement,
+    /// Settings › 接続.
+    pub connections: AnyElement,
+    /// Settings › 開発用: the runtime's status and the background previews.
+    pub local_runtime: AnyElement,
     pub appearance_error: Option<AnyElement>,
     pub diagnostics: AnyElement,
     pub feature_flags: AnyElement,
@@ -207,7 +220,9 @@ pub fn settings_pane(
         measurement,
         dictation,
         agents,
+        background,
         connections,
+        local_runtime,
         appearance_error,
         diagnostics,
         feature_flags,
@@ -250,7 +265,6 @@ pub fn settings_pane(
         on_task_complete,
         on_input_needed,
     } = callbacks;
-    let connections_offered = connections.is_some();
     let preferences_value = preferences.current();
     let locale = match preferences_value.map(|value| value.language) {
         Some(backend_protocol::LanguagePreference::Ja) => Locale::Ja,
@@ -587,7 +601,11 @@ pub fn settings_pane(
             },
         )
         .when(preferences_loading && matches!(active_section, SettingsSection::General | SettingsSection::Workspace), |root| root.document_child(div().text_size(px(SETTINGS_DESCRIPTION_SIZE)).text_color(p::muted()).document_child(locale.original_text(T::LoadingMessage))))
-        .when(active_section == SettingsSection::General, |root| root.document_child(feature_flags).document_child(dictation))
+        .when(active_section == SettingsSection::General, |root| {
+            root.document_child(background)
+                .document_child(feature_flags)
+                .document_child(dictation)
+        })
         .when(active_section == SettingsSection::Workspace, |root| {
             root.document_child(merge)
         })
@@ -602,7 +620,7 @@ pub fn settings_pane(
             root.document_child(pi_credentials)
         })
         .when(active_section == SettingsSection::Connections, |root| {
-            root.when_some(connections, |root, connections| root.document_child(connections))
+            root.document_child(connections)
         })
         .when(active_section == SettingsSection::Developer, |root| {
             root.document_child(settings_page_header(
@@ -610,6 +628,7 @@ pub fn settings_pane(
                 Some(locale.original_text(T::DeveloperTabDescription).into()),
             ))
             .document_child(developer_flags)
+            .document_child(local_runtime)
         })
         .when(active_section == SettingsSection::Developer, |root| {
             root.document_child(worktrees).document_child(diagnostics).document_child(onboarding)
@@ -714,6 +733,7 @@ pub fn settings_pane(
                                     expanded: theme_menu_open,
                                     disabled: false,
                                     border_top: false,
+                                    control_width: SETTINGS_VALUE_CONTROL_WIDTH,
                                 },
                                 on_theme_menu_toggle,
                             )))
@@ -789,6 +809,7 @@ pub fn settings_pane(
                                             expanded: font_size_menu_open,
                                             disabled: editor_loading,
                                             border_top: false,
+                                            control_width: SETTINGS_VALUE_CONTROL_WIDTH,
                                         },
                                         on_font_size_menu_toggle,
                                     )))
@@ -835,6 +856,7 @@ pub fn settings_pane(
                                             expanded: line_height_menu_open,
                                             disabled: editor_loading,
                                             border_top: true,
+                                            control_width: SETTINGS_VALUE_CONTROL_WIDTH,
                                         },
                                         on_line_height_menu_toggle,
                                     )))
@@ -936,9 +958,6 @@ pub fn settings_pane(
                     ]);
                     SettingsSection::ALL
                         .into_iter()
-                        .filter(|(section, _, _)| {
-                            *section != SettingsSection::Connections || connections_offered
-                        })
                         .map(|(section, control, key)| {
                             laid(
                                 format!("settings.section:{control}"),
@@ -1066,7 +1085,7 @@ fn settings_nav_row(
         .into_any_element()
 }
 
-fn settings_toggle_row(
+pub(crate) fn settings_toggle_row(
     id: &'static str,
     title: &'static str,
     description: &'static str,
@@ -1164,13 +1183,18 @@ pub(crate) fn switch(
 }
 
 #[derive(Clone, Copy)]
-struct SettingsValueRowState {
-    expanded: bool,
-    disabled: bool,
-    border_top: bool,
+pub(crate) struct SettingsValueRowState {
+    pub(crate) expanded: bool,
+    pub(crate) disabled: bool,
+    pub(crate) border_top: bool,
+    /// The control's width; wide enough for the longest choice.
+    pub(crate) control_width: f32,
 }
 
-fn settings_value_row(
+/// The value control's width when its choices are short (`14px`, `1.6`).
+pub(crate) const SETTINGS_VALUE_CONTROL_WIDTH: f32 = 172.0;
+
+pub(crate) fn settings_value_row(
     id: &'static str,
     title: &'static str,
     description: &'static str,
@@ -1219,7 +1243,7 @@ fn settings_value_row(
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(p::focus_ring_style)
-                .w(px(172.0))
+                .w(px(state.control_width))
                 .h(px(SETTINGS_CONTROL_HEIGHT))
                 .flex_none()
                 .flex()
@@ -1276,6 +1300,29 @@ mod pane_registry_tests {
             .position(|section| *section == SettingsSection::Agents)
             .unwrap();
         assert_eq!(order[agents + 1], SettingsSection::Connections);
+        assert_eq!(order[agents + 2], SettingsSection::Developer);
+        // Ten entries, none of them named after the runtime process.
+        let labels = SettingsSection::ALL.map(|(section, _, _)| section.label(Locale::Ja));
+        assert_eq!(
+            labels,
+            [
+                "一般",
+                "外観",
+                "ワークスペース",
+                "エディタ",
+                "通知",
+                "モバイル",
+                "MCP",
+                "Agents",
+                "接続",
+                "開発用"
+            ]
+        );
+        // Links from before the split open Developer.
+        assert_eq!(
+            SettingsSection::from_control("backend"),
+            Some(SettingsSection::Developer)
+        );
         assert_eq!(SettingsSection::from_control("unknown"), None);
     }
 }

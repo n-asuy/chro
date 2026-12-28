@@ -16,10 +16,80 @@ pub(super) struct Step {
     pub bounds: Option<[f32; 4]>,
     pub cursor: Option<[f32; 2]>,
     pub viewport: Option<[f32; 2]>,
+    /// The wire timestamp of the tool call, for "screen at HH:MM".
+    pub at: Option<String>,
     pub waiting: bool,
     pub manual: bool,
     pub count: usize,
     pub last: bool,
+}
+
+/// What a step did, in the words the conversation shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verb {
+    Open,
+    Capture,
+    Click,
+    Type,
+    Read,
+    Scroll,
+    Wait,
+    Other,
+}
+
+impl Verb {
+    fn of(action: &str) -> Self {
+        let action = action.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| action.contains(w));
+        if has(&["screenshot", "capture"]) {
+            Self::Capture
+        } else if has(&[
+            "open", "navigate", "goto", "visit", "back", "forward", "reload",
+        ]) {
+            Self::Open
+        } else if has(&["click", "hover", "drag", "tap"]) {
+            Self::Click
+        } else if has(&["fill", "type", "select", "check", "press", "upload", "key"]) {
+            Self::Type
+        } else if has(&["scroll"]) {
+            Self::Scroll
+        } else if has(&["wait"]) {
+            Self::Wait
+        } else if has(&[
+            "get", "read", "snapshot", "text", "title", "url", "eval", "extract", "find", "content",
+        ]) {
+            Self::Read
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// A sign-in, consent or verification page: an identity host such as
+/// `auth.example.com`, or a login/OAuth path on any host.
+pub(super) fn sign_in_page(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let label = url
+        .host_str()
+        .and_then(|host| host.split('.').next())
+        .unwrap_or_default();
+    matches!(label, "auth" | "login" | "signin" | "accounts" | "sso")
+        || url.path_segments().into_iter().flatten().any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "login"
+                    | "signin"
+                    | "sign-in"
+                    | "sign_in"
+                    | "oauth"
+                    | "oauth2"
+                    | "authorize"
+                    | "sso"
+                    | "saml"
+            )
+        })
 }
 
 fn browser_name(name: &str) -> bool {
@@ -125,6 +195,7 @@ impl Step {
         };
         let mut step = Self {
             key: display.key.clone(),
+            at: entry.timestamp.clone(),
             ..Default::default()
         };
         match action_type.as_ref() {
@@ -210,6 +281,33 @@ impl Step {
             step.waiting = true
         }
         Some(step)
+    }
+
+    pub(super) fn verb(&self) -> Verb {
+        Verb::of(&self.action)
+    }
+
+    /// The page without its scheme: `admin.example.com/settings`.
+    pub(super) fn page(&self) -> &str {
+        let page = self
+            .url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, rest)| rest);
+        page.strip_suffix('/').unwrap_or(page)
+    }
+
+    pub(super) fn host(&self) -> &str {
+        let page = self.page();
+        page.split('/').next().unwrap_or(page)
+    }
+
+    /// The element a step acted on, or else the page it was on.
+    pub(super) fn subject(&self) -> &str {
+        if self.target.is_empty() {
+            self.page()
+        } else {
+            &self.target
+        }
     }
 
     fn set_url(&mut self, s: &str) {

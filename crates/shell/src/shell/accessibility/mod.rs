@@ -494,17 +494,23 @@ impl ChroShell {
                     &[],
                     None,
                 );
+                self.append_background_settings_accessibility(
+                    tree,
+                    content,
+                    key,
+                    LogicalRect::new(x, bounds.y + 160.0, width, 256.0),
+                );
                 self.append_beta_settings_accessibility(
                     tree,
                     content,
                     key,
-                    LogicalRect::new(x, bounds.y + 140.0, width, 160.0),
+                    LogicalRect::new(x, bounds.y + 440.0, width, 160.0),
                 );
                 self.append_voice_settings_accessibility(
                     tree,
                     content,
                     key,
-                    LogicalRect::new(x, bounds.y + 320.0, width, 36.0),
+                    LogicalRect::new(x, bounds.y + 620.0, width, 36.0),
                 );
             }
             crate::settings_view::SettingsSection::Appearance => {
@@ -776,6 +782,13 @@ impl ChroShell {
                     LogicalRect::new(x, bounds.y + 64.0, width, bounds.height - 64.0),
                     cx,
                 );
+                self.append_local_runtime_accessibility(
+                    tree,
+                    content,
+                    key,
+                    LogicalRect::new(x, bounds.y + 340.0, width, 340.0),
+                    cx,
+                );
             }
             crate::settings_view::SettingsSection::Mobile => {
                 self.append_mobile_settings_accessibility(tree, content, key, bounds, cx);
@@ -787,7 +800,18 @@ impl ChroShell {
                 self.append_agents_settings_accessibility(tree, content, key, bounds, cx);
             }
             crate::settings_view::SettingsSection::Connections => {
-                self.append_connections_settings_accessibility(tree, content, key, bounds);
+                let hosts = if self.remote_hosts_enabled() {
+                    self.append_connections_settings_accessibility(tree, content, key, bounds);
+                    self.remote_hosts.registry.hosts().len()
+                } else {
+                    0
+                };
+                self.append_run_location_accessibility(
+                    tree,
+                    content,
+                    key,
+                    LogicalRect::new(x, bounds.y + 120.0 + hosts as f64 * 58.0, width, 240.0),
+                );
             }
         }
     }
@@ -2971,7 +2995,7 @@ impl ChroShell {
                 "settings.modal.close",
                 NodeState::default(),
             );
-            let sections = self.settings_sections();
+            let sections = crate::settings_view::SettingsSection::ALL;
             let mut focused_section = "general";
             for (index, (section, control, message)) in sections.into_iter().enumerate() {
                 if self.settings_state.settings_section == section {
@@ -3511,7 +3535,7 @@ impl ChroShell {
                         self.text(T::SettingsTitle),
                         LogicalRect::new(pane_x, content_y, pane_width, content_height),
                     );
-                    let sections = self.settings_sections();
+                    let sections = crate::settings_view::SettingsSection::ALL;
                     for (index, (section, control, message)) in sections.into_iter().enumerate() {
                         tree.add_button(
                             settings,
@@ -4061,6 +4085,8 @@ impl ChroShell {
             });
         }
 
+        self.append_resident_overlays_accessibility(&mut tree, root, width);
+
         if self.feedback_popover_open {
             self.append_feedback_accessibility(&mut tree, root, full_viewport, cx);
         }
@@ -4196,6 +4222,9 @@ impl ChroShell {
             cx.notify();
         }
         let click = event.action == Action::Click;
+        if click && self.handle_resident_backend_control(&event.control, window, cx) {
+            return;
+        }
         match event.control.as_str() {
             "workspace.open-folder" if click => self.choose_workspace_folder(cx),
             "recovery.retry" if click && self.render_failure.is_some() => {
@@ -4788,13 +4817,6 @@ impl ChroShell {
                 ) else {
                     return;
                 };
-                if !self
-                    .settings_sections()
-                    .iter()
-                    .any(|(shown, _, _)| *shown == section)
-                {
-                    return;
-                }
                 self.set_settings_section(section, cx);
             }
             "settings.remote-host:add" if click => {

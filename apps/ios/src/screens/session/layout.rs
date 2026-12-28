@@ -1,7 +1,9 @@
 //! How a conversation is laid out: user turns, the steps timelines inside them,
 //! and how each tool call reads (desktop: conversation-view.tsx).
 use crate::services::conversation::{question, Entry, EntryKind, McpPrompt, Question, ToolUse};
+use crate::services::diff::{self, Token, TokenKind};
 use chrono::{DateTime, TimeDelta, Utc};
+use domain_rules::line_diff::{DiffLine, DiffLineKind};
 use log_types::{ActionType, CommandExitStatus, FileChange, ToolStatus};
 use regex::Regex;
 use serde_json::Value;
@@ -218,7 +220,7 @@ pub fn step_summary(kind: &EntryKind) -> Option<String> {
                     .or_else(|| first_non_empty_line(command).map(|l| format!("$ {l}")))
                     .or(fallback),
                 ActionType::FileRead { path } | ActionType::FileEdit { path, .. } => {
-                    non_empty(path).or(fallback)
+                    non_empty(path).map(|path| step_path(&path)).or(fallback)
                 }
                 ActionType::TodoManagement { todos, .. } => Some(format!(
                     "Updated plan · {} done",
@@ -641,55 +643,420 @@ impl<'a> ToolRow<'a> {
     }
 }
 
-/// One line of a tool's unified diff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffLineKind {
-    Added,
-    Removed,
-    Hunk,
-    Context,
+/// One hunk of a tool's patch as the card shows it: rows of code with their
+/// line numbers, without the patch's file headers or range line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchHunk {
+    /// The enclosing scope a range line names after its second `@@`.
+    pub heading: Option<String>,
+    pub lines: Vec<DiffLine>,
 }
 
-/// A line beginning with +++ or --- inside a hunk is content, not a file header.
-pub fn diff_lines(diff: &str) -> impl Iterator<Item = (&str, DiffLineKind)> {
-    let mut in_hunk = false;
-    diff.split('\n').map(move |line| {
-        let line = line.trim_end_matches('\r');
-        let kind = if line.starts_with("@@") {
-            in_hunk = true;
-            DiffLineKind::Hunk
-        } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
-            DiffLineKind::Added
-        } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
-            DiffLineKind::Removed
-        } else {
-            if line.starts_with("diff --git ") {
-                in_hunk = false;
-            }
-            DiffLineKind::Context
+impl PatchHunk {
+    /// Whether a quiet divider goes above the hunk: between hunks always,
+    /// above the first only to name the scope it opens in, never when it
+    /// starts at the top of the file.
+    pub fn divided(&self, index: usize) -> bool {
+        index > 0
+            || (self.heading.is_some()
+                && self
+                    .lines
+                    .first()
+                    .and_then(|line| line.new_line.or(line.old_line))
+                    .is_some_and(|line| line > 1))
+    }
+}
+
+/// Lines git and `diff -u` print about a file rather than its contents. Only
+/// outside a hunk's counted rows: inside one, `--- x` is a deleted `-- x`.
+const PATCH_FILE_HEADERS: [&str; 15] = [
+    "diff ",
+    "index ",
+    "--- ",
+    "+++ ",
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "Binary files ",
+];
+
+/// `@@ -old[,count] +new[,count] @@ heading`: starts, counts and heading.
+fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize, Option<String>)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (ranges, heading) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(' ')?;
+    let range = |text: &str| -> Option<(usize, usize)> {
+        match text.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((text.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_count) = range(old.strip_prefix('-')?)?;
+    let (new_start, new_count) = range(new.strip_prefix('+')?)?;
+    let heading = heading.trim();
+    Some((
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        (!heading.is_empty()).then(|| heading.to_owned()),
+    ))
+}
+
+/// The hunk being read: where its next rows fall and how many it promised.
+struct OpenHunk {
+    hunk: PatchHunk,
+    old: usize,
+    new: usize,
+    numbered: bool,
+    /// Rows the range line promised and not yet read, None when it gave no
+    /// counts (a bare `@@`, or rows before any range line).
+    left: Option<(usize, usize)>,
+}
+
+impl OpenHunk {
+    fn counting(&self) -> bool {
+        self.left.is_some_and(|(old, new)| old > 0 || new > 0)
+    }
+
+    fn push(&mut self, kind: DiffLineKind, text: &str) {
+        let on_old = kind != DiffLineKind::Addition;
+        let on_new = kind != DiffLineKind::Deletion;
+        let number = |at: &mut usize, on: bool| {
+            on.then(|| {
+                *at += 1;
+                *at - 1
+            })
         };
-        (line, kind)
-    })
+        let old_line = number(&mut self.old, on_old).filter(|_| self.numbered);
+        let new_line = number(&mut self.new, on_new).filter(|_| self.numbered);
+        if let Some((old, new)) = &mut self.left {
+            *old = old.saturating_sub(usize::from(on_old));
+            *new = new.saturating_sub(usize::from(on_new));
+        }
+        self.hunk.lines.push(DiffLine {
+            kind,
+            old_line,
+            new_line,
+            text: text.to_owned(),
+        });
+    }
+
+    fn finish(mut self, hunks: &mut Vec<PatchHunk>) {
+        // A row the patch's trailing blank line made, where nothing counted it.
+        if self.left.is_none() {
+            while self
+                .hunk
+                .lines
+                .last()
+                .is_some_and(|line| line.kind == DiffLineKind::Context && line.text.is_empty())
+            {
+                self.hunk.lines.pop();
+            }
+        }
+        if !self.hunk.lines.is_empty() {
+            hunks.push(self.hunk);
+        }
+    }
+}
+
+/// The hunks of a unified diff with each row's old and new line numbers (the
+/// desktop's transcript reads patches the same way). File headers and
+/// `\ No newline at end of file` are dropped. A patch without range lines
+/// (`-one\n+three`) is one hunk without numbers, as is every hunk when the
+/// tool says its numbers are unreliable.
+pub fn parse_unified_diff(patch: &str, has_line_numbers: bool) -> Vec<PatchHunk> {
+    let mut hunks = Vec::new();
+    let mut open: Option<OpenHunk> = None;
+    for line in patch.lines() {
+        let counting = open.as_ref().is_some_and(OpenHunk::counting);
+        if line.starts_with("@@") {
+            if let Some(hunk) = open.take() {
+                hunk.finish(&mut hunks);
+            }
+            let range = hunk_range(line);
+            let heading = match &range {
+                Some((.., heading)) => heading.clone(),
+                // A bare `@@ context` line, as `apply_patch` writes it.
+                None => Some(line.trim_start_matches('@').trim().to_owned())
+                    .filter(|heading| !heading.is_empty()),
+            };
+            open = Some(OpenHunk {
+                hunk: PatchHunk {
+                    heading,
+                    lines: Vec::new(),
+                },
+                old: range.as_ref().map_or(1, |range| range.0),
+                new: range.as_ref().map_or(1, |range| range.2),
+                numbered: has_line_numbers && range.is_some(),
+                left: range.map(|(_, old, _, new, _)| (old, new)),
+            });
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        if !counting
+            && PATCH_FILE_HEADERS
+                .iter()
+                .any(|header| line.starts_with(header))
+        {
+            if line.starts_with("diff ") {
+                if let Some(hunk) = open.take() {
+                    hunk.finish(&mut hunks);
+                }
+            }
+            continue;
+        }
+        let (kind, text) = match line.chars().next() {
+            Some('+') => (DiffLineKind::Addition, &line[1..]),
+            Some('-') => (DiffLineKind::Deletion, &line[1..]),
+            Some(' ') => (DiffLineKind::Context, &line[1..]),
+            // An editor that trims trailing spaces leaves a blank context row empty.
+            None if counting || open.as_ref().is_some_and(|hunk| hunk.left.is_none()) => {
+                (DiffLineKind::Context, "")
+            }
+            _ if counting => (DiffLineKind::Context, line),
+            _ => continue,
+        };
+        open.get_or_insert_with(|| OpenHunk {
+            hunk: PatchHunk {
+                heading: None,
+                lines: Vec::new(),
+            },
+            old: 1,
+            new: 1,
+            numbered: false,
+            left: None,
+        })
+        .push(kind, text);
+    }
+    if let Some(hunk) = open {
+        hunk.finish(&mut hunks);
+    }
+    hunks
+}
+
+/// The rows a file change shows: a patch's hunks, or a written file as
+/// additions numbered from its first line; a deletion or rename shows none.
+pub fn file_change_hunks(change: &FileChange) -> Vec<PatchHunk> {
+    match change {
+        FileChange::Edit {
+            unified_diff,
+            has_line_numbers,
+        } => parse_unified_diff(unified_diff, *has_line_numbers),
+        FileChange::Write { content } => vec![PatchHunk {
+            heading: None,
+            lines: content
+                .lines()
+                .enumerate()
+                .map(|(index, text)| DiffLine {
+                    kind: DiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(index + 1),
+                    text: text.to_owned(),
+                })
+                .collect(),
+        }],
+        FileChange::Delete | FileChange::Rename { .. } => Vec::new(),
+    }
 }
 
 pub fn edit_counts(changes: &[FileChange]) -> (usize, usize) {
     let (mut added, mut removed) = (0, 0);
-    for change in changes {
-        match change {
-            FileChange::Write { content } => added += content.lines().count(),
-            FileChange::Edit { unified_diff, .. } => {
-                for (_, kind) in diff_lines(unified_diff) {
-                    match kind {
-                        DiffLineKind::Added => added += 1,
-                        DiffLineKind::Removed => removed += 1,
-                        _ => {}
-                    }
-                }
-            }
-            FileChange::Delete | FileChange::Rename { .. } => {}
+    for line in changes
+        .iter()
+        .flat_map(file_change_hunks)
+        .flat_map(|hunk| hunk.lines)
+    {
+        match line.kind {
+            DiffLineKind::Addition => added += 1,
+            DiffLineKind::Deletion => removed += 1,
+            DiffLineKind::Context => {}
         }
     }
     (added, removed)
+}
+
+/// A file as a step heading names it: the short way when that is relative,
+/// else by its name, as the row's pill does (a checkout's absolute path says
+/// nothing on the phone).
+pub fn step_path(path: &str) -> String {
+    let shown = shown_path(path, None);
+    if shown.starts_with('/') {
+        shown
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(&shown)
+            .to_owned()
+    } else {
+        shown
+    }
+}
+
+/// Monospace cells a line of code takes: a tab is four, East Asian wide
+/// characters and emoji two, everything else one.
+pub fn code_columns(text: &str) -> usize {
+    text.chars()
+        .map(|c| match u32::from(c) {
+            0x09 => 4,
+            0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F
+            | 0x1F900..=0x1F9FF
+            | 0x20000..=0x3FFFD => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// A file a tool touched, named the short way: relative to its checkout when
+/// the phone has resolved it there, else from `~` when it is under a home
+/// directory (`/Users/<name>`, `/home/<name>`), else as the tool gave it.
+pub fn shown_path(path: &str, checkout_relative: Option<&str>) -> String {
+    if let Some(relative) = checkout_relative.filter(|relative| !relative.is_empty()) {
+        return relative.to_owned();
+    }
+    for root in ["/Users/", "/home/"] {
+        if let Some((_, rest)) = path
+            .strip_prefix(root)
+            .and_then(|rest| rest.split_once('/'))
+            .filter(|(user, rest)| !user.is_empty() && !rest.is_empty())
+        {
+            return format!("~/{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+/// Each row's tokens for code read in order, carrying `/* … */` comments
+/// across rows (the line tokenizer sees one line at a time). The old side
+/// (context and deletions) and the new side (context and additions) each
+/// keep their own state, as the two files did.
+pub fn hunk_tokens(lines: &[DiffLine], path: &str) -> Vec<Vec<Token>> {
+    let block_comments = diff::is_code(path) && !path.ends_with(".py");
+    // A hunk may start inside a doc comment whose opening is above it.
+    let side = |skip: DiffLineKind| {
+        let rows = lines
+            .iter()
+            .filter(|line| line.kind != skip)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        opens_inside_block_comment(&rows)
+    };
+    let (mut old_open, mut new_open) = (side(DiffLineKind::Addition), side(DiffLineKind::Deletion));
+    lines
+        .iter()
+        .map(|line| {
+            if !block_comments {
+                return diff::tokenize(&line.text, path);
+            }
+            let open = match line.kind {
+                DiffLineKind::Deletion => old_open,
+                _ => new_open,
+            };
+            let (tokens, still_open) = tokens_with_block_comments(&line.text, path, open);
+            match line.kind {
+                DiffLineKind::Deletion => old_open = still_open,
+                DiffLineKind::Addition => new_open = still_open,
+                DiffLineKind::Context => (old_open, new_open) = (still_open, still_open),
+            }
+            tokens
+        })
+        .collect()
+}
+
+/// Whether rows begin inside a `/* … */` comment whose opening is above
+/// them: they read as its continuation (` * …`) up to a row that closes it.
+fn opens_inside_block_comment(rows: &[&str]) -> bool {
+    for row in rows {
+        let row = row.trim_start();
+        if row.contains("/*") || !row.starts_with('*') {
+            return false;
+        }
+        if row.contains("*/") {
+            return true;
+        }
+    }
+    false
+}
+
+/// One line's tokens when it may open, continue or close a block comment;
+/// also whether a comment is still open at its end.
+fn tokens_with_block_comments(line: &str, path: &str, mut open: bool) -> (Vec<Token>, bool) {
+    let comment = |range: std::ops::Range<usize>| Token {
+        kind: TokenKind::Comment,
+        range,
+    };
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < line.len() {
+        if open {
+            match line[at..].find("*/") {
+                Some(end) => {
+                    tokens.push(comment(at..at + end + 2));
+                    at += end + 2;
+                    open = false;
+                }
+                None => {
+                    tokens.push(comment(at..line.len()));
+                    return (tokens, true);
+                }
+            }
+            continue;
+        }
+        let shifted: Vec<Token> = diff::tokenize(&line[at..], path)
+            .into_iter()
+            .map(|token| Token {
+                kind: token.kind,
+                range: token.range.start + at..token.range.end + at,
+            })
+            .collect();
+        // A `/*` in code (not in a string or after `//`) opens a block comment.
+        let opening = shifted
+            .iter()
+            .take_while(|token| token.kind != TokenKind::Comment)
+            .filter(|token| matches!(token.kind, TokenKind::Plain | TokenKind::Type))
+            .find_map(|token| {
+                line[token.range.clone()]
+                    .find("/*")
+                    .map(|offset| token.range.start + offset)
+            });
+        let Some(start) = opening else {
+            tokens.extend(shifted);
+            break;
+        };
+        tokens.extend(shifted.into_iter().filter_map(|token| {
+            (token.range.start < start).then(|| Token {
+                range: token.range.start..token.range.end.min(start),
+                kind: token.kind,
+            })
+        }));
+        match line[start + 2..].find("*/") {
+            Some(end) => {
+                let end = start + 2 + end + 2;
+                tokens.push(comment(start..end));
+                at = end;
+            }
+            None => {
+                tokens.push(comment(start..line.len()));
+                return (tokens, true);
+            }
+        }
+    }
+    (tokens, open)
 }
 
 /// renderStructuredValue: keys in small caps, scalars in mono.
@@ -886,6 +1253,153 @@ impl QuestionTranscript {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn patch_rows(hunk: &PatchHunk) -> Vec<(DiffLineKind, Option<usize>, Option<usize>, &str)> {
+        hunk.lines
+            .iter()
+            .map(|line| (line.kind, line.old_line, line.new_line, line.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_patch_reads_as_numbered_rows_without_its_file_headers() {
+        let patch = "diff --git a/x.mjs b/x.mjs\nindex 1..2 100644\n\
+                     --- a//Users/me/x.mjs\n+++ b//Users/me/x.mjs\n\
+                     @@ -10,3 +10,3 @@ export function decode(html)\n keep\n--- i;\n+++ i;\n end\n\
+                     \\ No newline at end of file\n\
+                     @@ -40,1 +40,2 @@\n tail\n+--flag\n";
+        let hunks = parse_unified_diff(patch, true);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(
+            hunks[0].heading.as_deref(),
+            Some("export function decode(html)")
+        );
+        assert_eq!(
+            patch_rows(&hunks[0]),
+            vec![
+                (DiffLineKind::Context, Some(10), Some(10), "keep"),
+                (DiffLineKind::Deletion, Some(11), None, "-- i;"),
+                (DiffLineKind::Addition, None, Some(11), "++ i;"),
+                (DiffLineKind::Context, Some(12), Some(12), "end"),
+            ]
+        );
+        assert_eq!(
+            patch_rows(&hunks[1]),
+            vec![
+                (DiffLineKind::Context, Some(40), Some(40), "tail"),
+                (DiffLineKind::Addition, None, Some(41), "--flag"),
+            ]
+        );
+        assert!(hunks[0].divided(0) && hunks[1].divided(1));
+    }
+
+    #[test]
+    fn a_patch_without_range_lines_or_reliable_numbers_has_no_numbers() {
+        let hunks = parse_unified_diff("-one\n+three", false);
+        assert_eq!(
+            patch_rows(&hunks[0]),
+            vec![
+                (DiffLineKind::Deletion, None, None, "one"),
+                (DiffLineKind::Addition, None, None, "three"),
+            ]
+        );
+        let hunks = parse_unified_diff("@@ -1,1 +1,1 @@ top\n-a\n+b\n", false);
+        assert!(hunks[0].lines.iter().all(|line| line.new_line.is_none()));
+        assert!(!hunks[0].divided(0));
+    }
+
+    #[test]
+    fn a_written_file_is_numbered_additions() {
+        let hunks = file_change_hunks(&FileChange::Write {
+            content: "a\n\nb\n".into(),
+        });
+        assert_eq!(
+            patch_rows(&hunks[0]),
+            vec![
+                (DiffLineKind::Addition, None, Some(1), "a"),
+                (DiffLineKind::Addition, None, Some(2), ""),
+                (DiffLineKind::Addition, None, Some(3), "b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_columns_count_tabs_and_wide_characters() {
+        assert_eq!(code_columns("let a = 1;"), 10);
+        assert_eq!(code_columns("\tx"), 5);
+        assert_eq!(code_columns("変更 ok"), 7);
+    }
+
+    #[test]
+    fn paths_read_from_the_checkout_then_the_home_directory() {
+        assert_eq!(
+            shown_path("/Users/me/workspace/app/src/a.rs", Some("src/a.rs")),
+            "src/a.rs"
+        );
+        assert_eq!(
+            shown_path("/Users/me/workspace/curino/radar/parsers.mjs", None),
+            "~/workspace/curino/radar/parsers.mjs"
+        );
+        assert_eq!(shown_path("/home/me/a.rs", None), "~/a.rs");
+        assert_eq!(shown_path("/Users/me", None), "/Users/me");
+        assert_eq!(shown_path("/etc/hosts", None), "/etc/hosts");
+        assert_eq!(shown_path("src/a.rs", None), "src/a.rs");
+        assert_eq!(
+            step_path("/var/folders/x/worktrees/ch/app/src/a.rs"),
+            "a.rs"
+        );
+        assert_eq!(step_path("/Users/me/notes/a.md"), "~/notes/a.md");
+        assert_eq!(step_path("src/a.rs"), "src/a.rs");
+    }
+
+    #[test]
+    fn a_block_comment_colours_every_row_it_spans_on_its_own_side() {
+        let lines = parse_unified_diff(
+            "@@ -1,5 +1,5 @@\n /**\n- * old\n+ * new\n  */\n-/* a */ const b = 1;\n+let c = 2;\n",
+            true,
+        )
+        .remove(0)
+        .lines;
+        let tokens = hunk_tokens(&lines, "parsers.mjs");
+        let kind_at = |row: usize, byte: usize| {
+            tokens[row]
+                .iter()
+                .find(|token| token.range.contains(&byte))
+                .map(|token| token.kind)
+        };
+        assert_eq!(kind_at(0, 0), Some(TokenKind::Comment));
+        assert_eq!(
+            kind_at(1, 3),
+            Some(TokenKind::Comment),
+            "the deleted row is inside"
+        );
+        assert_eq!(
+            kind_at(2, 3),
+            Some(TokenKind::Comment),
+            "so is the added one"
+        );
+        assert_eq!(kind_at(3, 1), Some(TokenKind::Comment));
+        assert_eq!(kind_at(4, 0), Some(TokenKind::Comment));
+        let keyword = lines[4].text.find("const").unwrap();
+        assert_eq!(
+            kind_at(4, keyword),
+            Some(TokenKind::Keyword),
+            "closed mid-row"
+        );
+        assert_eq!(kind_at(5, 0), Some(TokenKind::Keyword), "nothing left open");
+        let inside = parse_unified_diff("@@ -2,3 +2,3 @@\n * parsers for:\n */\n-a\n+b\n", true)
+            .remove(0)
+            .lines;
+        let tokens = hunk_tokens(&inside, "parsers.mjs");
+        assert_eq!(
+            tokens[0][0].kind,
+            TokenKind::Comment,
+            "opened above the hunk"
+        );
+        assert_eq!(tokens[0].len(), 1, "`for` is not a keyword in a comment");
+        let plain = hunk_tokens(&lines, "notes.txt");
+        assert_eq!(plain[0][0].kind, TokenKind::Plain);
+    }
 
     fn entry(id: &str, kind: EntryKind) -> Entry {
         Entry {
@@ -1194,11 +1708,6 @@ mod tests {
             "Plan x now"
         );
         assert_eq!(loading_step_text(""), "In Progress...");
-        assert_eq!(
-            diff_lines("+++ b/a").next().unwrap().1,
-            DiffLineKind::Context
-        );
-        assert_eq!(diff_lines("+a").next().unwrap().1, DiffLineKind::Added);
         let notice = CollapsibleNotice { text: "one\ntwo" };
         assert_eq!(notice.shown(false), "one");
         assert_eq!(notice.shown(true), "one\ntwo");

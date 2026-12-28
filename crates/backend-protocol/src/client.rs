@@ -402,3 +402,40 @@ mod tests {
         );
     }
 }
+
+/// Keep provider-specific states on the wire, including future values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    Running,
+    Other,
+}
+
+pub fn check_outcome(status: &str) -> CheckOutcome {
+    match status {
+        "SUCCESS" => CheckOutcome::Passed,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "CANCELLED"
+        | "STALE" => CheckOutcome::Failed,
+        "PENDING" | "EXPECTED" | "IN_PROGRESS" | "QUEUED" | "WAITING" | "REQUESTED" => {
+            CheckOutcome::Running
+        }
+        _ => CheckOutcome::Other,
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn handles_both_check_runs_and_status_contexts() {
+        assert_eq!(check_outcome("ERROR"), CheckOutcome::Failed);
+        assert_eq!(check_outcome("TIMED_OUT"), CheckOutcome::Failed);
+        assert_eq!(check_outcome("PENDING"), CheckOutcome::Running);
+        assert_eq!(check_outcome("IN_PROGRESS"), CheckOutcome::Running);
+        assert_eq!(check_outcome("SUCCESS"), CheckOutcome::Passed);
+        assert_eq!(check_outcome("SKIPPED"), CheckOutcome::Other);
+        assert_eq!(check_outcome("FUTURE_VALUE"), CheckOutcome::Other);
+    }
+}

@@ -37,7 +37,10 @@ async fn stream_project_file_events(
     let events = state
         .runtime()
         .subscribe_workspace_file_events(project_path);
-    Ok(ws.on_upgrade(move |socket| handle_file_events_ws(socket, events)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _client = state.backend.connected();
+        handle_file_events_ws(socket, events).await
+    }))
 }
 
 /// Forward workspace file events to a WebSocket client as JSON text frames.

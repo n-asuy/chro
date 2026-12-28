@@ -20,13 +20,79 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("the pattern compiles")
 }
 
+/// Explicit links use the start of a source range. Images use just the path.
+fn local_reference(value: &str, with_position: bool) -> Option<String> {
+    static FRAGMENT: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"#L([0-9]+)(?:C([0-9]+))?(?:-L[0-9]+(?:C[0-9]+)?)?$"));
+    static SCHEME: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^[a-z][a-z0-9+.-]*:"));
+    static DRIVE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z]:[\\/]"));
+    static POSITION: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^[A-Za-z][A-Za-z0-9_+.-]*:[0-9]+(?::[0-9]+)?$"));
+    static RESERVED: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?i)^(javascript|data|file|https?|tel|mailto):"));
+    let fragment = FRAGMENT.captures(value);
+    let mut path = fragment
+        .as_ref()
+        .map_or(value, |caps| &value[..caps.get(0).unwrap().start()]);
+    let file_url = path
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+    if file_url {
+        let rest = &path[7..];
+        let slash = rest.find('/')?;
+        if slash != 0 && !rest[..slash].eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        path = &rest[slash..];
+        if path.contains(['?', '#']) {
+            return None;
+        }
+    }
+    let decoded = percent_decoded(path);
+    let mut path = decoded.trim();
+    if file_url {
+        if path[1..].starts_with(['/', '\\']) {
+            return None;
+        }
+        if DRIVE.is_match(&path[1..]) {
+            path = &path[1..];
+        }
+    }
+    if path.is_empty()
+        || path.chars().any(char::is_control)
+        || RESERVED.is_match(path)
+        || (SCHEME.is_match(path) && !DRIVE.is_match(path) && !POSITION.is_match(path))
+    {
+        return None;
+    }
+    let mut target = path.to_owned();
+    if let Some(caps) = fragment.filter(|_| with_position) {
+        target.push(':');
+        target.push_str(&caps[1]);
+        if let Some(column) = caps.get(2) {
+            target.push(':');
+            target.push_str(column.as_str());
+        }
+    }
+    Some(target)
+}
+
 /// The first tier of turning agent output into a link: a free shape test.
 pub fn looks_like_file_path(text: &str) -> bool {
-    static SCHEME: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^[a-z][a-z0-9+.-]*://"));
     static EXTENSION: LazyLock<Regex> =
         LazyLock::new(|| regex(r"\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?$"));
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 512 {
+    let normalized;
+    let trimmed = if trimmed.contains([':', '#', '%']) {
+        let Some(path) = local_reference(trimmed, true) else {
+            return false;
+        };
+        normalized = path;
+        normalized.as_str()
+    } else {
+        trimmed
+    };
+    if trimmed.chars().count() > 512 {
         return false;
     }
     if trimmed.chars().any(|c| "\n\r\t`'\"<>".contains(c)) {
@@ -35,7 +101,7 @@ pub fn looks_like_file_path(text: &str) -> bool {
     if trimmed.matches(' ').count() > 3 {
         return false;
     }
-    if SCHEME.is_match(trimmed) || trimmed.starts_with('#') || trimmed == "/" || trimmed == "//" {
+    if trimmed.starts_with('#') || trimmed == "/" || trimmed == "//" {
         return false;
     }
     trimmed.contains('/') || EXTENSION.is_match(trimmed)
@@ -88,7 +154,7 @@ pub fn web_address(value: &str) -> Option<String> {
 pub enum LinkDestination {
     /// An address the system opens: http(s), mailto or tel.
     Web(String),
-    /// A heading of the message itself.
+    /// A heading or a rejected destination. Neither opens an external resource.
     Anchor,
     /// A path on the desktop: a link only once it is known to exist.
     Path(String),
@@ -96,24 +162,18 @@ pub enum LinkDestination {
 
 impl LinkDestination {
     pub fn of(href: &str) -> Self {
-        static POSITION: LazyLock<Regex> =
-            LazyLock::new(|| regex(r"^[A-Za-z][A-Za-z0-9_+.-]*:\d+(?::\d+)?$"));
         static SYSTEM: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^(https?:|mailto:|tel:)"));
         let trimmed = href.trim();
-        // `name:12` is shaped like a scheme but is a file and its line.
-        let is_position = POSITION.is_match(trimmed);
-        if !is_position && trimmed.starts_with('#') {
+        if trimmed.starts_with('#') {
             return Self::Anchor;
         }
-        if !is_position {
-            if let Some(url) = web_address(trimmed) {
-                return Self::Web(url);
-            }
-            if SYSTEM.is_match(trimmed) {
-                return Self::Web(trimmed.to_owned());
-            }
+        if let Some(url) = web_address(trimmed) {
+            return Self::Web(url);
         }
-        Self::Path(percent_decoded(trimmed))
+        if SYSTEM.is_match(trimmed) {
+            return Self::Web(trimmed.to_owned());
+        }
+        local_reference(trimmed, true).map_or(Self::Anchor, Self::Path)
     }
 }
 
@@ -170,14 +230,14 @@ impl ImageSource {
         if DATA.is_match(trimmed) {
             return inline_data(trimmed).map_or(Self::Unusable, Self::Inline);
         }
-        if let Some(found) = ATTACHED.find(trimmed) {
+        let Some(path) = local_reference(trimmed, false) else {
+            return Self::Unusable;
+        };
+        if let Some(found) = ATTACHED.find(&path) {
             let path = found.as_str();
             return Self::Attached(path.strip_prefix('/').unwrap_or(path).to_owned());
         }
-        let path = percent_decoded(trimmed);
-        if path.is_empty() {
-            Self::Unusable
-        } else if ABSOLUTE.is_match(&path) {
+        if ABSOLUTE.is_match(&path) {
             Self::Absolute(path)
         } else {
             Self::Relative(path)
@@ -695,6 +755,49 @@ mod tests {
             LinkDestination::of("docs/a%20b.md"),
             LinkDestination::Path("docs/a b.md".into())
         );
+    }
+
+    #[test]
+    fn local_file_links_keep_the_start_of_the_range() {
+        for (href, target) in [
+            (
+                "file:///Users/me/My%20File.rs#L10-L20",
+                "/Users/me/My File.rs:10",
+            ),
+            (
+                "file://localhost/Users/me/a.rs#L10C2-L20C4",
+                "/Users/me/a.rs:10:2",
+            ),
+            ("file:///C:/repo/main.rs#L12", "C:/repo/main.rs:12"),
+            ("src/a.rs#L10C2", "src/a.rs:10:2"),
+            ("a.rs#L10-L20", "a.rs:10"),
+        ] {
+            assert!(looks_like_file_path(href));
+            assert_eq!(
+                LinkDestination::of(href),
+                LinkDestination::Path(target.into())
+            );
+        }
+        assert_eq!(
+            ImageSource::of("file:///My%20Board.svg"),
+            ImageSource::Absolute("/My Board.svg".into())
+        );
+        for href in [
+            "file://remote-host/share/a.svg",
+            "file://localhost@host/x.svg",
+            "file:////host/x.svg",
+            "file:///%5Chost/x.svg",
+            "file:///%2Fhost/x.svg",
+            "javascript:x/a.svg#L1",
+            "javascript:123",
+            "data:42",
+            "data:text/plain,a.svg",
+            "ftp://host/a.svg",
+        ] {
+            assert!(!looks_like_file_path(href), "{href}");
+            assert_eq!(LinkDestination::of(href), LinkDestination::Anchor);
+            assert_eq!(ImageSource::of(href), ImageSource::Unusable);
+        }
     }
 
     #[test]

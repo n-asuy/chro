@@ -2,15 +2,15 @@
 //! host's status, and the connection of a turn running on one.
 use crate::{ApiError, AppState};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
 use local_runtime::LocalRuntime;
 use server_contract::{
-    AddRemoteHost, ExecutionLocation, RemoteHost, RemoteHostCheck, RemoteHostId,
-    RemoteTurnConnection, UpdateRemoteHost,
+    AddRemoteHostRequest, ExecutionLocation, RemoteHostDetails, RemoteHostId, RemoteHostProbe,
+    RemoteHostProtocol, RemoteTurnConnection, SshHostCandidate, UpdateRemoteHostRequest,
 };
 use uuid::Uuid;
 
@@ -85,44 +85,95 @@ pub(crate) fn named_location(
     Ok(ExecutionLocation::RemoteHost(host.id))
 }
 
-async fn list(State(state): State<AppState>) -> Result<Json<Vec<RemoteHost>>, ApiError> {
-    Ok(Json(
-        state
-            .runtime()
-            .remote_hosts()
-            .list_with_status()
-            .await
-            .map_err(bad_request)?,
-    ))
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HostSource {
+    Registered,
+    SshConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct HostQuery {
+    source: Option<HostSource>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum HostList {
+    Registered(Vec<RemoteHostDetails>),
+    Candidates(Vec<SshHostCandidate>),
+}
+
+/// GET /rpc/remote-hosts?source=ssh_config only reads local files.
+/// In particular, opening the candidate picker never probes the hosts.
+async fn list(
+    State(state): State<AppState>,
+    Query(query): Query<HostQuery>,
+) -> Result<Json<HostList>, ApiError> {
+    let hosts = state.runtime().remote_hosts();
+    let records = hosts.list().map_err(bad_request)?;
+    if matches!(query.source, Some(HostSource::SshConfig)) {
+        require_beta()?;
+        let candidates = tokio::task::spawn_blocking(move || {
+            local_runtime::remote_host::ssh::candidates(&records)
+        })
+        .await
+        .map_err(|e| bad_request(e.into()))?
+        .map_err(bad_request)?;
+        return Ok(Json(HostList::Candidates(candidates)));
+    }
+    let details = futures::future::join_all(records.iter().map(|h| hosts.details(h))).await;
+    Ok(Json(HostList::Registered(details)))
 }
 
 async fn add(
     State(state): State<AppState>,
-    Json(body): Json<AddRemoteHost>,
-) -> Result<Json<RemoteHost>, ApiError> {
+    Json(body): Json<AddRemoteHostRequest>,
+) -> Result<Json<RemoteHostDetails>, ApiError> {
     require_beta()?;
-    Ok(Json(
-        state
-            .runtime()
-            .remote_hosts()
-            .add(&body.name, &body.base_url, &body.key)
-            .await
-            .map_err(bad_request)?,
-    ))
+    let hosts = state.runtime().remote_hosts();
+    let host = body.host;
+    match body.protocol {
+        RemoteHostProtocol::Ssh => {
+            if !host.key.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "SSH hosts do not use an API key".into(),
+                ));
+            }
+            hosts
+                .add_ssh(&host.name, &host.base_url, body.ssh)
+                .await
+                .map(Json)
+                .map_err(bad_request)
+        }
+        RemoteHostProtocol::HermesApi => {
+            let host = hosts
+                .add(&host.name, &host.base_url, &host.key)
+                .await
+                .map_err(bad_request)?;
+            Ok(Json(RemoteHostDetails {
+                host,
+                ssh: None,
+                environment: None,
+            }))
+        }
+    }
 }
 
 async fn update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Json(body): Json<UpdateRemoteHost>,
-) -> Result<Json<RemoteHost>, ApiError> {
+    Json(body): Json<UpdateRemoteHostRequest>,
+) -> Result<Json<RemoteHostDetails>, ApiError> {
     require_beta()?;
     let hosts = state.runtime().remote_hosts();
     let id = RemoteHostId::from_uuid(id);
     if hosts.get(id).map_err(bad_request)?.is_none() {
         return Err(ApiError::NotFound);
     }
-    Ok(Json(hosts.update(id, body).await.map_err(bad_request)?))
+    Ok(Json(
+        hosts.update_details(id, body).await.map_err(bad_request)?,
+    ))
 }
 
 /// Removing a host leaves its sessions; their next turn fails visibly.
@@ -142,15 +193,13 @@ async fn remove(
 async fn check(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<RemoteHostCheck>, ApiError> {
+) -> Result<Json<RemoteHostProbe>, ApiError> {
     let hosts = state.runtime().remote_hosts();
     let host = hosts
         .get(RemoteHostId::from_uuid(id))
         .map_err(bad_request)?
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(RemoteHostCheck {
-        status: hosts.status(&host).await,
-    }))
+    Ok(Json(hosts.probe(&host).await))
 }
 
 /// Whether a running remote turn still has the host's event stream. 404
@@ -306,6 +355,33 @@ mod tests {
             let (status, _) = call(&app, method.clone(), &path, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_requests_reject_options_and_never_fall_back_to_http() {
+        let _beta = test_support::remote_hosts_beta(true).await;
+        let app = test_support::app().await;
+        app.isolate_remote_hosts();
+        let path = "/rpc/remote-hosts";
+        for body in [
+            json!({"name":"box","protocol":"ssh","base_url":"-oProxyCommand=true"}),
+            json!({"name":"box","protocol":"ssh","base_url":"box","key":"unused"}),
+            json!({"name":"box","base_url":"https://box"}),
+        ] {
+            let (status, _) = call(&app, Method::POST, path, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, hosts) = call(&app, Method::GET, path, None).await;
+        assert_eq!((status, hosts), (StatusCode::OK, json!([])));
+        let (status, candidates) = call(
+            &app,
+            Method::GET,
+            "/rpc/remote-hosts?source=ssh_config",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(candidates.is_array());
     }
 
     #[tokio::test]

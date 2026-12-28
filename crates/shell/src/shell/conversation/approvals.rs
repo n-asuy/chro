@@ -173,10 +173,11 @@ impl ChroShell {
                             .track_focus(&self.header_focus_handle(format!("approval:{approval_id}:row:{option_index}"), cx))
                             .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
                             .relative()
+                            .w_full()
+                            .min_w_0()
                             .min_h(px(44.0))
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(6.0))
@@ -236,69 +237,48 @@ impl ChroShell {
                                     });
                                 }
                             })
-                            .child(
-                                div()
-                                    .size(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        p::blue()
-                                    } else {
-                                        p::card_border()
-                                    })
-                                    .text_size(px(10.5))
-                                    .text_color(if selected { p::blue() } else { p::muted() })
-                                    .child(if selected {
-                                        "✓".to_string()
-                                    } else {
-                                        (option_index + 1).to_string()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child({
-                                        let (label, recommended) =
-                                            backend_protocol::split_recommended(&option.label);
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(13.0))
-                                            .text_color(p::text())
-                                            .child(label.to_owned())
-                                            .when(recommended, |line| {
-                                                line.child(
-                                                    Badge::new(self.text(T::QuestionRecommended))
-                                                        .color(BadgeColor::Green),
-                                                )
-                                            })
-                                    })
-                                    .when(!option.description.is_empty(), |column| {
-                                        column.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(p::muted())
-                                                .child(option.description.clone()),
+                            .child({
+                                let (label, recommended) =
+                                    backend_protocol::split_recommended(&option.label);
+                                let arrow_shown =
+                                    active && !question.multi_select && !submitting;
+                                let arrow = icon("arrow-up", 13.0, p::muted())
+                                    .tween_with(
+                                        "submit-arrow-scale",
+                                        if arrow_shown { 1.0 } else { 0.6 },
+                                        crate::motion::Motion::new(
+                                            80,
+                                            framer_spring_no_bounce_progress,
+                                        ),
+                                        |glyph, scale| {
+                                            glyph.with_transformation(Transformation::scale(
+                                                gpui::size(scale, scale),
+                                            ))
+                                        },
+                                    );
+                                question_option_content(
+                                    option_index,
+                                    selected,
+                                    QuestionOptionText {
+                                        label: label.to_owned(),
+                                        recommended: recommended
+                                            .then(|| self.text(T::QuestionRecommended).into()),
+                                        description: option.description.clone(),
+                                    },
+                                    div()
+                                        .child(arrow)
+                                        .tween_with(
+                                            "submit-arrow-opacity",
+                                            if arrow_shown { 1.0 } else { 0.0 },
+                                            crate::motion::Motion::new(
+                                                if active { 80 } else { 60 },
+                                                framer_ease_out,
+                                            ),
+                                            |chip, opacity| chip.opacity(opacity),
                                         )
-                                    }),
-                            )
-                            .child(div().flex_none().size(px(22.0)).flex().items_center().justify_center()
-                                .child(icon("arrow-up", 13.0, p::muted()).tween_with("submit-arrow-scale",
-                                    if active && !question.multi_select && !submitting { 1.0 } else { 0.6 },
-                                    crate::motion::Motion::new(80, framer_spring_no_bounce_progress),
-                                    |glyph, scale| glyph.with_transformation(Transformation::scale(gpui::size(scale, scale)))))
-                                .tween_with("submit-arrow-opacity", if active && !question.multi_select && !submitting { 1.0 } else { 0.0 },
-                                    crate::motion::Motion::new(if active { 80 } else { 60 }, framer_ease_out),
-                                    |chip, opacity| chip.opacity(opacity)))
+                                        .into_any_element(),
+                                )
+                            })
                             .into_any_element(),
                     );
                 }
@@ -404,18 +384,9 @@ impl ChroShell {
                                 }
                             })
                             .child(
-                                div()
-                                    .mt(px(1.0))
-                                    .size(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(p::card_border())
-                                    .text_size(px(10.0))
-                                    .text_color(p::muted())
-                                    .child((question.options.len() + 1).to_string()),
+                                OptionKeycap::for_option(question.options.len(), false)
+                                    .element()
+                                    .mt(px(1.0)),
                             )
                             .child(
                                 div()
@@ -497,7 +468,10 @@ impl ChroShell {
                         "approval-rows-{approval_id}-{index}"
                     )))
                     .relative()
+                    // Stretched across the question with its rows' padding
+                    // hung outside it; `w_full` would undo the margins.
                     .mx(px(-9.0))
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -566,6 +540,8 @@ impl ChroShell {
                 .inset_0();
                 let question_content = div()
                     .relative()
+                    .w_full()
+                    .min_w_0()
                     .px(px(16.0))
                     .pb(px(4.0))
                     .flex()
@@ -573,6 +549,9 @@ impl ChroShell {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_size(px(15.0))
                             .line_height(px(20.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -590,6 +569,8 @@ impl ChroShell {
                 let question_region = match question_transition {
                     Some(transition) => {
                         let region = div()
+                            .w_full()
+                            .min_w_0()
                             .overflow_hidden()
                             .h(px(transition.from_height))
                             .child(question_content);
@@ -616,6 +597,8 @@ impl ChroShell {
                         }
                     }
                     None => div()
+                        .w_full()
+                        .min_w_0()
                         .overflow_hidden()
                         .child(question_content)
                         .into_any_element(),
@@ -632,6 +615,8 @@ impl ChroShell {
                 );
                 let body = if let Some(footer) = footer {
                     div()
+                        .w_full()
+                        .min_w_0()
                         .child(EdgeQuestionBody {
                             id: format!("edge-question-{approval_id}-{index}").into(),
                             content: question_region,
@@ -643,6 +628,9 @@ impl ChroShell {
                         .id(SharedString::from(format!(
                             "approval-question-scroll-{approval_id}"
                         )))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_hidden()
                         .map(|body| match placement {
                             ApprovalPlacement::Composer {
                                 body_max_height, ..
@@ -652,7 +640,13 @@ impl ChroShell {
                         .child(question_region)
                         .into_any_element()
                 };
-                div().child(header).child(body).into_any_element()
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "approval-question-card".into())
+                    .child(header)
+                    .child(body)
+                    .into_any_element()
             }
             ApprovalPrompt::Mcp { prompt, .. } => {
                 let mut params = Vec::new();
@@ -1269,6 +1263,170 @@ impl RenderOnce for TimeLeftLabel {
     }
 }
 
+/// Line height of an option label. The keycap and the trailing arrow are
+/// this tall and sit on the label's first line, so a label that wraps keeps
+/// them beside its start.
+const OPTION_LINE_HEIGHT: f32 = 20.0;
+
+/// The square that leads an option row: its 1-based number, or a check once
+/// the option is selected.
+struct OptionKeycap {
+    text: SharedString,
+    selected: bool,
+}
+
+impl OptionKeycap {
+    fn for_option(option_index: usize, selected: bool) -> Self {
+        let text = if selected {
+            "✓".to_string()
+        } else {
+            (option_index + 1).to_string()
+        };
+        Self {
+            text: text.into(),
+            selected,
+        }
+    }
+
+    fn element(self) -> Div {
+        let color = if self.selected { p::blue() } else { p::muted() };
+        div()
+            .flex_none()
+            .size(px(OPTION_LINE_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(if self.selected {
+                p::blue()
+            } else {
+                p::card_border()
+            })
+            .text_size(px(10.5))
+            .text_color(color)
+            .child(self.text)
+    }
+}
+
+/// What an option row says: its label, an optional recommended chip and
+/// its description.
+struct QuestionOptionText {
+    label: String,
+    recommended: Option<SharedString>,
+    description: String,
+}
+
+/// The recommended chip beside an option label. Neutral and shaped like
+/// the row's keycap, so it reads as a note on the option rather than as a
+/// status color or a call to action.
+fn recommended_chip(text: SharedString) -> Div {
+    div()
+        .flex_none()
+        .h(px(18.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p::card_border())
+        .bg(p::hover())
+        .text_size(px(10.5))
+        .line_height(px(16.0))
+        .text_color(p::muted())
+        .whitespace_nowrap()
+        .child(text)
+}
+
+/// One option row's content: keycap, text and a trailing slot. GPUI measures
+/// a text's min-content width as its whole unwrapped line, so every box on
+/// the way down to the text may shrink to zero (`min_w_0`); otherwise a long
+/// label or description keeps its one-line width and runs out of the row,
+/// its hover fill and the card.
+fn question_option_content(
+    option_index: usize,
+    selected: bool,
+    text: QuestionOptionText,
+    trailing: AnyElement,
+) -> Div {
+    let QuestionOptionText {
+        label,
+        recommended,
+        description,
+    } = text;
+    let label_line = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(13.0))
+                .line_height(px(OPTION_LINE_HEIGHT))
+                .text_color(p::text())
+                .debug_selector(|| format!("approval-option-label-{option_index}"))
+                .child(label),
+        )
+        .when_some(recommended, |line, text| {
+            // Centered on the label's first line.
+            line.child(
+                recommended_chip(text)
+                    .mt(px((OPTION_LINE_HEIGHT - 18.0) / 2.0))
+                    .debug_selector(|| format!("approval-option-recommended-{option_index}")),
+            )
+        });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .debug_selector(|| format!("approval-option-content-{option_index}"))
+        .child(
+            OptionKeycap::for_option(option_index, selected)
+                .element()
+                .debug_selector(|| format!("approval-option-keycap-{option_index}")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(label_line)
+                .when(!description.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(p::muted())
+                            .debug_selector(|| {
+                                format!("approval-option-description-{option_index}")
+                            })
+                            .child(description),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(22.0))
+                .h(px(OPTION_LINE_HEIGHT))
+                .debug_selector(|| format!("approval-option-trailing-{option_index}"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(trailing),
+        )
+}
+
 // Keep the header and answer controls outside the scrolling viewport. The
 // scroll state belongs to one step, so Next starts at the first line.
 #[derive(IntoElement)]
@@ -1299,15 +1457,20 @@ fn edge_question_viewport(
     let max_height = (panel_height - 200.0).clamp(40.0, 340.0);
     div()
         .relative()
+        .w_full()
+        .min_w_0()
         .border_t_1()
         .border_color(p::card_border())
         .child(
             div()
                 .id(id)
+                .w_full()
+                .min_w_0()
                 .max_h(px(max_height))
+                .overflow_x_hidden()
                 .overflow_y_scroll()
                 .track_scroll(&scroll)
-                .child(div().py(px(10.0)).child(content)),
+                .child(div().w_full().min_w_0().py(px(10.0)).child(content)),
         )
         .child(super::super::render::scroll_handle_scrollbar(
             "edge-question-scrollbar",
@@ -1367,5 +1530,287 @@ mod edge_question_tests {
             cx.run_until_parked();
             assert_eq!(-scroll.offset().y + scroll.bounds().size.height, px(620.0));
         }
+    }
+}
+
+/// A question whose options are longer than the card is wide wraps them
+/// inside each row, its hover fill and the card, wherever it is shown.
+#[cfg(test)]
+mod question_card_layout_tests {
+    use super::*;
+    use crate::shell::test_host::{open_fixture_project, open_window};
+    use std::rc::Rc;
+
+    const LONG_LABEL: &str =
+        "LobeHub / mcpservers.org / mcp.so / Smithery / Glama にも登録を進める (Recommended)";
+    const LONG_DESCRIPTION: &str = "既存の公開リポジトリと同じ MCP レジストリ被リンク導線を作り、あわせて日次の参照元統計ページも追加する";
+    const URL_LABEL: &str =
+        "https://registry.modelcontextprotocol.io/v0/servers/io.github.example/registry-backlinks";
+
+    fn bounds(cx: &mut gpui::VisualTestContext, selector: String) -> Bounds<Pixels> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    fn contains(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+        inner.left() >= outer.left()
+            && inner.right() <= outer.right()
+            && inner.top() >= outer.top()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    /// The parts of option `index`, checked against each other and `card`.
+    fn assert_option_wraps_inside(
+        cx: &mut gpui::VisualTestContext,
+        index: usize,
+        card: Bounds<Pixels>,
+        recommended: bool,
+    ) {
+        let content = bounds(cx, format!("approval-option-content-{index}"));
+        let keycap = bounds(cx, format!("approval-option-keycap-{index}"));
+        let label = bounds(cx, format!("approval-option-label-{index}"));
+        let description = bounds(cx, format!("approval-option-description-{index}"));
+        let trailing = bounds(cx, format!("approval-option-trailing-{index}"));
+        assert!(
+            content.left() >= card.left() && content.right() <= card.right(),
+            "option {index} {content:?} stays inside the card {card:?}"
+        );
+        for (name, part) in [
+            ("keycap", keycap),
+            ("label", label),
+            ("description", description),
+            ("arrow", trailing),
+        ] {
+            assert!(
+                contains(content, part),
+                "option {index} {name} {part:?} stays inside its row {content:?}"
+            );
+        }
+        let text_right = if recommended {
+            let chip = bounds(cx, format!("approval-option-recommended-{index}"));
+            assert!(
+                contains(content, chip),
+                "the chip {chip:?} stays in the row"
+            );
+            assert!(label.right() <= chip.left(), "the chip follows the label");
+            assert!(
+                chip.right() <= trailing.left(),
+                "the chip ends before the arrow"
+            );
+            assert_eq!(
+                chip.center().y,
+                label.top() + px(OPTION_LINE_HEIGHT / 2.0),
+                "the chip is centered on the label's first line"
+            );
+            chip.right()
+        } else {
+            label.right()
+        };
+        assert!(
+            text_right <= trailing.left(),
+            "the label ends before the arrow"
+        );
+        assert!(
+            description.right() <= trailing.left(),
+            "the description {description:?} ends before the arrow {trailing:?}"
+        );
+        assert!(
+            label.size.height >= px(OPTION_LINE_HEIGHT * 2.0),
+            "option {index}'s label wraps onto more lines: {label:?}"
+        );
+        assert!(
+            description.size.height >= px(32.0),
+            "option {index}'s description wraps onto more lines: {description:?}"
+        );
+        assert_eq!(
+            keycap.top(),
+            label.top(),
+            "the keycap sits on the first line"
+        );
+        assert_eq!(
+            trailing.top(),
+            label.top(),
+            "the arrow sits on the first line"
+        );
+    }
+
+    #[gpui::test]
+    fn long_options_wrap_inside_the_composer_question(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock.clone(), Default::default(), cx);
+        let cx = &mut window_cx;
+        cx.simulate_resize(gpui::size(px(760.0), px(820.0)));
+        let project = open_fixture_project(&shell, cx);
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                let tick = Duration::from_millis(50);
+                clock.advance(tick);
+                cx.executor().advance_clock(tick);
+                cx.update(|_, cx| {
+                    shell.update(cx, |shell, cx| {
+                        if let Some(feed) = shell.feed.take() {
+                            shell.apply_ui_feed(feed, cx);
+                        }
+                    })
+                });
+                cx.run_until_parked();
+            }
+        };
+        let (task_id, tab) = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let now = shell.utc_now();
+                let mut task = crate::shell::session::optimistic_new_task_row(
+                    TabId(Uuid::new_v4()),
+                    project,
+                    "Registry".into(),
+                    now,
+                );
+                task.status = backend_protocol::TaskStatus::InProgress;
+                shell.api.publish_tasks(vec![task.clone()]);
+                let feed = shell.feed.take().unwrap();
+                shell.apply_ui_feed(feed, cx);
+                shell.open_session(task.id, task.title.clone(), cx);
+                let tab = shell
+                    .workspace
+                    .layout
+                    .tabs()
+                    .into_iter()
+                    .find(|tab| {
+                        matches!(tab.kind, TabKind::Session { task_id: Some(id), .. } if id == task.id)
+                    })
+                    .expect("a session tab")
+                    .id;
+                (task.id, tab)
+            })
+        });
+        settle(cx);
+        let mut run = crate::shell::tests::run_fixture(
+            21,
+            backend_protocol::RunStatus::Running,
+            1_700_000_000,
+        );
+        run.task_id = task_id;
+        let run_id = run.id;
+        let timeout_at = cx.update(|_, cx| shell.read(cx).utc_now()) + chrono::Duration::hours(1);
+        cx.update(|_, cx| {
+            let api = shell.read(cx).api.clone();
+            api.publish_task_runs(task_id, vec![run]);
+            api.publish_run_approvals(
+                task_id,
+                run_id,
+                vec![backend_protocol::ApprovalRecord {
+                    id: "approval-wrap".into(),
+                    task_run_id: run_id,
+                    tool_name: "AskUserQuestion".into(),
+                    tool_input: serde_json::json!({"questions": [{
+                        "question": "公開レジストリへの登録をどこまで進めますか？ 既存の導線と統計ページの扱いもあわせて決めてください。",
+                        "header": "Registry",
+                        "multiSelect": false,
+                        "options": [
+                            {"label": LONG_LABEL, "description": LONG_DESCRIPTION},
+                            {"label": URL_LABEL, "description": LONG_DESCRIPTION},
+                        ],
+                    }]}),
+                    created_at: timeout_at - chrono::Duration::hours(2),
+                    timeout_at,
+                    status: backend_protocol::ApprovalStatus::Pending,
+                }],
+            );
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, cx| shell.read(cx).composer_question_id(tab, cx)),
+            Some("approval-wrap".to_owned()),
+            "the question takes the composer's place"
+        );
+
+        let card = bounds(cx, "approval-question-card".into());
+        assert_option_wraps_inside(cx, 0, card, true);
+        assert_option_wraps_inside(cx, 1, card, false);
+
+        // The hover fill and the selection are drawn from the rows' measured
+        // geometry; a row inside the card keeps them inside it too.
+        let rows = cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .session_ui
+                .approval_row_geometries
+                .iter()
+                .filter(|((id, _, _), _)| id == "approval-wrap")
+                .map(|(_, row)| *row)
+                .collect::<Vec<_>>()
+        });
+        assert!(rows.len() >= 2, "every option row is measured: {rows:?}");
+        for row in rows {
+            assert!(
+                px(row.left) >= card.left() && px(row.left + row.width) <= card.right(),
+                "row {row:?} stays inside the card {card:?}"
+            );
+        }
+    }
+
+    struct EdgeOptionFixture {
+        scroll: ScrollHandle,
+    }
+
+    impl Render for EdgeOptionFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let options = [(LONG_LABEL, true), (URL_LABEL, false)];
+            let content =
+                div()
+                    .px(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .children(options.into_iter().enumerate().map(
+                        |(index, (label, recommended))| {
+                            let (label, marked) = backend_protocol::split_recommended(label);
+                            assert_eq!(marked, recommended);
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .child(question_option_content(
+                                    index,
+                                    false,
+                                    QuestionOptionText {
+                                        label: label.to_owned(),
+                                        recommended: marked.then(|| "推奨".into()),
+                                        description: LONG_DESCRIPTION.to_owned(),
+                                    },
+                                    div().size(px(13.0)).into_any_element(),
+                                ))
+                        },
+                    ));
+            div().w(px(320.0)).child(
+                div()
+                    .debug_selector(|| "approval-question-card".into())
+                    .child(edge_question_viewport(
+                        "edge-question-wrap".into(),
+                        content.into_any_element(),
+                        900.0,
+                        self.scroll.clone(),
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn long_options_wrap_inside_the_edge_question(cx: &mut gpui::TestAppContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let _edge = crate::shell::test_host::open_edge_window(clock, cx);
+        let window = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+                cx.new(|_| EdgeOptionFixture {
+                    scroll: ScrollHandle::new(),
+                })
+            })
+            .unwrap()
+        });
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let card = bounds(&mut cx, "approval-question-card".into());
+        assert_eq!(card.size.width, px(320.0));
+        assert_option_wraps_inside(&mut cx, 0, card, true);
+        assert_option_wraps_inside(&mut cx, 1, card, false);
     }
 }

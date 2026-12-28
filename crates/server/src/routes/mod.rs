@@ -39,8 +39,24 @@ pub(crate) fn api_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn health() -> Json<server_contract::HealthResponse> {
-    Json(server_contract::HealthResponse::current())
+async fn health(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<Json<server_contract::HealthResponse>, crate::ApiError> {
+    let identity = state.identity();
+    Ok(Json(server_contract::HealthResponse {
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        runtime_id: Some(identity.runtime_id.clone()),
+        pid: Some(identity.pid),
+        started_at: Some(
+            identity
+                .started_at
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        ),
+        running_turns: Some(state.running_turns().await?),
+        connected_clients: Some(state.connected_clients()),
+        draining: state.backend.draining(),
+        ..server_contract::HealthResponse::current()
+    }))
 }
 
 #[cfg(test)]

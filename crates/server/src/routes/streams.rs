@@ -41,6 +41,7 @@ pub(crate) fn upgrade(
     source: StreamSource,
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
+        let _client = state.backend.connected();
         let end = source.ws_end();
         serve_ws(socket, source.open(state), end).await;
     })

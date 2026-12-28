@@ -35,6 +35,7 @@ impl PrewarmRegistry {
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) runtime: LocalRuntime,
+    pub(crate) backend: Arc<crate::backend::Backend>,
     pub(crate) latest_release_cache: Arc<LatestReleaseCache>,
     pub(crate) model_catalog_refresh: Arc<tokio::sync::Mutex<()>>,
     /// Signing this machine's agent CLIs in from the desktop (cloud machines only).
@@ -84,6 +85,7 @@ impl AppState {
         let cbase_index = cbase::CbaseIndexCache::new(runtime.worktree_events());
         Self {
             runtime,
+            backend: Arc::default(),
             latest_release_cache: Arc::new(LatestReleaseCache::new()),
             model_catalog_refresh: Arc::new(tokio::sync::Mutex::new(())),
             agent_sign_ins: Arc::new(AgentSignIns::from_env()),

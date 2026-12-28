@@ -398,7 +398,7 @@ impl DesktopRuntime {
             Lifecycle::DownloadUpdate => self.download_update().await,
             Lifecycle::InstallUpdate => self.install_update().await,
             Lifecycle::Quit => {
-                self.app.update(|cx| cx.quit());
+                self.app.update(crate::windowing::quit_application);
                 Ok(())
             }
             Lifecycle::ExportDiagnostics { runtime_summary } => {
@@ -566,21 +566,30 @@ impl DesktopRuntime {
         Ok(())
     }
 
-    /// Writes every window's pending edits, stops the backend, installs the
-    /// staged package and quits; a failure resumes the backend.
+    /// A Mac can swap the bundle under a live server. Windows waits for
+    /// the server to release its running executable first.
     async fn install_update(&self) -> Result<(), HostError> {
         Self::require_updates()?;
         let Some((version, package)) = self.process.updates.borrow().staged.clone() else {
             return Err(HostError::InvalidInput("no downloaded update".into()));
         };
         let writes = self.app.update(crate::windowing::flush_writes_for_quit);
+        #[cfg(windows)]
         let broker = self.process.broker.clone();
         let (sender, receiver) = futures::channel::oneshot::channel();
         let installing = version.clone();
         crate::external_io::spawn(async move {
-            let result = crate::updater::prepare_install(writes, broker.shutdown(), || {
-                crate::updater::install_and_restart(&package, &installing)
-            })
+            let result = crate::updater::prepare_install(
+                writes,
+                async {
+                    #[cfg(windows)]
+                    broker
+                        .shutdown(super::services::QuitScope::ForUpdate)
+                        .await?;
+                    Ok(())
+                },
+                || crate::updater::install_and_restart(&package, &installing),
+            )
             .await;
             let _ = sender.send(result);
         })
@@ -589,8 +598,9 @@ impl DesktopRuntime {
             .await
             .unwrap_or_else(|_| Err("The install stopped.".into()))
         {
-            Ok(()) => self.app.update(|cx| cx.quit()),
+            Ok(()) => self.app.update(crate::windowing::finish_quit),
             Err(message) => {
+                #[cfg(windows)]
                 self.process.broker.resume();
                 self.update_status(UpdaterEvent::InstallFailed { version, message });
             }

@@ -151,6 +151,20 @@ pub struct HealthResponse {
     pub contract_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_clients: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 pub const REQUIRED_CAPABILITIES: &[&str] = &["revision-writes", "typed-rpc"];
@@ -160,6 +174,13 @@ impl HealthResponse {
         Self {
             status: "ok".into(),
             contract_revision: Some(crate::CONTRACT_REV.into()),
+            version: None,
+            runtime_id: None,
+            pid: None,
+            started_at: None,
+            running_turns: None,
+            connected_clients: None,
+            draining: false,
             capabilities: REQUIRED_CAPABILITIES
                 .iter()
                 .map(|value| (*value).into())
@@ -502,4 +523,14 @@ mod tests {
         expected["title_pinned"] = serde_json::Value::Bool(false);
         assert_eq!(serde_json::to_value(task).unwrap(), expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_health_omits_unavailable_runtime_fields() {
+    let legacy = serde_json::json!({"status": "ok"});
+    let response: HealthResponse = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!response.draining);
+    assert_eq!(response.running_turns, None);
+    assert_eq!(serde_json::to_value(response).unwrap(), legacy);
 }

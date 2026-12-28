@@ -28,7 +28,7 @@ mod session_mention;
 mod sticky;
 mod svg_preview;
 mod tool_cards;
-use tool_cards::edit_count_labels;
+use tool_cards::{edit_count_labels, file_edit_card_segments};
 mod types;
 mod view_state;
 use request_fold::RequestSurface;
@@ -1035,18 +1035,7 @@ fn tool_detail_card_segments(
     locale: Locale,
 ) -> Vec<(String, SegmentJoin)> {
     if let backend_protocol::ActionType::FileEdit { path, changes } = action {
-        return changes
-            .iter()
-            .enumerate()
-            .flat_map(|(index, change)| {
-                let detail = file_change_detail(path, change, locale);
-                new_line(&if index == 0 {
-                    detail
-                } else {
-                    format!("\n{detail}")
-                })
-            })
-            .collect();
+        return file_edit_card_segments(path, changes, locale);
     }
     if let backend_protocol::ActionType::TodoManagement { todos, .. } = action {
         let mut segments = new_line(plan::title(locale));
@@ -4655,6 +4644,8 @@ impl ChroShell {
                 "conversation-image-{tab_id}-{url}"
             )))
             .py(px(3.0))
+            // Reserve the reference pill while the image has no intrinsic size.
+            .min_h(px(56.0))
             .max_w_full()
             .cursor(CursorStyle::PointingHand)
             .tooltip_text(cx, label, ui_core::MOTION.tooltip_delay)
@@ -5567,7 +5558,7 @@ impl ChroShell {
             }
             (Err("Rendering diagram…".into()), true)
         };
-        if kind == DiagramKind::Svg && rendered.is_err() {
+        if kind == DiagramKind::Svg && !loading && rendered.is_err() {
             return self.conversation_markdown_raw_code(tab_id, identity, body);
         }
         let raw_selected = self
@@ -7103,6 +7094,16 @@ impl ChroShell {
             }
         }
         let (summary, mut detail) = tool_action_summary(action, tool_name, self.locale());
+        // The step names its file the short way; the link and tooltip keep the full path.
+        let file_path = match action {
+            backend_protocol::ActionType::FileRead { path }
+            | backend_protocol::ActionType::FileEdit { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let summary = match &file_path {
+            Some(path) => self.transcript_file_path(display.run_id, path, cx),
+            None => summary,
+        };
         if matches!(action, backend_protocol::ActionType::FileRead { .. })
             && detail.trim().is_empty()
         {
@@ -7199,14 +7200,17 @@ impl ChroShell {
                     })
             })
             .into_any_element();
-        let summary = match action {
-            backend_protocol::ActionType::FileEdit { changes, .. } => div()
+        let summary = match (action, file_path) {
+            // The edit step's file opens in its card, not as a link; the
+            // tooltip keeps the full path the shortened label leaves out.
+            (backend_protocol::ActionType::FileEdit { changes, .. }, Some(path)) => div()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .child(summary)
                 .children(edit_count_labels(changes))
+                .tooltip_text(cx, path, ui_core::MOTION.tooltip_delay)
                 .into_any_element(),
             _ => summary,
         };
@@ -10383,23 +10387,43 @@ mod tests {
     }
 
     #[test]
-    fn independently_scrolled_file_changes_keep_the_same_copy_text() {
+    fn an_edit_card_claims_its_file_name_then_each_hunk_as_code() {
         let action = backend_protocol::ActionType::FileEdit {
-            path: "file.rs".into(),
+            path: "/Users/me/app/src/file.rs".into(),
             changes: vec![
                 backend_protocol::FileChange::Write {
                     content: "one\n\ntwo".into(),
                 },
                 backend_protocol::FileChange::Edit {
-                    unified_diff: "-one\n+three".into(),
-                    has_line_numbers: false,
+                    unified_diff: "--- a//Users/me/app/src/file.rs\n\
+                                   +++ b//Users/me/app/src/file.rs\n\
+                                   @@ -1,2 +1,2 @@\n-one\n+three\n--- dashes\n\
+                                   @@ -9,1 +9,1 @@ fn tail()\n-x\n+y\n"
+                        .into(),
+                    has_line_numbers: true,
                 },
+                backend_protocol::FileChange::Delete,
             ],
         };
-        let (_, detail) = tool_action_summary(&action, "Edit", Locale::En);
+        // The step stays expandable: its summary is the path, its detail non-empty.
+        let (summary, detail) = tool_action_summary(&action, "Edit", Locale::En);
+        assert_eq!(summary, "/Users/me/app/src/file.rs");
+        assert!(!detail.trim().is_empty());
         let segments = tool_detail_card_segments(&action, &detail, Locale::En);
-        assert_eq!(segments.len(), 2);
-        assert_eq!(join_row_segments(&segments), detail);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "file.rs",
+                "one\n\ntwo",
+                "one\nthree\n-- dashes",
+                "x\ny",
+                "\u{2212} Deleted",
+            ],
+            "no patch header and no range line is copied, blank lines are"
+        );
     }
 
     #[test]

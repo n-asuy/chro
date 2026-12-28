@@ -2051,6 +2051,76 @@ fn conversation_markdown_links_preserve_safe_external_and_internal_actions() {
     );
 }
 
+#[test]
+fn conversation_file_urls_work_in_both_markdown_projections() {
+    let source = concat!(
+        "- **全体運用SVG表** : [operations-dashboard.svg](file:///Users/me/My%20Files/operations-dashboard.svg)",
+        "（再集計スクリプト : [build_dashboard.py](file:///Users/me/build_dashboard.py)） ",
+        "[approvals.rs](file:///src/approvals.rs#L280-L281) ",
+        "[main.rs](file://localhost/Users/me/main.rs#L10C2-L20C4) ",
+        "[win](file:///C:/repo/main.rs#L12) [a.rs](src/a.rs#L10-L20) ",
+        "`file:///tmp/board.svg`",
+    );
+    let pieces = conversation_inline_pieces(source);
+    let ConversationInlinePiece::Text(text) = &pieces[0] else {
+        panic!("expected list text")
+    };
+    let expected = [
+        (
+            "operations-dashboard.svg",
+            "/Users/me/My Files/operations-dashboard.svg",
+        ),
+        ("build_dashboard.py", "/Users/me/build_dashboard.py"),
+        ("approvals.rs", "/src/approvals.rs:280"),
+        ("main.rs", "/Users/me/main.rs:10:2"),
+        ("win", "C:/repo/main.rs:12"),
+        ("a.rs", "src/a.rs:10"),
+        ("file:///tmp/board.svg", "/tmp/board.svg"),
+    ];
+    let links = conversation_links(&parser::parse_vault_document(source), source);
+    for (plain, links) in [(&text.text[..], &text.links), (source, &links)] {
+        assert_eq!(links.len(), expected.len(), "{links:?}");
+        for (link, (label, path)) in links.iter().zip(expected) {
+            assert_eq!(&plain[link.hit_range.clone()], label);
+            assert_eq!(link.action, ConversationLinkAction::File(path.into()));
+        }
+    }
+    let image = conversation_inline_pieces("![alt](file:///My%20Files/board.svg)");
+    let ConversationInlinePiece::Image { url, .. } = &image[0] else {
+        panic!("expected image")
+    };
+    assert_eq!(
+        normalize_conversation_file_path_href(url),
+        "/My Files/board.svg"
+    );
+}
+
+#[test]
+fn conversation_file_urls_refuse_remote_authorities_and_other_schemes() {
+    for href in [
+        "file://remote-host/share/file.svg",
+        "file://localhost@remote/share/file.svg",
+        "file:////host/file.svg",
+        "file:///%2Fhost/file.svg",
+        "file:///%5Chost/file.svg",
+        "javascript:alert(1)",
+        "javascript:dir/file.svg#L12",
+        "javascript:123",
+        "data:42",
+        "data:text/plain,file.svg",
+        "ftp://host/file.svg",
+        "other:dir/file.svg:12",
+    ] {
+        assert!(!looks_like_conversation_file_path(href), "{href}");
+        let source = format!("[file.svg]({href}) `{href}`");
+        let pieces = conversation_inline_pieces(&source);
+        let ConversationInlinePiece::Text(text) = &pieces[0] else {
+            panic!("expected text")
+        };
+        assert!(text.links.is_empty(), "{href}: {:?}", text.links);
+    }
+}
+
 /// A list item is painted as a marker cell plus the same inline element a
 /// paragraph gets, so the item's prose has to survive the inline pipeline with
 /// its marker (and any task box) dropped — that is what lets both shape at the

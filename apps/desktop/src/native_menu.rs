@@ -27,6 +27,7 @@ actions!(
         HideOtherApplications,
         ShowAllApplications,
         QuitApplication,
+        QuitWithBackend,
         BringAllWindowsToFront,
         SwitchToEdge,
     ]
@@ -53,6 +54,7 @@ pub fn init(cx: &mut App) {
 
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitApplication, None),
+        KeyBinding::new("alt-cmd-q", QuitWithBackend, None),
         KeyBinding::new("cmd-h", HideApplication, None),
         KeyBinding::new("cmd-alt-h", HideOtherApplications, None),
         KeyBinding::new("cmd-w", CloseActiveTab, None),
@@ -87,7 +89,8 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ZoomIn, cx| zoom_active_window(ZoomCommand::In, cx));
     cx.on_action(|_: &ZoomOut, cx| zoom_active_window(ZoomCommand::Out, cx));
     cx.on_action(|_: &ResetZoom, cx| zoom_active_window(ZoomCommand::Reset, cx));
-    cx.on_action(|_: &QuitApplication, cx| cx.quit());
+    cx.on_action(|_: &QuitApplication, cx| crate::windowing::menu_quit(cx));
+    cx.on_action(|_: &QuitWithBackend, cx| cx.defer(crate::windowing::quit_with_backend));
     cx.on_action(|_: &AboutChro, _cx| native_application_command(NativeApplicationCommand::About));
     cx.on_action(|_: &HideApplication, _cx| {
         native_application_command(NativeApplicationCommand::Hide)
@@ -197,13 +200,19 @@ pub fn set_locale(locale: ui_core::i18n::Locale) {
     UI_LOCALE.with(|current| current.set(locale));
 }
 
+thread_local! { static CURRENT: std::cell::Cell<Option<(bool, ui_core::i18n::Locale)>> = const { std::cell::Cell::new(None) }; }
+
+pub fn refresh_quit_item(cx: &mut App) {
+    let fullscreen = CURRENT.with(|current| current.get().is_some_and(|state| state.0));
+    cx.set_menus(menus_for(fullscreen, current_locale()));
+}
+
 /// Rebuilds the menu bar for the active window's fullscreen state and the
 /// shared UI's locale when either changed.
 pub fn sync_window_menu(window: &gpui::Window, cx: &mut App) {
     if !window.is_window_active() {
         return;
     }
-    thread_local! { static CURRENT: std::cell::Cell<Option<(bool, ui_core::i18n::Locale)>> = const { std::cell::Cell::new(None) }; }
     let locale = current_locale();
     let state = (window.is_fullscreen(), locale);
     CURRENT.with(|current| {
@@ -236,7 +245,7 @@ fn menus_for(fullscreen: bool, locale: ui_core::i18n::Locale) -> Vec<Menu> {
         }),
         ToggleFullscreen,
     ));
-    vec![
+    let mut menus = vec![
         Menu {
             name: "Chro".into(),
             disabled: false,
@@ -296,7 +305,15 @@ fn menus_for(fullscreen: bool, locale: ui_core::i18n::Locale) -> Vec<Menu> {
                 MenuItem::action("Bring All to Front", BringAllWindowsToFront),
             ],
         },
-    ]
+    ];
+    // ⌥⌘Q, under the same name as in the menu bar and the quit sheet.
+    if crate::windowing::running_turns() > 0 {
+        menus[0].items.push(MenuItem::action(
+            locale.original_text(ui_core::i18n::TranslationKey::BackendQuitStopAll),
+            QuitWithBackend,
+        ));
+    }
+    menus
 }
 
 #[derive(Clone, Copy)]

@@ -404,6 +404,70 @@ pub fn warning() -> Rgba {
     rgba(colors().warning)
 }
 
+/// Outline of a radio button or checkbox: one step stronger than the hairline.
+pub fn border_strong() -> Rgba {
+    rgba(colors().border_strong)
+}
+/// One step below the card: notices and segmented-control tracks.
+pub fn surface_secondary() -> Rgba {
+    rgba(colors().background_secondary)
+}
+
+/// Shadow of a small raised control on a card (an outlined button, a
+/// selected segment): crisp drop shadows in light, a 1px top-edge highlight
+/// over a short drop in dark.
+pub fn raised_shadows() -> Vec<BoxShadow> {
+    raised_shadows_of(colors(), is_dark())
+}
+/// Shadow of a popover or dialog above the window.
+pub fn popover_shadows() -> Vec<BoxShadow> {
+    popover_shadows_of(colors(), is_dark())
+}
+fn drop_shadow(colors: &SemanticColors, alpha: f32, y: f32, blur: f32) -> BoxShadow {
+    BoxShadow {
+        color: rgba(colors.shadow.with_alpha(alpha)).into(),
+        offset: point(px(0.0), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.0),
+        inset: false,
+    }
+}
+fn top_edge_highlight() -> BoxShadow {
+    BoxShadow {
+        color: rgba(Color::rgba(255, 255, 255, 0.06)).into(),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(0.0),
+        inset: true,
+    }
+}
+fn raised_shadows_of(colors: &SemanticColors, dark: bool) -> Vec<BoxShadow> {
+    if dark {
+        vec![drop_shadow(colors, 0.40, 1.0, 2.0), top_edge_highlight()]
+    } else {
+        vec![
+            drop_shadow(colors, 0.05, 1.0, 4.0),
+            drop_shadow(colors, 0.10, 1.0, 2.0),
+        ]
+    }
+}
+fn popover_shadows_of(colors: &SemanticColors, dark: bool) -> Vec<BoxShadow> {
+    // GPUI paints shadows in vector order, so the widest one goes first.
+    if dark {
+        vec![
+            drop_shadow(colors, 0.45, 12.0, 32.0),
+            drop_shadow(colors, 0.40, 1.0, 2.0),
+            top_edge_highlight(),
+        ]
+    } else {
+        vec![
+            drop_shadow(colors, 0.10, 12.0, 32.0),
+            drop_shadow(colors, 0.07, 3.0, 8.0),
+            drop_shadow(colors, 0.10, 1.0, 2.0),
+        ]
+    }
+}
+
 // ── Floating surfaces ───────────────────────────────────────────────────────
 // Panels that float above other windows (the edge). In light the panel sinks
 // one step below white and the controls on it are white, so what can be

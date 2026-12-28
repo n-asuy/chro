@@ -15,6 +15,7 @@ pub mod args;
 mod agent;
 mod approval;
 mod automation;
+mod backend;
 mod client;
 #[cfg(feature = "cloud")]
 mod cloud;
@@ -36,6 +37,7 @@ mod worktree;
 pub use agent::AgentCommand;
 pub use approval::ApprovalCommand;
 pub use automation::AutomationCommand;
+pub use backend::BackendCommand;
 pub use desktop::{DesktopCommand, DesktopSelector};
 pub use device::DeviceCommand;
 pub use host::HostCommand;
@@ -81,6 +83,7 @@ pub fn run(command: Commands, global: GlobalArgs) -> ExitCode {
                 meta: Meta::local(),
             }),
         ),
+        Commands::Backend { command } => backend::run(command, connect(), mode),
         Commands::Project { command } => project::run(command, connect(), mode),
         Commands::Session { command } => session::run(command, connect(), mode),
         Commands::Approval { command } => approval::run(command, connect(), mode),

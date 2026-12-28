@@ -91,6 +91,10 @@ impl<Req, Res> Route<Req, Res> {
 pub fn all() -> Vec<(Method, &'static str)> {
     vec![
         (STATUS.method, STATUS.template),
+        (BACKEND_STATUS.method, BACKEND_STATUS.template),
+        (BACKEND_DRAIN.method, BACKEND_DRAIN.template),
+        (BACKEND_STOP.method, BACKEND_STOP.template),
+        (BACKEND_LOGS.method, BACKEND_LOGS.template),
         (PROJECTS.method, PROJECTS.template),
         (PROJECT.method, PROJECT.template),
         (PROJECT_ENSURE.method, PROJECT_ENSURE.template),
@@ -155,6 +159,14 @@ fn encode_segment(value: &str) -> String {
     }
     out
 }
+
+pub const BACKEND_STATUS: Route<NoBody, BackendStatusView> = Route::new(Method::Get, "/v1/backend");
+pub const BACKEND_DRAIN: Route<NoBody, BackendDrainView> =
+    Route::new(Method::Post, "/v1/backend/drain");
+pub const BACKEND_STOP: Route<NoBody, BackendStopView> =
+    Route::new(Method::Post, "/v1/backend/stop");
+pub const BACKEND_LOGS: Route<NoBody, BackendLogsView> =
+    Route::new(Method::Get, "/v1/backend/logs");
 
 pub const STATUS: Route<NoBody, StatusView> = Route::new(Method::Get, "/v1/status");
 

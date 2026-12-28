@@ -4,7 +4,7 @@
 use super::activity;
 use super::colors::{alpha, ConversationColors};
 use super::layout::{
-    self, CollapsibleNotice, Detail, DiffLineKind, PlanTone, QuestionTranscript, RunWithLine,
+    self, CollapsibleNotice, Detail, PatchHunk, PlanTone, QuestionTranscript, RunWithLine,
     SectionBody, StatusNote, Steps, StructuredValue, ToolRow,
 };
 use super::markdown::{rich_markdown, Extras, MarkdownStyle, ReplyHost};
@@ -14,11 +14,13 @@ use super::prompt_content::{self, Attachment, DisplayText, PromptContent, Shown}
 use super::{is_loading, MessageActions, SessionScreen};
 use crate::services::conversation::{Entry, EntryKind, ToolUse};
 use crate::theme::{TextStyle, TextStyled, ThemeExt, FAMILY};
+use crate::ui::code_palette::CodePalette;
 use crate::ui::icon;
 use chrono::{DateTime, Local, Utc};
+use domain_rules::line_diff::DiffLineKind;
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, FontWeight, Hsla,
-    IntoElement, Pixels, SharedString, TextRun, Window,
+    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, FontWeight,
+    HighlightStyle, Hsla, IntoElement, Pixels, SharedString, StyledText, TextRun, Window,
 };
 use log_types::{ActionType, FileChange};
 use std::time::Duration;
@@ -1342,6 +1344,13 @@ pub(super) fn tool_row_view(
         .as_deref()
         .and_then(|path| screen.media.as_ref()?.path_target(path))
         .zip(screen.media.clone());
+    // The detail names the file the short way: from its checkout once known.
+    let shown = linked.as_deref().map(|path| {
+        layout::shown_path(
+            path,
+            target.as_ref().map(|(target, _)| target.path.as_str()),
+        )
+    });
     let mut header = div()
         .id(SharedString::from(format!("tool-{entry_id}")))
         .flex()
@@ -1463,13 +1472,18 @@ pub(super) fn tool_row_view(
         .child(header)
         .children(note)
         .when_some(detail, |column, detail| {
-            column.child(tool_detail(entry_id, &detail, cx))
+            column.child(tool_detail(entry_id, &detail, shown.as_deref(), cx))
         })
         .into_any_element()
 }
 
 /// The expanded body of a command, file change or structured tool.
-fn tool_detail(id: &str, detail: &Detail, cx: &mut Context<SessionScreen>) -> AnyElement {
+fn tool_detail(
+    id: &str,
+    detail: &Detail,
+    shown_path: Option<&str>,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
     let p = cx.palette().clone();
     match detail {
         Detail::Command(sections) => div()
@@ -1507,17 +1521,20 @@ fn tool_detail(id: &str, detail: &Detail, cx: &mut Context<SessionScreen>) -> An
                     .child(body)
             }))
             .into_any_element(),
-        Detail::FileChanges { path, changes } => div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .children(
-                changes
-                    .iter()
-                    .enumerate()
-                    .map(|(n, change)| file_change(id, n, path, change, cx)),
-            )
-            .into_any_element(),
+        Detail::FileChanges { path, changes } => {
+            let shown = shown_path.map_or_else(|| layout::shown_path(path, None), str::to_owned);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(
+                    changes
+                        .iter()
+                        .enumerate()
+                        .map(|(n, change)| file_change(id, n, path, &shown, change, cx)),
+                )
+                .into_any_element()
+        }
         Detail::Structured { arguments, result } => div()
             .w_full()
             .flex()
@@ -1557,105 +1574,216 @@ fn section_title(text: &str, strong: bool, p: &crate::theme::Palette) -> AnyElem
         .into_any_element()
 }
 
-/// A unified diff, a written file, a deletion or a rename.
+/// Rows of a change's code: the diff screen's line height and face.
+const PATCH_LINE_HEIGHT: f32 = 20.;
+const PATCH_CODE_SIZE: f32 = 11.5;
+const PATCH_GUTTER: f32 = 14.;
+
+/// A patch, a written file, a deletion or a rename: the file named the short
+/// way above numbered rows with a `+`/`−` gutter, tinted additions and
+/// deletions and code in its token colours.
 fn file_change(
     id: &str,
     n: usize,
     path: &str,
+    shown: &str,
     change: &FileChange,
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
     let p = cx.palette().clone();
     let colors = ConversationColors::of(cx);
-    let green: Hsla = gpui::rgb(0x22C55E).into();
-    let red: Hsla = gpui::rgb(0xEF4444).into();
-    let blue: Hsla = gpui::rgb(0x3B82F6).into();
+    let heading = |text: String, color: Hsla| {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_style(TextStyle::new(12.).weight(500.))
+            .text_color(color)
+            .child(text)
+    };
     match change {
-        FileChange::Edit { unified_diff, .. } => div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_style(TextStyle::new(12.).weight(500.))
-                    .text_color(p.t300)
-                    .child(path.to_owned()),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("diff-{id}-{n}")))
-                    .max_h(px(256.))
-                    .overflow_y_scroll()
-                    .py(px(8.))
-                    .rounded(px(4.))
-                    .bg(alpha(p.muted, 0.3))
-                    .children(layout::diff_lines(unified_diff).map(|(line, kind)| {
-                        let (fill, bar, color) = match kind {
-                            DiffLineKind::Hunk => (alpha(blue, 0.05), None, p.t300),
-                            DiffLineKind::Added => (
-                                alpha(green, 0.1),
-                                Some(alpha(green, 0.5)),
-                                colors.diff_added_text,
-                            ),
-                            DiffLineKind::Removed => (
-                                alpha(red, 0.1),
-                                Some(alpha(red, 0.5)),
-                                colors.diff_removed_text,
-                            ),
-                            DiffLineKind::Context => {
-                                (gpui::transparent_black(), None, alpha(p.fg, 0.8))
-                            }
-                        };
-                        div()
-                            .w_full()
-                            .pl(px(8.))
-                            .bg(fill)
-                            .when_some(bar, |line, bar| line.border_l_2().border_color(bar))
-                            .text_style(TextStyle::new(12.).mono())
-                            .text_color(color)
-                            .child(if line.is_empty() {
-                                " ".to_owned()
-                            } else {
-                                line.to_owned()
-                            })
-                    })),
-            )
-            .into_any_element(),
-        FileChange::Write { content } => div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_style(TextStyle::new(12.).weight(500.))
-                    .text_color(colors.file_written)
-                    .child(format!("+ {path}")),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("write-{id}-{n}")))
-                    .max_h(px(256.))
-                    .overflow_y_scroll()
-                    .p(px(12.))
-                    .bg(alpha(green, 0.05))
-                    .border_l_2()
-                    .border_color(alpha(green, 0.5))
-                    .text_style(TextStyle::new(12.).mono())
-                    .text_color(alpha(p.fg, 0.8))
-                    .child(content.clone()),
-            )
-            .into_any_element(),
-        FileChange::Delete => div()
-            .text_style(TextStyle::new(12.))
-            .text_color(colors.file_deleted)
-            .child(format!("\u{2212} Deleted {path}"))
-            .into_any_element(),
-        FileChange::Rename { new_path } => div()
-            .text_style(TextStyle::new(12.))
-            .text_color(colors.text_link)
-            .child(format!("→ Renamed {path} → {new_path}"))
-            .into_any_element(),
+        FileChange::Edit { .. } | FileChange::Write { .. } => {
+            let (title, color) = match change {
+                FileChange::Write { .. } => (format!("+ {shown}"), colors.file_written),
+                _ => (shown.to_owned(), p.t300),
+            };
+            let hunks = layout::file_change_hunks(change);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(heading(title, color))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(alpha(p.border, 0.5))
+                        .bg(p.bg)
+                        .overflow_hidden()
+                        .child(patch_rows(
+                            SharedString::from(format!("diff-{id}-{n}")),
+                            path,
+                            &hunks,
+                            cx,
+                        )),
+                )
+                .into_any_element()
+        }
+        FileChange::Delete => {
+            heading(format!("\u{2212} Deleted {shown}"), colors.file_deleted).into_any_element()
+        }
+        FileChange::Rename { new_path } => heading(
+            format!(
+                "\u{2192} Renamed {shown} \u{2192} {}",
+                layout::shown_path(new_path, None)
+            ),
+            colors.text_link,
+        )
+        .into_any_element(),
     }
+}
+
+/// A change's hunks as rows: line numbers (the old one for a deletion), the
+/// gutter, the tinted row and its coloured code; a quiet divider, naming the
+/// enclosing scope when the patch gives one, between hunks.
+fn patch_rows(id: SharedString, path: &str, hunks: &[PatchHunk], cx: &App) -> AnyElement {
+    let p = cx.palette().clone();
+    let code = CodePalette::current(cx);
+    let colors = ConversationColors::of(cx);
+    let widest = hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .filter_map(|line| line.old_line.max(line.new_line))
+        .max();
+    let number_width = widest.map(|widest| widest.to_string().len().max(2) as f32 * 7. + 12.);
+    // Rows are as wide as the widest line, so their tints reach the end of
+    // every line when the card scrolls sideways.
+    let columns = hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| layout::code_columns(&line.text))
+        .max()
+        .unwrap_or(0);
+    let content_width =
+        number_width.unwrap_or(0.) + PATCH_GUTTER + columns as f32 * PATCH_CODE_SIZE * 0.6 + 16.;
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w(px(content_width))
+        .py(px(4.));
+    for (index, hunk) in hunks.iter().enumerate() {
+        if hunk.divided(index) {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .h(px(PATCH_LINE_HEIGHT))
+                    .bg(p.bg90)
+                    .pl(px(number_width.unwrap_or(0.) + PATCH_GUTTER))
+                    .pr(px(10.))
+                    .whitespace_nowrap()
+                    .text_style(TextStyle::new(PATCH_CODE_SIZE).mono())
+                    .text_color(p.t400)
+                    .child("\u{22ef}")
+                    .children(
+                        hunk.heading
+                            .clone()
+                            .map(|heading| div().min_w_0().truncate().child(heading)),
+                    ),
+            );
+        }
+        for (line, tokens) in hunk
+            .lines
+            .iter()
+            .zip(layout::hunk_tokens(&hunk.lines, path))
+        {
+            let (tint, number_color, marker, marker_color) = match line.kind {
+                DiffLineKind::Addition => (
+                    Some(code.added_line),
+                    code.added_number,
+                    "+",
+                    colors.diff_added_text,
+                ),
+                DiffLineKind::Deletion => (
+                    Some(code.removed_line),
+                    code.removed_number,
+                    "\u{2212}",
+                    colors.diff_removed_text,
+                ),
+                DiffLineKind::Context => (None, p.t400, "", p.t400),
+            };
+            let number = match line.kind {
+                DiffLineKind::Deletion => line.old_line,
+                _ => line.new_line,
+            };
+            let highlights = tokens
+                .into_iter()
+                .map(|token| {
+                    (
+                        token.range,
+                        HighlightStyle {
+                            color: Some(code.syntax(token.kind)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .w_full()
+                    .h(px(PATCH_LINE_HEIGHT))
+                    .when_some(tint, |row, tint| row.bg(tint))
+                    .whitespace_nowrap()
+                    .text_style(TextStyle::new(PATCH_CODE_SIZE).mono())
+                    .when_some(number_width, |row, width| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .w(px(width))
+                                .pr(px(6.))
+                                .flex()
+                                .justify_end()
+                                .text_color(number_color)
+                                .child(number.map(|n| n.to_string()).unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(PATCH_GUTTER))
+                            .flex()
+                            .justify_center()
+                            .text_color(marker_color)
+                            .child(marker),
+                    )
+                    .child(
+                        div().pr(px(10.)).text_color(p.fg).child(
+                            StyledText::new(SharedString::from(line.text.clone()))
+                                .with_highlights(highlights),
+                        ),
+                    ),
+            );
+        }
+    }
+    div()
+        .id(id)
+        .w_full()
+        .max_h(px(256.))
+        .overflow_scroll()
+        // Code reads as typed: `!==` and `---` stay three characters.
+        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![
+            ("calt".into(), 0),
+            ("liga".into(), 0),
+        ])))
+        .child(column)
+        .into_any_element()
 }
 
 /// renderStructuredValue: keys in small caps, scalars in mono.

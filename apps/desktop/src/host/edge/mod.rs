@@ -104,8 +104,25 @@ struct FocusBar(gpui::Entity<ChroShell>);
 
 impl gpui::Render for FocusBar {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-        self.0.update(cx, |shell, cx| shell.render_focus_bar(cx))
+        use gpui::{px, ParentElement as _, Styled as _};
+        // The composer already supplies 24pt on each side and 32pt below.
+        // Leave 40pt at each side and 48pt below for the offset shadow.
+        gpui::div()
+            .size_full()
+            .px(px(16.))
+            .pb(px(16.))
+            .child(self.0.update(cx, |shell, cx| shell.render_focus_bar(cx)))
     }
+}
+
+fn focus_bar_bounds(screen: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui::Pixels> {
+    use gpui::{point, px, size, Bounds};
+    let width = screen.size.width.min(px(940.));
+    let height = screen.size.height.min(px(540.));
+    Bounds::new(
+        point(screen.center().x - width / 2., screen.bottom() - height),
+        size(width, height),
+    )
 }
 
 impl EdgePlatform for DesktopEdgePlatform {
@@ -115,18 +132,13 @@ impl EdgePlatform for DesktopEdgePlatform {
         main: &Window,
         cx: &mut App,
     ) -> anyhow::Result<()> {
-        use gpui::{point, px, size, AppContext as _};
+        use gpui::AppContext as _;
         let display = main
             .display(cx)
             .or_else(|| cx.primary_display())
             .ok_or_else(|| anyhow::anyhow!("No display"))?;
-        let screen = display.bounds();
-        let width = screen.size.width.min(px(808.));
-        let height = screen.size.height.min(px(520.));
-        let bounds = gpui::Bounds::new(
-            point(screen.center().x - width / 2., screen.bottom() - height),
-            size(width, height),
-        );
+        // On macOS visible_bounds converts NSScreen.visibleFrame to GPUI coordinates.
+        let bounds = focus_bar_bounds(display.visible_bounds());
         let handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -175,7 +187,10 @@ impl EdgePlatform for DesktopEdgePlatform {
     ) -> anyhow::Result<()> {
         capture::open(
             shell,
-            capture::Purpose::Attachment { full },
+            capture::Purpose::Attachment {
+                full,
+                bar: window.window_handle(),
+            },
             help,
             window,
             cx,
@@ -286,5 +301,25 @@ impl EdgePlatform for DesktopEdgePlatform {
                 let _ = temporary.persist(directory.join("edge-geometry.json"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, px, size, Bounds};
+
+    #[test]
+    fn focus_bar_is_centered_above_the_dock_with_room_for_shadows() {
+        let work = Bounds::new(point(px(52.), px(39.)), size(px(1658.), px(1000.)));
+        let bar = super::focus_bar_bounds(work);
+        assert_eq!(bar.origin, point(px(411.), px(499.)));
+        assert_eq!(bar.size, size(px(860. + 2. * 40.), px(540.)));
+        assert_eq!(bar.bottom(), work.bottom());
+    }
+
+    #[test]
+    fn focus_bar_fits_a_small_work_area() {
+        let work = Bounds::new(point(px(20.), px(30.)), size(px(800.), px(480.)));
+        assert_eq!(super::focus_bar_bounds(work), work);
     }
 }

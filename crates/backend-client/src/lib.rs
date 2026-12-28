@@ -23,6 +23,8 @@ pub mod identity;
 pub mod nav;
 pub mod process;
 pub mod repo_events;
+pub mod resident;
+pub use resident::{Attachment, BackendHealth, Endpoint};
 pub mod status;
 pub mod stream;
 pub mod transport;
@@ -53,7 +55,7 @@ pub use identity::{
     IdentityPolicy, ServerIdentityManifest, VerifiedServerIdentity, SERVER_IDENTITY_ENV,
 };
 pub use nav::relative_time;
-pub use process::{LaunchSpec, ServerProcess};
+pub use process::{BackendProfile, LaunchSpec, ServerProcess};
 pub use repo_events::{
     is_remote_tracking_ref, ref_names_branch, repo_event_matches, RepoEventFilter,
     RepoEventStreamEvent, WORKING_TREE_GIT_KINDS,
@@ -97,7 +99,8 @@ pub use server_contract::{ArchiveReason, SessionMergeState};
 pub use status::{BackendHandle, BackendPhase, BackendStatusSnapshot};
 pub use stream::StreamEvent;
 pub use supervisor::{
-    start, start_with_probe_observer, start_with_progress, BackendConfig, BackendStartupStage,
+    attach_or_spawn, start, start_with_probe_observer, start_with_progress, BackendConfig,
+    BackendStartupStage,
 };
 pub use types::{
     latest_run, ContextRefRequest, CreateTaskRequest, ExecutionMode, HealthResponse, ImageEnvelope,

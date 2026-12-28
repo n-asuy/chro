@@ -28,7 +28,10 @@ async fn stream_app_events(
     // UI events keep their own log, so an event raised before the window
     // connected (a tray "open settings") still arrives.
     let events = state.runtime().events().ui_events();
-    ws.on_upgrade(move |socket| handle_app_events_ws(socket, events))
+    ws.on_upgrade(move |socket| async move {
+        let _client = state.backend.connected();
+        handle_app_events_ws(socket, events).await
+    })
 }
 
 async fn handle_app_events_ws(
@@ -37,11 +40,18 @@ async fn handle_app_events_ws(
 ) {
     let (mut sender, mut ws_receiver) = socket.split();
 
-    tokio::spawn(async move { while let Some(Ok(_)) = ws_receiver.next().await {} });
-
-    while let Some(entry) = events.next().await {
-        if sender.send(entry.to_ws_message_unchecked()).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            message = ws_receiver.next() => match message {
+                None | Some(Err(_)) | Some(Ok(axum::extract::ws::Message::Close(_))) => break,
+                _ => {}
+            },
+            entry = events.next() => {
+                let Some(entry) = entry else { break };
+                if sender.send(entry.to_ws_message_unchecked()).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }

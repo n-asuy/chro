@@ -1510,6 +1510,18 @@ impl<A: HttpAdapter> Backend<A> {
         .await
     }
 
+    pub async fn git_pull_request(&self, scope: GitScope) -> Result<CurrentBranchResponse> {
+        self.json_response(
+            get(scope.path("branch"))
+                .query(&backend_protocol::CurrentBranchQuery {
+                    include_pull_request: true,
+                })
+                .timeout(Duration::from_secs(25)),
+            "git pull request",
+        )
+        .await
+    }
+
     pub async fn git_diff(
         &self,
         scope: GitScope,

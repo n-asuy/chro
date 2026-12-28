@@ -10,6 +10,7 @@ pub mod agent_launch_settings;
 pub mod agent_status;
 pub mod approval_ui;
 pub mod automations;
+pub mod backend_control;
 pub mod beta_features;
 pub mod changelog;
 pub mod cli_registration;

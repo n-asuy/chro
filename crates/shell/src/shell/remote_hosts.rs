@@ -758,19 +758,6 @@ impl ChroShell {
 
     // -- Settings › 接続 --------------------------------------------------------
 
-    /// The settings sections shown: 接続 only while its beta is on.
-    pub(super) fn settings_sections(
-        &self,
-    ) -> Vec<(crate::settings_view::SettingsSection, &'static str, T)> {
-        let connections = self.remote_hosts_enabled();
-        crate::settings_view::SettingsSection::ALL
-            .into_iter()
-            .filter(|(section, _, _)| {
-                connections || *section != crate::settings_view::SettingsSection::Connections
-            })
-            .collect()
-    }
-
     pub(super) fn ensure_remote_hosts_loaded(&mut self) {
         if self.remote_hosts_enabled() {
             self.remote_hosts.listed = true;

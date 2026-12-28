@@ -1,3 +1,4 @@
+mod backend;
 mod headless_runtime;
 mod parity_fixture;
 mod run_file_revision;

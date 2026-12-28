@@ -33,6 +33,14 @@ impl ChroShell {
     /// Applies `command` to the focused content. Returns false only when the
     /// active surface has nothing to scale (such as an audio player).
     pub fn apply_pane_zoom(&mut self, command: ZoomCommand, cx: &mut Context<Self>) -> bool {
+        let factor = match command {
+            ZoomCommand::In => Some(1.25),
+            ZoomCommand::Out => Some(0.8),
+            ZoomCommand::Reset => None,
+        };
+        if self.zoom_open_svg(factor, cx) {
+            return true;
+        }
         match self.pane_zoom_target() {
             ZoomTarget::MermaidModal => self.zoom_expanded_mermaid(command, cx),
             ZoomTarget::Editor => match command {
@@ -45,6 +53,18 @@ impl ChroShell {
                 let Some(resource) = self.active_file_resource() else {
                     return false;
                 };
+                // The SVG document owns the live pinch scale. Send a relative
+                // step (or reset) even if the shell's page scale is still 1.
+                if resource
+                    .relative_path
+                    .to_ascii_lowercase()
+                    .ends_with(".svg")
+                {
+                    let script = format!("window.chroSvgZoom?.({});", factor.unwrap_or_default());
+                    self.file_view_slot(&resource)
+                        .command(ui_core::host::SurfaceCommand::Script(script));
+                    return true;
+                }
                 self.apply_file_media_action(
                     resource,
                     match command {

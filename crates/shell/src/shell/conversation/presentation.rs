@@ -1090,6 +1090,108 @@ pub(in crate::shell) fn pretty_json(value: &serde_json::Value) -> String {
     }
 }
 
+/// macOS links `/var`, `/tmp` and `/etc` into `/private`; a run may name its
+/// workspace one way and its files the other.
+fn without_private_alias(path: &str) -> &str {
+    match path.strip_prefix("/private") {
+        Some(rest)
+            if ["/var/", "/tmp/", "/etc/"]
+                .iter()
+                .any(|dir| rest.starts_with(dir)) =>
+        {
+            rest
+        }
+        _ => path,
+    }
+}
+
+/// `path` below `root`, or None when it lies elsewhere (or is the root).
+fn below<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root = without_private_alias(root.trim_end_matches('/'));
+    if root.is_empty() {
+        return None;
+    }
+    without_private_alias(path)
+        .strip_prefix(root)?
+        .strip_prefix('/')
+        .filter(|rest| !rest.is_empty())
+}
+
+/// `path` relative to the run's workspace when it lies inside it.
+pub(in crate::shell) fn workspace_relative_path<'a>(
+    path: &'a str,
+    workspace: Option<&str>,
+) -> Option<&'a str> {
+    below(path, workspace?)
+}
+
+/// How the transcript names a file a tool read or edited: relative to the
+/// run's workspace inside it, from `~` elsewhere under the home directory,
+/// else as the tool gave it. Links and tooltips keep the full path.
+pub(in crate::shell) fn display_file_path(
+    path: &str,
+    workspace: Option<&str>,
+    home: Option<&str>,
+) -> String {
+    if let Some(relative) = workspace_relative_path(path, workspace) {
+        return relative.to_owned();
+    }
+    match home.and_then(|home| below(path, home)) {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_owned(),
+    }
+}
+
+/// This user's home directory, read once.
+pub(in crate::shell) fn home_directory() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        std::env::var("HOME")
+            .ok()
+            .filter(|home| home.starts_with('/'))
+    })
+    .as_deref()
+}
+
+/// The last component of a path, as the edit card's heading names it.
+pub(in crate::shell) fn file_name_of(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+/// The row an edit card shows for a change without code: a deletion, or a
+/// rename (by file name when the file stays in its directory).
+pub(in crate::shell) fn file_change_note(
+    path: &str,
+    change: &backend_protocol::FileChange,
+    locale: Locale,
+) -> Option<String> {
+    match change {
+        backend_protocol::FileChange::Delete => Some(format!(
+            "\u{2212} {}",
+            locale.original_text(T::DeletedFileLabel)
+        )),
+        backend_protocol::FileChange::Rename { new_path } => {
+            let parent = |path: &str| {
+                path.rsplit_once(['/', '\\'])
+                    .map(|(parent, _)| parent.to_owned())
+            };
+            let target = if parent(path) == parent(new_path) {
+                file_name_of(new_path)
+            } else {
+                new_path.as_str()
+            };
+            Some(format!("\u{2192} {target}"))
+        }
+        backend_protocol::FileChange::Write { .. } | backend_protocol::FileChange::Edit { .. } => {
+            None
+        }
+    }
+}
+
 pub(in crate::shell) fn file_change_header(
     path: &str,
     change: &backend_protocol::FileChange,
@@ -1582,6 +1684,89 @@ pub(in crate::shell) fn shell_command_text(
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
+
+    #[test]
+    fn file_paths_read_relative_to_the_workspace_then_the_home_directory() {
+        let home = Some("/Users/me");
+        let workspace = Some("/Users/me/workspace/app/");
+        assert_eq!(
+            display_file_path("/Users/me/workspace/app/src/lib.rs", workspace, home),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            display_file_path(
+                "/Users/me/workspace/curino/radar/parsers.mjs",
+                workspace,
+                home
+            ),
+            "~/workspace/curino/radar/parsers.mjs"
+        );
+        assert_eq!(
+            display_file_path("/etc/hosts", workspace, home),
+            "/etc/hosts"
+        );
+        assert_eq!(
+            display_file_path("src/lib.rs", workspace, home),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            display_file_path("/Users/me/workspace/application/x", workspace, home),
+            "~/workspace/application/x",
+            "a sibling sharing the workspace's prefix is not inside it"
+        );
+        assert_eq!(display_file_path("/Users/me", workspace, home), "/Users/me");
+        assert_eq!(display_file_path("/a/b", None, None), "/a/b");
+    }
+
+    #[test]
+    fn the_private_alias_of_a_temporary_workspace_still_matches() {
+        let workspace = Some("/private/var/folders/k1/T/chro/worktrees/ch/x");
+        assert_eq!(
+            display_file_path(
+                "/var/folders/k1/T/chro/worktrees/ch/x/src/a.rs",
+                workspace,
+                None
+            ),
+            "src/a.rs"
+        );
+        assert_eq!(
+            workspace_relative_path(
+                "/private/var/folders/k1/T/chro/worktrees/ch/x/src/a.rs",
+                Some("/var/folders/k1/T/chro/worktrees/ch/x")
+            ),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            display_file_path("/private/home/x", Some("/home"), None),
+            "/private/home/x",
+            "only the directories macOS links are aliases"
+        );
+    }
+
+    #[test]
+    fn changes_without_code_name_what_happened() {
+        assert_eq!(file_name_of("/a/b/parsers.mjs"), "parsers.mjs");
+        assert_eq!(file_name_of("parsers.mjs"), "parsers.mjs");
+        let rename = |new_path: &str| backend_protocol::FileChange::Rename {
+            new_path: new_path.into(),
+        };
+        assert_eq!(
+            file_change_note("/a/old.rs", &rename("/a/new.rs"), Locale::En).as_deref(),
+            Some("\u{2192} new.rs")
+        );
+        assert_eq!(
+            file_change_note("/a/old.rs", &rename("/b/new.rs"), Locale::En).as_deref(),
+            Some("\u{2192} /b/new.rs")
+        );
+        assert!(file_change_note(
+            "a.rs",
+            &backend_protocol::FileChange::Write {
+                content: String::new()
+            },
+            Locale::En
+        )
+        .is_none());
+    }
 
     fn at(
         year: i32,

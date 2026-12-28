@@ -59,6 +59,15 @@ impl ConnectionTable {
         }
     }
 
+    pub(crate) fn connected_clients(&self) -> u32 {
+        self.counts
+            .lock()
+            .unwrap()
+            .authenticated
+            .values()
+            .sum::<usize>() as u32
+    }
+
     pub(crate) fn try_tcp(&self) -> Option<TcpSlot> {
         let mut counts = self.counts.lock().unwrap();
         if counts.tcp >= self.caps.tcp {

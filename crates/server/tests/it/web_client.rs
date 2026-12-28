@@ -864,6 +864,133 @@ document.getElementById('box').setAttribute('fill', 'blue');
     assert_preview_ready(&browser).await;
 }
 
+#[tokio::test]
+async fn svg_fit_and_pinch_preserve_links_and_annotation_coordinates() {
+    let browser = Browser::new().await;
+    let svg = r#"<svg ATTRS xmlns="http://www.w3.org/2000/svg">
+<a href="note.md"><rect id="box" x="500" y="350" width="100" height="80"/></a>
+<script><![CDATA[
+document.addEventListener('DOMContentLoaded', () => {
+  const svg = document.querySelector('body > svg');
+  const box = document.getElementById('box');
+  const fail = reason => parent.postMessage('failed ' + reason, '*');
+  const dispatch = (type, props) => window.dispatchEvent(
+    Object.assign(new Event(type, {cancelable:true}), props));
+  const click = () => box.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}));
+  const check = scale => {
+    const r = svg.getBoundingClientRect();
+    const {width, height} = svg.viewBox.baseVal;
+    const fit = Math.min(innerWidth / width, innerHeight / height);
+    if (Math.abs(r.width - width * fit * scale) > 0.1 ||
+        Math.abs(r.height - height * fit * scale) > 0.1 ||
+        (scale <= 1 && (Math.abs(r.left * 2 + r.width - innerWidth) > 0.1 ||
+                        Math.abs(r.top * 2 + r.height - innerHeight) > 0.1)))
+      throw Error('fit at ' + scale);
+  };
+  try {
+    check(1);
+    dispatch('gesturestart', {});
+    dispatch('gesturechange', {scale:2});
+    dispatch('wheel', {ctrlKey:true, deltaY:50});
+    check(2);
+    dispatch('gesturechange', {scale:1});
+    check(1);
+    dispatch('gesturechange', {scale:0.5});
+    dispatch('gestureend', {});
+    check(0.5);
+    dispatch('wheel', {ctrlKey:true, deltaY:500});
+    check(0.25);
+    dispatch('wheel', {ctrlKey:true, deltaY:-500});
+    check(5);
+    window.chroSvgZoom(0);
+    check(1);
+    window.chroSvgZoom(1.25);
+    check(1.25);
+    // Inspect the pinned rect from inside this test document only.
+    const attach = Element.prototype.attachShadow;
+    let overlay;
+    Element.prototype.attachShadow = function(options) {
+      overlay = attach.call(this, options);
+      return overlay;
+    };
+    addEventListener('message', event => {
+      if (event.data.type !== 'chro:annotate-sync') return;
+      requestAnimationFrame(() => {
+        const pin = overlay?.querySelector('.pin-box')?.style;
+        const r = box.getBoundingClientRect();
+        if (!pin || Math.abs(parseFloat(pin.left) - r.x) > 0.1 || Math.abs(parseFloat(pin.width) - r.width) > 0.1 ||
+            Math.abs(parseFloat(pin.top) - r.y) > 0.1 || Math.abs(parseFloat(pin.height) - r.height) > 0.1)
+          return fail('pin');
+        click();
+        if (!overlay.querySelector('textarea')) return fail('annotation');
+        parent.postMessage('ok', '*');
+      });
+    });
+    click();
+  } catch (e) { fail(e); }
+});
+]]></script></svg>"#;
+    for (i, attrs) in [
+        r#"width="1960" height="1910" viewBox="0 0 1960 1910""#,
+        r#"viewBox="0 0 1600 800""#,
+        r#"width="1200" height="800""#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(
+            browser.checkout.join(format!("fit{i}.svg")),
+            svg.replace("ATTRS", attrs),
+        )
+        .unwrap();
+    }
+    let page = r#"<!doctype html><title>pending</title><body><script>
+(async () => {
+  const grant = await fetch('/rpc/preview', {
+    method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({asset_path: ASSET_PATH})
+  });
+  const {prefix} = await grant.json();
+  for (let i = 0; i < 3; i++) {
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts';
+    frame.width = 640;
+    frame.height = 360;
+    await new Promise((resolve, reject) => {
+      let links = 0;
+      function receive(event) {
+        if (event.source !== frame.contentWindow) return;
+        if (event.data.type === 'chro:preview-link') {
+          if (++links > 1 || event.data.href !== 'note.md') return reject(Error('link'));
+          frame.contentWindow.postMessage({
+            type:'chro:annotate-sync', active:true, pins:[{selector:'#box'}]
+          }, '*');
+        } else if (typeof event.data === 'string') {
+          removeEventListener('message', receive);
+          if (event.data === 'ok' && links === 1) resolve();
+          else reject(Error(i + ' ' + event.data));
+        }
+      }
+      addEventListener('message', receive);
+      frame.src = prefix + 'fit' + i + '.svg?preview_bridge=1';
+      document.body.append(frame);
+    });
+    frame.remove();
+  }
+  document.title = 'preview-ready';
+})().catch(error => { document.title = 'failed ' + error; });
+</script>"#;
+    std::fs::write(
+        browser._directory.path().join("web/index.html"),
+        page.replace(
+            "ASSET_PATH",
+            &serde_json::json!(browser.project_assets()).to_string(),
+        ),
+    )
+    .unwrap();
+    assert_preview_ready(&browser).await;
+}
+
 async fn assert_preview_ready(browser: &Browser) {
     let handoff = format!(
         "{}/auth/handoff?token={}",

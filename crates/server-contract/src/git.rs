@@ -113,8 +113,19 @@ pub struct BranchListResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CurrentBranchQuery {
+    /// Explicit opt-in keeps ordinary branch reads local.
+    #[serde(default)]
+    pub include_pull_request: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct CurrentBranchResponse {
     pub branch: Option<String>,
+    /// Absent for ordinary reads, no PR, or an unavailable GitHub CLI/network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<GitPullRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,6 +237,57 @@ pub struct RpcError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheck>,
+    #[serde(default)]
+    pub threads: Vec<PullRequestThread>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestCheck {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub url: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub annotations: Vec<CheckDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    pub path: String,
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestThread {
+    pub id: String,
+    pub resolved: bool,
+    pub outdated: bool,
+    pub path: String,
+    pub line: Option<usize>,
+    pub side: String,
+    pub comments: Vec<PullRequestComment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestComment {
+    pub author: String,
+    pub body: String,
+    pub url: String,
 }
 
 #[cfg(test)]

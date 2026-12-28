@@ -26,6 +26,7 @@ mod app_state;
 pub mod args;
 mod asset_roots;
 mod auth;
+mod backend;
 mod constants;
 mod cors;
 mod errors;
@@ -39,6 +40,7 @@ mod parent_watch;
 mod perf;
 mod routes;
 mod runtime_identity;
+mod server_log;
 mod shutdown;
 mod startup_gate;
 #[cfg(test)]
@@ -211,51 +213,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     let record_startup = analytics::dev::should_enable();
     let entered =
         record_startup.then(|| analytics::dev::DevEvent::backend_startup("server_entered"));
-    // Warnings and errors also go to stderr when stdout is not a terminal:
-    // the desktop discards an embedded server's stdout but scrubs its stderr
-    // into the app's bounded log, so why a session failed stays on disk.
-    use std::io::IsTerminal as _;
-    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
-    let copy_warnings = !std::io::stdout().is_terminal();
-    let warnings = std::io::stderr
-        .with_max_level(tracing::Level::WARN)
-        .with_filter(move |_| copy_warnings);
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("CHRO_LOG")
-                .or_else(|_| tracing_subscriber::EnvFilter::try_from_default_env())
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stdout.and(warnings))
-        .with_ansi(!copy_warnings)
-        .with_target(false)
-        .init();
-
-    let _ = raise_fd_limit();
-    perf::set_perf_enabled(args.perf);
-
-    analytics::dev::init(analytics::dev::Config {
-        dir: dev_events_dir(std::env::var_os(DEV_EVENTS_DIR_ENV)),
-        enabled: record_startup,
-    });
-    analytics::dev::record_all(entered);
-
-    // The login shell runs beside the database bootstrap instead of before
-    // it. Nothing that can start a process runs until it has finished: see
-    // `startup_gate`, which the rest of startup opens once `PATH` is merged.
-    expose_cli_on_path();
-    let login_path = tokio::spawn(async {
-        analytics::dev::record_startup("login_path_started");
-        refresh_login_shell_path().await;
-        analytics::dev::record_startup("login_path_finished");
-    });
-    // The route table needs no state; build it beside the bootstrap.
-    let api_routes = tokio::task::spawn_blocking(routes::protected_routes);
-
-    // Indexing the web bundle reads and hashes every file; it runs beside
-    // the bootstrap and is awaited when the router is assembled.
-    let web_bundle = tokio::task::spawn_blocking(routes::frontend::WebBundle::load);
-
     if args.db_path.is_none() {
         settings::migrate_legacy_server_data()?;
     }
@@ -263,7 +220,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
         .db_path
         .clone()
         .unwrap_or_else(settings::server_database_path);
-    info!(path = %log_db_path.display(), "using sqlite");
 
     // Claim the network address and the database before bootstrapping the
     // runtime. Startup cleanup changes stale Running rows to Failed, so a
@@ -302,6 +258,33 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     // Never inherit a prior server's marker, even when using the same database.
     std::env::set_var(runtime_identity::SERVER_INSTANCE_ENV, &identity.runtime_id);
     operator::set_identity(&identity);
+
+    server_log::init(&identity).context("failed to open server log")?;
+    info!(path = %log_db_path.display(), "using sqlite");
+    let _ = raise_fd_limit();
+    perf::set_perf_enabled(args.perf);
+
+    analytics::dev::init(analytics::dev::Config {
+        dir: dev_events_dir(std::env::var_os(DEV_EVENTS_DIR_ENV)),
+        enabled: record_startup,
+    });
+    analytics::dev::record_all(entered);
+
+    // The login shell runs beside the database bootstrap instead of before
+    // it. Nothing that can start a process runs until it has finished: see
+    // `startup_gate`, which the rest of startup opens once `PATH` is merged.
+    expose_cli_on_path();
+    let login_path = tokio::spawn(async {
+        analytics::dev::record_startup("login_path_started");
+        refresh_login_shell_path().await;
+        analytics::dev::record_startup("login_path_finished");
+    });
+    // The route table needs no state; build it beside the bootstrap.
+    let api_routes = tokio::task::spawn_blocking(routes::protected_routes);
+
+    // Indexing the web bundle reads and hashes every file; it runs beside
+    // the bootstrap and is awaited when the router is assembled.
+    let web_bundle = tokio::task::spawn_blocking(routes::frontend::WebBundle::load);
 
     analytics::dev::record_startup("runtime_bootstrap_started");
     let runtime = LocalRuntime::bootstrap(RuntimeOptions {
@@ -383,12 +366,6 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     // session token of one turn, so it sits outside the sidecar bearer: an
     // agent never holds the app's own credential.
     let operator_api = operator::router(state.clone()).with_state(state.clone());
-    // Clients find this server through the runtime file; write it while the
-    // router is assembled. Serving still starts only after it is on disk.
-    let published = {
-        let identity = identity.clone();
-        tokio::task::spawn_blocking(move || identity.publish())
-    };
     let mut app = api_routes
         .await
         .context("route table construction failed")?
@@ -402,7 +379,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
         // rejection stays outermost; CORS then decorates allowed responses,
         // including authentication failures, for legitimate browser clients.
         .layer(middleware::from_fn_with_state(
-            (access_token, state),
+            (access_token, state.clone()),
             auth::enforce,
         ))
         .merge(operator_api)
@@ -425,7 +402,8 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     }
 
     analytics::dev::record_startup("http_router_build_finished");
-    published
+    let publish = identity.clone();
+    tokio::task::spawn_blocking(move || publish.publish())
         .await
         .context("runtime file task failed")?
         .with_context(|| format!("failed to write runtime file {}", identity.file.display()))?;
@@ -452,20 +430,35 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
             "watching owner process; will shut down if it exits"
         );
     }
+    let closing = tokio_util::sync::CancellationToken::new();
+    let deadline = closing.clone();
     let shutdown = async move {
         tokio::select! {
+            _ = state.wait_for_drain() => info!("backend idle, shutting down"),
             _ = shutdown_signal() => info!("received shutdown signal"),
             _ = parent_watch::parent_lost(parent_pid) => {
                 info!(parent_pid = ?parent_pid, "owner process exited; shutting down chro-server");
             }
         }
+        closing.cancel();
     };
     analytics::dev::record_startup("http_serving_started");
     let _ = serving_started.send(());
-    let served = axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let server = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown);
+    // Let the initiating request flush its response. A long-polling client
+    // must not hold the database lock indefinitely after all turns settle.
+    let served = tokio::select! {
+        result = server => result,
+        _ = async {
+            deadline.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } => {
+            tracing::warn!("closing remaining HTTP requests during shutdown");
+            Ok(())
+        }
+    };
     identity.retire();
+    runtime.db().pool().close().await;
     served?;
 
     Ok(())

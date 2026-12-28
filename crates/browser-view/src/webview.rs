@@ -28,14 +28,30 @@ const PLATFORM_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_
 #[cfg(target_os = "windows")]
 const PLATFORM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0";
 
+/// SVG documents own zoom, including below 100%. A native pinch or page
+/// zoom on top would scale the annotation layer and change the fit viewport.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn svg_preview(kind: NativeContentKind, url: &str) -> bool {
+    kind == NativeContentKind::HtmlPreview
+        && reqwest::Url::parse(url).is_ok_and(|url| {
+            let svg = |path: &str| path.to_ascii_lowercase().ends_with(".svg");
+            svg(url.path())
+                || (url.path().ends_with("/binary-file")
+                    && url
+                        .query_pairs()
+                        .any(|(key, path)| key == "relative_path" && svg(&path)))
+        })
+}
+
 /// Native pinch belongs only to document-like visual surfaces. Excalidraw
 /// owns its canvas zoom, and editors/media controls must keep their geometry.
 #[cfg(any(target_os = "macos", test))]
-fn allows_magnification(kind: NativeContentKind) -> bool {
-    matches!(
-        kind,
-        NativeContentKind::Browser | NativeContentKind::HtmlPreview | NativeContentKind::Pdf
-    )
+fn allows_magnification(kind: NativeContentKind, url: &str) -> bool {
+    !svg_preview(kind, url)
+        && matches!(
+            kind,
+            NativeContentKind::Browser | NativeContentKind::HtmlPreview | NativeContentKind::Pdf
+        )
 }
 
 /// A lazily created native web view shown as part of the GPUI element tree.
@@ -368,7 +384,7 @@ impl BrowserNativeView {
                 let native_view = webview.webview();
                 // SAFETY: wry created this WKWebView on the window's main thread.
                 unsafe {
-                    native_view.setAllowsMagnification(allows_magnification(kind));
+                    native_view.setAllowsMagnification(allows_magnification(kind, url));
                 }
                 // GPUI takes the view into a container of its own, which
                 // decides its frame, order and visibility.
@@ -418,6 +434,9 @@ impl BrowserNativeView {
                             request.rotation_degrees() % 360
                         ))
                         .map_err(|error| format!("update native media transform: {error}"))?;
+                    self.last_transform = Some(transform);
+                }
+                NativeContentKind::HtmlPreview if svg_preview(kind, url) => {
                     self.last_transform = Some(transform);
                 }
                 NativeContentKind::Browser | NativeContentKind::HtmlPreview => {
@@ -692,13 +711,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn svg_owns_pinch_for_assets_and_external_files_only() {
+        for url in [
+            "http://local/asset/big%20map.SVG?_r=1&preview_bridge=native",
+            "http://local/rpc/projects/id/binary-file?relative_path=%2Ftmp%2Fmap.svg",
+        ] {
+            assert!(!allows_magnification(NativeContentKind::HtmlPreview, url));
+            assert!(allows_magnification(NativeContentKind::Browser, url));
+        }
+        assert!(allows_magnification(
+            NativeContentKind::HtmlPreview,
+            "http://local/asset/index.html?relative_path=map.svg"
+        ));
+    }
+
+    #[test]
     fn native_pinch_is_limited_to_browser_html_and_pdf() {
         for kind in [
             NativeContentKind::Browser,
             NativeContentKind::HtmlPreview,
             NativeContentKind::Pdf,
         ] {
-            assert!(allows_magnification(kind), "{kind:?}");
+            assert!(
+                allows_magnification(kind, "https://host/file.html"),
+                "{kind:?}"
+            );
         }
         for kind in [
             NativeContentKind::Excalidraw,
@@ -706,7 +743,10 @@ mod tests {
             NativeContentKind::Video,
             NativeContentKind::Audio,
         ] {
-            assert!(!allows_magnification(kind), "{kind:?}");
+            assert!(
+                !allows_magnification(kind, "https://host/file.html"),
+                "{kind:?}"
+            );
         }
     }
 

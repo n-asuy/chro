@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use gpui::{px, size, AnyWindowHandle, App, Entity, WindowOptions};
 
+use crate::host::services::QuitScope;
 use ::shell::services::SharedApiState;
 use ::shell::workspace_shell::{
     normalize_route_path, normalize_workspace_path_for_key, OpenProjectWindow,
@@ -229,16 +230,17 @@ pub fn focus_window(id: &str, cx: &mut App) -> bool {
             .find(|record| record.id == id)
             .map(|record| record.handle)
     });
-    let Some(handle) = handle else {
+    let Some(handle) = handle.and_then(|handle| handle.downcast::<ChroShell>()) else {
         return false;
     };
     ::shell::activation::app(cx);
-    let was_hidden = EDGE_HIDDEN.with(|hidden| hidden.borrow_mut().remove(id));
+    EDGE_HIDDEN.with(|hidden| hidden.borrow_mut().remove(id));
     handle
-        .update(cx, |_view, window, _cx| {
-            if was_hidden {
-                crate::host::edge::native::reveal_window(window);
-            }
+        .update(cx, |shell, window, cx| {
+            // A Dock reopen can also target a main window hidden by its
+            // composer. The shell ignores this when no bar is open.
+            shell.close_focus_bar(false, cx);
+            crate::host::edge::native::reveal_window(window);
             ::shell::activation::window(window)
         })
         .is_ok()
@@ -292,6 +294,358 @@ pub fn focus_from_tray(cx: &mut App) -> bool {
 
 fn tray_click_target(ids: &[String]) -> Option<String> {
     (ids.len() == 1).then(|| ids[0].clone())
+}
+
+thread_local! {
+    static BACKEND_QUIT: std::cell::Cell<Option<QuitScope>> = const { std::cell::Cell::new(None) };
+    static ROUTING_QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PREPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QUITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RUNNING_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MENU_BAR_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static MENU_BAR_SESSIONS: RefCell<Vec<crate::tray::TraySession>> = const { RefCell::new(Vec::new()) };
+    static MENU_BAR_READ_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static SLEEP_GUARD: RefCell<SleepGuard> = const { RefCell::new(SleepGuard::Released) };
+}
+
+/// How often the menu bar's session list is read again from the windows.
+const MENU_BAR_READ_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub fn running_turns() -> usize {
+    RUNNING_TURNS.with(std::cell::Cell::get)
+}
+
+/// Called on every activation poll with the runtime's running turns: keeps
+/// the app menu, the menu bar and the sleep hold in step with them and with
+/// the background preferences.
+pub fn sync_running_turns(count: usize, cx: &mut App) {
+    let mut tray_changed = false;
+    if RUNNING_TURNS.with(|turns| turns.replace(count)) != count {
+        tray_changed = true;
+        crate::native_menu::refresh_quit_item(cx);
+    }
+    let preferences = shell::shell::host::ShellHost::backend(cx).preferences();
+    let wanted = cfg!(target_os = "macos") && preferences.holds_off_sleep(count);
+    SLEEP_GUARD.with(|guard| guard.borrow_mut().hold(wanted, spawn_sleep_assertion));
+    let visible = preferences.show_in_menu_bar;
+    tray_changed |= MENU_BAR_VISIBLE.with(|shown| shown.replace(visible)) != visible;
+    if visible && menu_bar_sessions_due() {
+        let sessions = read_menu_bar_sessions(cx);
+        tray_changed |=
+            MENU_BAR_SESSIONS.with(|listed| listed.replace(sessions.clone())) != sessions;
+    }
+    if tray_changed {
+        refresh_native_tray();
+    }
+}
+
+/// The stored menu bar choice, before the first poll reads the preferences.
+pub fn set_menu_bar_visible(visible: bool) {
+    MENU_BAR_VISIBLE.with(|shown| shown.set(visible));
+}
+
+fn menu_bar_sessions_due() -> bool {
+    let now = std::time::Instant::now();
+    MENU_BAR_READ_AT.with(|read_at| {
+        let due = read_at
+            .get()
+            .is_none_or(|last| now.duration_since(last) >= MENU_BAR_READ_INTERVAL);
+        if due {
+            read_at.set(Some(now));
+        }
+        due
+    })
+}
+
+/// The sessions running in any open window, longest running first, each
+/// once.
+fn read_menu_bar_sessions(cx: &App) -> Vec<crate::tray::TraySession> {
+    let locale = crate::native_menu::current_locale();
+    let handles = WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .iter()
+            .filter_map(|record| record.handle.downcast::<ChroShell>())
+            .collect::<Vec<_>>()
+    });
+    let mut sessions = Vec::<shell::backend_control::RunningSession>::new();
+    for handle in handles {
+        let Ok(shell) = handle.read(cx) else {
+            continue;
+        };
+        for session in shell.running_sessions(cx) {
+            if !sessions
+                .iter()
+                .any(|listed| listed.task_id == session.task_id)
+            {
+                sessions.push(session);
+            }
+        }
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.elapsed_seconds));
+    sessions
+        .into_iter()
+        .map(|session| crate::tray::TraySession {
+            label: format!(
+                "{} · {}",
+                session.title,
+                shell::backend_control::elapsed_label(session.elapsed_seconds, locale)
+            ),
+            task_id: session.task_id,
+        })
+        .collect()
+}
+
+/// An idle-sleep hold for as long as sessions run: a `caffeinate -i` child
+/// that also ends by itself when this process exits.
+enum SleepGuard {
+    Released,
+    Held(std::process::Child),
+    /// The hold could not start; it is tried again once it is no longer
+    /// wanted and wanted again, instead of on every poll.
+    Failed,
+}
+
+impl SleepGuard {
+    fn hold(&mut self, wanted: bool, spawn: impl FnOnce() -> std::io::Result<std::process::Child>) {
+        if let Self::Held(child) = self {
+            let exited = !matches!(child.try_wait(), Ok(None));
+            if !wanted || exited {
+                let _ = child.kill();
+                let _ = child.wait();
+                *self = Self::Released;
+            }
+        }
+        match (wanted, &*self) {
+            (true, Self::Released) => {
+                *self = match spawn() {
+                    Ok(child) => Self::Held(child),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not hold off idle sleep");
+                        Self::Failed
+                    }
+                };
+            }
+            (false, Self::Failed) => *self = Self::Released,
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn held(&self) -> bool {
+        matches!(self, Self::Held(_))
+    }
+}
+
+fn spawn_sleep_assertion() -> std::io::Result<std::process::Child> {
+    process::std_command("/usr/bin/caffeinate")
+        .args(["-i", "-w", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+
+fn release_sleep_guard() {
+    SLEEP_GUARD.with(|guard| guard.borrow_mut().hold(false, spawn_sleep_assertion));
+}
+
+/// Brings a workspace window forward, opening one when every window is
+/// closed, and returns it.
+fn main_window(cx: &mut App) -> Option<gpui::WindowHandle<ChroShell>> {
+    if !focus_first_window(cx) {
+        if let Err(error) = reopen_primary_window(cx) {
+            tracing::error!(%error, "failed to reopen workspace window");
+            return None;
+        }
+    }
+    WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        windows
+            .iter()
+            .find(|record| record.focused)
+            .or_else(|| windows.first())
+            .and_then(|record| record.handle.downcast::<ChroShell>())
+    })
+}
+
+/// The menu bar's session row: the session, in a workspace window.
+pub fn open_session_from_menu_bar(task_id: &str, cx: &mut App) {
+    if main_window(cx).is_some() {
+        ::shell::deep_link::enqueue_urls(vec![format!("chro://task/{task_id}")]);
+    }
+}
+
+pub fn new_chat_from_menu_bar(cx: &mut App) {
+    if let Some(window) = main_window(cx) {
+        let _ = window.update(cx, |shell, _window, cx| shell.start_new_chat(cx));
+    }
+}
+
+pub fn open_settings_from_menu_bar(cx: &mut App) {
+    if main_window(cx).is_some() {
+        ::shell::deep_link::enqueue_urls(vec!["chro://settings/general".into()]);
+    }
+}
+
+fn quit_scope(settings: &settings::BackendSettings, running: usize) -> Option<QuitScope> {
+    match settings.quit_behavior {
+        settings::QuitBehavior::StopAll => Some(QuitScope::UiAndBackend),
+        settings::QuitBehavior::AskWhileRunning if running > 0 => None,
+        settings::QuitBehavior::AskWhileRunning | settings::QuitBehavior::KeepRunning => {
+            Some(QuitScope::Ui)
+        }
+    }
+}
+
+/// Menu and installer paths already flushed before asking GPUI to quit.
+/// Platform-initiated termination still needs the normal write barrier.
+pub fn finish_quit(cx: &mut App) {
+    PREPARED.with(|prepared| prepared.set(true));
+    release_sleep_guard();
+    cx.quit();
+}
+
+pub fn on_app_quit(
+    cx: &mut App,
+    broker: crate::host::services::BackendBroker,
+) -> impl std::future::Future<Output = ()> {
+    let fallback = (!PREPARED.with(std::cell::Cell::get)).then(|| {
+        let scope = quit_scope(
+            &settings::BackendSettings::load().unwrap_or_default(),
+            broker.running_turns(),
+        )
+        .unwrap_or(QuitScope::Ui);
+        (flush_writes_for_quit(cx), scope)
+    });
+    release_sleep_guard();
+    async move {
+        if let Some((writes, scope)) = fallback {
+            writes.await;
+            if let Err(error) = broker.shutdown(scope).await {
+                tracing::warn!(%error,"backend shutdown failed");
+            }
+        }
+    }
+}
+
+pub fn prepare_backend_quit(scope: shell::backend_control::QuitScope) {
+    use shell::backend_control::QuitScope as ShellScope;
+    BACKEND_QUIT.with(|pending| {
+        pending.set(Some(match scope {
+            ShellScope::Ui => QuitScope::Ui,
+            ShellScope::UiAndBackend => QuitScope::UiAndBackend,
+        }))
+    });
+}
+
+pub fn menu_quit(cx: &mut App) {
+    // A window without a resident attachment passes the shortcut through
+    // to the native binding. In that case use the desktop fallback once.
+    if ROUTING_QUIT.with(std::cell::Cell::get) {
+        cx.defer(|cx| request_quit(false, cx));
+    } else {
+        cx.defer(quit_application);
+    }
+}
+
+pub fn quit_application(cx: &mut App) {
+    // Use the shell's existing shortcut interceptor for menu and tray quits.
+    // Lifecycle::Quit after the sheet already carries a decision.
+    if cfg!(target_os = "macos")
+        && BACKEND_QUIT.with(|pending| pending.get().is_none())
+        && shell::shell::host::ShellHost::backend_installed(cx)
+    {
+        let window = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(handle) = window.filter(|window| window.downcast::<ChroShell>().is_some()) {
+            ROUTING_QUIT.with(|flag| flag.set(true));
+            let handled = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                window.dispatch_keystroke(gpui::Keystroke::parse("cmd-q").unwrap(), cx)
+            });
+            ROUTING_QUIT.with(|flag| flag.set(false));
+            if handled.unwrap_or(false) {
+                return;
+            }
+        }
+    }
+    request_quit(false, cx)
+}
+
+pub fn quit_with_backend(cx: &mut App) {
+    request_quit(true, cx)
+}
+
+fn request_quit(explicit_stop: bool, cx: &mut App) {
+    if QUITTING.with(|flag| flag.replace(true)) {
+        return;
+    }
+    let broker = crate::host::DesktopServices::global(cx)
+        .process
+        .broker
+        .clone();
+    let count = broker.running_turns();
+    let scope = if let Some(prepared) = BACKEND_QUIT.with(std::cell::Cell::take) {
+        Some(prepared)
+    } else if explicit_stop {
+        Some(QuitScope::UiAndBackend)
+    } else {
+        quit_scope(
+            &settings::BackendSettings::load().unwrap_or_default(),
+            count,
+        )
+    };
+    let prompt = if scope.is_none() {
+        use ui_core::i18n::TranslationKey as T;
+        let locale = crate::native_menu::current_locale();
+        let title = if count == 1 {
+            locale
+                .original_text(T::BackendQuitConfirmTitleOne)
+                .to_owned()
+        } else {
+            locale
+                .original_text(T::BackendQuitConfirmTitleMany)
+                .replace("{count}", &count.to_string())
+        };
+        let detail = locale.original_text(T::BackendQuitConfirmDescription);
+        // The answers keep the sheet's indices: 0 continues, 2 stops all.
+        let buttons = [
+            locale.original_text(T::BackendQuit),
+            locale.original_text(T::CancelButtonLabel),
+            locale.original_text(T::BackendQuitStopAll),
+        ];
+        cx.active_window()
+            .or_else(|| cx.windows().first().copied())
+            .and_then(|handle| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.prompt(gpui::PromptLevel::Info, &title, Some(detail), &buttons, cx)
+                    })
+                    .ok()
+            })
+    } else {
+        None
+    };
+    cx.spawn(async move |cx| {
+        let mut scope = scope.unwrap_or(QuitScope::Ui);
+        if let Some(prompt) = prompt {
+            match prompt.await {
+                Ok(0) => {}
+                Ok(2) => scope = QuitScope::UiAndBackend,
+                _ => {
+                    QUITTING.with(|flag| flag.set(false));
+                    return;
+                }
+            }
+        }
+        // Explicit stop must finish before GPUI's short quit timeout begins.
+        cx.update(flush_writes_for_quit).await;
+        if let Err(error) = broker.shutdown(scope).await {
+            tracing::warn!(%error,"backend shutdown failed");
+        }
+        cx.update(finish_quit);
+    })
+    .detach();
 }
 
 /// Write what every window still holds before the app exits: unsaved file
@@ -433,6 +787,10 @@ pub fn initial_tray_snapshot() -> crate::tray::TraySnapshot {
             })
             .unwrap_or(crate::tray::TrayStatus::Waiting);
         crate::tray::TraySnapshot {
+            running_turns: running_turns(),
+            sessions: MENU_BAR_SESSIONS.with(|sessions| sessions.borrow().clone()),
+            visible: MENU_BAR_VISIBLE.with(std::cell::Cell::get),
+            locale: crate::native_menu::current_locale(),
             task_count: records
                 .iter()
                 .map(|record| record.task_count)
@@ -853,6 +1211,62 @@ fn workspace_label(workspace_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_quit_only_prompts_while_turns_run_and_asking_is_chosen() {
+        let mut prefs = settings::BackendSettings::default();
+        assert_eq!(quit_scope(&prefs, 0), Some(QuitScope::Ui));
+        assert_eq!(quit_scope(&prefs, 2), None);
+        prefs.quit_behavior = settings::QuitBehavior::KeepRunning;
+        assert_eq!(quit_scope(&prefs, 2), Some(QuitScope::Ui));
+        prefs.quit_behavior = settings::QuitBehavior::StopAll;
+        assert_eq!(quit_scope(&prefs, 0), Some(QuitScope::UiAndBackend));
+        assert_eq!(quit_scope(&prefs, 2), Some(QuitScope::UiAndBackend));
+    }
+
+    fn sleeper() -> std::io::Result<std::process::Child> {
+        process::std_command("/bin/sleep").arg("30").spawn()
+    }
+
+    #[test]
+    fn the_sleep_hold_follows_running_turns_and_ends_at_once() {
+        let mut guard = SleepGuard::Released;
+        let spawned = std::cell::Cell::new(0);
+        let spawn = || {
+            spawned.set(spawned.get() + 1);
+            sleeper()
+        };
+        guard.hold(true, spawn);
+        assert!(guard.held());
+        // Held already: no second process.
+        guard.hold(true, spawn);
+        assert_eq!(spawned.get(), 1);
+        let SleepGuard::Held(child) = &guard else {
+            unreachable!()
+        };
+        let pid = child.id();
+        guard.hold(false, spawn);
+        assert!(!guard.held());
+        // The child is gone (reaped), not left running.
+        let alive = process::std_command("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(!alive);
+
+        // A hold that cannot start is not retried on every poll.
+        let failures = std::cell::Cell::new(0);
+        let fail = || {
+            failures.set(failures.get() + 1);
+            Err(std::io::Error::other("unavailable"))
+        };
+        guard.hold(true, fail);
+        guard.hold(true, fail);
+        assert_eq!(failures.get(), 1);
+        guard.hold(false, fail);
+        guard.hold(true, fail);
+        assert_eq!(failures.get(), 2);
+    }
 
     #[test]
     fn no_platform_shows_a_system_title_bar() {

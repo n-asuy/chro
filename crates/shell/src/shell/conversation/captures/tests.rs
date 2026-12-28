@@ -1,3 +1,4 @@
+use super::panel::Status;
 use super::*;
 use backend_protocol::{display_entries_from_log_document, RunId};
 use serde_json::{json, Value};
@@ -27,7 +28,12 @@ fn parses_cli_without_echoing_input_or_url_secrets() {
         cli("echo agent-browser-helper"),
     ]);
     let step = Step::parse(&entries[0]).unwrap();
-    assert_eq!(step.description(), "fill  @e7");
+    assert_eq!(
+        (step.action.as_str(), step.target.as_str()),
+        ("fill", "@e7")
+    );
+    assert_eq!(step.verb(), Verb::Type);
+    assert!(!format!("{step:?}").contains("confidential"));
     assert_eq!(step.identity(), "work :9333");
     assert_eq!(step.url, "https://example.org/billing");
     assert_eq!(step.image.as_deref(), Some("/tmp/billing.png"));
@@ -51,7 +57,7 @@ fn projects_mcp_images_coordinates_and_plain_data_urls() {
     ]);
     let step = Step::parse(&entries[0]).unwrap();
     assert_eq!(step.title, "Billing");
-    assert_eq!(step.description(), "click  Save");
+    assert_eq!((step.verb(), step.subject()), (Verb::Click, "Save"));
     assert_eq!(step.cursor, Some([140., 215.]));
     assert_eq!(step.bounds, Some([100., 200., 72., 34.]));
     assert_eq!(step.image.as_deref(), Some("data:image/png;base64,YWJj"));
@@ -165,4 +171,197 @@ fn a_trailing_query_keeps_the_last_capture_without_borrowing_from_a_previous_tur
     assert_eq!(j.card_frame(1).image.as_deref(), Some("/tmp/0.png"));
     assert_eq!(j.steps[1].count, 2);
     assert!(j.card_frame(2).image.is_none());
+}
+
+fn visit(url: &str, image: Option<&str>) -> Value {
+    let mut result = json!({"url": url});
+    if let Some(image) = image {
+        result["screenshot"] = json!(image);
+    }
+    tool("mcp:playwright:browser_navigate", Value::Null, result)
+}
+fn query() -> Value {
+    tool("browser", json!({"action":"get_url"}), json!({}))
+}
+fn user() -> Value {
+    json!({"type":"NORMALIZED_ENTRY","content":{"type":{"type":"user_message"}}})
+}
+
+#[test]
+fn sign_in_pages_wait_even_for_a_query_that_inherits_the_page() {
+    for url in [
+        "https://auth.example.com/v1/oidc/authorize",
+        "https://example.com/login",
+        "https://accounts.example.com/",
+        "https://example.com/oauth2/callback",
+    ] {
+        assert!(step::sign_in_page(url), "{url}");
+    }
+    for url in [
+        "https://admin.example.com/settings",
+        "https://author.example.com/",
+        "",
+    ] {
+        assert!(!step::sign_in_page(url), "{url}");
+    }
+    let mut j = Journal::default();
+    let mut entries = log(&[
+        visit(
+            "https://auth.example.com/authorize?state=secret",
+            Some("/tmp/a.png"),
+        ),
+        query(),
+    ]);
+    j.update(&mut entries, &[]);
+    assert!(j.steps.iter().all(|s| s.waiting));
+    assert_eq!(j.steps[1].page(), "auth.example.com/authorize");
+}
+
+#[test]
+fn a_sign_in_is_asked_taken_over_without_recording_then_resolved() {
+    let mut j = Journal::default();
+    let mut entries = log(&[visit(
+        "https://auth.example.com/authorize",
+        Some("/tmp/a.png"),
+    )]);
+    j.update(&mut entries, &[]);
+    let key = j.steps[0].key.clone();
+    assert_eq!(
+        j.presence(0, false, None),
+        Presence::SignIn {
+            request: key.clone()
+        }
+    );
+    j.set_manual(Some(key.clone()));
+    assert!(j.guard.paused);
+    assert_eq!(j.presence(0, false, None), Presence::Manual);
+    assert_eq!(j.status(0, false, None), Status::Manual);
+    // Nothing from the manual interval reaches the journal or the transcript.
+    let before = entries.as_ref().clone();
+    let mut manual = log(&[
+        visit("https://auth.example.com/authorize", Some("/tmp/a.png")),
+        visit(
+            "https://auth.example.com/password",
+            Some("/tmp/password.png"),
+        ),
+    ]);
+    j.update(&mut manual, &before);
+    assert_eq!(manual.len(), 1);
+    assert_eq!(j.steps.len(), 1);
+    j.set_manual(None);
+    assert!(!j.guard.paused);
+    assert_eq!(
+        j.presence(0, false, None),
+        Presence::SignedIn { manual: true }
+    );
+    // The agent continuing on the real page resolves the request for good;
+    // the replayed manual entry stays out.
+    let mut next = log(&[
+        visit("https://auth.example.com/authorize", Some("/tmp/a.png")),
+        visit(
+            "https://auth.example.com/password",
+            Some("/tmp/password.png"),
+        ),
+        user(),
+        visit("https://admin.example.com/settings", Some("/tmp/b.png")),
+    ]);
+    j.update(&mut next, &[]);
+    assert_eq!(next.len(), 3);
+    assert_eq!(j.steps.len(), 2);
+    assert_eq!(
+        j.presence(0, false, None),
+        Presence::SignedIn { manual: true }
+    );
+    assert_eq!(j.presence(1, true, None), Presence::Live);
+    assert_eq!(j.presence(1, false, None), Presence::Finished);
+}
+
+#[test]
+fn a_pending_sign_in_approval_asks_on_the_latest_card_only_once() {
+    let mut j = Journal::default();
+    let mut entries = log(&[capture(1), capture(2)]);
+    j.update(&mut entries, &[]);
+    let ask = Presence::SignIn {
+        request: "approval-1".into(),
+    };
+    assert_eq!(j.presence(1, true, Some("approval-1")), ask);
+    j.set_manual(Some("approval-1".into()));
+    j.set_manual(None);
+    assert_eq!(
+        j.presence(1, true, Some("approval-1")),
+        Presence::SignedIn { manual: true }
+    );
+    assert_eq!(
+        j.presence(1, true, Some("approval-2")),
+        Presence::SignIn {
+            request: "approval-2".into()
+        }
+    );
+}
+
+#[test]
+fn the_conversation_never_repeats_a_screen_the_right_pane_shows() {
+    use {Preview::*, Shape::*};
+    let live = Presence::Live;
+    assert_eq!(live.shape(false, true), Card(Frame));
+    assert_eq!(live.shape(true, true), Card(Side));
+    assert_eq!(live.shape(false, false), Line);
+    assert_eq!(Presence::Finished.shape(false, true), Pill);
+    assert_eq!(Presence::Finished.shape(true, true), Pill);
+    assert_eq!(Presence::Finished.shape(false, false), Line);
+    let ask = Presence::SignIn {
+        request: "r".into(),
+    };
+    assert_eq!(ask.shape(false, true), Card(Frame));
+    assert_eq!(ask.shape(true, true), Card(Side));
+    assert_eq!(ask.shape(false, false), Card(Hidden));
+    assert_eq!(Presence::Manual.shape(false, true), Note);
+    assert_eq!(
+        Presence::SignedIn { manual: false }.shape(true, true),
+        Resolved
+    );
+}
+
+#[test]
+fn a_finished_turn_counts_its_pages_and_keeps_its_last_screen() {
+    let mut j = Journal::default();
+    let mut entries = log(&[
+        visit("https://old.example.com/", Some("/tmp/0.png")),
+        user(),
+        visit("https://admin.example.com/", Some("/tmp/1.png")),
+        visit(
+            "https://admin.example.com/settings/reception",
+            Some("/tmp/2.png"),
+        ),
+        query(),
+    ]);
+    j.update(&mut entries, &[]);
+    assert_eq!(j.pages(3), ("admin.example.com", 2));
+    assert_eq!(j.pages(0), ("old.example.com", 1));
+    assert_eq!(j.card_frame(3).image.as_deref(), Some("/tmp/2.png"));
+    assert_eq!(j.status(3, true, None), Status::Live);
+    assert_eq!(j.status(3, false, None), Status::Done);
+    assert_eq!(j.status(1, false, None), Status::Past);
+}
+
+#[test]
+fn verbs_read_as_human_steps() {
+    for (action, verb) in [
+        ("open", Verb::Open),
+        ("navigate", Verb::Open),
+        ("take_screenshot", Verb::Capture),
+        ("click", Verb::Click),
+        ("fill", Verb::Type),
+        ("get_title", Verb::Read),
+        ("snapshot", Verb::Read),
+        ("scroll", Verb::Scroll),
+        ("wait_for", Verb::Wait),
+        ("resize", Verb::Other),
+    ] {
+        let step = Step {
+            action: action.into(),
+            ..Default::default()
+        };
+        assert_eq!(step.verb(), verb, "{action}");
+    }
 }

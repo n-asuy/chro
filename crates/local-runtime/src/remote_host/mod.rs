@@ -1,5 +1,5 @@
 //! Remote hosts: machines whose agent this computer drives over that agent's
-//! HTTP API, as a third place a session can run beside this computer and
+//! HTTP API or SSH, as a third place a session can run beside this computer and
 //! Cloud.
 //!
 //! The registry is a JSON file of non-secret records (`remote-hosts.json`,
@@ -10,6 +10,7 @@
 //! probe each time it is asked for, never stored.
 
 pub mod hermes_api;
+pub mod ssh;
 
 use std::{
     path::{Path, PathBuf},
@@ -20,7 +21,8 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use server_contract::{
-    RemoteHost, RemoteHostId, RemoteHostProtocol, RemoteHostStatus, UpdateRemoteHost,
+    RemoteHost, RemoteHostDetails, RemoteHostId, RemoteHostProbe, RemoteHostProtocol,
+    RemoteHostStatus, SshOptions, UpdateRemoteHost, UpdateRemoteHostRequest,
 };
 use uuid::Uuid;
 
@@ -40,6 +42,8 @@ pub struct RemoteHostRecord {
     #[serde(default)]
     pub protocol: RemoteHostProtocol,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshOptions>,
 }
 
 impl RemoteHostRecord {
@@ -225,17 +229,158 @@ impl RemoteHosts {
         HermesApi::new(base_url, key, self.timing.stale_stream)
     }
 
-    /// A connection to the host with its saved key.
-    pub async fn connect(&self, host: &RemoteHostRecord) -> Result<HermesApi> {
-        self.api(&host.base_url, &self.key(host.id).await?)
+    fn ssh(&self, host: &RemoteHostRecord) -> Result<ssh::Ssh> {
+        ssh::Ssh::new(
+            &host.base_url,
+            host.ssh.clone().unwrap_or_default(),
+            self.path
+                .with_file_name("ssh-sessions")
+                .join(host.id.to_string()),
+        )
     }
 
-    /// Probes the host. A host without a saved key needs one.
-    pub async fn status(&self, host: &RemoteHostRecord) -> RemoteHostStatus {
-        match self.connect(host).await {
-            Ok(api) => api.probe().await,
-            Err(_) => RemoteHostStatus::NeedsAuth,
+    pub async fn connect(&self, host: &RemoteHostRecord) -> Result<HermesApi> {
+        match host.protocol {
+            RemoteHostProtocol::Ssh => Ok(HermesApi::Ssh(self.ssh(host)?)),
+            RemoteHostProtocol::HermesApi => self.api(&host.base_url, &self.key(host.id).await?),
         }
+    }
+
+    pub async fn probe(&self, host: &RemoteHostRecord) -> RemoteHostProbe {
+        let status = match self.connect(host).await {
+            Ok(HermesApi::Ssh(ssh)) => return ssh.probe().await,
+            Ok(api) => api.probe().await,
+            Err(_) if host.protocol == RemoteHostProtocol::Ssh => RemoteHostStatus::Offline,
+            Err(_) => RemoteHostStatus::NeedsAuth,
+        };
+        RemoteHostProbe {
+            status,
+            environment: None,
+        }
+    }
+
+    pub async fn status(&self, host: &RemoteHostRecord) -> RemoteHostStatus {
+        self.probe(host).await.status
+    }
+
+    pub async fn details(&self, host: &RemoteHostRecord) -> RemoteHostDetails {
+        let probe = self.probe(host).await;
+        RemoteHostDetails {
+            host: host.with_status(probe.status),
+            ssh: host.ssh.clone(),
+            environment: probe.environment,
+        }
+    }
+
+    pub async fn add_ssh(
+        &self,
+        name: &str,
+        address: &str,
+        options: SshOptions,
+    ) -> Result<RemoteHostDetails> {
+        let host = RemoteHostRecord {
+            id: RemoteHostId::from_uuid(Uuid::new_v4()),
+            name: valid_name(name)?,
+            base_url: address.trim().to_string(),
+            protocol: RemoteHostProtocol::Ssh,
+            enabled: true,
+            ssh: Some(options),
+        };
+        self.save_ssh(host, None).await
+    }
+
+    async fn save_ssh(
+        &self,
+        next: RemoteHostRecord,
+        previous: Option<&RemoteHostRecord>,
+    ) -> Result<RemoteHostDetails> {
+        let probe = self.ssh(&next)?.probe().await;
+        if previous.is_none_or(|old| old.base_url != next.base_url || old.ssh != next.ssh) {
+            match probe.status {
+                RemoteHostStatus::Connected => (),
+                RemoteHostStatus::NeedsAuth => {
+                    bail!("SSH authentication or host key verification failed")
+                }
+                _ => bail!("SSH could not reach the host or open the working directory"),
+            }
+        }
+        self.modify(|file| {
+            if file
+                .hosts
+                .iter()
+                .any(|h| h.id != next.id && h.name.eq_ignore_ascii_case(&next.name))
+            {
+                bail!("Another remote host is already named {}", next.name);
+            }
+            if let Some(old) = previous {
+                *file
+                    .hosts
+                    .iter_mut()
+                    .find(|h| **h == *old)
+                    .context("Remote host changed during probe")? = next.clone();
+            } else {
+                file.hosts.push(next.clone());
+            }
+            Ok(())
+        })?;
+        Ok(RemoteHostDetails {
+            host: next.with_status(probe.status),
+            ssh: next.ssh,
+            environment: probe.environment,
+        })
+    }
+
+    pub async fn update_details(
+        &self,
+        id: RemoteHostId,
+        request: UpdateRemoteHostRequest,
+    ) -> Result<RemoteHostDetails> {
+        let current = self.get(id)?.context("No such remote host")?;
+        if request
+            .protocol
+            .is_some_and(|protocol| protocol != current.protocol)
+        {
+            bail!("A host's protocol cannot be changed");
+        }
+        let update = request.host;
+        if current.protocol == RemoteHostProtocol::HermesApi {
+            if request.agent.is_some()
+                || request.remote_dir.is_some()
+                || request.identity_file.is_some()
+            {
+                bail!("SSH settings require an SSH host");
+            }
+            let host = self.update_http(current, update).await?;
+            return Ok(RemoteHostDetails {
+                host,
+                ssh: None,
+                environment: None,
+            });
+        }
+        if update.key.is_some() {
+            bail!("SSH hosts do not use an API key");
+        }
+        let mut next = current.clone();
+        if let Some(name) = update.name {
+            next.name = valid_name(&name)?;
+        }
+        if let Some(url) = update.base_url {
+            next.base_url = url.trim().to_string();
+        }
+        if let Some(enabled) = update.enabled {
+            next.enabled = enabled;
+        }
+        let options = next.ssh.get_or_insert_default();
+        if let Some(agent) = request.agent {
+            options.agent = agent;
+        }
+        if let Some(path) = request.remote_dir {
+            options.remote_dir = Some(path).filter(|s| !s.is_empty());
+        }
+        if let Some(path) = request.identity_file {
+            options.identity_file = Some(path).filter(|s| !s.is_empty());
+        }
+        self.save_ssh(next, Some(&current)).await
     }
 
     /// Every host with its status, probed concurrently.
@@ -262,6 +407,7 @@ impl RemoteHosts {
             base_url,
             protocol: RemoteHostProtocol::HermesApi,
             enabled: true,
+            ssh: None,
         };
         self.save_key(host.id, key).await?;
         let saved = self.modify(|file| {
@@ -278,7 +424,24 @@ impl RemoteHosts {
     /// Changes the fields present in `update`. A new address or key is probed
     /// before it is saved.
     pub async fn update(&self, id: RemoteHostId, update: UpdateRemoteHost) -> Result<RemoteHost> {
-        let current = self.get(id)?.context("No such remote host")?;
+        Ok(self
+            .update_details(
+                id,
+                UpdateRemoteHostRequest {
+                    host: update,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .host)
+    }
+
+    async fn update_http(
+        &self,
+        current: RemoteHostRecord,
+        update: UpdateRemoteHost,
+    ) -> Result<RemoteHost> {
+        let id = current.id;
         let mut next = current.clone();
         if let Some(name) = update.name.as_deref() {
             next.name = valid_name(name)?;
@@ -319,15 +482,18 @@ impl RemoteHosts {
 
     /// Removes the host and its key.
     pub async fn remove(&self, id: RemoteHostId) -> Result<()> {
-        self.modify(|file| {
-            let before = file.hosts.len();
-            file.hosts.retain(|host| host.id != id);
-            if file.hosts.len() == before {
-                bail!("No such remote host");
-            }
-            Ok(())
+        let removed = self.modify(|file| {
+            let index = file
+                .hosts
+                .iter()
+                .position(|h| h.id == id)
+                .context("No such remote host")?;
+            Ok(file.hosts.remove(index))
         })?;
-        self.delete_key(id).await
+        if removed.protocol == RemoteHostProtocol::HermesApi {
+            self.delete_key(id).await?;
+        }
+        Ok(())
     }
 
     fn ensure_unique_name(&self, name: &str, except: Option<RemoteHostId>) -> Result<()> {
