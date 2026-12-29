@@ -101,6 +101,18 @@ pub(crate) async fn respond(
     let responded_by = match caller {
         Caller::User | Caller::Device { .. } => ApprovalActor::User,
         Caller::Agent { task_id, .. } => {
+            if state
+                .runtime()
+                .approvals()
+                .request(&id)
+                .await?
+                .is_some_and(|r| !r.rule_matches.is_empty())
+            {
+                return Err(V1Error::new(
+                    ErrorCode::SelfResponseForbidden,
+                    "plugin approvals require a human response",
+                ));
+            }
             if approval_session(&state, &id).await? == Some(task_id) {
                 return Err(V1Error::new(
                     ErrorCode::SelfResponseForbidden,

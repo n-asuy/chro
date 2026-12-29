@@ -432,6 +432,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     }
     let closing = tokio_util::sync::CancellationToken::new();
     let deadline = closing.clone();
+    let previews = state.previews.clone();
     let shutdown = async move {
         tokio::select! {
             _ = state.wait_for_drain() => info!("backend idle, shutting down"),
@@ -457,6 +458,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
             Ok(())
         }
     };
+    previews.shutdown();
     identity.retire();
     runtime.db().pool().close().await;
     served?;

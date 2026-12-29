@@ -249,9 +249,10 @@ fn send(
     cx.spawn(async move |cx| {
         let result = task.await;
         let _ = handle.update(cx, |_, window, cx| match result {
-            Ok(session) => {
+            Ok((session, runtime)) => {
+                crate::screens::session::remember_start(&session.id, runtime, cx);
                 workspace
-                    .update(cx, |w, cx| w.note_opened(&session.id, cx))
+                    .update(cx, |w, cx| w.session_started(&session.id, cx))
                     .ok();
                 let routes = if store::screens(&workspace, window, cx).session {
                     vec![Route::Session { id: session.id }]

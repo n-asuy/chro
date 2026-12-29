@@ -1,3 +1,4 @@
+pub use db::plugins::RuleMatch;
 mod service;
 mod types;
 

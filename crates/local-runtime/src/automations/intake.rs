@@ -72,7 +72,11 @@ pub(super) fn validate(settings: &AutomationSettings) -> Result<(), RuntimeError
             key_id,
             payload_pointer,
         } => present(key_id) && (payload_pointer.is_empty() || payload_pointer.starts_with('/')),
-        _ => false,
+        trigger => trigger.as_plugin().is_some_and(|p| {
+            p.plugin.split_once('.').is_some_and(|(source, id)| {
+                matches!(source, "local" | "repo") && db::plugins::manifest::valid_id(id)
+            }) && p.event.as_deref().is_none_or(present)
+        }),
     };
     if !valid {
         return Err(invalid("invalid automation trigger or safety policy"));
@@ -251,6 +255,62 @@ impl AutomationService<'_> {
                 id: delivery_id,
                 author,
                 channel: key.into(),
+                thread: None,
+                reply_only: false,
+                data,
+            },
+        )
+        .await
+    }
+
+    pub async fn plugin_project(&self, id: Uuid) -> Result<Uuid, RuntimeError> {
+        Ok(self.get(id).await?.project_id)
+    }
+    pub async fn verified_plugin(
+        &self,
+        id: Uuid,
+        expected: &Trigger,
+        hook: &server_contract::plugins::Webhook,
+        digest: String,
+        body: Value,
+    ) -> Result<AutomationRun, RuntimeError> {
+        let a = self.get(id).await?;
+        let settings = self.settings(id).await?;
+        let selected = settings
+            .trigger
+            .as_plugin()
+            .filter(|_| settings.trigger == *expected)
+            .ok_or_else(|| invalid("connector changed"))?;
+        let event = body
+            .pointer(&hook.event)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("event missing"))?;
+        if !hook.accept.iter().any(|a| a == event)
+            || selected.event.as_deref().is_some_and(|s| s != event)
+        {
+            return Err(invalid("event not accepted"));
+        }
+        let mut data = json!({});
+        let mut size = 0;
+        for (name, pointer) in &hook.vars {
+            let value = body.pointer(pointer).unwrap_or(&Value::Null);
+            size += value.to_string().len();
+            if size > 128 * 1024 {
+                return Err(invalid("plugin data too large"));
+            }
+            let mut target = &mut data;
+            for key in name.split('.') {
+                target = &mut target[key];
+            }
+            *target = value.clone();
+        }
+        self.receive(
+            &a,
+            settings,
+            Delivery {
+                id: digest,
+                author: selected.plugin,
+                channel: event.into(),
                 thread: None,
                 reply_only: false,
                 data,

@@ -10,6 +10,7 @@
 //!
 //! Design doc: `docs/20260719_chro-orig-rust-port-plan.md` (P0).
 
+pub use server_contract::{plugins, PluginTrigger, RuleMatch};
 pub mod app_events;
 pub mod auth;
 pub mod client;

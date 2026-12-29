@@ -1,13 +1,17 @@
 //! The Sessions tab, from the desktop's left panel (`crates/shell/src/shell/sidebar.rs`,
-//! `crates/shell/src/shell/render/mod.rs`): title bar tools, `New chat`, and
-//! the `Pinned` + `Projects` / `Chats` (or `Sessions`) bands with view
-//! customization. The left panel's Search, Inbox and Automations are tabs here.
+//! `crates/shell/src/shell/render/mod.rs`): title bar tools, the `Pinned` +
+//! `Projects` / `Chats` (or `Sessions`) bands with view customization, and
+//! `New chat` floating over the tab bar with the project it starts in. The
+//! left panel's Search, Inbox and Automations are tabs here.
 use super::layout::{
     preview, recent_time, Badge, DelegationTail, ProjectGroup, RunState, SessionGroup,
     SessionListLayout, SessionListRow, Subline,
 };
 use super::search::{self, Row, Scope};
-use super::sheets::{ArchiveSheet, CustomizeSheet, OpenProjectSheet, ProjectMenu, SessionRowMenu};
+use super::sheets::{
+    ArchiveSheet, CustomizeSheet, NewChatProjectSheet, OpenProjectSheet, ProjectMenu,
+    SessionRowMenu,
+};
 use super::store::{self, Workspace};
 use crate::screens::automations::future_relative_time;
 use crate::screens::connecting::connecting_bar;
@@ -42,6 +46,13 @@ const EMPTY_LIST: TextStyle = TextStyle::new(14.5);
 
 /// How far a nested session's row moves in, room for the line's elbow.
 const NEST_INDENT: f32 = 40.;
+
+/// The space between the tab bar and the floating New chat button.
+const NEW_CHAT_GAP: f32 = 12.;
+/// What the floating New chat leaves free under the list's last row: the
+/// button, the space around it and a margin.
+const NEW_CHAT_HEIGHT: f32 = 46.;
+const NEW_CHAT_CLEARANCE: f32 = NEW_CHAT_HEIGHT + NEW_CHAT_GAP + 24.;
 
 type Anchors = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
@@ -215,16 +226,11 @@ impl SessionListScreen {
         sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
     }
 
-    /// Top title bar: version chip, Agent status, Feedback and Settings, at the trailing edge.
+    /// Top title bar: Agent status and Settings, at the trailing edge. The
+    /// release notes and feedback open from Settings.
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::screens::system::{
-            open_agent_status, open_feedback, open_release_notes, open_settings, version_chip_label,
-        };
-        let p = cx.palette().clone();
-        let (system, navigator) = {
-            let workspace = self.workspace.read(cx);
-            (workspace.system.clone(), workspace.navigator())
-        };
+        use crate::screens::system::{open_agent_status, open_settings};
+        let system = self.workspace.read(cx).system.clone();
         let bar = div()
             .flex()
             .flex_row()
@@ -235,70 +241,108 @@ impl SessionListScreen {
         let Some(system) = system else {
             return bar;
         };
-        let (status, feedback, settings) = (system.clone(), system.clone(), system);
-        bar.when_some(navigator, |bar, navigator| {
-            bar.child(
-                div()
-                    .id("version-chip")
-                    .h(px(32.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .text_style(TextStyle::new(12.5).weight(500.))
-                    .text_color(p.t300)
-                    .active(|s| s.bg(p.pressed))
-                    .child(version_chip_label())
-                    .on_click(move |_, window, cx| open_release_notes(&navigator, window, cx)),
-            )
-        })
-        .child(tool_button(
-            "agent-status",
-            "terminal",
-            18.,
-            cx,
-            move |_, _, cx| open_agent_status(&status, cx),
-        ))
-        .child(tool_button(
-            "feedback",
-            "message-square",
-            18.,
-            cx,
-            move |_, _, cx| open_feedback(&feedback, cx),
-        ))
-        .child(tool_button(
-            "settings",
-            "settings",
-            18.,
-            cx,
-            move |_, window, cx| open_settings(&settings, None, window, cx),
-        ))
+        let (status, settings) = (system.clone(), system);
+        bar.child(
+            div()
+                .debug_selector(|| "title-agent-status".into())
+                .child(tool_button(
+                    "agent-status",
+                    "terminal",
+                    18.,
+                    cx,
+                    move |_, _, cx| open_agent_status(&status, cx),
+                )),
+        )
+        .child(
+            div()
+                .debug_selector(|| "title-settings".into())
+                .child(tool_button(
+                    "settings",
+                    "settings",
+                    18.,
+                    cx,
+                    move |_, window, cx| open_settings(&settings, None, window, cx),
+                )),
+        )
     }
 
-    /// `New chat`, above the bands. Inbox, Automations and Search are tabs.
-    fn new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `New chat` over the tab bar, in reach wherever the list is scrolled:
+    /// the project it starts in, then the button.
+    fn new_chat_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        let workspace = self.workspace.clone();
-        div().pt(px(2.)).pb(px(4.)).child(
-            nav_row(
-                "new-chat",
-                glyphs::glyph("brand/navigation-down.svg", 17., p.t300).into_any_element(),
-                "New chat",
-                &p,
-            )
-            .on_click(move |_, window, cx| {
-                let target = workspace.downgrade();
-                workspace.update(cx, |w, cx| {
-                    w.open_scratch_chat(
-                        move |project_id, window, cx| {
-                            store::push(&target, Route::NewSession { project_id }, window, cx);
-                        },
-                        window,
-                        cx,
-                    )
-                })
-            }),
+        let project = self
+            .workspace
+            .read(cx)
+            .new_chat_project()
+            .map_or_else(|| "No project".to_owned(), |project| project.name.clone());
+        let chip = crate::ui::elevation::glass(
+            div()
+                .id("new-chat-project")
+                .debug_selector(|| "new-chat-project".into())
+                .h(px(40.))
+                .max_w(px(168.))
+                .px(px(12.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .rounded_full(),
+            cx,
         )
+        // A tap on the floating controls is theirs, not the row's under them.
+        .block_mouse_except_scroll()
+        .active(|s| s.opacity(0.7))
+        .child(icon("folder", 15., p.t300))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_style(TextStyle::new(14.).weight(500.))
+                .text_color(p.fg)
+                .child(project),
+        )
+        .child(icon("chevron-down", 13., p.t400))
+        .on_click(cx.listener(|this, _, _, cx| {
+            let view = NewChatProjectSheet::view(this.workspace.downgrade(), cx);
+            this.present(view, false, cx);
+        }));
+        let button = div()
+            .id("new-chat")
+            .debug_selector(|| "new-chat".into())
+            .h(px(NEW_CHAT_HEIGHT))
+            .px(px(18.))
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .rounded_full()
+            .bg(p.primary)
+            .shadow(crate::ui::elevation::floating_shadow(cx))
+            .text_style(TextStyle::new(15.).weight(600.))
+            .text_color(p.primary_foreground)
+            .whitespace_nowrap()
+            .block_mouse_except_scroll()
+            .active(|s| s.opacity(0.8))
+            .child(icon("plus", 17., p.primary_foreground))
+            .child("New chat")
+            .on_click(cx.listener(|this, _, window, cx| {
+                store::start_new_chat(&this.workspace, window, cx);
+            }));
+        div()
+            .absolute()
+            .left(px(16.))
+            .right(px(16.))
+            .bottom(covered_bottom(&window.insets()) + px(NEW_CHAT_GAP))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .child(chip)
+            .child(button)
     }
 
     fn sections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1383,8 +1427,12 @@ impl Render for SessionListScreen {
         } else {
             connecting_bar(cx).into_any_element()
         };
+        // The keyboard is up for the search field: New chat waits below it.
+        let typing = window.insets().ime.bottom > Pixels::ZERO;
+        let floats_new_chat = !typing;
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1409,20 +1457,36 @@ impl Render for SessionListScreen {
                         }
                     })
                     .px(px(8.))
-                    .when(self.pattern.is_some(), |d| {
-                        d.mb(covered_bottom(&window.insets()))
-                    })
-                    .when(self.pattern.is_none(), |d| {
-                        d.pb(covered_bottom(&window.insets()) + px(24.))
+                    .when(typing, |d| d.mb(covered_bottom(&window.insets())))
+                    .when(floats_new_chat, |d| {
+                        d.pb(covered_bottom(&window.insets()) + px(NEW_CHAT_CLEARANCE))
                     })
                     .child(if let Some(pattern) = &self.pattern {
                         self.filtered(pattern, cx)
                     } else {
-                        div()
-                            .child(self.new_chat(cx))
-                            .child(self.sections(window, cx))
+                        div().pt(px(2.)).child(self.sections(window, cx))
                     }),
             )
+            .when(floats_new_chat, |screen| {
+                // Fade the scrolling text before it reaches the translucent
+                // project chip. Swipes still scroll the list underneath.
+                let covered = covered_bottom(&window.insets()) + px(NEW_CHAT_GAP + NEW_CHAT_HEIGHT);
+                screen
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .bg(crate::ui::elevation::page_fade(0., 1., cx)),
+                            )
+                            .child(div().h(covered).bg(p.bg).block_mouse_except_scroll()),
+                    )
+                    .child(self.new_chat_bar(window, cx))
+            })
     }
 }
 
@@ -1436,39 +1500,6 @@ pub fn page_title(title: &'static str, cx: &App) -> impl IntoElement {
         .text_style(TextStyle::new(32.).weight(700.))
         .text_color(cx.palette().fg)
         .child(title)
-}
-
-fn nav_row(
-    id: &'static str,
-    leading: AnyElement,
-    title: &'static str,
-    p: &Palette,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(11.))
-        .min_h(px(42.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .active(|s| s.bg(p.pressed))
-        .child(
-            div()
-                .w(px(20.))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(leading),
-        )
-        .child(
-            div()
-                .flex_1()
-                .text_style(TextStyle::new(15.5))
-                .text_color(p.t200)
-                .child(title),
-        )
 }
 
 /// `.ib` at a given glyph size: 44×44 in tertiary text.
@@ -1601,4 +1632,191 @@ fn connector_color() -> Hsla {
     let mut color: Hsla = rgb(0x0C6CBE).into();
     color.a = 0.6;
     color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::sessions::layout::tests::session;
+    use crate::services::projects::ProjectSummary;
+    use crate::services::Client;
+    use crate::shell::{Sheets, Shell, Toasts};
+    use gpui::{size, TestAppContext};
+    use mobile_link::client::testing::FakeDesk;
+    use std::sync::Arc;
+
+    fn projects() -> Vec<ProjectSummary> {
+        ["app", "web", "docs"]
+            .into_iter()
+            .map(|name| ProjectSummary {
+                id: name.into(),
+                name: name.into(),
+                path: format!("/acme/{name}"),
+                is_git_repository: true,
+                badge_color: None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn new_chat_floats_over_the_tab_bar_wherever_the_list_is_scrolled(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, false, cx);
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let _entered = runtime.enter();
+        let desk = FakeDesk::new();
+        let link = desk.link(&desk.offer().device_token);
+        link.start();
+        let client = Client::new(link, runtime.handle().clone());
+        let sessions = projects()
+            .iter()
+            .flat_map(|project| {
+                (0..8).map(|i| session(&format!("{}-{i}", project.id), &project.id, "Review", i))
+            })
+            .collect();
+        let (list, cx) = cx.add_window_view(move |_, cx| {
+            let shell = Shell {
+                sheets: cx.new(|_| Sheets::new(None)),
+                toasts: cx.new(|_| Toasts::default()),
+            };
+            let defaults = Arc::new(crate::store::MemoryDefaults::default());
+            let (system, _) =
+                crate::screens::system::SystemContext::new(client.clone(), shell.clone(), defaults);
+            let workspace = cx.new(|cx| {
+                let mut w = Workspace::new(client.clone(), shell.clone(), cx);
+                w.install_list_fixture(projects(), sessions);
+                w.system = Some(system);
+                w
+            });
+            SessionListScreen::new(workspace, cx)
+        });
+        cx.simulate_resize(size(px(402.), px(874.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        // The title bar's tools are drawn once the desktop answers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !list.read_with(cx, |list, cx| {
+            list.workspace.read(cx).connection.read(cx).is_connected()
+        }) {
+            assert!(std::time::Instant::now() < deadline, "the desk connects");
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        draw(cx);
+
+        // The title bar keeps Agent status and Settings only, at its end.
+        let status = cx.debug_bounds("title-agent-status").unwrap();
+        let settings = cx.debug_bounds("title-settings").unwrap();
+        assert_eq!(settings.left(), status.right());
+        assert_eq!(settings.right(), px(402. - 6.));
+
+        let button = cx.debug_bounds("new-chat").expect("New chat floats");
+        let chip = cx.debug_bounds("new-chat-project").expect("its project");
+        let insets = cx.update(|window, _| window.insets());
+        assert_eq!(
+            button.bottom(),
+            px(874.) - covered_bottom(&insets) - px(NEW_CHAT_GAP)
+        );
+        assert_eq!(button.right(), px(402. - 16.));
+        assert!(chip.right() <= button.left(), "the project comes first");
+        assert_eq!(chip.center().y, button.center().y);
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(200.), px(420.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(
+            cx.debug_bounds("new-chat"),
+            Some(button),
+            "it stays put as the list scrolls"
+        );
+
+        // At the end of the list, the last row clears the button.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(200.), px(420.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        let rows: Vec<&'static str> = projects()
+            .iter()
+            .flat_map(|project| (0..8).map(move |i| format!("session-{}-{i}", project.id)))
+            .map(|name| &*Box::leak(name.into_boxed_str()))
+            .collect();
+        let last = rows
+            .iter()
+            .filter_map(|name| cx.debug_bounds(name))
+            .map(|row| row.bottom())
+            .max()
+            .expect("rows are drawn");
+        assert!(last <= button.top(), "{last:?} clears {button:?}");
+
+        // Back at the top, a tap on the project chip opens its sheet, not the
+        // row under it.
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(200.), px(420.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(40_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(cx.debug_bounds("new-chat-project"), Some(chip));
+        assert_eq!(cx.debug_bounds("new-chat"), Some(button));
+        assert!(
+            rows.iter()
+                .filter_map(|name| cx.debug_bounds(name))
+                .any(|row| row.contains(&chip.center()) && row.contains(&button.center())),
+            "both floating controls have a session underneath"
+        );
+        // With a project selected the button routes directly to NewSession.
+        // This fixture has no navigator, so only a stray row tap could focus a session.
+        list.update(cx, |list, cx| {
+            list.workspace
+                .update(cx, |w, cx| w.set_new_chat_project(Some("web".into()), cx));
+        });
+        draw(cx);
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        list.update(cx, |list, cx| {
+            list.workspace.update(cx, |w, cx| {
+                assert_eq!(w.focused_session_id, None, "New chat shields the row");
+                w.set_new_chat_project(None, cx);
+            });
+        });
+        draw(cx);
+        cx.simulate_click(chip.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        list.read_with(cx, |list, cx| {
+            let workspace = list.workspace.read(cx);
+            assert!(workspace.shell.sheets.read(cx).is_presented());
+            assert_eq!(workspace.focused_session_id, None, "no session opens");
+        });
+
+        // The project chip picks where the chat starts.
+        list.update(cx, |list, cx| {
+            list.workspace.update(cx, |w, cx| {
+                assert!(
+                    w.new_chat_project().is_none(),
+                    "a chat outside projects first"
+                );
+                w.set_new_chat_project(Some("web".into()), cx);
+                assert_eq!(w.new_chat_project().map(|p| p.name.as_str()), Some("web"));
+                w.set_new_chat_project(Some("gone".into()), cx);
+                assert!(
+                    w.new_chat_project().is_none(),
+                    "a closed project is not offered"
+                );
+            })
+        });
+    }
 }

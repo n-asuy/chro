@@ -231,6 +231,7 @@ routes! {
     // System.
     SCREEN_FRAME = Get "/rpc/screen-frame";
     LOCALHOST_PREVIEW = Get "/rpc/localhost-preview";
+    LOCALHOST_PREVIEW_ACTION = Post "/rpc/localhost-preview";
     CLI_STATUS = Get "/rpc/cli-status";
     FLAGS_REGISTRY = Get "/rpc/flags/registry";
 }

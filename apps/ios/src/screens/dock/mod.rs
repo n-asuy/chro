@@ -6,6 +6,7 @@
 //! other screens open the dock with `present`.
 mod localhost;
 mod memory;
+mod remote_browser;
 pub(crate) mod screen;
 
 pub use memory::{DockMemory, PendingDelete, SearchState, TreeView};
@@ -26,8 +27,8 @@ use crate::ui::menu::MenuChoice;
 use crate::ui::segmented::{segmented, Segment};
 use crate::ui::{self, elevation::glass, icon};
 use gpui::{
-    div, prelude::*, px, AnyView, App, Context, Entity, IntoElement, SharedString, WeakEntity,
-    Window,
+    div, prelude::*, px, AnyView, App, Context, Entity, EntityId, IntoElement, SharedString,
+    WeakEntity, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -75,15 +76,17 @@ impl Panels {
         *self.navigator.borrow_mut() = Some(navigator);
     }
 
-    /// Closes any sheet and pushes `route`.
-    pub fn open(&self, route: PanelRoute, window: &mut Window, cx: &mut App) {
-        self.dismiss(cx);
-        if let Some(navigator) = self
-            .navigator
+    fn navigator(&self) -> Option<Entity<Navigator>> {
+        self.navigator
             .borrow()
             .as_ref()
             .and_then(WeakEntity::upgrade)
-        {
+    }
+
+    /// Closes any sheet and pushes `route`.
+    pub fn open(&self, route: PanelRoute, window: &mut Window, cx: &mut App) {
+        self.dismiss(cx);
+        if let Some(navigator) = self.navigator() {
             navigator.update(cx, |navigator, cx| {
                 navigator.push(Route::Panel(route), window, cx)
             });
@@ -92,26 +95,42 @@ impl Panels {
 
     /// Whether `route` has a screen, so a control that opens it may be offered.
     pub fn can_open(&self, route: PanelRoute, window: &mut Window, cx: &mut App) -> bool {
-        let navigator = self
-            .navigator
-            .borrow()
-            .as_ref()
-            .and_then(WeakEntity::upgrade);
-        navigator
+        self.navigator()
             .is_some_and(|n| n.update(cx, |n, cx| n.can_open(&Route::Panel(route), window, cx)))
     }
 
     /// Swaps the top screen for `route` (a renamed file reopens in place).
     pub fn replace_top(&self, route: PanelRoute, window: &mut Window, cx: &mut App) {
-        if let Some(navigator) = self
-            .navigator
-            .borrow()
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-        {
+        if let Some(navigator) = self.navigator() {
             navigator.update(cx, |navigator, cx| {
                 navigator.replace_top(Route::Panel(route), window, cx)
             });
+        }
+    }
+
+    /// Whether `view` is the top screen with no sheet over it.
+    pub(crate) fn shows(&self, view: EntityId, cx: &App) -> bool {
+        self.navigator().is_some_and(|navigator| {
+            navigator
+                .read(cx)
+                .top_view()
+                .is_some_and(|top| top.entity_id() == view)
+        }) && !self.shell.sheets.read(cx).is_presented()
+    }
+
+    /// Runs `changed` on a screen whenever a screen is pushed or popped or a
+    /// sheet comes or goes, so it can stop work the moment it is covered.
+    pub(crate) fn observe_cover<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+        changed: impl Fn(&mut V, &mut Context<V>) + Clone + 'static,
+    ) {
+        let on_sheets = changed.clone();
+        cx.observe(&self.shell.sheets, move |view, _, cx| on_sheets(view, cx))
+            .detach();
+        if let Some(navigator) = self.navigator() {
+            cx.observe(&navigator, move |view, _, cx| changed(view, cx))
+                .detach();
         }
     }
 
@@ -120,12 +139,7 @@ impl Panels {
     }
 
     pub fn back(&self, cx: &mut App) {
-        if let Some(navigator) = self
-            .navigator
-            .borrow()
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-        {
+        if let Some(navigator) = self.navigator() {
             navigator.update(cx, |navigator, cx| navigator.pop(cx));
         }
     }
@@ -272,6 +286,9 @@ pub fn screen(route: &PanelRoute, panels: &Rc<Panels>, cx: &mut App) -> Option<A
             })
             .into(),
         PanelRoute::MacScreen => cx.new(|cx| screen::Viewer::new(panels, cx)).into(),
+        PanelRoute::LocalhostBrowser { port, path } => cx
+            .new(|cx| remote_browser::RemoteBrowser::new(panels, port, path, cx))
+            .into(),
         PanelRoute::ReleaseNotes => return None,
     })
 }
@@ -346,9 +363,7 @@ impl DockSheet {
         };
         slot.get_or_insert_with(|| match self.selection {
             DockPanel::Screen => cx.new(|_| screen::Entry(panels)).into(),
-            DockPanel::Localhost => cx
-                .new(|cx| localhost::Preview::new(panels.calls.client().clone(), cx))
-                .into(),
+            DockPanel::Localhost => cx.new(|cx| localhost::Servers::new(panels, cx)).into(),
             DockPanel::Files => cx
                 .new(|cx| crate::screens::files::FilesPanel::new(panels, context, cx))
                 .into(),

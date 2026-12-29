@@ -698,6 +698,7 @@ impl<'a> AutomationService<'a> {
     ) -> Result<Started, RuntimeError> {
         if let (AutomationTrigger::Schedule, Some(command)) = (run.trigger, &a.precheck_command) {
             let project = ProjectRecord::get(self.pool(), a.project_id).await?;
+            self.review_precheck(a, command).await?;
             if let Err(detail) =
                 precheck(command, &project.git_repo_path, a.precheck_timeout_secs).await
             {

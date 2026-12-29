@@ -10,6 +10,8 @@ mod domain_store_against_real_server;
 mod edge_ui_state_against_fake_server;
 mod git_merge_against_fake_server;
 mod mobile_pairing_against_fake_server;
+#[cfg(unix)]
+mod plugins_against_real_server;
 mod repo_events_against_fake_server;
 mod run_diff_against_fake_server;
 mod run_logs_against_real_server;

@@ -11,7 +11,7 @@
 //! control traffic is mirrored into the synthetic log stream the container
 //! reads, so log normalization is unchanged. `AskUserQuestion` becomes a chro
 //! question approval and its answers go back in `updatedInput.answers`; every
-//! other tool is allowed as is (permissions are already bypassed). Stdin is
+//! other tool passes through the runtime policy bridge. Stdin is
 //! closed once a `result` line arrives, which ends the process.
 //!
 //! The prompt's own `result` (one without an `origin`; side-channel turns a
@@ -258,6 +258,24 @@ impl ControlChannel {
         }
         let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
         if request.get("tool_name").and_then(Value::as_str) != Some(QUESTION_TOOL) {
+            if let Some(service) = &self.approvals {
+                let tool = request["tool_name"].as_str().unwrap_or_default();
+                match service
+                    .check_policy(tool, &input, self.cancel.clone())
+                    .await
+                {
+                    Ok(None | Some(approvals::ApprovalStatus::Approved)) => (),
+                    Ok(Some(approvals::ApprovalStatus::Denied {
+                        reason: Some(reason),
+                    })) => return success(request_id, deny(&reason)),
+                    _ => {
+                        return success(
+                            request_id,
+                            deny("Policy review failed or was not approved"),
+                        );
+                    }
+                }
+            }
             return success(request_id, allow(input));
         }
         success(request_id, self.ask(input).await)
@@ -543,6 +561,24 @@ mod tests {
         assert_eq!(next_json(&mut harness.log).await["type"], "assistant");
     }
 
+    #[tokio::test]
+    async fn policy_denies_before_claude_can_use_tool() {
+        let mut harness = start(Some(Arc::new(crate::approvals::PolicyFixture)));
+        next_json(&mut harness.cli_stdin).await;
+        emit(
+            &mut harness,
+            can_use_tool(
+                "policy",
+                "Write",
+                json!({"file_path":"migration.sql","content":"DROP"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            next_json(&mut harness.cli_stdin).await,
+            success("policy", deny("migration: blocked"))
+        );
+    }
     #[tokio::test]
     async fn allows_other_tools_unchanged() {
         let mut harness = start(None);

@@ -22,6 +22,7 @@ impl ChroShell {
             || self.release_notes_open
             || self.project_switcher_open
             || self.conversation_views.expanded_mermaid.is_some()
+            || self.conversation_views.expanded_svg.is_some()
             || self.pending_destructive_action.is_some()
             || self.polish_state.removal.is_some()
             || self.automations.dialog.is_some()
@@ -633,6 +634,7 @@ impl Render for ChroShell {
                 .when_some(self.sidebar_preview_visible, |root, task_id| {
                     root.child(self.sidebar_session_preview(task_id, window, cx))
                 })
+                .children(self.svg_overlay(cx))
                 .when_some(
                     self.conversation_views.expanded_mermaid.clone(),
                     |root, expanded| root.child(self.mermaid_expanded_overlay(expanded, cx)),

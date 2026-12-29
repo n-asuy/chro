@@ -92,16 +92,17 @@ fn explored(entries: &[Entry]) -> String {
 }
 
 impl Steps {
+    /// A waiting timeline stays folded: the card in the composer's place
+    /// stands for what is asked.
     pub(super) fn expanded_by_default(&self) -> bool {
-        self.awaiting_approval
-            || self.running
-                && self.entries.iter().any(|entry| {
-                    explores(entry)
-                        || matches!(
-                            action(entry),
-                            Some(ActionType::FileEdit { .. } | ActionType::TodoManagement { .. })
-                        )
-                })
+        self.running
+            && self.entries.iter().any(|entry| {
+                explores(entry)
+                    || matches!(
+                        action(entry),
+                        Some(ActionType::FileEdit { .. } | ActionType::TodoManagement { .. })
+                    )
+            })
     }
 
     pub(super) fn pinned_plan(&self) -> Option<(&str, &[TodoItem])> {

@@ -1,6 +1,6 @@
 //! The steps through an agent's AskUserQuestion: a tab per question,
-//! single-select answers on tap, multi-select on Continue/Finish, an "Other"
-//! field, Back and Skip. The answer is ready once every question has been
+//! single-select answers on tap, multi-select on Continue/Submit, an "Other"
+//! field and Skip. The tabs go back to an earlier question. The answer is ready once every question has been
 //! answered or skipped.
 use crate::services::conversation::{AnswerPair, ApprovalResponse, Question};
 
@@ -69,6 +69,14 @@ impl QuestionFlow {
         match self.total() {
             1 => "Question".to_owned(),
             total => format!("{total} questions"),
+        }
+    }
+
+    /// The heading with the question shown: `2 questions · 1 / 2`.
+    pub fn position_heading(&self) -> String {
+        match self.total() {
+            1 => self.heading(),
+            total => format!("{} · {} / {total}", self.heading(), self.index + 1),
         }
     }
 
@@ -141,18 +149,34 @@ impl QuestionFlow {
         !self.draft().is_empty()
     }
 
-    pub fn shows_back(&self) -> bool {
-        self.index > 0
-    }
-
     pub fn shows_confirm(&self) -> bool {
         self.current().multi_select
     }
 
-    pub fn confirm_title(&self) -> &'static str {
-        match self.next_open() {
-            None => "Finish",
+    /// How many answers the current question has: the options picked and a typed one.
+    pub fn answer_count(&self) -> usize {
+        self.draft().picked.len() + usize::from(self.is_other_selected())
+    }
+
+    /// `Submit (2)` on the last open question, `Continue (1)` before it.
+    pub fn confirm_title(&self) -> String {
+        let verb = match self.next_open() {
+            None => "Submit",
             Some(_) => "Continue",
+        };
+        match self.answer_count() {
+            0 => verb.to_owned(),
+            count => format!("{verb} ({count})"),
+        }
+    }
+
+    /// What the footer tells the user about the current question.
+    pub fn hint(&self, japanese: bool) -> &'static str {
+        match (self.current().multi_select, japanese) {
+            (true, true) => "複数選択できます",
+            (false, true) => "選ぶとすぐに回答します",
+            (true, false) => "Select all that apply",
+            (false, false) => "Tap to answer",
         }
     }
 
@@ -192,10 +216,6 @@ impl QuestionFlow {
     pub fn skip(&mut self) -> Option<ApprovalResponse> {
         self.drafts[self.index] = Draft::default();
         self.settle(Outcome::Skipped)
-    }
-
-    pub fn back(&mut self) {
-        self.index = self.index.saturating_sub(1);
     }
 
     /// Shows question `index`, as a tap on its tab does.
@@ -296,18 +316,27 @@ mod tests {
             question("Which tests?", "", &["unit", "ui"], true),
         ]);
         assert_eq!(flow.heading(), "2 questions");
+        assert_eq!(flow.position_heading(), "2 questions · 1 / 2");
+        assert_eq!(flow.hint(false), "Tap to answer");
+        assert_eq!(flow.hint(true), "選ぶとすぐに回答します");
         assert_eq!(tabs(&flow), ["[File]", "Question 2"]);
-        assert!(!flow.shows_back());
         assert_eq!(flow.pick(1), None);
         assert_eq!(tabs(&flow), ["File+", "[Question 2]"]);
-        assert!(flow.shows_back() && flow.shows_confirm());
-        assert_eq!(flow.confirm_title(), "Finish");
+        assert!(flow.shows_confirm());
+        assert_eq!(flow.confirm_title(), "Submit");
+        assert_eq!(flow.hint(false), "Select all that apply");
         assert!(!flow.can_confirm());
         assert_eq!(flow.confirm(), None, "nothing is entered yet");
         assert_eq!(flow.pick(0), None);
         assert_eq!(flow.pick(1), None);
         assert_eq!(flow.pick(0), None, "a second tap deselects");
+        assert_eq!(flow.confirm_title(), "Submit (1)");
         flow.set_other_text("e2e");
+        assert_eq!(
+            flow.confirm_title(),
+            "Submit (2)",
+            "the typed answer counts"
+        );
         assert_eq!(
             flow.confirm(),
             answered(&[("Which file?", "b.rs"), ("Which tests?", "ui, e2e")])
@@ -324,7 +353,7 @@ mod tests {
         flow.set_other_text("  Ada ");
         assert!(flow.shows_submit_arrow() && flow.is_other_selected());
         assert_eq!(flow.confirm(), None);
-        flow.back();
+        flow.open(0);
         assert_eq!(flow.other_text(), "  Ada ", "the free answer shows again");
         assert_eq!(flow.skip(), None);
         assert_eq!(tabs(&flow), ["Name", "[Color]"], "a skip is not a check");
@@ -382,6 +411,7 @@ mod tests {
             false,
         )]);
         assert_eq!(flow.heading(), "Question");
+        assert_eq!(flow.position_heading(), "Question");
         assert!(flow.tabs().is_empty());
         assert_eq!(flow.pick(0), answered(&[("Format?", "WebP (Recommended)")]));
     }

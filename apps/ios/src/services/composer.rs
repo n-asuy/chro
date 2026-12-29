@@ -17,6 +17,8 @@ use server_contract::operator::ErrorCode;
 use server_contract::{
     ContextRefRequest, ReasoningEffort, SendTaskMessageRequest, SpeedMode, TaskMessageMode,
 };
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 /// The coding agent a session runs on (`ExecutorKind` on the server). Unknown
 /// values stay readable without relabelling their sessions as the default agent.
@@ -228,10 +230,19 @@ impl RuntimeChoice {
         }
     }
 
+    pub fn resolve_label(&mut self, models: &[ModelOption]) {
+        if let Some(option) = models
+            .iter()
+            .find(|m| m.agent == self.agent && Some(&m.value) == self.model.as_ref())
+        {
+            self.model = Some(option.label.clone());
+        }
+    }
+
     fn option<'a>(&self, models: &'a [ModelOption]) -> Option<&'a ModelOption> {
         models
             .iter()
-            .find(|m| Some(&m.label) == self.model.as_ref())
+            .find(|m| m.agent == self.agent && Some(&m.label) == self.model.as_ref())
     }
 
     /// With no known model, only the effort levels its executor supports.
@@ -423,18 +434,34 @@ pub const DEFAULT_FILE_SUGGESTIONS: usize = 5;
 
 #[derive(Clone)]
 pub struct ComposerService {
+    catalogue: Arc<OnceCell<Vec<ModelOption>>>,
     client: Client,
     projects: ProjectsService,
 }
 
 impl ComposerService {
     pub fn new(client: Client, projects: ProjectsService) -> Self {
-        Self { client, projects }
+        Self {
+            client,
+            projects,
+            catalogue: Arc::default(),
+        }
+    }
+
+    pub fn cached_models(&self) -> Vec<ModelOption> {
+        self.catalogue.get().cloned().unwrap_or_else(static_models)
     }
 
     /// Every model the desktop's picker offers, merging static aliases with the
     /// desktop's Codex, Grok, Antigravity and pi catalogs.
     pub async fn models(&self) -> Vec<ModelOption> {
+        self.catalogue
+            .get_or_init(|| self.fetch_models())
+            .await
+            .clone()
+    }
+
+    async fn fetch_models(&self) -> Vec<ModelOption> {
         #[derive(Deserialize)]
         struct Listed {
             value: String,
@@ -490,25 +517,14 @@ impl ComposerService {
     pub async fn default_runtime(&self) -> Result<RuntimeChoice, ApiError> {
         let profile = self.profile().await?;
         let agent = AgentKind(profile.executor);
-        let model = match profile.model {
-            Some(value) => {
-                let catalogue = self.models().await;
-                Some(
-                    catalogue
-                        .into_iter()
-                        .find(|m| m.agent == agent && m.value == value)
-                        .map(|m| m.label)
-                        .unwrap_or(value),
-                )
-            }
-            None => None,
-        };
-        Ok(RuntimeChoice {
+        let mut runtime = RuntimeChoice {
             agent,
-            model,
+            model: profile.model,
             effort: profile.reasoning_effort.as_deref().and_then(Effort::parse),
             speed: (profile.speed.as_deref() == Some("fast")).then_some(Speed::Fast),
-        })
+        };
+        runtime.resolve_label(&self.cached_models());
+        Ok(runtime)
     }
 
     /// Local branches, the checked-out one first (use-session-execution-options.ts).
@@ -619,7 +635,7 @@ impl ComposerService {
     pub async fn executor_profile(&self, runtime: &RuntimeChoice) -> ProfileSelection {
         let model = match &runtime.model {
             Some(label) => {
-                let catalogue = self.models().await;
+                let catalogue = self.cached_models();
                 Some(
                     catalogue
                         .iter()
@@ -772,7 +788,7 @@ impl ComposerService {
         runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         let has_run = !runs.is_empty();
         let models = if has_run {
-            self.models().await
+            self.cached_models()
         } else {
             Vec::new()
         };
@@ -961,6 +977,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn identical_labels_match_only_the_selected_agent() {
+        let mut models = static_models();
+        let mut other = models[0].clone();
+        other.agent = AgentKind("ANTIGRAVITY".into());
+        other.value = "neon".into();
+        let mut runtime = RuntimeChoice::new(other.agent.clone());
+        runtime.pick(&other);
+        assert_eq!(runtime.option(&models), None);
+        models.push(other.clone());
+        assert_eq!(runtime.option(&models), Some(&other));
+    }
+
+    #[test]
     fn picking_a_model_drops_the_settings_it_does_not_take() {
         let models = static_models();
         let mut runtime = RuntimeChoice::new(AgentKind::claude_code());
@@ -1126,6 +1155,14 @@ mod tests {
         let composer = ComposerService::new(client, projects);
         let runtime = composer.default_runtime().await.unwrap();
         assert_eq!(runtime.agent.raw(), "CODEX");
+        assert_eq!(runtime.model.as_deref(), Some("gpt-6.4-sol"));
+        assert!(desk
+            .received("request")
+            .iter()
+            .all(|r| !r.params["path"].as_str().unwrap().ends_with("/models")));
+        let other = composer.clone();
+        futures::join!(composer.models(), other.models());
+        let runtime = composer.default_runtime().await.unwrap();
         assert_eq!(runtime.model.as_deref(), Some("GPT-6.4-Sol"));
         assert_eq!(runtime.effort, Some(Effort::Persistent));
 
@@ -1139,6 +1176,16 @@ mod tests {
             .any(|m| m.agent.raw() == "ANTIGRAVITY" && m.value == "gemini-4-carbon-high"));
 
         let profile = composer.executor_profile(&runtime).await;
+        for agent in ["antigravity", "pi"] {
+            let path = format!("/rpc/executor/{agent}/models");
+            assert_eq!(
+                desk.received("request")
+                    .iter()
+                    .filter(|r| r.params["path"] == path)
+                    .count(),
+                1
+            );
+        }
         assert_eq!(profile.model.as_deref(), Some("gpt-6.4-sol"));
         assert_eq!(profile.reasoning_effort, Some(ReasoningEffort::Persistent));
     }

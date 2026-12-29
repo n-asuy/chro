@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "chro-server"
-version = "0.1.83"
+version = "0.1.84"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -15,6 +15,8 @@ cloud = ["cli/cloud"]
 parity-fixture = []
 
 [dependencies]
+browser = { path = "../browser" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 cli = { path = "../cli" }
 process = { workspace = true }
 settings = { workspace = true, features = ["native"] }

@@ -105,6 +105,7 @@ pub(crate) struct TriggerDraft {
     /// `None` keeps a trigger from a newer server (`unknown`) as it is.
     pub(crate) kind: Option<TriggerKind>,
     pub(crate) unknown: Option<AutomationTrigger>,
+    pub(crate) plugin: Option<server_contract::PluginTrigger>,
     pub(crate) slack_workspace: String,
     pub(crate) slack_channel: String,
     /// Who the message must mention; empty listens to every post.
@@ -141,6 +142,7 @@ impl Default for TriggerDraft {
         Self {
             kind: Some(TriggerKind::Schedule),
             unknown: None,
+            plugin: None,
             slack_workspace: String::new(),
             slack_channel: String::new(),
             slack_mention: "@chro".to_owned(),
@@ -216,7 +218,11 @@ impl TriggerDraft {
             }
             AutomationTrigger::Schedule | AutomationTrigger::Manual => {}
             other @ (AutomationTrigger::Other(_) | AutomationTrigger::Unknown(_)) => {
-                draft.unknown = Some(other.clone());
+                if let Some(plugin) = other.as_plugin() {
+                    draft.plugin = Some(plugin);
+                } else {
+                    draft.unknown = Some(other.clone());
+                }
             }
         }
         draft
@@ -269,6 +275,10 @@ impl TriggerDraft {
                     },
                 },
             },
+            Some(TriggerKind::Plugin) => {
+                let selected = self.plugin.as_ref()?;
+                AutomationTrigger::plugin(text(&selected.plugin)?, selected.event.clone())
+            }
             Some(TriggerKind::Webhook) => {
                 let pointer = self.webhook_pointer.trim();
                 if !(pointer.is_empty() || pointer.starts_with('/')) {
@@ -1307,6 +1317,39 @@ mod tests {
         let patch = update_request_from_draft(&back, &original, &settings, now()).unwrap();
         assert_eq!(patch.trigger, Some(AutomationTrigger::Schedule));
         assert_eq!(patch.safety, Some(AutomationSafetyPolicy::default()));
+    }
+
+    #[test]
+    fn plugin_event_round_trips_and_can_be_changed_to_all_events() {
+        let request = create_request_from_draft(
+            &with(|d| {
+                d.trigger.kind = Some(TriggerKind::Plugin);
+                d.trigger.plugin = Some(server_contract::PluginTrigger {
+                    plugin: "repo.alerts".into(),
+                    event: Some("open".into()),
+                });
+            }),
+            now(),
+        )
+        .unwrap();
+        let settings = request.settings;
+        assert_eq!(
+            settings.trigger,
+            AutomationTrigger::plugin("repo.alerts".into(), Some("open".into()))
+        );
+        assert_eq!(
+            crate::automations::intake::trigger_summary(&settings.trigger, Locale::Ja).as_deref(),
+            Some("repo.alerts · open")
+        );
+        let original = automation();
+        let mut edit = draft_from_automation(&original, &settings, now());
+        assert_eq!(edit.trigger.trigger().as_ref(), Some(&settings.trigger));
+        edit.trigger.plugin.as_mut().unwrap().event = None;
+        let patch = update_request_from_draft(&edit, &original, &settings, now()).unwrap();
+        assert_eq!(
+            patch.trigger,
+            Some(AutomationTrigger::plugin("repo.alerts".into(), None))
+        );
     }
 
     #[test]

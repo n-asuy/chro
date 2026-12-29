@@ -103,6 +103,103 @@ impl ExecutorApprovalBridge {
 
 #[async_trait::async_trait]
 impl ExecutorApprovalService for ExecutorApprovalBridge {
+    async fn has_policy(&self) -> Result<bool, ExecutorApprovalError> {
+        let pool = self.db.pool();
+        let task = TaskRecord::get(pool, self.task_id)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        let list = crate::plugins::list(pool, task.project_id)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        Ok(list.plugins.into_iter().any(|v| {
+            v.enabled
+                && v.manifest
+                    .is_some_and(|m| m.kind == server_contract::plugins::PluginKind::Policy)
+        }))
+    }
+    async fn check_policy(
+        &self,
+        tool: &str,
+        input: &serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Result<Option<approvals::ApprovalStatus>, ExecutorApprovalError> {
+        use crate::plugins::{actions, decide};
+        use db::models::{AutomationRun, ProjectRecord};
+        use server_contract::plugins::Decision;
+        let pool = self.db.pool();
+        let task = TaskRecord::get(pool, self.task_id)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        let project = ProjectRecord::get(pool, task.project_id)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        let run = AutomationRun::find_by_task_run(pool, self.task_run_id)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        let origin = match &run {
+            Some(r) => r
+                .external
+                .as_ref()
+                .map(|e| actions::origin(&e.trigger))
+                .unwrap_or_else(|| "automation".into()),
+            None => "chat".into(),
+        };
+        let actions = actions::tool_actions(
+            tool,
+            input,
+            &origin,
+            task.worktree_path
+                .as_deref()
+                .unwrap_or(&project.git_repo_path),
+        );
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        let verdict = decide(pool, task.project_id, &actions)
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        if let Some(reason) = verdict.denial() {
+            return Ok(Some(approvals::ApprovalStatus::Denied {
+                reason: Some(reason),
+            }));
+        }
+        let external_write = run.is_some_and(|r| r.external.is_some())
+            && actions
+                .iter()
+                .any(|a| a.kind == server_contract::plugins::ActionKind::ExternalWrite);
+        if !external_write && verdict.decision != Some(Decision::RequireApproval) {
+            return Ok(None);
+        }
+        let (request, waiter) = self
+            .approvals
+            .create_guarded(
+                CreateApprovalRequest {
+                    task_run_id: self.task_run_id,
+                    tool_name: tool.into(),
+                    tool_input: input.clone(),
+                },
+                verdict.rule_matches,
+            )
+            .await
+            .map_err(ExecutorApprovalError::request_failed)?;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                self.approvals.expire(&request.id).await;
+                Err(ExecutorApprovalError::Cancelled)
+            }
+            resolved = waiter => {
+                let result = resolved.map_err(ExecutorApprovalError::request_failed)?;
+                if result.status==approvals::ApprovalStatus::Approved {
+                    let record=self.approvals.find(&request.id).await.map_err(ExecutorApprovalError::request_failed)?;
+                    if !record.is_some_and(|r|r.responded_by==Some(approvals::ApprovalActor::User)){
+                        return Ok(Some(approvals::ApprovalStatus::Denied{reason:Some("Human approval required".into())}))
+                    }
+                }
+                Ok(Some(result.status))
+            }
+        }
+    }
+
     async fn create_tool_approval(&self, tool_name: &str) -> Result<String, ExecutorApprovalError> {
         self.create_internal(tool_name, serde_json::Value::Null)
             .await
@@ -226,6 +323,68 @@ mod tests {
             .await
             .unwrap()
             .awaiting_input
+    }
+
+    #[tokio::test]
+    async fn destructive_change_waits_with_durable_rule_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DBService::new_with_path(dir.path().join("db"))
+            .await
+            .unwrap();
+        let (task, run) = seed_task(&db).await;
+        let project = TaskRecord::get(db.pool(), task).await.unwrap().project_id;
+        sqlx::query("UPDATE project_records SET git_repo_path=? WHERE id=?")
+            .bind(dir.path().to_str())
+            .bind(project)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let path = dir.path().join(".chro/plugins/prod-migration-guard");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("chro-plugin.toml"),
+            include_str!("../../../domain-rules/vectors/policy.toml"),
+        )
+        .unwrap();
+        let view = crate::plugins::list(db.pool(), project)
+            .await
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|v| v.plugin == "repo.prod-migration-guard")
+            .unwrap();
+        let ledger = db::plugins::Ledger::new(db.pool(), project);
+        assert!(ledger.trust(&view.plugin, &view.sha256).await.unwrap());
+        assert!(ledger
+            .enable(&view.plugin, &view.sha256, true)
+            .await
+            .unwrap());
+        let (bridge, approvals) = build_bridge(&db, run, task);
+        let mut feed = approvals.subscribe();
+        let check = tokio::spawn(async move {
+            bridge.check_policy("edit",&serde_json::json!({"changes":[{"path":"migrations/a.sql","diff":"-SELECT\n+DROP TABLE example;"}]}),CancellationToken::new()).await.unwrap()
+        });
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(5), feed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let record = approvals.find(&pending.request.id).await.unwrap().unwrap();
+        assert_eq!(
+            record.request.rule_matches[0].rule_id,
+            "destructive-migration"
+        );
+        approvals
+            .respond(
+                &record.request.id,
+                ApprovalResponse {
+                    status: ApprovalStatus::Approved,
+                    responded_by: ApprovalActor::User,
+                    answers: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.await.unwrap(), Some(ApprovalStatus::Approved));
     }
 
     #[tokio::test]

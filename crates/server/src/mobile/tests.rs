@@ -414,6 +414,27 @@ async fn localhost_preview_is_only_mounted_for_devices() {
     let selection = device.request("GET", path, json!({})).await;
     assert_eq!(selection["status"], 200);
     assert!(selection["body"].get("port").is_some());
+    assert!(selection["body"]["screencast"].is_boolean());
+    assert!(selection["body"]["ports"].is_array());
+    assert_eq!(selection["body"].get("session"), Some(&json!(null)));
+    let frame = device
+        .request("GET", path, json!({"query":{"frame":"1"}}))
+        .await;
+    assert_eq!(frame["status"], 204);
+    for body in [
+        json!({"action":"open","port":6768}),
+        json!({"action":"open","port":80}),
+        json!({"action":"open","port":5173,"path":"file:///etc/passwd"}),
+    ] {
+        assert_eq!(
+            device.request("POST", path, json!({"body":body})).await["status"],
+            400
+        );
+    }
+    let closed = device
+        .request("POST", path, json!({"body":{"action":"close"}}))
+        .await;
+    assert_eq!(closed, json!({"status":200,"body":{"closed":true}}));
     let denied = device
         .request("GET", path, json!({"query": {"port": "80", "target": "/"}}))
         .await;

@@ -1,6 +1,7 @@
 use super::super::*;
 
 pub(in crate::shell) struct SettingsState {
+    pub(in crate::shell) plugins: super::plugins::PluginPanel,
     pub(in crate::shell) agent_launch: super::AgentLaunchPanel,
     pub(in crate::shell) app_settings: ::settings::AppSettings,
     pub(in crate::shell) project_picker: crate::color_picker::Selection,

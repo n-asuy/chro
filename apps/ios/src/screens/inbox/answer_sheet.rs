@@ -35,7 +35,7 @@ impl AnswerSheet {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let other_input = TextInput::build(cx, "Other…");
+        let other_input = TextInput::build(cx, "Type your own answer");
         other_input.update(cx, |input, _| input.set_bare(true));
         let host = sheets.clone();
         let view = cx.new(|cx| {

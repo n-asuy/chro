@@ -799,6 +799,9 @@ impl ChroShell {
             crate::settings_view::SettingsSection::Agents => {
                 self.append_agents_settings_accessibility(tree, content, key, bounds, cx);
             }
+            crate::settings_view::SettingsSection::Plugins => {
+                self.append_plugins_accessibility(tree, content, key, bounds)
+            }
             crate::settings_view::SettingsSection::Connections => {
                 let hosts = if self.remote_hosts_enabled() {
                     self.append_connections_settings_accessibility(tree, content, key, bounds);
@@ -2998,14 +3001,14 @@ impl ChroShell {
             );
             let sections = crate::settings_view::SettingsSection::ALL;
             let mut focused_section = "general";
-            for (index, (section, control, message)) in sections.into_iter().enumerate() {
+            for (index, (section, control, _)) in sections.into_iter().enumerate() {
                 if self.settings_state.settings_section == section {
                     focused_section = control;
                 }
                 tree.add_button(
                     settings,
                     format!("overlay.settings.section.{control}"),
-                    self.locale().original_text(message),
+                    section.label(self.locale()),
                     LogicalRect::new(
                         modal_x + 12.0,
                         modal_y + 12.0 + index as f64 * 34.0,
@@ -3537,11 +3540,11 @@ impl ChroShell {
                         LogicalRect::new(pane_x, content_y, pane_width, content_height),
                     );
                     let sections = crate::settings_view::SettingsSection::ALL;
-                    for (index, (section, control, message)) in sections.into_iter().enumerate() {
+                    for (index, (section, control, _)) in sections.into_iter().enumerate() {
                         tree.add_button(
                             settings,
                             format!("{content_key}.section.{control}"),
-                            self.locale().original_text(message),
+                            section.label(self.locale()),
                             LogicalRect::new(
                                 pane_x + 8.0,
                                 content_y + 8.0 + index as f64 * 34.0,

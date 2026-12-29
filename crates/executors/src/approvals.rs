@@ -32,6 +32,20 @@ impl ExecutorApprovalError {
 )]
 #[async_trait]
 pub trait ExecutorApprovalService: Send + Sync {
+    async fn has_policy(&self) -> Result<bool, ExecutorApprovalError> {
+        Ok(false)
+    }
+    /// None keeps the executor's normal approval flow. Some is a policy veto
+    /// or the answer to a single human review of this exact input.
+    async fn check_policy(
+        &self,
+        _tool: &str,
+        _input: &serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> Result<Option<ApprovalStatus>, ExecutorApprovalError> {
+        Ok(None)
+    }
+
     /// Creates a tool approval request and returns its approval_id.
     async fn create_tool_approval(&self, tool_name: &str) -> Result<String, ExecutorApprovalError>;
 
@@ -108,4 +122,46 @@ pub enum QuestionStatus {
         approved: bool,
     },
     TimedOut,
+}
+
+#[cfg(test)]
+pub(crate) struct PolicyFixture;
+#[cfg(test)]
+#[async_trait]
+impl ExecutorApprovalService for PolicyFixture {
+    async fn check_policy(
+        &self,
+        _: &str,
+        input: &serde_json::Value,
+        _: CancellationToken,
+    ) -> Result<Option<ApprovalStatus>, ExecutorApprovalError> {
+        assert!(input.to_string().contains("DROP"));
+        Ok(Some(ApprovalStatus::Denied {
+            reason: Some("migration: blocked".into()),
+        }))
+    }
+    async fn create_tool_approval(&self, _: &str) -> Result<String, ExecutorApprovalError> {
+        unreachable!()
+    }
+    async fn create_question_approval(
+        &self,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<String, ExecutorApprovalError> {
+        unreachable!()
+    }
+    async fn wait_tool_approval(
+        &self,
+        _: &str,
+        _: CancellationToken,
+    ) -> Result<ApprovalStatus, ExecutorApprovalError> {
+        unreachable!()
+    }
+    async fn wait_question_answer(
+        &self,
+        _: &str,
+        _: CancellationToken,
+    ) -> Result<QuestionStatus, ExecutorApprovalError> {
+        unreachable!()
+    }
 }

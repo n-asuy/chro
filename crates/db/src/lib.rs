@@ -12,6 +12,7 @@ const RECLAIM_MIN_FREE_BYTES: i64 = 8 * 1024 * 1024;
 const RECLAIM_MIN_FREE_RATIO: f64 = 0.20;
 
 pub mod models;
+pub mod plugins;
 pub mod slug;
 pub mod types;
 

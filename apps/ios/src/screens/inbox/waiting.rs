@@ -2,6 +2,7 @@
 //! answers on their way. The Inbox's rows and its answer sheet share it, so an
 //! answer started in one continues in the other.
 use crate::screens::session::question_flow::QuestionFlow;
+use crate::screens::sessions::attention::{InboxItem, InboxSections, InboxState};
 use crate::screens::sessions::store::Workspace;
 use crate::services::conversation::{
     ApprovalResponse, ConversationService, McpDecision, PendingApproval, WaitingApproval,
@@ -27,7 +28,7 @@ pub struct WaitingApprovals {
     /// Sessions whose answer was delivered, until the list moves them on.
     answered: HashSet<String>,
     /// The sessions the running read covers; none while nothing is read.
-    following: HashSet<String>,
+    following: HashMap<String, InboxState>,
     read: Option<Task<()>>,
 }
 
@@ -41,18 +42,18 @@ impl WaitingApprovals {
             decisions: HashMap::new(),
             responding: HashSet::new(),
             answered: HashSet::new(),
-            following: HashSet::new(),
+            following: HashMap::new(),
             read: None,
         }
     }
 
     /// Keeps the approvals of `sessions` current; an empty set stops reading.
-    pub fn follow(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
+    pub fn follow(&mut self, sessions: HashMap<String, InboxState>, cx: &mut Context<Self>) {
         if self.following == sessions {
             return;
         }
-        self.approvals.retain(|id, _| sessions.contains(id));
-        self.answered.retain(|id| sessions.contains(id));
+        self.approvals.retain(|id, _| sessions.contains_key(id));
+        self.answered.retain(|id| sessions.contains_key(id));
         self.following = sessions;
         self.read_again(cx);
     }
@@ -101,6 +102,21 @@ impl WaitingApprovals {
         }
         self.approvals = approvals;
         cx.notify();
+    }
+
+    pub fn sections(&self, mut items: Vec<InboxItem>) -> InboxSections {
+        for item in &mut items {
+            if item.state == InboxState::Running && self.approval(&item.id).is_some() {
+                item.state = InboxState::Waiting;
+            }
+        }
+        let mut sections = InboxSections::of(items);
+        sections.waiting.retain(|item| !self.is_answered(&item.id));
+        sections.waiting.sort_by_key(|item| {
+            let timeout_at = self.approval(&item.id).and_then(|w| w.timeout_at);
+            (timeout_at.is_none(), timeout_at)
+        });
+        sections
     }
 
     pub fn approval(&self, session_id: &str) -> Option<&WaitingApproval> {
@@ -178,7 +194,7 @@ impl WaitingApprovals {
                         if this.approval_id(&session_id).as_ref() == Some(&approval_id) {
                             this.approvals.remove(&session_id);
                         }
-                        if this.following.contains(&session_id) {
+                        if this.following.contains_key(&session_id) {
                             this.answered.insert(session_id);
                         }
                     }

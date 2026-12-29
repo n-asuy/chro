@@ -41,6 +41,7 @@ mod housekeeping;
 pub(crate) mod log_writer;
 mod merge_auto_archive;
 pub mod perf;
+pub mod plugins;
 mod projects;
 pub mod remote_host;
 mod run_replay;

@@ -108,6 +108,9 @@ pub struct Workspace {
     /// Delegators whose finished sessions are all listed.
     pub unfolded_delegations: HashSet<String>,
     pub unfolded_groups: HashSet<String>,
+    /// The project New chat starts in, as chosen beside the button; None is
+    /// a chat outside any project.
+    new_chat_project: Option<String>,
     drafts: HashMap<String, Entity<ComposerModel>>,
     /// Sessions whose delete is confirmed: hidden everywhere until the stream drops them.
     deleting: HashSet<String>,
@@ -201,6 +204,7 @@ impl Workspace {
             collapsed_delegations: HashSet::new(),
             unfolded_delegations: HashSet::new(),
             unfolded_groups: HashSet::new(),
+            new_chat_project: None,
             drafts: HashMap::new(),
             deleting: HashSet::new(),
             still_counted: HashMap::new(),
@@ -271,6 +275,25 @@ impl Workspace {
 
     pub fn projects(&self) -> &ProjectsState {
         &self.projects
+    }
+
+    /// The projects New chat can start in: the open ones, scratch chats' own left out.
+    pub fn new_chat_projects(&self) -> impl Iterator<Item = &ProjectSummary> {
+        self.projects
+            .open_projects
+            .iter()
+            .filter(|project| !self.is_scratch(&project.id))
+    }
+
+    /// The project New chat starts in, while it is still open.
+    pub fn new_chat_project(&self) -> Option<&ProjectSummary> {
+        let id = self.new_chat_project.as_deref()?;
+        self.new_chat_projects().find(|project| project.id == id)
+    }
+
+    pub fn set_new_chat_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        self.new_chat_project = project_id;
+        cx.notify();
     }
 
     pub fn preferences(&self) -> &SessionListPreferences {
@@ -565,6 +588,23 @@ impl Workspace {
         self.shell
             .toasts
             .update(cx, |toasts, cx| toasts.show(toast, duration, cx));
+    }
+
+    pub fn set_default_agent(
+        &mut self,
+        agent: crate::services::composer::AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.services.sessions.set_profile_agent(agent.clone());
+        let runtime = crate::services::composer::RuntimeChoice::new(agent);
+        for draft in self.drafts.values() {
+            draft.update(cx, |m, cx| m.apply_default(runtime.clone(), cx));
+        }
+    }
+
+    pub fn session_started(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.receive_sessions(self.services.sessions.snapshot(), cx);
+        self.note_opened(id, cx);
     }
 
     /// The composer draft of a project's launcher; drafts survive leaving it.
@@ -920,6 +960,28 @@ pub fn push(workspace: &WeakEntity<Workspace>, route: Route, window: &mut Window
     }
 }
 
+/// New chat: a session in the project chosen beside the button, else a
+/// chat outside any project.
+pub fn start_new_chat(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let target = workspace.downgrade();
+    let project = workspace
+        .read(cx)
+        .new_chat_project()
+        .map(|project| project.id.clone());
+    match project {
+        Some(project_id) => push(&target, Route::NewSession { project_id }, window, cx),
+        None => workspace.update(cx, |w, cx| {
+            w.open_scratch_chat(
+                move |project_id, window, cx| {
+                    push(&target, Route::NewSession { project_id }, window, cx);
+                },
+                window,
+                cx,
+            )
+        }),
+    }
+}
+
 pub fn pop(workspace: &WeakEntity<Workspace>, cx: &mut App) {
     if let Some(navigator) = navigator(workspace, cx) {
         navigator.update(cx, |nav, cx| nav.pop(cx));
@@ -1102,6 +1164,40 @@ mod automation_tests {
             created_at: at,
             updated_at: at,
         }
+    }
+
+    #[gpui::test]
+    fn saved_default_follows_existing_drafts_except_explicit_choices(cx: &mut TestAppContext) {
+        use crate::services::composer::AgentKind;
+
+        cx.update(crate::theme::Theme::install_for_tests);
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let desk = FakeDesk::new();
+        let link = desk.link(&desk.offer().device_token);
+        link.start();
+        let client = Client::new(link, runtime.handle().clone());
+        let toasts = cx.new(|_| Toasts::default());
+        let shell = Shell {
+            sheets: cx.new(|_| Sheets::new(None)),
+            toasts: toasts.clone(),
+        };
+        let workspace = cx.new(|cx| Workspace::new(client, shell, cx));
+        workspace.update(cx, |w, cx| {
+            let draft = w.draft("p1", cx);
+            let manual = w.draft("p2", cx);
+            manual.update(cx, |m, cx| m.pick_default(cx));
+            let agy = AgentKind("ANTIGRAVITY".into());
+            w.set_default_agent(agy.clone(), cx);
+            assert_eq!(draft.read(cx).runtime.agent, agy);
+            assert_eq!(w.draft("p3", cx).read(cx).runtime.agent, agy);
+            assert_eq!(manual.read(cx).runtime.agent, AgentKind::claude_code());
+        });
     }
 
     #[gpui::test]

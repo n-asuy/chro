@@ -252,7 +252,36 @@ impl ConversationService {
         &self,
     ) -> impl Future<Output = Result<HashMap<String, WaitingApproval>, ApiError>> + 'static {
         let call = self.client.route(&APPROVALS, &[], &[], None);
-        async move { call.await.map(wire::waiting_approvals) }
+        let client = self.client.clone();
+        async move {
+            let mut waiting = wire::waiting_approvals(call.await?);
+            // The operator list omits policy matches. Read details only for
+            // the tool cards selected for display. Older desks may omit them.
+            const DETAIL: routes::DeviceRoute = routes::DeviceRoute {
+                method: routes::HttpMethod::Get,
+                template: "/rpc/approvals/:id",
+            };
+            join_all(waiting.values_mut().filter_map(|item| {
+                let PendingApproval::Mcp {
+                    approval_id,
+                    prompt,
+                } = &mut item.approval
+                else {
+                    return None;
+                };
+                let detail = client.json::<Value>(RawRequest::route(&DETAIL, &[approval_id]));
+                Some(async move {
+                    if let Ok(body) = detail.await {
+                        let request = &body["request"];
+                        if request["id"].as_str() == Some(approval_id.as_str()) {
+                            prompt.policy = wire::approval_policy(request);
+                        }
+                    }
+                })
+            }))
+            .await;
+            Ok(waiting)
+        }
     }
 
     /// Answers a pending question or tool-call approval.
@@ -556,11 +585,11 @@ impl FeedState {
                         || self.failed_runs.contains(&r.id)
                 });
         let selected = wire::selected(&self.runs);
-        let (pending_approval, approval_timeout_at) = selected
-            .and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id))
-            .map_or((None, None), |waiting| {
-                (Some(waiting.approval), waiting.timeout_at)
-            });
+        let waiting =
+            selected.and_then(|run| wire::pending_approval(self.logs.get(&run.id), &run.id));
+        let approval_requested_at = waiting.as_ref().and_then(|w| w.requested_at);
+        let approval_timeout_at = waiting.as_ref().and_then(|w| w.timeout_at);
+        let pending_approval = waiting.map(|w| w.approval);
         SessionConversation {
             session_id: session_id.to_owned(),
             facts: self.facts.clone(),
@@ -571,6 +600,7 @@ impl FeedState {
                 || self.runs.iter().any(|r| self.is_unloaded(r)),
             earlier_prompts,
             pending_approval,
+            approval_requested_at,
             approval_timeout_at,
             queue: wire::queue(&self.queue_document),
             references: self.references.clone(),

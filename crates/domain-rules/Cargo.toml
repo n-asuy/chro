@@ -11,6 +11,10 @@ publish = false
 # No UI framework and no async runtime: the desktop, the phone, the web host
 # and the server all link this crate.
 [dependencies]
+toml = "0.8"
+regex = "1"
+semver = "1"
+sha2.workspace = true
 serde.workspace = true
 server-contract.workspace = true
 strum = "0.28"

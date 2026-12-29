@@ -35,6 +35,7 @@ pub(super) fn router() -> Router<AppState> {
         .merge(connections::router(std::sync::Arc::new(
             KeychainCredentials,
         )))
+        .route("/automations/:id/plugin-webhook", post(plugin_webhook))
         .route(server_contract::AUTOMATION_WEBHOOK, post(webhook))
         .route(server_contract::AUTOMATION_EVENT, post(event))
         .route(server_contract::AUTOMATION_ACCESS, post(access))
@@ -630,6 +631,94 @@ fn valid_signature(key: &[u8], body: &[u8], header: &str) -> bool {
     bool::from(expected[..].ct_eq(&supplied))
 }
 
+fn signed_plugin_body(
+    hook: &server_contract::plugins::Webhook,
+    key: &[u8],
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<Value, StatusCode> {
+    let signature = &hook.signature;
+    let mut values = headers.get_all(signature.header.as_str()).iter();
+    let mac = values
+        .next()
+        .and_then(|s| s.to_str().ok())
+        .and_then(|s| s.strip_prefix(&signature.prefix))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if values.next().is_some() || !valid_signature(key, body, &format!("sha256={mac}")) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn plugin_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<IntakeRun>, StatusCode> {
+    use local_runtime::plugins;
+    let service = AutomationService::new(state.runtime());
+    let project = service
+        .plugin_project(id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let trigger = service
+        .settings(id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?
+        .trigger;
+    let name = trigger.as_plugin().ok_or(StatusCode::NOT_FOUND)?.plugin;
+    let view = plugins::list(state.pool(), project)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .plugins
+        .into_iter()
+        .find(|v| v.plugin == name && v.enabled && v.trusted)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let hook = view
+        .manifest
+        .and_then(|m| m.connector)
+        .ok_or(StatusCode::NOT_FOUND)?
+        .webhook;
+    let identity = CredentialIdentity::plugin(project, &name, &hook.signature.secret)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let key = tokio::task::spawn_blocking(move || KeychainCredentials.load(&identity)).await;
+    let ledger = db::plugins::Ledger::new(state.pool(), project);
+    let Ok(Ok(key)) = key else {
+        let _ = ledger
+            .error(&name, &view.sha256, "keychain read failed")
+            .await;
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let value = match signed_plugin_body(&hook, key.as_bytes(), &body, &headers) {
+        Ok(v) => v,
+        Err(code) => {
+            let _ = ledger
+                .error(&name, &view.sha256, "invalid webhook signature or JSON")
+                .await;
+            return Err(code);
+        }
+    };
+    let digest = format!("{:x}", Sha256::digest(&body));
+    finish_delivery(async move {
+        let current = plugins::list(state.pool(), project).await?;
+        if !current
+            .plugins
+            .iter()
+            .any(|p| p.plugin == name && p.sha256 == view.sha256 && p.enabled)
+        {
+            return Err(local_runtime::RuntimeError::Invalid(
+                "connector changed".into(),
+            ));
+        }
+        AutomationService::new(state.runtime())
+            .verified_plugin(id, &trigger, &hook, digest, value)
+            .await
+    })
+    .await
+    .map_err(|e| e.into_response().status())
+}
+
 async fn webhook(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -1050,6 +1139,43 @@ mod tests {
                 .unwrap();
             assert!(service.detail(id).await.unwrap().runs.is_empty());
             id
+        }
+
+        #[tokio::test]
+        async fn plugin_signature_filters_and_expands_only_declared_variables_once() {
+            use server_contract::plugins::Webhook;
+            let app = test_support::app().await;
+            let trigger = server_contract::AutomationTrigger::plugin(
+                "repo.alert".into(),
+                Some("open".into()),
+            );
+            let id = configured(&app, json!(trigger), "{{ticket.title}} {{payload}}").await;
+            let hook:Webhook=serde_json::from_value(json!({"signature":{"scheme":"hmac-sha256","header":"X-Sig","secret":"key","prefix":"v1="},"event":"/event","accept":["open"],"vars":{"ticket.title":"/title"}})).unwrap();
+            let mut headers = HeaderMap::new();
+            let mac = "v1=8cbc9536ee6baf6b6612104a147d3506c4db4a381ae3ad71f7607226fe80f958";
+            headers.insert("x-sig", mac.parse().unwrap());
+            let body = br#"{"event":"open","title":"<x>{{author}}"}"#;
+            assert!(signed_plugin_body(&hook, b"wrong", body, &headers).is_err());
+            let value = signed_plugin_body(&hook, b"test key", body, &headers).unwrap();
+            headers.append("X-Sig", mac.parse().unwrap());
+            assert!(signed_plugin_body(&hook, b"test key", body, &headers).is_err());
+            let service = AutomationService::new(app.state.runtime());
+            assert!(service
+                .verified_plugin(id, &trigger, &hook, "bad".into(), json!({"event":"closed"}))
+                .await
+                .is_err());
+            let run = service
+                .verified_plugin(id, &trigger, &hook, "digest".into(), value)
+                .await
+                .unwrap();
+            let prompt: String =
+                sqlx::query_scalar("SELECT pending_prompt FROM automation_runs WHERE id=?")
+                    .bind(run.id)
+                    .fetch_one(app.pool())
+                    .await
+                    .unwrap();
+            assert!(prompt.contains("&lt;x&gt;{{author}}"));
+            assert!(!prompt.contains("\"event\""));
         }
 
         #[tokio::test]

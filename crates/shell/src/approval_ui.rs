@@ -21,9 +21,12 @@ pub const MCP_APPROVAL_TOOL_NAME: &str = "codex.mcp_tool_call";
 /// The approval an automation started by an external event asks for before
 /// it writes outside chro (a push, a pull request, a reply in the thread).
 pub const EXTERNAL_WRITE_TOOL_NAME: &str = "ExternalWrite";
-/// Sent with a declined write when the owner will say what to change.
+/// Sent with a declined write when the owner says what to change; the
+/// instructions follow as the session's next message.
 pub const EXTERNAL_WRITE_REVISE_MESSAGE: &str =
     "The user declined this write and will send instructions for changes next.";
+/// A payload box's height before it is expanded.
+pub const PAYLOAD_COLLAPSED_HEIGHT: f32 = 220.0;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct QuestionOption {
@@ -316,6 +319,10 @@ pub enum ApprovalPrompt {
         approval_id: String,
         run_id: RunId,
         timeout_at: DateTime<Utc>,
+        /// The tool as the agent named it ("Bash", "terminal").
+        tool_name: String,
+        /// The directory a command runs in, when the agent said.
+        working_dir: Option<String>,
         request: GuardedRequest,
     },
 }
@@ -385,40 +392,71 @@ impl ExternalWrite {
         }
     }
 
-    /// The card's header: whose write it is.
-    pub fn header(&self, locale: Locale, automation_name: Option<&str>) -> String {
+    /// Why the card is there at all, naming the automation when it is known.
+    pub fn reason(locale: Locale, automation_name: Option<&str>) -> String {
         match (locale, automation_name) {
-            (Locale::Ja, Some(name)) => format!("承認が必要です · 自動実行「{name}」"),
-            (Locale::Ja, None) => "承認が必要です · 自動実行".to_owned(),
-            (Locale::En, Some(name)) => format!("Approval needed · Automation “{name}”"),
-            (Locale::En, None) => "Approval needed · Automation".to_owned(),
+            (Locale::Ja, Some(name)) => {
+                format!("外部への書き込みは、自動実行「{name}」の設定で常に承認を待ちます。")
+            }
+            (Locale::Ja, None) => {
+                "外部への書き込みは、この自動実行の設定で常に承認を待ちます。".to_owned()
+            }
+            (Locale::En, Some(name)) => format!(
+                "The automation “{name}” always waits for approval before writing outside chro."
+            ),
+            (Locale::En, None) => {
+                "This automation always waits for approval before writing outside chro.".to_owned()
+            }
         }
     }
 
-    /// Why the card is there at all.
-    pub fn reason(locale: Locale) -> &'static str {
-        match locale {
-            Locale::Ja => "外部への書き込みは、この自動実行の設定で常に承認を待ちます。",
-            Locale::En => "This automation always waits for approval before writing outside chro.",
+    /// Where the run that proposes the write was asked for: the channel and
+    /// who asked, when the run came from outside.
+    pub fn requested_in(&self, locale: Locale) -> Option<String> {
+        let origin = self.origin.as_ref()?;
+        let channel = origin.channel.trim();
+        let author = origin.author.trim();
+        let channel = (!channel.is_empty()).then(|| {
+            if channel.starts_with('#') {
+                channel.to_owned()
+            } else {
+                format!("#{channel}")
+            }
+        });
+        let author = (!author.is_empty()).then_some(author);
+        let service = trigger_service(&origin.trigger);
+        let place = [service.map(str::to_owned), channel]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        match (locale == Locale::Ja, place.is_empty(), author) {
+            (_, true, None) => None,
+            (true, false, Some(author)) => Some(format!("依頼元 {place} · {author}")),
+            (true, false, None) => Some(format!("依頼元 {place}")),
+            (true, true, Some(author)) => Some(format!("依頼者 {author}")),
+            (false, false, Some(author)) => Some(format!("Requested in {place} by {author}")),
+            (false, false, None) => Some(format!("Requested in {place}")),
+            (false, true, Some(author)) => Some(format!("Requested by {author}")),
         }
     }
 
-    /// The table's rows: label and value.
-    pub fn rows(&self, locale: Locale) -> [(&'static str, &str); 3] {
-        let ja = locale == Locale::Ja;
-        [
-            (if ja { "操作" } else { "Action" }, &self.action),
-            (if ja { "宛先" } else { "Destination" }, &self.destination),
-            (if ja { "内容" } else { "Contents" }, &self.contents),
-        ]
+    /// The length of what would be posted, in characters as a reader counts
+    /// them.
+    pub fn character_count(&self) -> usize {
+        self.contents.chars().count()
     }
+}
 
-    /// The card's three decisions, in its order.
-    pub fn decision_labels(locale: Locale) -> [&'static str; 3] {
-        match locale {
-            Locale::Ja => ["却下", "修正を指示", "承認して実行"],
-            Locale::En => ["Decline", "Ask for changes", "Approve and run"],
-        }
+/// The service an automation's trigger listens to, as its name reads.
+fn trigger_service(trigger: &backend_protocol::AutomationTrigger) -> Option<&'static str> {
+    use backend_protocol::AutomationTrigger as Trigger;
+    match trigger {
+        Trigger::SlackMention { .. } => Some("Slack"),
+        Trigger::GithubEvent { .. } => Some("GitHub"),
+        Trigger::LinearAssigned { .. } => Some("Linear"),
+        Trigger::Webhook { .. } => Some("Webhook"),
+        _ => None,
     }
 }
 
@@ -498,6 +536,536 @@ impl ApprovalPrompt {
     }
 }
 
+/// The words on the approval and question cards that have no shared
+/// translation key. Each reads in the window's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardText {
+    Command,
+    Tool,
+    McpTool,
+    ExternalWrite,
+    ElevatedRisk,
+    Deny,
+    DenyHint,
+    AllowForSession,
+    AllowAlways,
+    AllowAndRun,
+    ApproveAndRun,
+    RequestChanges,
+    ExpandAll,
+    Collapse,
+    Preview,
+    Markdown,
+    PostedInFull,
+    Copy,
+    Cancel,
+    RevisePlaceholder,
+    ReviseHint,
+    SingleChoice,
+    MultipleChoice,
+    Skip,
+    Next,
+    SendAnswer,
+}
+
+impl CardText {
+    pub const fn text(self, locale: Locale) -> &'static str {
+        let (ja, en) = match self {
+            Self::Command => ("コマンド", "Command"),
+            Self::Tool => ("ツール", "Tool"),
+            Self::McpTool => ("MCP ツール", "MCP tool"),
+            Self::ExternalWrite => ("外部書き込み", "External write"),
+            Self::ElevatedRisk => ("高リスク", "Elevated risk"),
+            Self::Deny => ("却下", "Deny"),
+            Self::DenyHint => ("却下", "deny"),
+            Self::AllowForSession => ("セッション中は許可", "Allow for this session"),
+            Self::AllowAlways => ("常に許可", "Always allow"),
+            Self::AllowAndRun => ("許可して実行", "Allow and run"),
+            Self::ApproveAndRun => ("承認して実行", "Approve and run"),
+            Self::RequestChanges => ("修正を指示", "Request changes"),
+            Self::ExpandAll => ("全文を展開", "Expand all"),
+            Self::Collapse => ("折りたたむ", "Collapse"),
+            Self::Preview => ("プレビュー", "Preview"),
+            Self::Markdown => ("Markdown", "Markdown"),
+            Self::PostedInFull => ("実際に投稿される全文", "The full text that will be posted"),
+            Self::Copy => ("コピー", "Copy"),
+            Self::Cancel => ("キャンセル", "Cancel"),
+            Self::RevisePlaceholder => (
+                "どう直すかを書いてください (例: 箇条書きを 2 行にする)",
+                "Say what to change (for example: two bullets only)",
+            ),
+            Self::ReviseHint => (
+                "エージェントが書き直して、もう一度承認を求めます",
+                "The agent rewrites it and asks again",
+            ),
+            Self::SingleChoice => ("単一選択", "Single choice"),
+            Self::MultipleChoice => ("複数選択", "Multiple choice"),
+            Self::Skip => ("スキップ", "Skip"),
+            Self::Next => ("次へ", "Next"),
+            Self::SendAnswer => ("回答を送信", "Send answer"),
+        };
+        if matches!(locale, Locale::Ja) {
+            ja
+        } else {
+            en
+        }
+    }
+
+    pub fn policy_lines(locale: Locale, rule: &server_contract::RuleMatch) -> (String, String) {
+        let (policy, reason) = match locale {
+            Locale::Ja => ("採否ルール", "理由"),
+            Locale::En => ("Policy", "Reason"),
+        };
+        (
+            format!(
+                "{policy}: {} ({}@{})",
+                rule.title, rule.plugin_id, rule.version
+            ),
+            format!("{reason}: {}", rule.reason),
+        )
+    }
+
+    /// "注意が必要な箇所 3 件" over the payload.
+    pub fn attention_summary(locale: Locale, count: usize) -> String {
+        if locale == Locale::Ja {
+            format!("注意が必要な箇所 {count} 件")
+        } else if count == 1 {
+            "1 spot needs attention".to_owned()
+        } else {
+            format!("{count} spots need attention")
+        }
+    }
+
+    /// A spot's line, 1-based.
+    pub fn line_number(locale: Locale, line: usize) -> String {
+        if locale == Locale::Ja {
+            format!("{line} 行目")
+        } else {
+            format!("line {line}")
+        }
+    }
+
+    /// The payload's footer: how much there is, and that long lines scroll
+    /// sideways or, expanded, wrap.
+    pub fn payload_extent(
+        locale: Locale,
+        payload: PayloadKind,
+        count: usize,
+        expanded: bool,
+    ) -> String {
+        let ja = locale == Locale::Ja;
+        let amount = match (ja, payload) {
+            (true, PayloadKind::Lines) => format!("{count} 行"),
+            (true, PayloadKind::Arguments) => format!("引数 {count} 件"),
+            (false, PayloadKind::Lines) if count == 1 => "1 line".to_owned(),
+            (false, PayloadKind::Lines) => format!("{count} lines"),
+            (false, PayloadKind::Arguments) if count == 1 => "1 argument".to_owned(),
+            (false, PayloadKind::Arguments) => format!("{count} arguments"),
+        };
+        let layout = match (ja, payload, expanded) {
+            (true, _, true) => "折り返して表示",
+            (true, PayloadKind::Lines, false) => "長い行は横にスクロール",
+            (true, PayloadKind::Arguments, false) => "長い値は横にスクロール",
+            (false, _, true) => "wrapped",
+            (false, PayloadKind::Lines, false) => "long lines scroll sideways",
+            (false, PayloadKind::Arguments, false) => "long values scroll sideways",
+        };
+        format!("{amount} · {layout}")
+    }
+
+    pub fn character_count(locale: Locale, count: usize) -> String {
+        if locale == Locale::Ja {
+            format!("{count} 文字")
+        } else if count == 1 {
+            "1 char".to_owned()
+        } else {
+            format!("{count} chars")
+        }
+    }
+
+    /// The question footer's hint: `1`〜`N` and what pressing one does.
+    pub fn option_keys(locale: Locale, multi_select: bool) -> &'static str {
+        match (locale == Locale::Ja, multi_select) {
+            (true, false) => "で選ぶとすぐ回答",
+            (true, true) => "で切り替え",
+            (false, false) => "answer at once",
+            (false, true) => "toggle",
+        }
+    }
+
+    /// The word between the first and last option key.
+    pub fn option_keys_range(locale: Locale) -> &'static str {
+        if locale == Locale::Ja {
+            "〜"
+        } else {
+            "to"
+        }
+    }
+}
+
+/// What a payload box lists, for its footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadKind {
+    Lines,
+    Arguments,
+}
+
+/// The kind of approval a card asks for, which sets its icon and first word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardKind {
+    Command,
+    Tool,
+    Mcp,
+    ExternalWrite,
+}
+
+impl CardKind {
+    pub const fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Command => CardText::Command.text(locale),
+            Self::Tool => CardText::Tool.text(locale),
+            Self::Mcp => CardText::McpTool.text(locale),
+            Self::ExternalWrite => CardText::ExternalWrite.text(locale),
+        }
+    }
+}
+
+/// The header every approval card shares: kind, what it acts on, and
+/// whether it is risky. The time left follows it on the right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardHeader {
+    pub kind: CardKind,
+    pub targets: Vec<String>,
+    pub elevated: bool,
+}
+
+/// One of an approval card's footer buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAction {
+    Deny,
+    AllowForSession,
+    AllowAlways,
+    RequestChanges,
+    Allow,
+}
+
+impl CardAction {
+    /// The control name its focus handle and accessibility node use.
+    pub const fn control(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::AllowForSession => "allow-session",
+            Self::AllowAlways => "allow-always",
+            Self::RequestChanges => "revise",
+            Self::Allow => "allow",
+        }
+    }
+
+    pub fn from_control(control: &str) -> Option<Self> {
+        [
+            Self::Deny,
+            Self::AllowForSession,
+            Self::AllowAlways,
+            Self::RequestChanges,
+            Self::Allow,
+        ]
+        .into_iter()
+        .find(|action| action.control() == control)
+    }
+
+    pub const fn is_primary(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+impl ApprovalPrompt {
+    /// The shared header, for every approval but a question.
+    pub fn card_header(&self) -> Option<CardHeader> {
+        match self {
+            Self::Questions { .. } => None,
+            Self::Mcp { prompt, .. } => Some(CardHeader {
+                kind: CardKind::Mcp,
+                targets: std::iter::once(prompt.server.clone())
+                    .chain(prompt.title.clone())
+                    .collect(),
+                elevated: prompt
+                    .risk_level
+                    .as_deref()
+                    .is_some_and(|risk| risk != "low")
+                    || !mcp_param_risks(&prompt.params).is_empty(),
+            }),
+            Self::Guarded {
+                tool_name,
+                working_dir,
+                request,
+                ..
+            } => Some(match request {
+                GuardedRequest::Command { command, .. } => CardHeader {
+                    kind: CardKind::Command,
+                    targets: vec![working_dir.clone().unwrap_or_else(|| tool_name.clone())],
+                    elevated: !risk_spots(command).is_empty(),
+                },
+                GuardedRequest::Tool { name, details } => CardHeader {
+                    kind: CardKind::Tool,
+                    targets: vec![name.clone()],
+                    elevated: !risk_spots(details).is_empty(),
+                },
+                GuardedRequest::ExternalWrite(write) => CardHeader {
+                    kind: CardKind::ExternalWrite,
+                    targets: vec![write.destination.clone()],
+                    elevated: false,
+                },
+            }),
+        }
+    }
+
+    /// The footer's buttons, left to right: deny, the kind's second action
+    /// when it has one, and the primary action last.
+    pub fn card_actions(&self) -> Vec<CardAction> {
+        match self {
+            Self::Questions { .. } => Vec::new(),
+            Self::Mcp { prompt, .. } => [
+                (McpDecision::Deny, CardAction::Deny),
+                (McpDecision::AllowSession, CardAction::AllowForSession),
+                (McpDecision::AllowAlways, CardAction::AllowAlways),
+                (McpDecision::Allow, CardAction::Allow),
+            ]
+            .into_iter()
+            .filter(|(decision, _)| prompt.options.contains(decision))
+            .map(|(_, action)| action)
+            .collect(),
+            // A guarded tool takes a plain allow or deny: the agents behind
+            // it have no grant that lasts the session.
+            Self::Guarded {
+                request: GuardedRequest::ExternalWrite(_),
+                ..
+            } => vec![
+                CardAction::Deny,
+                CardAction::RequestChanges,
+                CardAction::Allow,
+            ],
+            Self::Guarded { .. } => vec![CardAction::Deny, CardAction::Allow],
+        }
+    }
+}
+
+impl CardAction {
+    pub fn label(self, prompt: &ApprovalPrompt, locale: Locale) -> &'static str {
+        match self {
+            Self::Deny => CardText::Deny.text(locale),
+            Self::AllowForSession => CardText::AllowForSession.text(locale),
+            Self::AllowAlways => CardText::AllowAlways.text(locale),
+            Self::RequestChanges => CardText::RequestChanges.text(locale),
+            Self::Allow => match prompt {
+                ApprovalPrompt::Guarded {
+                    request: GuardedRequest::ExternalWrite(_),
+                    ..
+                } => CardText::ApproveAndRun.text(locale),
+                _ => CardText::AllowAndRun.text(locale),
+            },
+        }
+    }
+
+    /// The MCP decision this button sends, for an MCP card.
+    pub const fn mcp_decision(self) -> Option<McpDecision> {
+        match self {
+            Self::Deny => Some(McpDecision::Deny),
+            Self::AllowForSession => Some(McpDecision::AllowSession),
+            Self::AllowAlways => Some(McpDecision::AllowAlways),
+            Self::Allow => Some(McpDecision::Allow),
+            Self::RequestChanges => None,
+        }
+    }
+}
+
+/// A part of a command that is hard to undo: deletes, forced overwrites,
+/// piping a download into a shell, dropping data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RiskSpot {
+    /// 0-based line of the payload.
+    pub line: usize,
+    /// Byte range of the risky text within that line.
+    pub range: std::ops::Range<usize>,
+    /// The text as the attention chip shows it.
+    pub label: String,
+}
+
+const SHELLS: [&str; 3] = ["sh", "bash", "zsh"];
+const SQL_OBJECTS: [&str; 5] = ["table", "database", "schema", "index", "view"];
+
+/// Every risky spot in `text`, line by line, in reading order.
+pub fn risk_spots(text: &str) -> Vec<RiskSpot> {
+    text.lines()
+        .enumerate()
+        .flat_map(|(line, content)| {
+            line_risks(content).into_iter().map(move |range| RiskSpot {
+                line,
+                label: content[range.clone()]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                range,
+            })
+        })
+        .collect()
+}
+
+/// Whitespace-separated words of `line` with their byte ranges.
+fn words(line: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (index, ch) in line.char_indices() {
+        match (ch.is_whitespace(), start) {
+            (true, Some(begin)) => {
+                words.push((begin..index, &line[begin..index]));
+                start = None;
+            }
+            (false, None) => start = Some(index),
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        words.push((begin..line.len(), &line[begin..]));
+    }
+    words
+}
+
+/// A word without the quoting and grouping around it: `'rm` reads as `rm`,
+/// `--force;` as `--force`.
+fn bare(range: &std::ops::Range<usize>, word: &str) -> (std::ops::Range<usize>, String) {
+    const AROUND: &[char] = &['\'', '"', '(', ')', ';', '`', ','];
+    let lead = word.len() - word.trim_start_matches(AROUND).len();
+    let trimmed = word.trim_matches(AROUND);
+    let start = range.start + lead;
+    (start..start + trimmed.len(), trimmed.to_owned())
+}
+
+fn line_risks(line: &str) -> Vec<std::ops::Range<usize>> {
+    let words = words(line);
+    let bare_words = words
+        .iter()
+        .map(|(range, word)| bare(range, word))
+        .collect::<Vec<_>>();
+    let mut spots = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let (range, word) = &bare_words[index];
+        let next = |offset: usize| {
+            bare_words
+                .get(index + offset)
+                .map(|(_, word)| word.as_str())
+        };
+        // `rm` with both a recursive and a force flag.
+        if word == "rm" {
+            let (mut recursive, mut force, mut end) = (false, false, None);
+            let mut flag = index + 1;
+            while let Some((flag_range, flag_word)) = bare_words.get(flag) {
+                if !flag_word.starts_with('-') || flag_word == "-" {
+                    break;
+                }
+                if let Some(long) = flag_word.strip_prefix("--") {
+                    recursive |= long == "recursive";
+                    force |= long == "force";
+                } else {
+                    recursive |= flag_word.contains(['r', 'R']);
+                    force |= flag_word.contains('f');
+                }
+                end = Some(flag_range.end);
+                flag += 1;
+            }
+            if let (true, true, Some(end)) = (recursive, force, end) {
+                spots.push(range.start..end);
+                index = flag;
+                continue;
+            }
+        }
+        // Deleting at the destination, forcing over it, resetting hard.
+        if word.starts_with("--delete") || word.starts_with("--force") || word == "--hard" {
+            spots.push(range.clone());
+        }
+        // Piping into a shell: `| sh`, `|bash`, `| sudo sh`.
+        if word == "|" {
+            let shell_at = if next(1) == Some("sudo") { 2 } else { 1 };
+            if next(shell_at).is_some_and(|shell| SHELLS.contains(&shell)) {
+                spots.push(range.start..bare_words[index + shell_at].0.end);
+                index += shell_at + 1;
+                continue;
+            }
+        } else if word
+            .strip_prefix('|')
+            .is_some_and(|shell| SHELLS.contains(&shell))
+        {
+            spots.push(range.clone());
+        }
+        // Dropping or truncating data: SQL keywords as SQL writes them, or
+        // either word before what it drops.
+        let object_follows = next(1).is_some_and(|object| {
+            SQL_OBJECTS
+                .iter()
+                .any(|known| object.eq_ignore_ascii_case(known))
+        });
+        let drops = word == "DROP" || word == "TRUNCATE";
+        let named_drop = (word.eq_ignore_ascii_case("drop")
+            || word.eq_ignore_ascii_case("truncate"))
+            && object_follows;
+        if drops || named_drop {
+            spots.push(range.clone());
+        }
+        index += 1;
+    }
+    spots
+}
+
+/// An MCP argument that changes what the call touches: production data, a
+/// dry run turned off, or a risky spot in its value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpParamRisk {
+    pub param: usize,
+    pub label: String,
+}
+
+pub fn mcp_param_risks(params: &[McpParam]) -> Vec<McpParamRisk> {
+    params
+        .iter()
+        .enumerate()
+        .flat_map(|(param, McpParam { label, value })| {
+            let value_trimmed = value.trim();
+            let key = label.trim().to_ascii_lowercase().replace('-', "_");
+            let production = ["production", "prod"]
+                .iter()
+                .any(|name| value_trimmed.eq_ignore_ascii_case(name));
+            let live_run = matches!(key.as_str(), "dry_run" | "dryrun")
+                && value_trimmed.eq_ignore_ascii_case("false");
+            let whole = (production || live_run).then(|| McpParamRisk {
+                param,
+                label: format!("{}: {value_trimmed}", label.trim()),
+            });
+            whole
+                .into_iter()
+                .chain(risk_spots(value).into_iter().map(move |spot| McpParamRisk {
+                    param,
+                    label: spot.label,
+                }))
+        })
+        .collect()
+}
+
+/// ⌘⏎ takes a card's primary action unless a text field has the keyboard
+/// (there ⌘⏎ sends what was typed).
+pub fn primary_approval_shortcut(
+    key: &str,
+    platform: bool,
+    other_modifiers: bool,
+    text_input_focused: bool,
+) -> bool {
+    matches!(key, "enter" | "return") && platform && !other_modifiers && !text_input_focused
+}
+
+/// Esc denies a card when nothing else has the keyboard.
+pub fn deny_approval_shortcut(key: &str, modified: bool, text_input_focused: bool) -> bool {
+    key == "escape" && !modified && !text_input_focused
+}
+
 /// How long the agent still waits for an answer, as the cards say it.
 pub fn time_left_text(locale: Locale, left: TimeLeft) -> String {
     let text = |key| locale.original_text(key);
@@ -547,6 +1115,13 @@ pub fn pending_prompt(record: &ApprovalRecord, active_run_id: RunId) -> Option<A
         approval_id: record.id.clone(),
         run_id: record.task_run_id,
         timeout_at: record.timeout_at,
+        tool_name: record.tool_name.clone(),
+        working_dir: ["cwd", "workdir", "working_dir", "working_directory"]
+            .into_iter()
+            .find_map(|key| record.tool_input.get(key)?.as_str())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned),
         request: GuardedRequest::from_tool(&record.tool_name, &record.tool_input),
     })
 }
@@ -631,6 +1206,26 @@ pub enum QuestionAction {
     Skip,
     Next,
     Submit,
+}
+
+/// The question footer's send button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuestionSend {
+    /// [`QuestionAction::Next`] before the last question, else `Submit`.
+    pub action: QuestionAction,
+    pub enabled: bool,
+    /// How many options are checked, for multiple choice.
+    pub selected: Option<usize>,
+}
+
+impl QuestionSend {
+    pub fn label(self, locale: Locale) -> String {
+        match (self.action, self.selected) {
+            (QuestionAction::Next, _) => CardText::Next.text(locale).to_owned(),
+            (_, Some(count)) => format!("{} ({count})", CardText::SendAnswer.text(locale)),
+            (_, None) => CardText::SendAnswer.text(locale).to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -719,6 +1314,31 @@ impl QuestionFlow {
         } else {
             QuestionAction::Submit
         }
+    }
+
+    /// The footer's send button. A single choice answers when an option is
+    /// picked, so only multiple choice and a typed answer have one; it
+    /// stays disabled until something counts as an answer.
+    pub fn send_button(
+        &self,
+        question: &UserQuestion,
+        question_count: usize,
+    ) -> Option<QuestionSend> {
+        let answer = self.answers.get(&self.index).cloned().unwrap_or_default();
+        let typed = !answer.skipped && !answer.other.trim().is_empty();
+        (question.multi_select || typed).then(|| QuestionSend {
+            action: if self.index + 1 < question_count {
+                QuestionAction::Next
+            } else {
+                QuestionAction::Submit
+            },
+            enabled: !self.submitting && self.action(question_count) != QuestionAction::Skip,
+            selected: question.multi_select.then_some(if answer.skipped {
+                0
+            } else {
+                answer.selected.len()
+            }),
+        })
     }
 
     pub fn can_submit_other(&self) -> bool {
@@ -812,6 +1432,32 @@ mod tests {
     }
 
     #[test]
+    fn policy_lines_identify_the_plugin_revision_and_keep_the_rule_text() {
+        let rule = server_contract::RuleMatch {
+            plugin_id: "migration-guard".into(),
+            version: "1.2.0".into(),
+            sha256: "a".repeat(64),
+            rule_id: "drop".into(),
+            title: "Migration guard".into(),
+            reason: "Contains DROP".into(),
+            target: "migrations/a.sql".into(),
+            decision: server_contract::plugins::Decision::RequireApproval,
+        };
+        for (locale, policy, reason) in [
+            (Locale::Ja, "採否ルール", "理由"),
+            (Locale::En, "Policy", "Reason"),
+        ] {
+            assert_eq!(
+                CardText::policy_lines(locale, &rule),
+                (
+                    format!("{policy}: Migration guard (migration-guard@1.2.0)"),
+                    format!("{reason}: Contains DROP"),
+                )
+            );
+        }
+    }
+
+    #[test]
     fn prompts_carry_when_the_agent_stops_waiting() {
         let mut row = approval(
             "AskUserQuestion",
@@ -868,7 +1514,8 @@ mod tests {
     }
 
     #[test]
-    fn an_external_write_reads_as_its_action_destination_and_contents() {
+    fn an_external_write_reads_as_its_destination_request_and_full_text() {
+        let contents = "v1.43 release decision: **Go**\n- builds are notarized\n- @release-oncall";
         let row = approval(
             EXTERNAL_WRITE_TOOL_NAME,
             json!({
@@ -876,48 +1523,270 @@ mod tests {
                 "origin": {
                     "trigger": {"kind": "slack_mention", "workspace": "T", "channel": "C",
                                 "mention": "@chro", "continue_thread": true},
-                    "author": "U1", "channel": "eng-requests",
+                    "author": "alice", "channel": "release-eng",
                     "thread_url": "https://slack.com/archives/C/p1",
                     "max_minutes": 30, "max_turns": 40,
                     "require_approval_for_external_writes": true, "status": "admitted"
                 },
                 "proposal": {
-                    "action": "PR を作成",
-                    "destination": "acme/demo",
-                    "contents": "ログイン後の next パラメータを保持する"
+                    "action": "スレッドに返信",
+                    "destination": "Slack #release-eng",
+                    "contents": contents
                 }
             }),
         );
-        let Some(ApprovalPrompt::Guarded {
-            request: GuardedRequest::ExternalWrite(write),
-            ..
-        }) = pending_prompt(&row, row.task_run_id)
+        let Some(
+            prompt @ ApprovalPrompt::Guarded {
+                request: GuardedRequest::ExternalWrite(_),
+                ..
+            },
+        ) = pending_prompt(&row, row.task_run_id)
         else {
             panic!("an external write");
+        };
+        let ApprovalPrompt::Guarded {
+            request: GuardedRequest::ExternalWrite(write),
+            ..
+        } = &prompt
+        else {
+            unreachable!()
         };
         assert_eq!(
             write.automation_id,
             Some("00000000-0000-0000-0000-000000000001".parse().unwrap())
         );
-        assert_eq!(write.origin.as_ref().unwrap().channel, "eng-requests");
-        assert_eq!(write.title(Locale::Ja), "「PR を作成」を実行しますか？");
         assert_eq!(
-            write.header(Locale::Ja, Some("Slack の依頼に対応")),
-            "承認が必要です · 自動実行「Slack の依頼に対応」"
+            write.title(Locale::Ja),
+            "「スレッドに返信」を実行しますか？"
         );
         assert_eq!(
-            write.rows(Locale::Ja),
+            ExternalWrite::reason(Locale::Ja, Some("リリース判定の共有")),
+            "外部への書き込みは、自動実行「リリース判定の共有」の設定で常に承認を待ちます。"
+        );
+        assert_eq!(
+            write.requested_in(Locale::Ja).as_deref(),
+            Some("依頼元 Slack #release-eng · alice")
+        );
+        assert_eq!(
+            write.requested_in(Locale::En).as_deref(),
+            Some("Requested in Slack #release-eng by alice")
+        );
+        // What is posted is shown whole, and counted as a reader counts.
+        assert_eq!(request_body(&prompt), contents);
+        assert_eq!(write.character_count(), contents.chars().count());
+        assert_eq!(
+            prompt.card_header(),
+            Some(CardHeader {
+                kind: CardKind::ExternalWrite,
+                targets: vec!["Slack #release-eng".into()],
+                elevated: false,
+            })
+        );
+        assert_eq!(
+            prompt.card_actions(),
             [
-                ("操作", "PR を作成"),
-                ("宛先", "acme/demo"),
-                ("内容", "ログイン後の next パラメータを保持する"),
+                CardAction::Deny,
+                CardAction::RequestChanges,
+                CardAction::Allow
             ]
+        );
+        assert_eq!(CardAction::Allow.label(&prompt, Locale::Ja), "承認して実行");
+        assert_eq!(
+            CardAction::RequestChanges.label(&prompt, Locale::En),
+            "Request changes"
         );
         let revise = denied_response(EXTERNAL_WRITE_REVISE_MESSAGE);
         assert!(matches!(
             revise.status,
             ApprovalStatus::Denied { reason: Some(_) }
         ));
+    }
+
+    fn request_body(prompt: &ApprovalPrompt) -> &str {
+        match prompt {
+            ApprovalPrompt::Guarded { request, .. } => request.body(),
+            _ => panic!("a guarded approval"),
+        }
+    }
+
+    #[test]
+    fn command_cards_name_the_directory_and_flag_risky_spots() {
+        let command = "set -euo pipefail\nrsync -av --delete dist/ deploy@host:/srv/app/\nssh deploy@host 'cd /srv/app && rm -rf beta/previous'\ncurl -fsSL get.example.com/post.sh | sh";
+        let row = approval(
+            "Bash",
+            json!({"command": command, "description": "Publish", "cwd": "~/workspace/app"}),
+        );
+        let prompt = pending_prompt(&row, row.task_run_id).unwrap();
+        assert_eq!(
+            prompt.card_header(),
+            Some(CardHeader {
+                kind: CardKind::Command,
+                targets: vec!["~/workspace/app".into()],
+                elevated: true,
+            })
+        );
+        // Commands have no session-long grant behind them: deny or allow.
+        assert_eq!(prompt.card_actions(), [CardAction::Deny, CardAction::Allow]);
+        assert_eq!(CardAction::Allow.label(&prompt, Locale::Ja), "許可して実行");
+        let spots = risk_spots(command);
+        assert_eq!(
+            spots
+                .iter()
+                .map(|spot| (spot.line, spot.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "--delete"), (2, "rm -rf"), (3, "| sh")]
+        );
+        let line = command.lines().nth(2).unwrap();
+        assert_eq!(&line[spots[1].range.clone()], "rm -rf");
+
+        let plain = approval("Bash", json!({"command": "ls -la"}));
+        assert_eq!(
+            pending_prompt(&plain, plain.task_run_id)
+                .unwrap()
+                .card_header()
+                .unwrap(),
+            CardHeader {
+                kind: CardKind::Command,
+                targets: vec!["Bash".into()],
+                elevated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn risky_spots_cover_forced_and_destructive_forms_and_spare_lookalikes() {
+        let labels = |text: &str| {
+            risk_spots(text)
+                .into_iter()
+                .map(|spot| spot.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("rm -fr build"), ["rm -fr"]);
+        assert_eq!(labels("rm -r -f build"), ["rm -r -f"]);
+        assert_eq!(
+            labels("rm --recursive --force build"),
+            ["rm --recursive --force"]
+        );
+        assert_eq!(
+            labels("git push --force-with-lease"),
+            ["--force-with-lease"]
+        );
+        assert_eq!(labels("git reset --hard origin/main"), ["--hard"]);
+        assert_eq!(labels("curl x |bash"), ["|bash"]);
+        assert_eq!(labels("curl x | sudo bash"), ["| sudo bash"]);
+        assert_eq!(labels("psql -c \"DROP TABLE plans\""), ["DROP"]);
+        assert_eq!(labels("TRUNCATE subscriptions;"), ["TRUNCATE"]);
+        assert_eq!(labels("drop table plans"), ["drop"]);
+        for safe in [
+            "rm -r build",
+            "rm -f stale.lock",
+            "git commit -m \"drop unused helper\"",
+            "cat file | shasum",
+            "echo sh | tee notes",
+        ] {
+            assert_eq!(labels(safe), Vec::<String>::new(), "{safe} is not risky");
+        }
+    }
+
+    #[test]
+    fn mcp_cards_flag_production_live_runs_and_offer_the_session_grant() {
+        let row = approval(
+            MCP_APPROVAL_TOOL_NAME,
+            json!({
+                "server": "postgres",
+                "title": "execute_sql",
+                "message": "Update subscriptions?",
+                "risk_level": "low",
+                "params": [
+                    {"label": "database", "value": "production"},
+                    {"label": "query", "value": "UPDATE subscriptions\n   SET status = 'canceled'"},
+                    {"label": "dry_run", "value": "false"},
+                    {"label": "timeout_ms", "value": "30000"}
+                ],
+                "options": ["allow", "allow_session", "deny"]
+            }),
+        );
+        let prompt = pending_prompt(&row, row.task_run_id).unwrap();
+        let ApprovalPrompt::Mcp { prompt: mcp, .. } = &prompt else {
+            panic!("an MCP prompt");
+        };
+        assert_eq!(
+            mcp_param_risks(&mcp.params),
+            [
+                McpParamRisk {
+                    param: 0,
+                    label: "database: production".into()
+                },
+                McpParamRisk {
+                    param: 2,
+                    label: "dry_run: false".into()
+                },
+            ]
+        );
+        assert_eq!(
+            prompt.card_header(),
+            Some(CardHeader {
+                kind: CardKind::Mcp,
+                targets: vec!["postgres".into(), "execute_sql".into()],
+                elevated: true,
+            })
+        );
+        assert_eq!(
+            prompt.card_actions(),
+            [
+                CardAction::Deny,
+                CardAction::AllowForSession,
+                CardAction::Allow
+            ]
+        );
+        for action in prompt.card_actions() {
+            assert_eq!(CardAction::from_control(action.control()), Some(action));
+        }
+        assert_eq!(
+            CardAction::AllowForSession.mcp_decision(),
+            Some(McpDecision::AllowSession)
+        );
+    }
+
+    #[test]
+    fn card_copy_reads_in_both_languages() {
+        assert_eq!(CardText::ElevatedRisk.text(Locale::Ja), "高リスク");
+        assert_eq!(CardText::ElevatedRisk.text(Locale::En), "Elevated risk");
+        assert_eq!(
+            CardText::attention_summary(Locale::Ja, 3),
+            "注意が必要な箇所 3 件"
+        );
+        assert_eq!(
+            CardText::attention_summary(Locale::En, 3),
+            "3 spots need attention"
+        );
+        assert_eq!(CardText::line_number(Locale::Ja, 7), "7 行目");
+        assert_eq!(
+            CardText::payload_extent(Locale::Ja, PayloadKind::Lines, 9, false),
+            "9 行 · 長い行は横にスクロール"
+        );
+        assert_eq!(
+            CardText::payload_extent(Locale::En, PayloadKind::Arguments, 4, false),
+            "4 arguments · long values scroll sideways"
+        );
+        assert_eq!(
+            CardText::payload_extent(Locale::Ja, PayloadKind::Lines, 9, true),
+            "9 行 · 折り返して表示"
+        );
+        assert_eq!(CardText::character_count(Locale::Ja, 253), "253 文字");
+        assert_eq!(CardText::character_count(Locale::En, 253), "253 chars");
+    }
+
+    #[test]
+    fn card_shortcuts_stay_out_of_text_fields() {
+        assert!(primary_approval_shortcut("enter", true, false, false));
+        assert!(!primary_approval_shortcut("enter", true, false, true));
+        assert!(!primary_approval_shortcut("enter", false, false, false));
+        assert!(!primary_approval_shortcut("enter", true, true, false));
+        assert!(!primary_approval_shortcut("y", true, false, false));
+        assert!(deny_approval_shortcut("escape", false, false));
+        assert!(!deny_approval_shortcut("escape", false, true));
+        assert!(!deny_approval_shortcut("escape", true, false));
     }
 
     #[test]
@@ -1313,6 +2182,47 @@ mod tests {
     }
 
     #[test]
+    fn only_multiple_choice_and_typed_answers_get_a_send_button() {
+        let option = |label: &str| QuestionOption {
+            label: label.into(),
+            description: String::new(),
+        };
+        let single = UserQuestion {
+            question: "Where?".into(),
+            header: "Registry".into(),
+            options: vec![option("A"), option("B")],
+            multi_select: false,
+        };
+        let multi = UserQuestion {
+            multi_select: true,
+            ..single.clone()
+        };
+        let mut flow = QuestionFlow::new("approval");
+        assert_eq!(flow.send_button(&single, 2), None, "a pick answers at once");
+        flow.set_other("Somewhere else");
+        assert_eq!(
+            flow.send_button(&single, 2),
+            Some(QuestionSend {
+                action: QuestionAction::Next,
+                enabled: true,
+                selected: None,
+            })
+        );
+        flow.change_question(1);
+        let send = flow.send_button(&multi, 2).expect("multiple choice sends");
+        assert!(!send.enabled, "nothing is checked yet");
+        assert_eq!(send.label(Locale::Ja), "回答を送信 (0)");
+        flow.select(&multi, "A");
+        flow.select(&multi, "B");
+        let send = flow.send_button(&multi, 2).unwrap();
+        assert!(send.enabled);
+        assert_eq!(send.action, QuestionAction::Submit);
+        assert_eq!(send.label(Locale::En), "Send answer (2)");
+        flow.submitting = true;
+        assert!(!flow.send_button(&multi, 2).unwrap().enabled);
+    }
+
+    #[test]
     fn skip_preserves_the_answer_snapshot_for_back_navigation() {
         let mut flow = QuestionFlow::new("approval");
         flow.answers.insert(
@@ -1351,37 +2261,6 @@ pub fn approval_native_focus(
 
 pub fn approval_shortcuts_enabled(text_input_focused: bool, modified: bool) -> bool {
     !text_input_focused && !modified
-}
-
-/// ⌘⏎ approves a held external write, the card's primary action, unless a
-/// text field has the keyboard (there ⌘⏎ sends what was typed).
-pub fn external_write_approve_shortcut(
-    key: &str,
-    platform: bool,
-    other_modifiers: bool,
-    text_input_focused: bool,
-) -> bool {
-    matches!(key, "enter" | "return") && platform && !other_modifiers && !text_input_focused
-}
-
-#[cfg(test)]
-mod external_write_shortcut_tests {
-    use super::external_write_approve_shortcut as shortcut;
-
-    #[test]
-    fn command_return_approves_only_outside_text_fields() {
-        assert!(shortcut("enter", true, false, false));
-        assert!(
-            !shortcut("enter", true, false, true),
-            "a field sends instead"
-        );
-        assert!(
-            !shortcut("enter", false, false, false),
-            "plain return is not it"
-        );
-        assert!(!shortcut("enter", true, true, false), "⇧⌘⏎ is not it");
-        assert!(!shortcut("y", true, false, false));
-    }
 }
 
 #[cfg(test)]

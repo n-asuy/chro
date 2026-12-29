@@ -23,7 +23,8 @@ pub fn fill(cx: &App) -> Hsla {
     color
 }
 
-fn emerald(cx: &App) -> Hsla {
+/// The green of an answered tab and an approved or answered decision.
+pub fn emerald(cx: &App) -> Hsla {
     rgb(match cx.global::<Theme>().appearance {
         Appearance::Light => 0x059669,
         Appearance::Dark => 0x34D399,
@@ -87,13 +88,24 @@ impl RenderOnce for Countdown {
     }
 }
 
-/// The control in front of a choice that is explained by a description.
+/// How a choice reads: a full-width button, or a numbered row of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     /// The choice reads as a button.
     None,
-    Radio,
-    Check,
+    /// A single-select row: its number in front, a chevron at the end. A tap answers.
+    Number(usize),
+    /// A multi-select row: its number in front, a checkbox at the end.
+    Check(usize),
+}
+
+impl Mark {
+    fn number(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Number(n) | Self::Check(n) => Some(n),
+        }
+    }
 }
 
 /// One option of a question, or one decision on a tool call.
@@ -120,51 +132,75 @@ impl<'a> Choice<'a> {
     }
 }
 
-fn mark(mark: Mark, selected: bool, p: &Palette) -> Option<AnyElement> {
-    let shape = match mark {
-        Mark::None => return None,
-        Mark::Radio => px(9.),
-        Mark::Check => px(5.),
-    };
-    Some(
-        div()
-            .size(px(18.))
-            .mt(px(1.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(shape)
-            .map(|d| match (mark, selected) {
-                (_, false) => d.bg(p.bg).border(px(1.5)).border_color(p.t400),
-                (Mark::Check, true) => {
-                    d.bg(p.primary)
-                        .child(icon("check-sw3", 12., p.primary_foreground))
-                }
-                (_, true) => d.bg(p.bg).border(px(5.5)).border_color(p.primary),
-            })
-            .into_any_element(),
-    )
+/// The 1-based number in front of a row; the chosen row's turns primary.
+fn number_badge(n: usize, selected: bool, p: &Palette) -> AnyElement {
+    let color = if selected { p.primary } else { p.t300 };
+    div()
+        .size(px(24.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if selected { p.primary } else { p.border })
+        .text_style(TextStyle::new(12.5).weight(600.))
+        .text_color(color)
+        .debug_selector(|| "choice-number".into())
+        .child((n + 1).to_string())
+        .into_any_element()
 }
 
-/// The box a choice sits in; the "Other" field shares it.
+/// The end of a row: a chevron where a tap answers, a checkbox where it toggles.
+fn trailing(mark: Mark, selected: bool, p: &Palette) -> Option<AnyElement> {
+    match mark {
+        Mark::None => None,
+        Mark::Number(_) => Some(
+            div()
+                .flex_none()
+                .debug_selector(|| "choice-chevron".into())
+                .child(icon("chevron-right", 16., p.t400))
+                .into_any_element(),
+        ),
+        Mark::Check(_) => Some(
+            div()
+                .size(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .debug_selector(|| "choice-check".into())
+                .map(|d| match selected {
+                    true => d
+                        .bg(p.primary)
+                        .child(icon("check-sw3", 13., p.primary_foreground)),
+                    false => d.bg(p.bg).border(px(1.5)).border_color(p.t400),
+                })
+                .into_any_element(),
+        ),
+    }
+}
+
+/// The box a choice sits in; the "Other" field shares it. A button is a
+/// tinted box; a numbered row is a line of a list, tinted once chosen.
 fn choice_box(id: impl Into<ElementId>, selected: bool, mark: Mark, cx: &App) -> Stateful<Div> {
     let p = cx.palette();
-    let is_button = mark == Mark::None;
-    let mut resting = fill(cx);
-    if !is_button {
-        resting.a *= 0.66;
+    let row = div().id(id).w_full().flex().flex_row();
+    if mark != Mark::None {
+        return row
+            .min_h(px(48.))
+            .px(px(6.))
+            .py(px(10.))
+            .gap(px(12.))
+            .rounded(px(12.))
+            .when(selected, |row| row.bg(p.primary.opacity(0.10)));
     }
-    div()
-        .id(id)
-        .w_full()
-        .min_h(px(if is_button { 40. } else { 44. }))
-        .px(px(if is_button { 10.5 } else { 12.5 }))
-        .py(px(if is_button { 7.5 } else { 9.5 }))
-        .flex()
-        .flex_row()
+    row.min_h(px(40.))
+        .px(px(10.5))
+        .py(px(7.5))
         .gap(px(10.))
-        .rounded(px(if is_button { 12. } else { 14. }))
+        .rounded(px(12.))
         .border(px(1.5))
         .border_color(if selected {
             p.primary
@@ -174,7 +210,7 @@ fn choice_box(id: impl Into<ElementId>, selected: bool, mark: Mark, cx: &App) ->
         .bg(if selected {
             p.primary.opacity(0.12)
         } else {
-            resting
+            fill(cx)
         })
 }
 
@@ -196,7 +232,7 @@ fn recommended_chip(cx: &App) -> Div {
         .child("Recommended")
 }
 
-/// A choice as a full-width button, or as a row with its control and description.
+/// A choice as a full-width button, or as a numbered row with its description.
 pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Div> {
     let p = cx.palette();
     let is_button = choice.mark == Mark::None;
@@ -208,9 +244,17 @@ pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Di
         _ => p.fg,
     };
     choice_box(id, choice.selected, choice.mark, cx)
-        .when(choice.detail.is_none(), |row| row.items_center())
+        .map(|row| match choice.detail {
+            None => row.items_center(),
+            Some(_) => row.items_start(),
+        })
         .active(|s| s.opacity(0.7))
-        .children(mark(choice.mark, choice.selected, p))
+        .children(
+            choice
+                .mark
+                .number()
+                .map(|n| number_badge(n, choice.selected, p)),
+        )
         .child(
             div()
                 .flex_1()
@@ -255,6 +299,20 @@ pub fn choice(id: impl Into<ElementId>, choice: Choice, cx: &App) -> Stateful<Di
                     )
                 }),
         )
+        .children(trailing(choice.mark, choice.selected, p).map(|end| {
+            // The chevron and the checkbox sit across from the label's first line.
+            div()
+                .flex_none()
+                .when(choice.detail.is_some(), |end| end.mt(px(1.)))
+                .child(end)
+        }))
+}
+
+/// The hairline between the rows of a list of choices, from the label's edge.
+fn row_separator(p: &Palette) -> Div {
+    let mut color = p.border;
+    color.a *= 0.7;
+    div().ml(px(42.)).h(px(1.)).bg(color)
 }
 
 /// A pill button: filled for the row's main action, tonal beside it.
@@ -325,6 +383,31 @@ pub fn tool_params(prompt: &McpPrompt, cx: &App) -> Option<AnyElement> {
             }))
             .into_any_element()
     })
+}
+
+fn japanese() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        crate::bridge::dictation::system::preferred_languages()
+            .first()
+            .is_some_and(|tag| tag.split(['-', '_']).next() == Some("ja"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
+pub fn policy_line(prompt: &McpPrompt, cx: &App) -> Option<Div> {
+    let policy = prompt.policy.as_ref()?;
+    Some(
+        div()
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_style(TextStyle::new(12.5).weight(500.))
+            .text_color(cx.palette().t200)
+            .child(policy.label(japanese())),
+    )
 }
 
 /// "Outside the sandbox", on a tool call that asks to leave it.
@@ -421,7 +504,9 @@ pub fn question_parts<H: QuestionHost>(
 ) -> Option<QuestionParts> {
     let flow = host.flow(cx)?;
     let input = host.other_input();
-    input.update(cx, |input, cx| input.set_placeholder("Other…", cx));
+    input.update(cx, |input, cx| {
+        input.set_placeholder("Type your own answer", cx)
+    });
     let scroll = body_scroll(flow.index(), &input, window, cx);
     let body = div()
         .id("question-body")
@@ -528,18 +613,19 @@ fn options<H: QuestionHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     let question = flow.current();
-    let mark = match (flow.is_plain(), question.multi_select) {
-        (true, _) => Mark::None,
-        (false, false) => Mark::Radio,
-        (false, true) => Mark::Check,
+    let mark = |n: usize| match question.multi_select {
+        false => Mark::Number(n),
+        true => Mark::Check(n),
     };
     let step = flow.index();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(if mark == Mark::None { 6. } else { 8. }))
-        .children(question.options.iter().enumerate().map(|(n, option)| {
-            let (label, recommended) = option.shown();
+    let p = cx.palette().clone();
+    let mut list = div().flex().flex_col();
+    for (n, option) in question.options.iter().enumerate() {
+        let (label, recommended) = option.shown();
+        if n > 0 {
+            list = list.child(row_separator(&p));
+        }
+        list = list.child(
             choice(
                 SharedString::from(format!("question-{step}-option-{n}")),
                 Choice {
@@ -548,16 +634,20 @@ fn options<H: QuestionHost>(
                     detail: (!option.description.is_empty()).then_some(&option.description),
                     selected: flow.is_selected(n),
                     placeholder: false,
-                    mark,
+                    mark: mark(n),
                 },
                 cx,
             )
             .on_click(
                 cx.listener(move |host, _, window, cx| host.step(|flow| flow.pick(n), window, cx)),
-            )
-        }))
-        .child(other_row(flow, input, mark, cx))
-        .into_any_element()
+            ),
+        );
+    }
+    list.when(!question.options.is_empty(), |list| {
+        list.child(row_separator(&p))
+    })
+    .child(other_row(flow, input, mark(question.options.len()), cx))
+    .into_any_element()
 }
 
 /// The free answer: the whole row focuses the field, the arrow submits it.
@@ -571,13 +661,40 @@ fn other_row<H: QuestionHost>(
     let focus = input.read(cx).focus_handle();
     let pressed = input.clone();
     let selected = flow.is_other_selected();
+    // The slot keeps the field's width whether or not the arrow is shown.
+    let end = match row_mark {
+        Mark::Check(_) => trailing(row_mark, selected, &p),
+        _ => Some(
+            div()
+                .size(px(26.))
+                .flex_none()
+                .when(flow.shows_submit_arrow(), |slot| {
+                    slot.child(
+                        div()
+                            .id("question-other-submit")
+                            .size(px(26.))
+                            .rounded(px(13.))
+                            .bg(p.primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("arrow-up", 15., p.primary_foreground))
+                            .on_click(cx.listener(|host, _, window, cx| {
+                                cx.stop_propagation();
+                                host.step(QuestionFlow::confirm, window, cx);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        ),
+    };
     choice_box("question-other-row", selected, row_mark, cx)
         .relative()
         .items_center()
         .child(long_press_target(move |window, cx| {
             pressed.update(cx, |input, cx| input.open_edit_menu(window, cx));
         }))
-        .children(mark(row_mark, selected, &p))
+        .children(row_mark.number().map(|n| number_badge(n, selected, &p)))
         .child(
             div()
                 .flex_1()
@@ -585,28 +702,7 @@ fn other_row<H: QuestionHost>(
                 .text_style(TextStyle::new(14.5).line_height(1.375))
                 .child(input),
         )
-        .child(
-            div()
-                .size(px(24.))
-                .flex_none()
-                .when(flow.shows_submit_arrow(), |slot| {
-                    slot.child(
-                        div()
-                            .id("question-other-submit")
-                            .size(px(24.))
-                            .rounded(px(12.))
-                            .bg(p.fg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("arrow-up", 15., p.bg))
-                            .on_click(cx.listener(|host, _, window, cx| {
-                                cx.stop_propagation();
-                                host.step(QuestionFlow::confirm, window, cx);
-                            })),
-                    )
-                }),
-        )
+        .children(end)
         .on_click(move |_, window, cx| {
             window.focus(&focus, cx);
             window.request_virtual_keyboard();
@@ -614,57 +710,49 @@ fn other_row<H: QuestionHost>(
         .into_any_element()
 }
 
+/// The hint, Skip and, for a multi-select, the button that sends the picks.
+/// The tabs above go back to an earlier question.
 fn footer<H: QuestionHost>(flow: &QuestionFlow, cx: &mut Context<H>) -> AnyElement {
     let p = cx.palette().clone();
-    let ghost = |id: &'static str| {
-        div()
-            .id(id)
-            .h(px(44.))
-            .px(px(14.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .rounded(px(8.))
-            .text_style(TextStyle::new(15.).weight(550.))
-            .text_color(p.t200)
-            .active(|s| s.bg(p.pressed))
-    };
     let enabled = flow.can_confirm();
     div()
+        .pl(px(6.))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.))
-        .when(flow.shows_back(), |footer| {
-            footer.child(
-                ghost("question-back")
-                    .child(icon("arrow-left", 16., p.t200))
-                    .child("Back")
-                    .on_click(cx.listener(|host, _, window, cx| {
-                        host.step(
-                            |flow| {
-                                flow.back();
-                                None
-                            },
-                            window,
-                            cx,
-                        )
-                    })),
-            )
-        })
-        .child(div().flex_1())
         .child(
-            ghost("question-skip")
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_style(TextStyle::new(12.5))
+                .text_color(p.t400)
+                .debug_selector(|| "question-hint".into())
+                .child(flow.hint(japanese())),
+        )
+        .child(
+            div()
+                .id("question-skip")
+                .h(px(44.))
+                .px(px(14.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(8.))
+                .text_style(TextStyle::new(15.).weight(550.))
+                .text_color(p.t200)
+                .active(|s| s.bg(p.pressed))
                 .child("Skip")
-                .child(icon("arrow-right", 16., p.t200))
                 .on_click(
                     cx.listener(|host, _, window, cx| host.step(QuestionFlow::skip, window, cx)),
                 ),
         )
         .when(flow.shows_confirm(), |footer| {
             footer.child(
-                pill_button("question-confirm", flow.confirm_title(), true, enabled, cx).when(
+                primary_button("question-confirm", flow.confirm_title(), enabled, cx).when(
                     enabled,
                     |button| {
                         button.on_click(cx.listener(|host, _, window, cx| {
@@ -675,6 +763,35 @@ fn footer<H: QuestionHost>(flow: &QuestionFlow, cx: &mut Context<H>) -> AnyEleme
             )
         })
         .into_any_element()
+}
+
+/// The pill that sends what is chosen, in the accent colour.
+fn primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = cx.palette();
+    let (background, foreground) = match enabled {
+        true => (p.primary, p.primary_foreground),
+        false => (p.disabled_fill, p.disabled_foreground),
+    };
+    div()
+        .id(id)
+        .h(px(38.))
+        .px(px(16.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(19.))
+        .bg(background)
+        .text_style(TextStyle::new(14.).weight(600.))
+        .text_color(foreground)
+        .whitespace_nowrap()
+        .when(enabled, |button| button.active(|s| s.opacity(0.7)))
+        .child(label.into())
 }
 
 #[cfg(test)]
@@ -695,7 +812,7 @@ mod tests {
                         detail: Some("既存の公開リポジトリと同じ MCP レジストリ被リンク導線を作り、あわせて日次の参照元統計ページも追加する"),
                         selected: false,
                         placeholder: false,
-                        mark: Mark::Radio,
+                        mark: Mark::Number(0),
                     },
                     cx,
                 )

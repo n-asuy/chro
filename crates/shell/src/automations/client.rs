@@ -26,8 +26,7 @@ use crate::services::backend::Backend;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn list(backend: Backend) -> Result<ConfiguredAutomationList> {
-    let request = get(paths::AUTOMATIONS.to_owned());
-    decode(send(&backend, request, READ_TIMEOUT, "automations").await?)
+    backend.configured_automations().await
 }
 
 pub(crate) async fn detail(
@@ -42,8 +41,8 @@ pub(crate) async fn create(
     backend: Backend,
     request: ConfiguredAutomation<CreateAutomationRequest>,
 ) -> Result<()> {
-    let request = json(Method::Post, paths::AUTOMATIONS.to_owned(), &request)?;
-    send(&backend, request, WRITE_TIMEOUT, "create automation")
+    backend
+        .create_configured_automation(&request)
         .await
         .map(drop)
 }
@@ -53,8 +52,8 @@ pub(crate) async fn update(
     id: AutomationId,
     patch: AutomationPatch,
 ) -> Result<()> {
-    let request = json(Method::Patch, paths::automation(id), &patch)?;
-    send(&backend, request, WRITE_TIMEOUT, "update automation")
+    backend
+        .update_configured_automation(id, &patch)
         .await
         .map(drop)
 }

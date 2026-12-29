@@ -48,6 +48,7 @@ pub struct AppServerClient {
     conversation_id: Mutex<Option<String>>,
     questions: questions::QuestionSession,
     pending_feedback: Mutex<VecDeque<String>>,
+    pending_items: Mutex<HashMap<String, Value>>,
     auto_approve: bool,
     cancel: CancellationToken,
 }
@@ -174,6 +175,7 @@ impl AppServerClient {
             conversation_id: Mutex::new(None),
             questions: questions::QuestionSession::new(&cancel),
             pending_feedback: Mutex::new(VecDeque::new()),
+            pending_items: Mutex::new(HashMap::new()),
             cancel,
         })
     }
@@ -267,11 +269,12 @@ impl AppServerClient {
         peer: &JsonRpcPeer,
         request_id: RequestId,
         tool_call_id: &str,
+        input: Value,
     ) -> Result<(), ExecutorError> {
         // Keep the conversation lifecycle keyed by the item id used by
         // item/started and item/completed; approval_id is request-scoped.
         let status = match self
-            .request_tool_approval("bash", "codex.exec_command", tool_call_id)
+            .request_tool_approval("bash", "codex.exec_command", tool_call_id, input)
             .await
         {
             Ok(status) => status,
@@ -310,9 +313,10 @@ impl AppServerClient {
         peer: &JsonRpcPeer,
         request_id: RequestId,
         item_id: &str,
+        input: Value,
     ) -> Result<(), ExecutorError> {
         let status = match self
-            .request_tool_approval("edit", "codex.apply_patch", item_id)
+            .request_tool_approval("edit", "codex.apply_patch", item_id, input)
             .await
         {
             Ok(status) => status,
@@ -352,16 +356,31 @@ impl AppServerClient {
     ) -> Result<(), ExecutorError> {
         match request {
             ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
-                self.handle_command_execution_approval(peer, request_id, &params.item_id)
-                    .await
+                self.handle_command_execution_approval(
+                    peer,
+                    request_id,
+                    &params.item_id,
+                    serde_json::json!(params),
+                )
+                .await
             }
             ServerRequest::FileChangeRequestApproval { request_id, params } => {
-                self.handle_file_change_approval(peer, request_id, &params.item_id)
-                    .await
+                self.handle_file_change_approval(
+                    peer,
+                    request_id,
+                    &params.item_id,
+                    serde_json::json!(params),
+                )
+                .await
             }
             ServerRequest::ApplyPatchApproval { request_id, params } => {
                 let status = match self
-                    .request_tool_approval("edit", "codex.apply_patch", &params.call_id)
+                    .request_tool_approval(
+                        "edit",
+                        "codex.apply_patch",
+                        &params.call_id,
+                        serde_json::json!(params),
+                    )
                     .await
                 {
                     Ok(status) => status,
@@ -393,7 +412,12 @@ impl AppServerClient {
             }
             ServerRequest::ExecCommandApproval { request_id, params } => {
                 let status = match self
-                    .request_tool_approval("bash", "codex.exec_command", &params.call_id)
+                    .request_tool_approval(
+                        "bash",
+                        "codex.exec_command",
+                        &params.call_id,
+                        serde_json::json!(params),
+                    )
                     .await
                 {
                     Ok(status) => status,
@@ -463,6 +487,19 @@ impl AppServerClient {
             return unsupported_elicitation_response();
         };
 
+        if let Some(service) = &self.approvals {
+            let input = serde_json::json!(prompt);
+            match service
+                .check_policy(MCP_APPROVAL_TOOL_NAME, &input, self.cancel.clone())
+                .await
+            {
+                Ok(None) => (),
+                Ok(Some(ApprovalStatus::Approved)) => {
+                    return elicitation_response(McpApprovalDecision::Allow);
+                }
+                _ => return elicitation_response(McpApprovalDecision::Deny),
+            }
+        }
         if self.auto_approve {
             return elicitation_response(McpApprovalDecision::Allow);
         }
@@ -542,7 +579,24 @@ impl AppServerClient {
         tool_name: &str,
         display_tool_name: &str,
         tool_call_id: &str,
+        mut input: Value,
     ) -> Result<ApprovalStatus, ExecutorError> {
+        if let Some(service) = &self.approvals {
+            if let Some(item) = self.pending_items.lock().await.get(tool_call_id) {
+                if input["changes"].is_null() {
+                    input["changes"] = item["changes"].clone();
+                }
+                if input["command"].is_null() {
+                    input["command"] = item["command"].clone();
+                }
+            }
+            if let Some(status) = service
+                .check_policy(tool_name, &input, self.cancel.clone())
+                .await?
+            {
+                return Ok(status);
+            }
+        }
         if self.auto_approve {
             return Ok(ApprovalStatus::Approved);
         }
@@ -604,7 +658,7 @@ impl AppServerClient {
         &self,
         status: &ApprovalStatus,
     ) -> Result<(ReviewDecision, Option<String>), ExecutorError> {
-        if self.auto_approve {
+        if self.auto_approve && self.approvals.is_none() && *status == ApprovalStatus::Approved {
             return Ok((ReviewDecision::ApprovedForSession, None));
         }
 
@@ -996,6 +1050,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_overrides_codex_auto_approval_for_commands_and_changes() {
+        let mut server =
+            FakeServer::with_approvals(true, Some(Arc::new(crate::approvals::PolicyFixture)));
+        for (id, kind) in [(1, "commandExecution"), (2, "fileChange")] {
+            server.send(serde_json::json!({"method":format!("item/{kind}/requestApproval"),"id":id,"params":{"itemId":"a","command":"DROP","changes":[{"path":"migration.sql","diff":"+DROP"}]}})).await;
+            let result = server.next_reply().await.unwrap();
+            assert!(
+                matches!(
+                    result["result"]["decision"].as_str(),
+                    Some("cancel" | "decline")
+                ),
+                "{result}"
+            );
+        }
+    }
+    #[tokio::test]
     async fn answers_an_mcp_approval_request() {
         let mut server = FakeServer::start(true);
         server.send(mcp_approval_request(7)).await;
@@ -1182,7 +1252,12 @@ impl JsonRpcCallbacks for AppServerClient {
                     serde_json::from_value::<ItemApprovalParams>(params.clone()).ok()
                 }) {
                     return self
-                        .handle_command_execution_approval(peer, request.id, &params.item_id)
+                        .handle_command_execution_approval(
+                            peer,
+                            request.id,
+                            &params.item_id,
+                            request.params.unwrap_or_default(),
+                        )
                         .await;
                 }
             }
@@ -1191,7 +1266,12 @@ impl JsonRpcCallbacks for AppServerClient {
                     serde_json::from_value::<ItemApprovalParams>(params.clone()).ok()
                 }) {
                     return self
-                        .handle_file_change_approval(peer, request.id, &params.item_id)
+                        .handle_file_change_approval(
+                            peer,
+                            request.id,
+                            &params.item_id,
+                            request.params.unwrap_or_default(),
+                        )
                         .await;
                 }
             }
@@ -1235,6 +1315,27 @@ impl JsonRpcCallbacks for AppServerClient {
         notification: JSONRPCNotification,
     ) -> Result<Option<RunOutcome>, ExecutorError> {
         self.log_writer.log_raw(raw).await?;
+        if let Some(item) = notification.params.as_ref().and_then(|v| v.get("item"))
+            && let Some(id) = item["id"].as_str()
+        {
+            match notification.method.as_str() {
+                "item/started"
+                    if matches!(
+                        item["type"].as_str(),
+                        Some("fileChange" | "commandExecution")
+                    ) =>
+                {
+                    self.pending_items
+                        .lock()
+                        .await
+                        .insert(id.to_owned(), item.clone());
+                }
+                "item/completed" => {
+                    self.pending_items.lock().await.remove(id);
+                }
+                _ => (),
+            }
+        }
         let expected_thread_id = self.conversation_id.lock().await.clone();
         if let Some(thread) = expected_thread_id.as_deref()
             && notification_thread_id(&notification) == Some(thread)

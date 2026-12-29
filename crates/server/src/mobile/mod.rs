@@ -23,6 +23,7 @@ pub(crate) mod dispatch;
 pub(crate) mod link;
 pub(crate) mod listener;
 mod localhost;
+pub(crate) use localhost::Previews;
 pub(crate) mod mcp_redaction;
 pub(crate) mod network;
 pub(crate) mod routes;
@@ -101,6 +102,7 @@ pub(crate) struct MobileHub {
     interfaces: InterfaceSource,
     listener: OnceLock<ListenerHandle>,
     screen: screen::Requests,
+    previews: Arc<Previews>,
 }
 
 impl MobileHub {
@@ -113,6 +115,7 @@ impl MobileHub {
             .clone()
             .unwrap_or_else(|| dispatch::device_router(state.clone()));
         Arc::new(Self {
+            previews: state.previews.clone(),
             dispatcher: Dispatcher::new(state, Arc::clone(&link), router, config.limits),
             link,
             table: ConnectionTable::new(config.caps),
@@ -198,6 +201,7 @@ impl MobileHub {
     /// Terminate every connection of a device.
     pub(crate) fn disconnect(&self, device_id: Uuid) -> usize {
         self.screen.cancel(device_id);
+        self.previews.cancel(device_id);
         self.table.disconnect(device_id)
     }
 

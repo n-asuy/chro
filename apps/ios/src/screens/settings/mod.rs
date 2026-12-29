@@ -10,7 +10,8 @@ mod panes;
 
 use crate::bridge::dictation::Dictation;
 use crate::screens::system::{
-    open_privacy_policy, open_settings_with, SystemContext, PRIVACY_POLICY,
+    open_feedback, open_privacy_policy, open_release_notes_from_sheet, open_settings_with,
+    version_chip_label, SystemContext, PRIVACY_POLICY,
 };
 use crate::services::model::notify_on_change;
 use crate::services::settings::{DeviceSettings, SettingsModel, SettingsPane, ThemeChoice};
@@ -38,8 +39,7 @@ pub fn apply_theme(choice: ThemeChoice, window: &Window, cx: &mut App) {
         },
     };
     if cx.global::<Theme>().appearance != appearance {
-        cx.set_global(Theme::new(appearance));
-        cx.refresh_windows();
+        Theme::apply(appearance, cx);
     }
 }
 
@@ -236,6 +236,7 @@ impl SettingsSheet {
                                 Self::list_row(
                                     format!("settings-pane-{}", pane.id()),
                                     pane.title(),
+                                    None,
                                     "chevron-right",
                                     i > 0,
                                     &p,
@@ -244,8 +245,41 @@ impl SettingsSheet {
                             }))
                             .child(
                                 Self::list_row(
+                                    "release-notes".into(),
+                                    "Release notes",
+                                    Some(version_chip_label()),
+                                    "chevron-right",
+                                    true,
+                                    &p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let context = this.session.read(cx).context.clone();
+                                        open_release_notes_from_sheet(&context, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Self::list_row(
+                                    "feedback".into(),
+                                    "Send feedback",
+                                    None,
+                                    "chevron-right",
+                                    true,
+                                    &p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let context = this.session.read(cx).context.clone();
+                                        open_feedback(&context, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Self::list_row(
                                     "privacy-policy".into(),
                                     PRIVACY_POLICY,
+                                    None,
                                     "external-link",
                                     true,
                                     &p,
@@ -257,11 +291,12 @@ impl SettingsSheet {
             .into_any_element()
     }
 
-    /// One row of the pane list: its title and a trailing glyph, a separator
-    /// above every row but the first.
+    /// One row of the pane list: its title, a value, a trailing glyph, and
+    /// a separator above every row but the first.
     fn list_row(
         id: String,
         title: &'static str,
+        value: Option<String>,
         trailing: &'static str,
         separated: bool,
         p: &crate::theme::Palette,
@@ -287,6 +322,13 @@ impl SettingsSheet {
                     .text_color(p.fg)
                     .child(title),
             )
+            .children(value.map(|value| {
+                div()
+                    .pr(px(6.))
+                    .text_style(TextStyle::new(15.))
+                    .text_color(p.t300)
+                    .child(value)
+            }))
             .child(icon(trailing, 17., p.t400))
     }
 

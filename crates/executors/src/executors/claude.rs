@@ -121,7 +121,11 @@ impl ClaudeCode {
         Self::default()
     }
 
+    #[cfg(test)]
     fn build_command_builder(&self) -> Result<CommandBuilder, CommandBuildError> {
+        self.turn_builder(false)
+    }
+    fn turn_builder(&self, guarded: bool) -> Result<CommandBuilder, CommandBuildError> {
         let mut builder = CommandBuilder::for_manifest(&cli_manifest::CLAUDE).extend_params([
             "--print",
             "--input-format",
@@ -133,7 +137,6 @@ impl ClaudeCode {
             "--permission-prompt-tool",
             "stdio",
             "--verbose",
-            "--dangerously-skip-permissions",
             // Attaches the browser extension bridge, which the CLI exposes as
             // an MCP server of page-control tools. It is compatible with
             // `--print`: when the extension is absent the server simply fails
@@ -141,6 +144,11 @@ impl ClaudeCode {
             "--chrome",
         ]);
 
+        if guarded {
+            builder = builder.extend_params(["--permission-mode", "default"]);
+        } else {
+            builder = builder.extend_params(["--dangerously-skip-permissions"]);
+        }
         if let Some(model) = &self.model {
             builder = builder.extend_params(["--model", model]);
         }
@@ -172,7 +180,11 @@ impl ClaudeCode {
         env: &ExecutionEnv,
         follow_up_args: Option<&[String]>,
     ) -> Result<SpawnedChild, ExecutorError> {
-        let builder = self.build_command_builder()?;
+        let guarded = match &self.approvals_service {
+            Some(s) => s.has_policy().await?,
+            None => false,
+        };
+        let builder = self.turn_builder(guarded)?;
         let command_parts = if let Some(args) = follow_up_args {
             builder.build_follow_up(args)?
         } else {

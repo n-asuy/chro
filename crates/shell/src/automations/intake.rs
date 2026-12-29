@@ -25,6 +25,7 @@ pub(crate) enum TriggerKind {
     Linear,
     Github,
     Webhook,
+    Plugin,
 }
 
 impl TriggerKind {
@@ -46,6 +47,7 @@ impl TriggerKind {
             AutomationTrigger::LinearAssigned { .. } => Some(Self::Linear),
             AutomationTrigger::GithubEvent { .. } => Some(Self::Github),
             AutomationTrigger::Webhook { .. } => Some(Self::Webhook),
+            AutomationTrigger::Unknown(_) if trigger.as_plugin().is_some() => Some(Self::Plugin),
             AutomationTrigger::Other(_) | AutomationTrigger::Unknown(_) => None,
         }
     }
@@ -58,6 +60,7 @@ impl TriggerKind {
             Self::Linear => "Linear",
             Self::Github => "GitHub",
             Self::Webhook => "Webhook",
+            Self::Plugin => localized(locale, "プラグイン", "Plugin"),
         }
     }
 
@@ -69,7 +72,7 @@ impl TriggerKind {
     /// in (`{{issue.title}}` reads the issue the event carries).
     pub(crate) fn variables(self) -> &'static [&'static str] {
         match self {
-            Self::Schedule => &[],
+            Self::Schedule | Self::Plugin => &[],
             Self::Slack => &["{{message}}", "{{author}}", "{{channel}}", "{{thread_url}}"],
             Self::Linear => &[
                 "{{issue_key}}",
@@ -103,6 +106,13 @@ pub(crate) fn channel_name(channel: &str) -> String {
 /// its schedule instead.
 pub(crate) fn trigger_summary(trigger: &AutomationTrigger, locale: Locale) -> Option<String> {
     let ja = locale == Locale::Ja;
+    if let Some(p) = trigger.as_plugin() {
+        let event =
+            p.event
+                .as_deref()
+                .unwrap_or(localized(locale, "すべてのイベント", "All events"));
+        return Some(format!("{} · {event}", p.plugin));
+    }
     let summary = match trigger {
         AutomationTrigger::Schedule | AutomationTrigger::Manual => return None,
         AutomationTrigger::SlackMention {
@@ -298,6 +308,11 @@ pub(crate) fn webhook_path(id: Option<backend_protocol::AutomationId>) -> String
         Some(id) => format!("/rpc/automations/{id}/webhook"),
         None => "/rpc/automations/<id>/webhook".to_owned(),
     }
+}
+
+pub(crate) fn plugin_webhook_path(id: Option<backend_protocol::AutomationId>) -> String {
+    let id = id.map_or_else(|| "<id>".to_owned(), |id| id.to_string());
+    format!("/rpc/automations/{id}/plugin-webhook")
 }
 
 #[cfg(test)]

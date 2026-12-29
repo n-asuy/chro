@@ -30,7 +30,7 @@ pub(in crate::shell) fn trigger_icon(kind: TriggerKind, size: f32) -> AnyElement
         TriggerKind::Slack => Glyph::Slack,
         TriggerKind::Linear => Glyph::Linear,
         TriggerKind::Github => Glyph::Github,
-        TriggerKind::Webhook => Glyph::Webhook,
+        TriggerKind::Webhook | TriggerKind::Plugin => Glyph::Webhook,
     };
     // The GitHub mark is one colour: the text's, in either theme.
     glyph_image(glyph, size, p::text())

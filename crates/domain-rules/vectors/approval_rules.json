@@ -1,0 +1,9 @@
+[
+  [{"kind":"file_change","path":"migrations/01.sql","added":"DROP TABLE users;"}, "require_approval"],
+  [{"kind":"file_change","path":"migrations/sub/01.sql","added":"truncate table users;"}, "require_approval"],
+  [{"kind":"file_change","path":"migrations/01.sql","added":"select 1;"}, null],
+  [{"kind":"file_change","path":"other/01.sql","added":"DROP TABLE users;"}, null],
+  [{"kind":"command","command":"bun run db:migrate --env=prod"}, "require_approval"],
+  [{"kind":"command","command":"bun run db:reset --env prod"}, "deny"],
+  [{"kind":"command","command":"ls"}, null]
+]

@@ -1,8 +1,9 @@
-//! The card in the composer's place that answers a waiting turn: the agent's
-//! questions, or a tool call's approval as one non-skippable choice.
+//! The card that takes the composer's place while a turn waits: the agent's
+//! questions, or a tool call's approval as one non-skippable choice. The
+//! composer and its chips step aside until it is answered.
 use super::question_flow::view::{
-    asked, choice, question_parts, sandbox_badge, sync_other_input, tool_params, Choice, Countdown,
-    QuestionHost,
+    asked, choice, policy_line, question_parts, sandbox_badge, sync_other_input, tool_params,
+    Choice, Countdown, QuestionHost,
 };
 use super::question_flow::QuestionFlow;
 use super::SessionScreen;
@@ -121,19 +122,39 @@ pub fn question_card(
     window: &mut Window,
     cx: &mut Context<SessionScreen>,
 ) -> Option<AnyElement> {
-    let heading = screen.flow(cx)?.heading();
+    let heading = screen.flow(cx)?.position_heading();
     let parts = question_parts(screen, window, cx)?;
     let tabs_height = parts.tabs.as_ref().map_or(0., |_| 40.);
     let body = parts
         .body
         .max_h(body_height(screen, window, cx) - px(tabs_height))
         .into_any_element();
-    let content = parts.tabs.into_iter().chain([body, parts.footer]).collect();
+    let footer = div()
+        .mx(px(-12.))
+        .px(px(12.))
+        .pt(px(4.))
+        .border_t_1()
+        .border_color(cx.palette().border)
+        .child(parts.footer)
+        .into_any_element();
+    let content = parts.tabs.into_iter().chain([body, footer]).collect();
     Some(frame(screen, heading, content, cx))
 }
 
-/// What the question and its options may take of the room the prompt area
-/// gives its cards, with the heading and the footer always in view.
+/// The most a card may take of `available`, the height between the header's
+/// inset and the keyboard or the home indicator: with the composer out of the
+/// way, room for the question and three or four described options.
+pub fn card_room(available: Pixels, typing: bool) -> Pixels {
+    let room = if typing {
+        available - px(64.)
+    } else {
+        available * 0.72
+    };
+    room.clamp(px(140.), px(600.))
+}
+
+/// What the question and its options may take of the card, with the
+/// heading and the footer always in view.
 fn body_height(screen: &SessionScreen, window: &Window, cx: &App) -> Pixels {
     let insets = window.insets();
     let shown = insets.effective();
@@ -144,12 +165,7 @@ fn body_height(screen: &SessionScreen, window: &Window, cx: &App) -> Pixels {
             .read(cx)
             .focus_handle()
             .is_focused(window);
-    let card = if typing {
-        available - px(64.)
-    } else {
-        available * 0.55
-    };
-    (card.min(px(400.)) - px(124.)).max(px(96.))
+    (card_room(available, typing) - px(124.)).max(px(96.))
 }
 
 /// A tool call's approval: its parameters, then a button per decision.
@@ -183,8 +199,10 @@ pub fn mcp_card(
         .into_any_element();
     let badge = sandbox_badge(prompt, cx)
         .map(|badge| div().px(px(4.)).flex().child(badge).into_any_element());
-    let content = badge
+    let content = policy_line(prompt, cx)
+        .map(|line| line.px(px(4.)).into_any_element())
         .into_iter()
+        .chain(badge)
         .chain([message])
         .chain(tool_params(prompt, cx))
         .chain([options])

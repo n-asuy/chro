@@ -170,3 +170,99 @@ async fn busy_backend_exits_after_completion_or_interrupts_on_stop() {
         assert!(!dir.path().join("runtime.json").exists());
     }
 }
+
+#[tokio::test]
+async fn policy_management_is_authenticated_and_bound_to_the_current_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path(), "rules").await;
+    let plugin = workspace
+        .checkout
+        .join(".chro/plugins/prod-migration-guard");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("chro-plugin.toml"),
+        include_str!("../../../domain-rules/vectors/policy.toml").replace(">=0.1.84", ">=0.1.0"),
+    )
+    .unwrap();
+    let base = format!("{}/rpc/plugins", workspace.runtime.url);
+    let token = &workspace.runtime.owner_token;
+    let client = reqwest::Client::new();
+    let project = workspace.project.id;
+    let url = format!("{base}/{project}");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    for op in ["trust", "enabled", "settings", "secret", "try"] {
+        assert_eq!(
+            client
+                .post(format!("{base}/{op}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    let list = || async {
+        client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<server_contract::plugins::PluginList>()
+            .await
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.plugin == "repo.prod-migration-guard")
+            .unwrap()
+    };
+    let view = list().await;
+    assert!(!view.trusted);
+    let revision =
+        serde_json::json!({"project_id":project,"plugin":view.plugin,"sha256":view.sha256});
+    let post = |op: &str, body: Value| {
+        client
+            .post(format!("{base}/{op}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+    };
+    post("trust", revision.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    post(
+        "enabled",
+        serde_json::json!({"revision":revision,"enabled":true}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let dry = serde_json::json!({"project_id":project,"action":{"kind":"file_change","path":"migrations/01.sql","added":"DROP TABLE test;"}});
+    let result = post("try", dry.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["decision"], "require_approval");
+    assert_eq!(result["rule_matches"][0]["sha256"], view.sha256);
+    fs::write(plugin.join("notes"), "changed").unwrap();
+    let result = post("try", dry)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(result["decision"].is_null());
+    assert!(!list().await.enabled);
+    assert_eq!(post("trust", revision).await.unwrap().status(), 400);
+}

@@ -1227,7 +1227,10 @@ impl SettingsModel {
     }
 
     /// Shown once the desktop has it: the buttons wait for the save, as on the desktop.
-    pub fn set_default_agent(&self, agent: BaseCodingAgent) -> impl Future<Output = ()> + 'static {
+    pub fn set_default_agent(
+        &self,
+        agent: BaseCodingAgent,
+    ) -> impl Future<Output = bool> + 'static {
         self.run(move |this| {
             Box::pin(async move {
                 let start = this.state.update(|s| {
@@ -1239,7 +1242,7 @@ impl SettingsModel {
                     start
                 });
                 if !start {
-                    return;
+                    return false;
                 }
                 let result = this.service.set_default_agent(agent).await;
                 let failure = match result {
@@ -1259,7 +1262,8 @@ impl SettingsModel {
                                 (actual != Some(agent)).then(|| message(&error));
                         }
                     }
-                });
+                    s.default_agent == Some(agent)
+                })
             })
         })
     }

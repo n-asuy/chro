@@ -385,7 +385,14 @@ impl Codex {
         let new_stdout = create_stdout_pipe_writer(&mut child)?;
         let (outcome, outcome_rx) = OutcomeSender::channel();
 
-        let params = self.build_new_conversation_params(current_dir);
+        let mut params = self.build_new_conversation_params(current_dir);
+        if let Some(service) = &self.approvals
+            && service.has_policy().await?
+            && !matches!(params.approval_policy, Some(CodexAskForApproval::Never))
+        {
+            params.approval_policy = Some(CodexAskForApproval::UnlessTrusted);
+            params.sandbox = Some(CodexSandboxMode::ReadOnly);
+        }
         let resume_session = resume_session.map(|s| s.to_string());
         let auto_approve = matches!(
             (&self.sandbox, &self.ask_for_approval),

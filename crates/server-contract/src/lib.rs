@@ -11,6 +11,8 @@ pub use log_types::DiffScope;
 pub use log_types::{RUN_WINDOW_PATH, SNAPSHOT_PENDING_PATH};
 
 mod approvals;
+pub mod plugins;
+pub use plugins::RuleMatch;
 mod automations;
 mod catalog;
 mod cbase;

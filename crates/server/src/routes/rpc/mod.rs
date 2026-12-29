@@ -40,6 +40,7 @@ mod parity_fixture;
 pub(crate) use parity_fixture::hold_fixture_runs;
 mod path_link;
 mod path_resolve;
+mod plugins;
 mod projects;
 mod quiesce;
 pub(crate) mod remote_hosts;
@@ -62,6 +63,7 @@ pub(crate) use dev_events::recorder as dev_events_recorder;
 pub(crate) fn router() -> Router<AppState> {
     let router = Router::new()
         .merge(automations::router())
+        .merge(plugins::router())
         .merge(projects::router())
         .merge(directory_map::router())
         .merge(tasks::router())

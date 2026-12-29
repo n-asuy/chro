@@ -378,15 +378,22 @@ pub fn run_entries(
         }
     }
     if let Some(log) = log {
+        let mut asked = question_times(log, &run.id);
         for (index, value) in &log.entries {
-            let Some(entry) = entry(value, &run.id, *index) else {
+            let Some(mut entry) = entry(value, &run.id, *index) else {
                 continue;
             };
             if !result.is_empty() && matches!(entry.kind, EntryKind::User(_)) {
                 continue;
             }
+            if let EntryKind::Tool(tool) = &entry.kind {
+                entry.timestamp = entry.timestamp.or_else(|| asked_at(&mut asked, tool));
+            }
             result.push(entry);
         }
+        // The log does not say where an approval fell among its entries; the
+        // conversation lists a turn's decisions together, in the order made.
+        result.extend(settled_approvals(log, &run.id));
     }
     if is_live {
         result.push(Entry {
@@ -397,6 +404,97 @@ pub fn run_entries(
         });
     }
     result
+}
+
+/// The questions the run asked through the approval channel, oldest first,
+/// with when each was asked.
+fn question_times(log: &RunLog, run_id: &str) -> Vec<(Value, DateTime<Utc>)> {
+    let mut asked: Vec<(Value, DateTime<Utc>)> = log
+        .approvals
+        .values()
+        .filter(|approval| {
+            approval.get("tool_name").and_then(Value::as_str) == Some(question::TOOL_NAME)
+                && approval
+                    .get("task_run_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| id == run_id)
+        })
+        .filter_map(|approval| {
+            let questions = approval.pointer("/tool_input/questions")?.clone();
+            let at = approval
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_time)?;
+            Some((questions, at))
+        })
+        .collect();
+    asked.sort_by_key(|(_, at)| *at);
+    asked
+}
+
+/// When an AskUserQuestion call was asked: the time of the approval that
+/// carried its questions, each approval used once.
+fn asked_at(asked: &mut Vec<(Value, DateTime<Utc>)>, tool: &ToolUse) -> Option<DateTime<Utc>> {
+    let ActionType::Tool {
+        tool_name,
+        arguments: Some(arguments),
+        ..
+    } = &tool.action
+    else {
+        return None;
+    };
+    if tool_name != question::TOOL_NAME {
+        return None;
+    }
+    let questions = arguments.get("questions")?;
+    let n = asked.iter().position(|(asked, _)| asked == questions)?;
+    Some(asked.remove(n).1)
+}
+
+/// The run's settled tool-call approvals as entries, oldest first. A question
+/// is left out: its own tool call carries the answer.
+fn settled_approvals(log: &RunLog, run_id: &str) -> Vec<Entry> {
+    fn text<'a>(approval: &'a Value, key: &str) -> Option<&'a str> {
+        approval.get(key).and_then(Value::as_str)
+    }
+    let mut settled: Vec<Entry> = log
+        .approvals
+        .iter()
+        .filter(|(_, approval)| text(approval, "task_run_id").is_none_or(|id| id == run_id))
+        .filter_map(|(key, approval)| {
+            let verdict = match approval.pointer("/status/status").and_then(Value::as_str)? {
+                "approved" => Verdict::Approved,
+                "denied" => Verdict::Declined,
+                "timed_out" => Verdict::TimedOut,
+                _ => return None,
+            };
+            let tool = text(approval, "tool_name")?;
+            let id = text(approval, "id").unwrap_or(key.as_str());
+            let PendingApproval::Mcp { prompt, .. } =
+                PendingApproval::parse(id.to_owned(), tool, approval.get("tool_input"))?
+            else {
+                return None;
+            };
+            let reason = approval
+                .pointer("/status/reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(str::to_owned);
+            Some(Entry {
+                id: format!("{run_id}:approval:{id}"),
+                run_id: run_id.to_owned(),
+                timestamp: text(approval, "created_at").and_then(parse_time),
+                kind: EntryKind::Approval(Box::new(SettledApproval {
+                    prompt,
+                    verdict,
+                    reason,
+                })),
+            })
+        })
+        .collect();
+    settled.sort_by_key(|entry| entry.timestamp);
+    settled
 }
 
 /// The run whose log streams live: the running or pending active run, which
@@ -429,6 +527,15 @@ pub fn selected(runs: &[Run]) -> Option<&Run> {
         .or_else(|| runs.last())
 }
 
+/// Both the live log and the approval detail carry the request's matches.
+pub fn approval_policy(request: &Value) -> Option<Box<ApprovalPolicy>> {
+    request
+        .get("rule_matches")?
+        .as_array()?
+        .iter()
+        .find_map(|rule| serde_json::from_value(rule.clone()).ok())
+}
+
 /// The pending AskUserQuestion, MCP approval or command approval of `run_id`, in that order.
 pub fn pending_approval(log: Option<&RunLog>, run_id: &str) -> Option<WaitingApproval> {
     let text =
@@ -442,8 +549,13 @@ pub fn pending_approval(log: Option<&RunLog>, run_id: &str) -> Option<WaitingApp
         .filter_map(|(key, approval)| {
             let tool = text(approval, "tool_name")?;
             let id = text(approval, "id").unwrap_or_else(|| key.clone());
+            let mut pending = PendingApproval::parse(id, &tool, approval.get("tool_input"))?;
+            if let PendingApproval::Mcp { prompt, .. } = &mut pending {
+                prompt.policy = approval_policy(approval);
+            }
             let waiting = WaitingApproval {
-                approval: PendingApproval::parse(id, &tool, approval.get("tool_input"))?,
+                approval: pending,
+                requested_at: text(approval, "created_at").and_then(|at| at.parse().ok()),
                 timeout_at: text(approval, "timeout_at").and_then(|at| at.parse().ok()),
             };
             Some((PendingApproval::rank(&tool), waiting))
@@ -469,6 +581,7 @@ pub fn waiting_approvals(list: ApprovalList) -> HashMap<String, WaitingApproval>
             .entry(session.id.to_string())
             .or_insert(WaitingApproval {
                 approval,
+                requested_at: view.requested_at,
                 timeout_at: view.timeout_at,
             });
     }
@@ -771,6 +884,103 @@ mod tests {
         assert_eq!(
             (approval_id.as_str(), prompt.message.as_str()),
             ("a", "Allow Bash?")
+        );
+    }
+
+    #[test]
+    fn settled_approvals_follow_the_runs_entries_in_the_order_made() {
+        let run = Run {
+            id: "r".into(),
+            status: "completed".into(),
+            created_at: None,
+            started_at: None,
+            completed_at: None,
+            reason: None,
+            target_branch: None,
+            container_ref: None,
+        };
+        let questions = json!([{"question": "Where?", "header": "Registry", "options": []}]);
+        let mut log = RunLog::default();
+        log.apply(&json!([
+            {"op": "replace", "path": "/entries", "value": [
+                normalized(json!({"type": "assistant_message"}), "Pushing."),
+                // As the agent's log records it: without a time of its own.
+                {"type": "NORMALIZED_ENTRY", "content": {"content": "", "type": {
+                    "type": "tool_use", "tool_name": "AskUserQuestion",
+                    "action_type": {"action": "tool", "tool_name": "AskUserQuestion",
+                                    "arguments": {"questions": questions}},
+                    "status": {"status": "success"}}}},
+                normalized(json!({"type": "assistant_message"}), "Pushed."),
+            ]},
+            {"op": "replace", "path": "/approvals", "value": {
+                "push": {"id": "push", "status": {"status": "approved"}, "tool_name": "Bash",
+                         "created_at": "2026-12-28T19:51:00Z", "tool_input": {"command": "git push"}},
+                "db": {"id": "db", "status": {"status": "denied", "reason": " Use staging "},
+                       "tool_name": "Bash", "created_at": "2026-12-28T19:50:00Z",
+                       "tool_input": {"command": "psql prod"}},
+                "ask": {"id": "ask", "status": {"status": "approved"}, "tool_name": "AskUserQuestion",
+                        "created_at": "2026-12-28T19:52:00Z", "tool_input": {"questions": questions}},
+                "wait": {"id": "wait", "status": {"status": "pending"}, "tool_name": "Bash",
+                         "created_at": "2026-12-28T19:59:00Z"},
+                "elsewhere": {"id": "elsewhere", "task_run_id": "other", "status": {"status": "approved"},
+                              "tool_name": "Bash", "created_at": "2026-12-28T19:51:30Z"}
+            }}
+        ]));
+        let entries = run_entries(&run, Some(&log), None, false);
+        let shown: Vec<String> = entries
+            .iter()
+            .map(|entry| match &entry.kind {
+                EntryKind::Assistant(text) => text.clone(),
+                EntryKind::Tool(tool) => tool.name.clone(),
+                EntryKind::Approval(settled) => format!(
+                    "{:?} {} {:?}",
+                    settled.verdict, settled.prompt.server, settled.reason
+                ),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Pushing.",
+                "AskUserQuestion",
+                "Pushed.",
+                "Declined Bash Some(\"Use staging\")",
+                "Approved Bash None",
+            ],
+            "the decisions follow the entries, oldest first; a pending one is not a decision"
+        );
+        assert_eq!(entries[4].id, "r:approval:push");
+        assert_eq!(
+            entries[1].timestamp,
+            parse_time("2026-12-28T19:52:00Z"),
+            "a question is timed by the approval that asked it"
+        );
+        assert_eq!(entries[0].timestamp, parse_time("2026-12-04T10:00:00Z"));
+    }
+
+    #[test]
+    fn a_tool_card_names_the_first_policy_in_one_line() {
+        let mut log = RunLog::default();
+        let mut request = json!({"id": "a", "tool_name": "Bash", "status": {"status": "pending"}});
+        assert_eq!(approval_policy(&request), None);
+        request["rule_matches"] = json!([]);
+        assert_eq!(approval_policy(&request), None);
+        request["rule_matches"] = json!([
+            {"title": "Protect\nproduction", "plugin_id": "acme.db"},
+            {"title": "Check writes", "plugin_id": "acme.writes"}
+        ]);
+        log.approvals.insert("a".into(), request);
+        let PendingApproval::Mcp { prompt, .. } =
+            pending_approval(Some(&log), "r").unwrap().approval
+        else {
+            panic!()
+        };
+        let policy = prompt.policy.unwrap();
+        assert_eq!(policy.label(false), "Policy: Protect production (acme.db)");
+        assert_eq!(
+            policy.label(true),
+            "採否ルール: Protect production (acme.db)"
         );
     }
 

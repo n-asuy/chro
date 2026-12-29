@@ -220,6 +220,17 @@ impl Theme {
         }
     }
 
+    /// Keep the system clock and indicators legible above the page.
+    pub fn apply(appearance: Appearance, cx: &mut App) {
+        #[cfg(target_os = "ios")]
+        gpui_ios::ios::set_status_bar_style(match appearance {
+            Appearance::Dark => gpui_ios::StatusBarContentStyle::Light,
+            Appearance::Light => gpui_ios::StatusBarContentStyle::Dark,
+        });
+        cx.set_global(Self::new(appearance));
+        cx.refresh_windows();
+    }
+
     /// The theme without the bundled fonts, for tests on GPUI's test platform.
     #[cfg(test)]
     pub fn install_for_tests(cx: &mut App) {

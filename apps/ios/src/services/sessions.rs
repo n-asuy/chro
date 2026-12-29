@@ -333,7 +333,9 @@ struct Feed {
     /// The latest search's rows, so opening a result holds it without asking again.
     searched: HashMap<String, Value>,
     /// The executor of `GET /rpc/executor/profile`, for sessions that never ran.
-    profile_agent: AgentKind,
+    profile: Option<RuntimeChoice>,
+    profile_revision: u64,
+    starting: HashMap<String, SessionSummary>,
 }
 
 impl Default for Feed {
@@ -349,7 +351,9 @@ impl Default for Feed {
             subscribed_sort: None,
             asked: HashSet::new(),
             searched: HashMap::new(),
-            profile_agent: AgentKind::claude_code(),
+            profile: None,
+            profile_revision: 0,
+            starting: HashMap::new(),
         }
     }
 }
@@ -571,8 +575,21 @@ impl SessionsService {
         run_on(self.client.runtime(), future)
     }
 
+    pub fn profile_runtime(&self) -> Option<RuntimeChoice> {
+        self.feed.lock().unwrap().profile.clone()
+    }
+
+    fn profile_agent(&self) -> AgentKind {
+        self.profile_runtime()
+            .map_or_else(AgentKind::claude_code, |r| r.agent)
+    }
+
     pub fn set_profile_agent(&self, agent: AgentKind) {
-        self.feed.lock().unwrap().profile_agent = agent;
+        {
+            let mut feed = self.feed.lock().unwrap();
+            feed.profile_revision += 1;
+            feed.profile = Some(RuntimeChoice::new(agent));
+        }
         self.detached().publish();
     }
 
@@ -639,7 +656,7 @@ impl SessionsService {
         project: Option<&str>,
     ) -> Result<Vec<TaskRow>, ApiError> {
         let pattern = search_pattern(query);
-        let agent = self.feed.lock().unwrap().profile_agent.clone();
+        let agent = self.profile_agent();
         let rows = self.current_rows().await?;
         let projects = self.projects.rows();
         let names: HashMap<_, _> = projects.iter().map(|p| (&p.id, p.name.as_str())).collect();
@@ -665,7 +682,7 @@ impl SessionsService {
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let agent = self.feed.lock().unwrap().profile_agent.clone();
+        let agent = self.profile_agent();
         if !self.windowed() {
             return Ok(self
                 .local_matches(needle, false, None)
@@ -717,7 +734,7 @@ impl SessionsService {
         query: &str,
         offset: usize,
     ) -> Result<ArchivedPage, ApiError> {
-        let agent = self.feed.lock().unwrap().profile_agent.clone();
+        let agent = self.profile_agent();
         let needle = query.trim();
         let entry = |row: &TaskRow| ArchivedSession {
             session: row.summary(&agent),
@@ -876,7 +893,7 @@ impl SessionsService {
             .deliver(&session_id, &payload, Delivery::Send)
             .await?;
         let view = created.session;
-        Ok(SessionSummary {
+        let started = SessionSummary {
             short_id: short_id(&session_id),
             id: session_id,
             project_id: request.project_id,
@@ -898,7 +915,14 @@ impl SessionsService {
             merge_state: None,
             created_at: view.created_at,
             updated_at: view.updated_at,
-        })
+        };
+        self.feed
+            .lock()
+            .unwrap()
+            .starting
+            .insert(started.id.clone(), started.clone());
+        self.detached().publish();
+        Ok(started)
     }
 
     /// "Continue in new session" / "Continue in new worktree": fork into a new
@@ -924,7 +948,7 @@ impl SessionsService {
         self.detached().apply_task(task);
         let row = TaskRow::decode(task).ok_or_else(failed)?;
         let _ = self.ui.mark_viewed(&row.id, now).await;
-        let agent = self.feed.lock().unwrap().profile_agent.clone();
+        let agent = self.profile_agent();
         Ok(row.summary(&agent))
     }
 }
@@ -1062,8 +1086,15 @@ impl Detached {
     /// What the desktop keeps outside streams: UI state, projects and the default agent.
     async fn refresh_shared(&self) {
         let profile = async {
-            if let Ok(profile) = self.composer.profile().await {
-                self.feed.lock().unwrap().profile_agent = AgentKind(profile.executor);
+            let revision = self.feed.lock().unwrap().profile_revision;
+            if let Ok(runtime) = self.composer.default_runtime().await {
+                {
+                    let mut feed = self.feed.lock().unwrap();
+                    if feed.profile_revision != revision {
+                        return;
+                    }
+                    feed.profile = Some(runtime);
+                }
                 self.publish();
             }
         };
@@ -1170,12 +1201,24 @@ impl Detached {
 
     fn publish(&self) {
         let snapshot = {
-            let feed = self.feed.lock().unwrap();
+            let mut guard = self.feed.lock().unwrap();
+            let feed = &mut *guard;
+            let fallback = AgentKind::claude_code();
+            let agent = feed.profile.as_ref().map_or(&fallback, |r| &r.agent);
+            // Creation and delivery can each race the stream. Keep the sent
+            // choice until the desktop reports an executor for this row.
+            feed.starting.retain(|id, _| {
+                feed.rows
+                    .get(id)
+                    .is_none_or(|row| !row.is_archived() && row.last_executor.is_none())
+            });
             let mut sessions: Vec<SessionSummary> = feed
                 .rows
                 .values()
                 .filter(|r| !r.is_archived())
-                .map(|r| r.summary(&feed.profile_agent))
+                .filter(|r| !feed.starting.contains_key(&r.id))
+                .map(|r| r.summary(agent))
+                .chain(feed.starting.values().cloned())
                 .collect();
             sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
             let counts = counts_in(feed.document.root()).unwrap_or_else(|| {
@@ -1555,6 +1598,18 @@ mod tests {
             .unwrap();
         assert_eq!(started.id, id);
         assert_eq!(started.short_id, "0a1b");
+        sessions.set_profile_agent(AgentKind("ANTIGRAVITY".into()));
+        assert_eq!(sessions.snapshot().sessions[0], started);
+        let mut row = task(id, "p1", "Shop", "2026-12-04T00:00:01Z");
+        sessions.detached().apply_task(&row);
+        assert_eq!(sessions.snapshot().sessions[0], started);
+        row["last_executor"] = json!("CLAUDE_CODE");
+        sessions.detached().apply_task(&row);
+        assert_eq!(sessions.snapshot().sessions.len(), 1);
+        assert_eq!(
+            sessions.snapshot().sessions[0].title.as_deref(),
+            Some("Shop")
+        );
         assert!(started.is_running);
         let message = desk
             .received("request")

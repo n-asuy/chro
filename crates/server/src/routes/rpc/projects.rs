@@ -185,6 +185,12 @@ async fn ensure_project(
         )
         .await?;
 
+    if local_runtime::plugins::list(state.pool(), project.id)
+        .await
+        .is_err()
+    {
+        tracing::warn!("plugin discovery failed");
+    }
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
     Ok(Json(resolve_project_envelope(&state, project).await?))
 }
@@ -212,6 +218,12 @@ async fn get_project(
             sqlx::Error::RowNotFound => ApiError::NotFound,
             other => ApiError::Sqlx(other),
         })?;
+    if local_runtime::plugins::list(state.pool(), project.id)
+        .await
+        .is_err()
+    {
+        tracing::warn!("plugin discovery failed");
+    }
     state.spawn_index_prewarm(PathBuf::from(&project.git_repo_path));
     Ok(Json(resolve_project_envelope(&state, project).await?))
 }

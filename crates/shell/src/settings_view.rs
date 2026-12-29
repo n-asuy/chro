@@ -96,32 +96,45 @@ pub enum SettingsSection {
     Agents,
     /// Where sessions run, and the remote hosts while their beta is on.
     Connections,
+    Plugins,
     Developer,
 }
 
 impl SettingsSection {
-    pub const ALL: [(Self, &'static str, T); 10] = [
-        (Self::General, "general", T::SettingsTabsGeneral),
-        (Self::Appearance, "appearance", T::SettingsTabsAppearance),
-        (Self::Workspace, "workspace", T::SettingsTabsWorkspace),
-        (Self::Editor, "editor", T::SettingsTabsEditor),
+    pub const ALL: [(Self, &'static str, Option<T>); 11] = [
+        (Self::General, "general", Some(T::SettingsTabsGeneral)),
+        (
+            Self::Appearance,
+            "appearance",
+            Some(T::SettingsTabsAppearance),
+        ),
+        (Self::Workspace, "workspace", Some(T::SettingsTabsWorkspace)),
+        (Self::Editor, "editor", Some(T::SettingsTabsEditor)),
         (
             Self::Notifications,
             "notifications",
-            T::SettingsTabsNotifications,
+            Some(T::SettingsTabsNotifications),
         ),
-        (Self::Mobile, "mobile", T::SettingsTabsMobile),
-        (Self::Mcp, "mcp", T::SettingsTabsMcp),
-        (Self::Agents, "agents", T::SettingsTabsAgents),
-        (Self::Connections, "connections", T::SettingsTabsConnections),
-        (Self::Developer, "developer", T::SettingsTabsDeveloper),
+        (Self::Mobile, "mobile", Some(T::SettingsTabsMobile)),
+        (Self::Mcp, "mcp", Some(T::SettingsTabsMcp)),
+        (Self::Agents, "agents", Some(T::SettingsTabsAgents)),
+        (
+            Self::Connections,
+            "connections",
+            Some(T::SettingsTabsConnections),
+        ),
+        (Self::Plugins, "plugins", None),
+        (Self::Developer, "developer", Some(T::SettingsTabsDeveloper)),
     ];
     pub fn label(self, locale: Locale) -> &'static str {
         let (_, _, key) = Self::ALL
             .iter()
             .find(|(section, _, _)| *section == self)
             .expect("registered settings pane");
-        locale.original_text(*key)
+        key.map_or_else(
+            || crate::automations::intake::localized(locale, "プラグイン", "Plugins"),
+            |key| locale.original_text(key),
+        )
     }
     /// The section's name in links and on the command line.
     pub fn key(self) -> &'static str {
@@ -156,6 +169,7 @@ pub struct SettingsCallbacks {
     pub on_mcp: SettingsClick,
     pub on_agents: SettingsClick,
     pub on_connections: SettingsClick,
+    pub on_plugins: SettingsClick,
     pub on_developer: SettingsClick,
     pub on_language_menu_toggle: SettingsClick,
     pub on_theme_menu_toggle: SettingsClick,
@@ -186,6 +200,8 @@ pub struct SettingsPanels {
     pub background: AnyElement,
     /// Settings › 接続.
     pub connections: AnyElement,
+    pub plugins: AnyElement,
+    pub plugin_dialog: Option<AnyElement>,
     /// Settings › 開発用: the runtime's status and the background previews.
     pub local_runtime: AnyElement,
     pub appearance_error: Option<AnyElement>,
@@ -222,6 +238,8 @@ pub fn settings_pane(
         agents,
         background,
         connections,
+        plugins,
+        plugin_dialog,
         local_runtime,
         appearance_error,
         diagnostics,
@@ -244,6 +262,7 @@ pub fn settings_pane(
         on_mcp,
         on_agents,
         on_connections,
+        on_plugins,
         on_developer,
         on_language_menu_toggle,
         on_theme_menu_toggle,
@@ -619,6 +638,7 @@ pub fn settings_pane(
         .when(active_section == SettingsSection::Agents, |root| {
             root.document_child(pi_credentials)
         })
+        .when(active_section == SettingsSection::Plugins, |root| root.document_child(plugins))
         .when(active_section == SettingsSection::Connections, |root| {
             root.document_child(connections)
         })
@@ -954,16 +974,17 @@ pub fn settings_pane(
                         (SettingsSection::Mcp, on_mcp),
                         (SettingsSection::Agents, on_agents),
                         (SettingsSection::Connections, on_connections),
+                        (SettingsSection::Plugins, on_plugins),
                         (SettingsSection::Developer, on_developer),
                     ]);
                     SettingsSection::ALL
                         .into_iter()
-                        .map(|(section, control, key)| {
+                        .map(|(section, control, _)| {
                             laid(
                                 format!("settings.section:{control}"),
                                 settings_nav_row(
                                     gpui::SharedString::from(format!("settings-nav-{control}")),
-                                    locale.original_text(key),
+                                    section.label(locale),
                                     active_section == section,
                                     callbacks
                                         .remove(&section)
@@ -976,6 +997,7 @@ pub fn settings_pane(
         )
         .document_child(div().min_w_0().flex_1().document_child(content))
         .when(menu_open.is_some(), |root| root.on_click(on_menu_dismiss))
+        .children(plugin_dialog)
         .into_any_element()
 }
 
@@ -1300,8 +1322,9 @@ mod pane_registry_tests {
             .position(|section| *section == SettingsSection::Agents)
             .unwrap();
         assert_eq!(order[agents + 1], SettingsSection::Connections);
-        assert_eq!(order[agents + 2], SettingsSection::Developer);
-        // Ten entries, none of them named after the runtime process.
+        assert_eq!(order[agents + 2], SettingsSection::Plugins);
+        assert_eq!(SettingsSection::Plugins.label(Locale::En), "Plugins");
+        assert_eq!(order[agents + 3], SettingsSection::Developer);
         let labels = SettingsSection::ALL.map(|(section, _, _)| section.label(Locale::Ja));
         assert_eq!(
             labels,
@@ -1315,6 +1338,7 @@ mod pane_registry_tests {
                 "MCP",
                 "Agents",
                 "接続",
+                "プラグイン",
                 "開発用"
             ]
         );

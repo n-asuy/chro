@@ -1,5 +1,6 @@
 //! Native approval prompts and their action routing.
 use super::*;
+use crate::approval_ui::{CardAction, CardText};
 
 impl ChroShell {
     pub(in crate::shell) fn append_approvals_accessibility(
@@ -138,80 +139,104 @@ impl ChroShell {
                     }
                     tree.add_button(
                         group,
-                        format!("{key}:action"),
-                        self.question_action_label(flow.action(questions.len())),
-                        rect_for(&format!("{key}:action")),
-                        format!("{key}:action"),
+                        format!("{key}:skip"),
+                        CardText::Skip.text(self.locale()),
+                        rect_for(&format!("{key}:skip")),
+                        format!("{key}:skip"),
                         NodeState {
                             disabled,
                             ..NodeState::default()
                         },
                     );
-                }
-                ApprovalPrompt::Mcp { prompt, .. } => {
-                    tree.add(
-                        group,
-                        format!("{key}:prompt"),
-                        Role::Label,
-                        prompt.message,
-                        None,
-                        bounds,
-                        NodeState::default(),
-                        &[],
-                        None,
-                    );
-                    for (row, decision) in prompt.options.into_iter().enumerate() {
-                        tree.add(
+                    if let Some(send) = flow.send_button(question, questions.len()) {
+                        tree.add_button(
                             group,
-                            format!("{key}:row:{row}"),
-                            Role::Button,
-                            decision.label(self.locale()),
-                            decision.hint(self.locale()).map(str::to_owned),
-                            rect_for(&format!("{key}:row:{row}")),
+                            format!("{key}:action"),
+                            send.label(self.locale()),
+                            rect_for(&format!("{key}:action")),
+                            format!("{key}:action"),
                             NodeState {
-                                disabled,
+                                disabled: disabled || !send.enabled,
                                 ..NodeState::default()
                             },
-                            &[Action::Click, Action::Focus],
-                            Some(format!("{key}:row:{row}")),
                         );
                     }
                 }
-                ApprovalPrompt::Guarded { request, .. } => {
+                decision => {
+                    let (label, body) = match &decision {
+                        ApprovalPrompt::Mcp { prompt, .. } => (
+                            prompt.message.clone(),
+                            prompt
+                                .params
+                                .iter()
+                                .map(|param| format!("{}: {}", param.label, param.value))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        ApprovalPrompt::Guarded { request, .. } => {
+                            (request.title(self.locale()), request.body().to_owned())
+                        }
+                        ApprovalPrompt::Questions { .. } => continue,
+                    };
                     tree.add(
                         group,
                         format!("{key}:prompt"),
                         Role::Label,
-                        request.title(self.locale()),
-                        Some(request.body().to_owned()),
+                        label,
+                        Some(body),
                         bounds,
                         NodeState::default(),
                         &[],
                         None,
                     );
-                    let buttons: Vec<(&str, &str)> = match &request {
-                        GuardedRequest::ExternalWrite(_) => {
-                            let [decline, revise, approve] =
-                                crate::approval_ui::ExternalWrite::decision_labels(self.locale());
-                            vec![("allow", approve), ("revise", revise), ("deny", decline)]
+                    let revising = self.session_ui.approval_other_inputs.get(&id);
+                    for action in decision.card_actions() {
+                        if revising.is_some() && action.is_primary() {
+                            continue;
                         }
-                        _ => vec![
-                            ("allow", self.text(T::McpApprovalAllow)),
-                            ("deny", self.text(T::McpApprovalDeny)),
-                        ],
-                    };
-                    for (suffix, label) in buttons {
+                        let control = format!("{key}:{}", action.control());
                         tree.add_button(
                             group,
-                            format!("{key}:{suffix}"),
-                            label,
-                            bounds,
-                            format!("{key}:{suffix}"),
+                            control.clone(),
+                            action.label(&decision, self.locale()),
+                            rect_for(&control),
+                            control,
                             NodeState {
                                 disabled,
+                                toggled: (action == CardAction::RequestChanges)
+                                    .then_some(revising.is_some()),
                                 ..NodeState::default()
                             },
                         );
+                    }
+                    if let Some(input) = revising {
+                        tree.add_text_input(
+                            group,
+                            format!("{key}:other"),
+                            CardText::RevisePlaceholder.text(self.locale()),
+                            input.read(cx).content().to_owned(),
+                            true,
+                            rect_for(&format!("{key}:other")),
+                            format!("{key}:other"),
+                            disabled,
+                        );
+                        for (control, label) in [
+                            ("revise-cancel", CardText::Cancel.text(self.locale())),
+                            ("revise-send", CardText::RequestChanges.text(self.locale())),
+                        ] {
+                            let control = format!("{key}:{control}");
+                            tree.add_button(
+                                group,
+                                control.clone(),
+                                label,
+                                rect_for(&control),
+                                control,
+                                NodeState {
+                                    disabled,
+                                    ..NodeState::default()
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -270,34 +295,39 @@ impl ChroShell {
         if event.action != accesskit::Action::Click {
             return false;
         }
+        if let Some(card_action) = CardAction::from_control(action) {
+            self.run_card_action(id, card_action, window, cx);
+            return true;
+        }
         match action {
             "back" => self.back_question_approval(id, cx),
-            "forward" | "action" => self.run_question_action(id, cx),
-            "allow" => self.decide_guarded_approval(id, true, cx),
-            "deny" => self.decide_guarded_approval(id, false, cx),
-            "revise" => self.revise_external_write(id, window, cx),
+            "forward" => self.run_question_action(id, cx),
+            "skip" => self.skip_question_approval(id, cx),
+            "action" => self.continue_question_approval(id, cx),
+            "revise-cancel" => self.close_external_write_revision(id, window, cx),
+            "revise-send" => {
+                let text = self
+                    .session_ui
+                    .approval_other_inputs
+                    .get(id)
+                    .map(|input| input.read(cx).content().to_owned())
+                    .unwrap_or_default();
+                self.submit_external_write_revision(id, text, window, cx);
+            }
             _ => {
                 let row = action
                     .strip_prefix("row:")
                     .and_then(|row| row.parse::<usize>().ok());
-                match (prompt, row) {
-                    (ApprovalPrompt::Questions { questions, .. }, Some(row)) => {
-                        if let Some(option) = self
-                            .session_ui
-                            .approval_flows
-                            .get(id)
-                            .and_then(|flow| questions.get(flow.index))
-                            .and_then(|question| question.options.get(row))
-                        {
-                            self.select_question_approval_option(id, option.label.clone(), cx);
-                        }
+                if let (ApprovalPrompt::Questions { questions, .. }, Some(row)) = (prompt, row) {
+                    if let Some(option) = self
+                        .session_ui
+                        .approval_flows
+                        .get(id)
+                        .and_then(|flow| questions.get(flow.index))
+                        .and_then(|question| question.options.get(row))
+                    {
+                        self.select_question_approval_option(id, option.label.clone(), cx);
                     }
-                    (ApprovalPrompt::Mcp { prompt, .. }, Some(row)) => {
-                        if let Some(decision) = prompt.options.get(row) {
-                            self.decide_mcp_approval(id, *decision, cx);
-                        }
-                    }
-                    _ => {}
                 }
             }
         }

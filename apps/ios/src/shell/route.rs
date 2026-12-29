@@ -44,6 +44,11 @@ pub enum PanelRoute {
         id: String,
     },
     MacScreen,
+    /// The remote browser on a desktop development server, opened at `path`.
+    LocalhostBrowser {
+        port: u16,
+        path: String,
+    },
     ReleaseNotes,
 }
 
@@ -80,6 +85,7 @@ impl Route {
                 PanelRoute::Skills { .. }
                 | PanelRoute::Skill { .. }
                 | PanelRoute::MacScreen
+                | PanelRoute::LocalhostBrowser { .. }
                 | PanelRoute::ReleaseNotes,
             ) => None,
         }

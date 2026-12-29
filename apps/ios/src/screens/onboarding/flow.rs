@@ -190,8 +190,7 @@ impl OnboardingFlow {
                 _ => Appearance::Light,
             },
         };
-        cx.set_global(Theme::new(appearance));
-        cx.refresh_windows();
+        Theme::apply(appearance, cx);
     }
 
     fn open_folder_picker(&mut self, cx: &mut Context<Self>) {

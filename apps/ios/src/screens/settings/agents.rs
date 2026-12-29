@@ -247,7 +247,16 @@ fn installed_row(
         .when(enabled && !is_default, |b| {
             b.on_click(move |_, _, cx| {
                 let save = model.set_default_agent(agent);
-                cx.spawn(async move |_| save.await).detach();
+                let workspace = crate::screens::sessions::store::active(cx);
+                cx.spawn(async move |cx| {
+                    if save.await {
+                        if let Some(workspace) = workspace {
+                            let agent = crate::services::composer::AgentKind(agent.to_string());
+                            workspace.update(cx, |w, cx| w.set_default_agent(agent, cx));
+                        }
+                    }
+                })
+                .detach();
             })
         });
     let disclosure = div()

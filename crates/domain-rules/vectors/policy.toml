@@ -1,0 +1,36 @@
+schema = 1
+id = "prod-migration-guard"
+kind = "policy"
+name = "本番 DB マイグレーション保護"
+version = "1.2.0"
+chro = ">=0.1.84"
+on_error = "deny"
+
+[needs]
+diff.read = true
+command.inspect = true
+
+[[rules]]
+id = "destructive-migration"
+title = "本番 DB マイグレーション保護"
+on = ["file_change"]
+when.paths = ["migrations/**/*.sql"]
+when.diff_matches = ['(?i)\b(DROP|TRUNCATE)\b']
+decision = "require_approval"
+reason = "破壊的変更（DROP / TRUNCATE）を含むためオーナー承認が必要です"
+
+[[rules]]
+id = "prod-apply"
+title = "本番 DB マイグレーション保護"
+on = ["command"]
+when.commands = ['^\s*bun run db:migrate\s+--env[= ]prod\b']
+decision = "require_approval"
+reason = "本番 DB への反映はオーナー承認が必要です"
+
+[[rules]]
+id = "prod-reset"
+title = "本番 DB マイグレーション保護"
+on = ["command"]
+when.commands = ['\bdb:reset\b.*--env[= ]prod\b']
+decision = "deny"
+reason = "本番 DB の初期化はエージェントから実行できません"

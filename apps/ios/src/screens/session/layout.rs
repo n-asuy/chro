@@ -1,6 +1,8 @@
 //! How a conversation is laid out: user turns, the steps timelines inside them,
 //! and how each tool call reads (desktop: conversation-view.tsx).
-use crate::services::conversation::{question, Entry, EntryKind, McpPrompt, Question, ToolUse};
+use crate::services::conversation::{
+    question, Entry, EntryKind, McpPrompt, Question, SettledApproval, ToolUse, Verdict,
+};
 use crate::services::diff::{self, Token, TokenKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use domain_rules::line_diff::{DiffLine, DiffLineKind};
@@ -34,14 +36,15 @@ impl Turn {
     /// The run the turn is; None for one the phone shows before its run exists.
     pub fn run_id(&self) -> Option<&str> {
         let first = match self.segments.first() {
-            Some(Segment::Entry(entry)) => Some(entry),
-            Some(Segment::Steps(steps)) => steps.entries.first(),
+            Some(Segment::Entry(entry)) => Some(entry.run_id.as_str()),
+            Some(Segment::Steps(steps)) => steps.entries.first().map(|e| e.run_id.as_str()),
+            Some(Segment::Decision(decision)) => Some(decision.run_id.as_str()),
             None => None,
         };
         self.prompt
             .as_ref()
-            .or(first)
             .map(|entry| entry.run_id.as_str())
+            .or(first)
             .filter(|run| !run.is_empty())
     }
 }
@@ -50,6 +53,8 @@ impl Turn {
 pub enum Segment {
     Entry(Entry),
     Steps(Steps),
+    /// An approval or a question the user settled, on a line of its own.
+    Decision(Decision),
 }
 
 impl Segment {
@@ -57,8 +62,178 @@ impl Segment {
         match self {
             Self::Entry(entry) => &entry.id,
             Self::Steps(steps) => &steps.id,
+            Self::Decision(decision) => &decision.id,
         }
     }
+}
+
+/// How the user settled what the agent waited on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Approved,
+    Declined,
+    Answered,
+    Skipped,
+    TimedOut,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Approved => "Approved",
+            Self::Declined => "Declined",
+            Self::Answered => "Answered",
+            Self::Skipped => "Skipped",
+            Self::TimedOut => "Timed out",
+        }
+    }
+}
+
+/// One line of a decision's detail: `Command  git push`, `Registry  LobeHub`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionDetail {
+    pub label: String,
+    pub value: String,
+}
+
+/// The record a settled approval or question leaves in the conversation:
+/// `Approved · Bash: git push`, opening to what was asked and answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decision {
+    /// The entry it records.
+    pub id: String,
+    pub run_id: String,
+    pub timestamp: Option<DateTime<Utc>>,
+    pub outcome: Outcome,
+    /// What was decided on, after the outcome.
+    pub subject: String,
+    pub details: Vec<DecisionDetail>,
+}
+
+/// The parameters that name a tool call best, in the order they are tried.
+const SUBJECT_PARAMS: [&str; 5] = ["description", "command", "file_path", "path", "url"];
+
+impl Decision {
+    /// The record of a settled approval or of an AskUserQuestion that ended
+    /// with an answer, a skip or a timeout; None for anything else.
+    pub fn from_entry(entry: &Entry) -> Option<Self> {
+        let (outcome, subject, details) = match &entry.kind {
+            EntryKind::Approval(settled) => approval_record(settled),
+            EntryKind::Tool(tool) if ToolRow::new(tool).is_question() => question_record(tool)?,
+            _ => return None,
+        };
+        Some(Self {
+            id: entry.id.clone(),
+            run_id: entry.run_id.clone(),
+            timestamp: entry.timestamp,
+            outcome,
+            subject,
+            details,
+        })
+    }
+}
+
+fn detail(label: impl Into<String>, value: impl Into<String>) -> DecisionDetail {
+    DecisionDetail {
+        label: label.into(),
+        value: value.into(),
+    }
+}
+
+/// `Bash: git push` for a command, `Create issue · github` for an MCP call.
+fn approval_subject(prompt: &McpPrompt) -> String {
+    if prompt.title.is_some() {
+        return prompt.header_label();
+    }
+    SUBJECT_PARAMS
+        .iter()
+        .find_map(|key| prompt.params.iter().find(|param| param.label == *key))
+        .and_then(|param| first_non_empty_line(&param.value))
+        .map_or_else(
+            || prompt.server.clone(),
+            |target| format!("{}: {target}", prompt.server),
+        )
+}
+
+fn approval_record(settled: &SettledApproval) -> (Outcome, String, Vec<DecisionDetail>) {
+    let prompt = &settled.prompt;
+    let outcome = match settled.verdict {
+        Verdict::Approved => Outcome::Approved,
+        Verdict::Declined => Outcome::Declined,
+        Verdict::TimedOut => Outcome::TimedOut,
+    };
+    // A command approval's message only repeats the tool's name.
+    let asked = (prompt.message != McpPrompt::tool(&prompt.server, None).message)
+        .then(|| detail("Request", prompt.message.clone()));
+    let details = asked
+        .into_iter()
+        .chain(
+            prompt
+                .params
+                .iter()
+                .map(|param| detail(param.label.clone(), param.value.clone())),
+        )
+        .chain(
+            settled
+                .reason
+                .iter()
+                .map(|reason| detail("Reason", reason.clone())),
+        )
+        .collect();
+    (outcome, approval_subject(prompt), details)
+}
+
+/// `Registry: LobeHub (2 questions)` once answered; the asked questions once skipped.
+fn question_record(tool: &ToolUse) -> Option<(Outcome, String, Vec<DecisionDetail>)> {
+    let asked = |questions: &[Question]| -> Vec<DecisionDetail> {
+        questions
+            .iter()
+            .map(|q| detail(q.name().to_owned(), q.question.clone()))
+            .collect()
+    };
+    let questions = match &tool.action {
+        ActionType::Tool { arguments, .. } => Question::parse_all(arguments.as_ref()),
+        _ => Vec::new(),
+    };
+    let count = |n: usize| match n {
+        1 => String::new(),
+        n => format!(" ({n} questions)"),
+    };
+    Some(match QuestionTranscript::derive(tool, false) {
+        QuestionTranscript::Answered(pairs) => {
+            let first = pairs.first()?;
+            // Use the choice's display name in the summary. The expanded
+            // answer retains the agent's full label and any recommendation.
+            let summary = questions
+                .iter()
+                .find(|q| q.question == first.question)
+                .and_then(|q| q.options.iter().find(|option| option.label == first.answer))
+                .map_or(first.answer.as_str(), |option| option.shown().0);
+            (
+                Outcome::Answered,
+                format!("{}: {}{}", first.label, summary, count(pairs.len())),
+                pairs
+                    .iter()
+                    .map(|pair| detail(pair.label.clone(), pair.answer.clone()))
+                    .collect(),
+            )
+        }
+        QuestionTranscript::AnsweredWithoutEntries => (
+            Outcome::Answered,
+            questions
+                .first()
+                .map_or("Question", |q| q.name())
+                .to_owned(),
+            asked(&questions),
+        ),
+        QuestionTranscript::Status { label, status } if status == "Skipped" => {
+            (Outcome::Skipped, label, asked(&questions))
+        }
+        QuestionTranscript::Status { label, status } if status == "Timed out" => {
+            (Outcome::TimedOut, label, asked(&questions))
+        }
+        _ => return None,
+    })
 }
 
 /// A run of consecutive working entries (thinking, tool calls, the working
@@ -74,7 +249,7 @@ pub struct Steps {
     pub running: bool,
     /// The agent is still working inside this run: it ends in loading, or a tool waits for approval.
     pub is_live: bool,
-    /// A tool waits for approval: the timeline opens by itself.
+    /// A tool waits for approval: the header says the run waits for the user.
     pub awaiting_approval: bool,
     /// Reasoning prose, else the latest tool summary; None shows "Thinking".
     pub label: Option<String>,
@@ -178,7 +353,12 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
         }));
     };
 
+    let mut decisions = Vec::new();
     for entry in entries {
+        if let Some(decision) = Decision::from_entry(entry) {
+            decisions.push(decision);
+            continue;
+        }
         if entry.kind.is_step() {
             if let EntryKind::Thinking(text) = &entry.kind {
                 if text.trim().is_empty() {
@@ -198,6 +378,7 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
         segments.push(Segment::Entry((*entry).clone()));
     }
     flush(&mut run, &mut run_has_card_approval, &mut segments);
+    place_decisions(&mut segments, decisions);
     for segment in segments.iter_mut().rev() {
         if let Segment::Steps(steps) = segment {
             steps.latest_plan = steps
@@ -212,6 +393,19 @@ pub fn segments(entries: &[&Entry], approval_on_card: Option<&str>) -> Vec<Segme
     segments
 }
 
+/// Where a turn's decisions go: together, in the order they were made (an
+/// undated one last), above the timeline that is still working, else after
+/// what the turn shows. The log does not say where an approval fell among
+/// its entries, so they are not spread through it.
+fn place_decisions(segments: &mut Vec<Segment>, mut decisions: Vec<Decision>) {
+    decisions.sort_by_key(|decision| (decision.timestamp.is_none(), decision.timestamp));
+    let at = match segments.last() {
+        Some(Segment::Steps(steps)) if steps.is_live => segments.len() - 1,
+        _ => segments.len(),
+    };
+    segments.splice(at..at, decisions.into_iter().map(Segment::Decision));
+}
+
 /// The rows a settled turn leaves outside its timeline: the trailing run of
 /// non-empty replies, with any error or system notice among it.
 fn is_outcome(segment: &Segment) -> bool {
@@ -221,22 +415,29 @@ fn is_outcome(segment: &Segment) -> bool {
             EntryKind::Error { .. } | EntryKind::System(_) => true,
             _ => false,
         },
-        Segment::Steps(_) => false,
+        Segment::Steps(_) | Segment::Decision(_) => false,
     }
 }
 
 /// A finished turn reads as its answer under one `Worked for …` timeline that
 /// folds reasoning, tool calls and interim replies alike, in their order.
 /// Left as separate timelines, every interim reply would split the work in
-/// two, each half titled with the same duration.
+/// two, each half titled with the same duration. What the user decided stays
+/// in view: the decisions follow the timeline, one line each.
 ///
 /// A turn with a live timeline (working or waiting for approval) is left as
 /// it is, and so is one with no working step before its answer. A turn that
 /// never answered folds entirely.
-pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
+pub fn settle(segments: Vec<Segment>) -> Vec<Segment> {
     let live = segments
         .iter()
         .any(|segment| matches!(segment, Segment::Steps(steps) if steps.is_live));
+    if live {
+        return segments;
+    }
+    let (decisions, mut segments): (Vec<Segment>, Vec<Segment>) = segments
+        .into_iter()
+        .partition(|segment| matches!(segment, Segment::Decision(_)));
     let answer = segments
         .iter()
         .rposition(|segment| !is_outcome(segment))
@@ -244,7 +445,8 @@ pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
     let has_work = segments[..answer]
         .iter()
         .any(|segment| matches!(segment, Segment::Steps(_)));
-    if live || !has_work {
+    if !has_work {
+        segments.splice(answer..answer, decisions);
         return segments;
     }
     let outcome = segments.split_off(answer);
@@ -253,6 +455,7 @@ pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
         .flat_map(|segment| match segment {
             Segment::Entry(entry) => vec![entry],
             Segment::Steps(steps) => steps.entries,
+            Segment::Decision(_) => Vec::new(),
         })
         .filter(
             |entry| !matches!(&entry.kind, EntryKind::Assistant(text) if text.trim().is_empty()),
@@ -283,6 +486,7 @@ pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
         label,
     };
     std::iter::once(Segment::Steps(steps))
+        .chain(decisions)
         .chain(outcome)
         .collect()
 }
@@ -290,6 +494,15 @@ pub fn settle(mut segments: Vec<Segment>) -> Vec<Segment> {
 /// The one-line label of a working entry; None when it has nothing to show.
 pub fn step_summary(kind: &EntryKind) -> Option<String> {
     match kind {
+        // The agent's question is named by what it asks, never by the tool.
+        EntryKind::Tool(tool) if ToolRow::new(tool).is_question() => {
+            let ActionType::Tool { arguments, .. } = &tool.action else {
+                return None;
+            };
+            Question::parse_all(arguments.as_ref())
+                .first()
+                .map(|question| question.name().to_owned())
+        }
         EntryKind::Tool(tool) => {
             let fallback = (!tool.name.is_empty()).then(|| tool.name.clone());
             match &tool.action {
@@ -1210,6 +1423,8 @@ fn json(text: &str) -> Option<Value> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answered {
     pub question: String,
+    /// The question's header, else the question.
+    pub label: String,
     pub answer: String,
 }
 
@@ -1229,13 +1444,6 @@ pub enum QuestionTranscript {
 }
 
 impl QuestionTranscript {
-    pub fn card_title(&self) -> &'static str {
-        match self {
-            Self::Answered(pairs) if pairs.len() > 1 => "Answers",
-            _ => "Answer",
-        }
-    }
-
     /// `dialog_shown`: the answer card for this call is on screen.
     pub fn derive(tool: &ToolUse, dialog_shown: bool) -> Self {
         let (arguments, result) = match &tool.action {
@@ -1302,6 +1510,7 @@ impl QuestionTranscript {
                             .and_then(Value::as_str)
                             .map(|a| Answered {
                                 question: q.question.clone(),
+                                label: q.name().to_owned(),
                                 answer: a.to_owned(),
                             })
                     })
@@ -1314,6 +1523,7 @@ impl QuestionTranscript {
                 pairs.extend(extra.into_iter().filter_map(|k| {
                     answers[k].as_str().map(|a| Answered {
                         question: k.clone(),
+                        label: k.clone(),
                         answer: a.to_owned(),
                     })
                 }));
@@ -1323,7 +1533,7 @@ impl QuestionTranscript {
         Self::Status {
             label,
             status: if is_pending {
-                "Waiting for response..."
+                "Waiting for your answer"
             } else {
                 "Interrupted"
             }
@@ -1573,6 +1783,174 @@ mod tests {
         assert_eq!(working.header_text(), "Reading the code");
     }
 
+    fn settled(verdict: Verdict, reason: Option<&str>) -> EntryKind {
+        EntryKind::Approval(Box::new(SettledApproval {
+            prompt: McpPrompt::tool(
+                "Bash",
+                Some(&json!({"command": "git push origin fix\n--force", "timeout": 5})),
+            ),
+            verdict,
+            reason: reason.map(str::to_owned),
+        }))
+    }
+
+    fn answered_question(answers: Value) -> EntryKind {
+        tool(
+            question::TOOL_NAME,
+            ActionType::Tool {
+                tool_name: question::TOOL_NAME.into(),
+                arguments: Some(json!({"questions": [
+                    {"question": "Where to list it?", "header": "Registry", "options": [{"label": "Acme registry (Recommended)"}]},
+                    {"question": "What else?", "header": "Extras", "options": []}
+                ]})),
+                result: Some(log_types::ToolResult::json(answers)),
+            },
+            ToolStatus::Success,
+        )
+    }
+
+    #[test]
+    fn a_settled_approval_or_question_reads_as_one_decision_line() {
+        let approved = Decision::from_entry(&entry("a", settled(Verdict::Approved, None))).unwrap();
+        assert_eq!(approved.outcome, Outcome::Approved);
+        assert_eq!(approved.subject, "Bash: git push origin fix");
+        assert_eq!(
+            approved
+                .details
+                .iter()
+                .map(|d| (d.label.as_str(), d.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("command", "git push origin fix\n--force"),
+                ("timeout", "5")
+            ],
+            "a command approval's message only repeats the tool"
+        );
+        let declined =
+            Decision::from_entry(&entry("d", settled(Verdict::Declined, Some("Use staging"))))
+                .unwrap();
+        assert_eq!(declined.outcome.label(), "Declined");
+        assert_eq!(
+            declined
+                .details
+                .last()
+                .map(|d| (d.label.as_str(), d.value.as_str())),
+            Some(("Reason", "Use staging"))
+        );
+        let mcp = SettledApproval {
+            prompt: McpPrompt::parse(Some(&json!({
+                "server": "github", "title": "Create issue", "message": "Create an issue?",
+                "options": ["allow", "deny"], "params": [{"label": "repo", "value": "acme/app"}]
+            })))
+            .unwrap(),
+            verdict: Verdict::TimedOut,
+            reason: None,
+        };
+        let timed_out =
+            Decision::from_entry(&entry("m", EntryKind::Approval(Box::new(mcp)))).unwrap();
+        assert_eq!(timed_out.subject, "Create issue · github");
+        assert_eq!(timed_out.details[0].value, "Create an issue?");
+
+        let answered = Decision::from_entry(&entry(
+            "q",
+            answered_question(json!({"answers": {
+                "Where to list it?": "Acme registry (Recommended)", "What else?": "A badge"
+            }})),
+        ))
+        .unwrap();
+        assert_eq!(answered.outcome.label(), "Answered");
+        assert_eq!(answered.subject, "Registry: Acme registry (2 questions)");
+        assert_eq!(
+            answered
+                .details
+                .iter()
+                .map(|d| (d.label.as_str(), d.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Registry", "Acme registry (Recommended)"),
+                ("Extras", "A badge")
+            ]
+        );
+        assert_eq!(
+            Decision::from_entry(&entry("b", bash("ls", ToolStatus::Success))),
+            None,
+            "a tool call is not a decision"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_keeps_its_decisions_in_view_after_its_folded_work() {
+        let entries = [
+            entry("p", EntryKind::User("Fix the redirect and push".into())),
+            entry("t", EntryKind::Thinking("Reading".into())),
+            entry("b1", bash("git commit", ToolStatus::Success)),
+            entry("push", settled(Verdict::Approved, None)),
+            entry(
+                "i",
+                EntryKind::Assistant("Pushed; the database next.".into()),
+            ),
+            entry("b2", bash("psql", ToolStatus::Denied { reason: None })),
+            entry("db", settled(Verdict::Declined, Some("Use staging"))),
+            entry("a", EntryKind::Assistant("Checked on staging.".into())),
+        ];
+        let unsettled = &turns(&entries, None)[0];
+        let ids: Vec<&str> = unsettled.segments.iter().map(Segment::id).collect();
+        assert_eq!(
+            ids,
+            ["steps:t", "i", "steps:b2", "a", "push", "db"],
+            "the decisions stay together and do not split the work"
+        );
+        let mut live = entries.to_vec();
+        live.push(entry("l", EntryKind::Loading(String::new())));
+        let ids: Vec<String> = turns(&live, None)
+            .remove(0)
+            .settled()
+            .segments
+            .iter()
+            .map(|segment| segment.id().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            ["steps:t", "i", "steps:b2", "a", "push", "db", "steps:l"],
+            "while the turn works, they sit above its live timeline"
+        );
+        let settled = turns(&entries, None).remove(0).settled();
+        let ids: Vec<&str> = settled.segments.iter().map(Segment::id).collect();
+        assert_eq!(ids, ["work:t", "push", "db", "a"]);
+        let Segment::Steps(work) = &settled.segments[0] else {
+            panic!()
+        };
+        assert_eq!(
+            work.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t", "b1", "i", "b2"]
+        );
+        assert_eq!(settled.run_id(), Some("r"));
+    }
+
+    #[test]
+    fn a_question_step_is_named_by_its_question_not_the_tool() {
+        let pending = tool(
+            question::TOOL_NAME,
+            ActionType::Tool {
+                tool_name: question::TOOL_NAME.into(),
+                arguments: Some(json!({"questions": [
+                    {"question": "Where to list it?", "header": "Registry", "options": [{"label": "Acme registry (Recommended)"}]}
+                ]})),
+                result: None,
+            },
+            ToolStatus::PendingApproval {
+                approval_id: "q".into(),
+                requested_at: String::new(),
+                timeout_at: String::new(),
+            },
+        );
+        assert_eq!(step_summary(&pending).as_deref(), Some("Registry"));
+        assert_eq!(Decision::from_entry(&entry("q", pending)), None);
+    }
+
     #[test]
     fn the_card_stands_for_its_mcp_call_and_opens_the_timeline() {
         let pending = ToolStatus::PendingApproval {
@@ -1735,7 +2113,7 @@ mod tests {
             QuestionTranscript::derive(&question(pending, None), true),
             QuestionTranscript::Status {
                 label: "Pick".into(),
-                status: "Waiting for response...".into()
+                status: "Waiting for your answer".into()
             }
         );
         assert_eq!(
@@ -1758,16 +2136,17 @@ mod tests {
             ),
             false,
         );
-        assert_eq!(answered.card_title(), "Answers");
         assert_eq!(
             answered,
             QuestionTranscript::Answered(vec![
                 Answered {
                     question: "Which?".into(),
+                    label: "Pick".into(),
                     answer: "A".into()
                 },
                 Answered {
                     question: "Extra".into(),
+                    label: "Extra".into(),
                     answer: "B".into()
                 },
             ])

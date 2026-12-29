@@ -1,7 +1,7 @@
-//! The parity harness's Chrome driver: a thin, native CDP layer over a real
+//! Chrome driver for previews and parity tests: a thin, native CDP layer over a real
 //! Chrome. It owns one CDP WebSocket and offers the recipes the web parity
 //! suite drives a page with: navigation, coordinate clicks, typing, key
-//! presses, screenshots and raw page-scoped commands. The app does not use it.
+//! presses, screenshots and raw page-scoped commands.
 //!
 //! The CDP know-how (WS discovery across Chrome 136/144/147, real-page
 //! selection, per-session domain enablement, stale-session re-attach, the key
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 pub use error::{BrowserError, Result};
-pub use launch::LaunchConfig;
+pub use launch::{chrome_available, debug_ports, LaunchConfig};
 pub use transport::{CdpClient, CdpEvent};
 
 use launch::ChromeProcess;
@@ -63,7 +63,8 @@ struct Attached {
 /// A live automation browser. Cheap to share behind an `Arc`; all methods take
 /// `&self`. Dropping it kills the Chrome process.
 pub struct Browser {
-    chrome: Mutex<ChromeProcess>,
+    chrome: Mutex<Option<ChromeProcess>>,
+    pinned: bool,
     cdp: CdpClient,
     attached: Arc<Mutex<Attached>>,
 }
@@ -71,13 +72,50 @@ pub struct Browser {
 impl Browser {
     /// Launch a dedicated Chrome, connect over CDP, and attach to a page.
     pub async fn launch(config: LaunchConfig) -> Result<Self> {
-        let chrome = launch::launch(config).await?;
+        Self::start(config, false).await
+    }
+
+    /// A preview may only drive the original target, where request restrictions
+    /// were installed. Never recover a stale session by attaching to a popup.
+    pub async fn launch_preview(profile: std::path::PathBuf, proxy: u16) -> Result<Self> {
+        Self::start(
+            LaunchConfig {
+                user_data_dir: profile,
+                headless: true,
+                start_url: Some("about:blank".into()),
+                extra_args: vec![
+                    format!("--proxy-server=socks5://127.0.0.1:{proxy}"),
+                    "--proxy-bypass-list=<-loopback>".into(),
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".into(),
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+                    "--disable-quic".into(),
+                    "--disable-background-networking".into(),
+                    "--disable-extensions".into(),
+                    "--disable-sync".into(),
+                ],
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn start(config: LaunchConfig, pinned: bool) -> Result<Self> {
+        let chrome = launch::launch(config, pinned)?;
         let ws_url = discovery::resolve_ws_url(chrome.port, &chrome.user_data_dir).await?;
         let cdp = CdpClient::connect(&ws_url).await?;
 
+        let mut browser = Self::attach(cdp).await?;
+        browser.chrome = Mutex::new(Some(chrome));
+        browser.pinned = pinned;
+        Ok(browser)
+    }
+
+    /// Attach to an externally owned transport without taking process ownership.
+    pub async fn attach(cdp: CdpClient) -> Result<Self> {
         let attached = attach_first_page(&cdp).await?;
         let browser = Self {
-            chrome: Mutex::new(chrome),
+            chrome: Mutex::new(None),
+            pinned: true,
             cdp,
             attached: Arc::new(Mutex::new(attached)),
         };
@@ -212,7 +250,7 @@ impl Browser {
 
     /// Explicit shutdown: kill Chrome. Also runs on drop.
     pub fn shutdown(&self) {
-        self.chrome.lock().expect("chrome mutex poisoned").kill();
+        self.chrome.lock().expect("chrome mutex poisoned").take();
     }
 
     // --- internals ---
@@ -226,7 +264,7 @@ impl Browser {
     /// Send a page-scoped command on the current session, re-attaching once if
     /// the session went stale (tab closed/navigated out from under us). Ported
     /// from the daemon's "Session with given id not found" recovery.
-    async fn send_page(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn send_page(&self, method: &str, params: Value) -> Result<Value> {
         let session_id = self.session_id();
         match self
             .cdp
@@ -235,7 +273,7 @@ impl Browser {
         {
             Ok(value) => Ok(value),
             Err(BrowserError::Protocol { message, .. })
-                if message.contains("Session with given id not found") =>
+                if !self.pinned && message.contains("Session with given id not found") =>
             {
                 tracing::warn!(%session_id, "stale CDP session, re-attaching");
                 let fresh = attach_first_page(&self.cdp).await?;

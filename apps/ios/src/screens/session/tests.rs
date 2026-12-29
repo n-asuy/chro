@@ -912,6 +912,179 @@ fn the_header_renames_and_finds_and_the_prompt_area_edits_the_queue_and_aborts_a
     desk.client.link().stop();
 }
 
+/// The AskUserQuestion entry of run `r1`: pending, or answered with `answers`.
+fn question_entry(status: Value, answers: Option<Value>) -> Value {
+    let mut action = json!({
+        "action": "tool", "tool_name": "AskUserQuestion",
+        "arguments": {"questions": [{
+            "question": "Which target?", "header": "Target", "multiSelect": false,
+            "options": [
+                {"label": "debug", "description": ""},
+                {"label": "release", "description": "slower"}
+            ]
+        }]}
+    });
+    if let Some(answers) = answers {
+        action["result"] = json!({"type": "json", "value": {"answers": answers}});
+    }
+    normalized(
+        json!({"type": "tool_use", "tool_name": "AskUserQuestion", "action_type": action, "status": status}),
+        "",
+    )
+}
+
+#[gpui::test]
+fn a_waiting_question_takes_the_composers_place_and_leaves_a_decision_once_answered(
+    cx: &mut TestAppContext,
+) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("running")),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    let task = json!({"task_id": SESSION_ID, "window": server_contract::TURN_PAGE_SIZE});
+    desk.push(
+        RUNS,
+        task.clone(),
+        patch(
+            "/task_runs",
+            json!({"r1": {"id": "r1", "status": "running", "created_at": "2026-12-04T10:00:00Z"}}),
+        ),
+    );
+    desk.push(
+        SESSIONS,
+        task,
+        patch(
+            "/task_sessions",
+            json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "Deploy"}}),
+        ),
+    );
+    wait_for(cx, &screen, "the live turn", |s| s.rows.len() >= 3);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("prompt-composer").is_some(),
+        "the composer is there while nothing is asked"
+    );
+
+    let pending = json!({"status": "pending_approval", "approval_id": "a1",
+        "requested_at": "2026-12-04T10:01:00Z", "timeout_at": "2026-12-04T11:01:00Z"});
+    desk.push(
+        LOGS,
+        json!({"id": "r1"}),
+        json!({"JsonPatch": [{"op": "replace", "path": "/entries", "value": [
+            normalized(json!({"type": "assistant_message"}), "Checking."),
+            question_entry(pending, None),
+        ]}, {"op": "add", "path": "/approvals/a1", "value": {
+            "id": "a1", "task_run_id": "r1", "status": {"status": "pending"},
+            "tool_name": "AskUserQuestion", "created_at": "2026-12-04T10:01:00Z",
+            "tool_input": {"questions": [{
+                "question": "Which target?", "header": "Target", "multiSelect": false,
+                "options": [
+                    {"label": "debug", "description": ""},
+                    {"label": "release", "description": "slower"}
+                ]
+            }]}
+        }}]}),
+    );
+    wait_for(cx, &screen, "the question card", |s| s.question.is_some());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    // One card in the composer's place: no composer, no branch or refs chips.
+    assert!(cx.debug_bounds("prompt-composer").is_none());
+    assert!(cx.debug_bounds("context-chips").is_none());
+    // A single-select reads as numbered rows that answer on a tap.
+    assert!(cx.debug_bounds("choice-number").is_some());
+    assert!(cx.debug_bounds("choice-chevron").is_some());
+    assert!(cx.debug_bounds("choice-check").is_none());
+    assert!(cx.debug_bounds("question-hint").is_some());
+    assert!(cx.debug_bounds("question-confirm").is_none());
+    // The conversation says the turn waits, naming the question, not the tool.
+    assert!(cx.debug_bounds("waiting-label").is_some());
+    assert!(cx.debug_bounds("waiting-stop").is_some());
+    screen.read_with(cx, |screen, _| {
+        let steps = screen
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Steps { steps, .. } if steps.is_live => Some(steps),
+                _ => None,
+            })
+            .expect("the waiting timeline");
+        assert_eq!(steps.header_text(), "Target");
+        assert!(!steps.expanded_by_default(), "the card stands for it");
+        assert_eq!(
+            screen
+                .streamed
+                .approval_requested_at
+                .map(|at| at.timestamp()),
+            Some(1_796_378_460)
+        );
+    });
+
+    desk.route(
+        "POST /v1/approvals/a1/respond",
+        envelope(json!({"status": "approved"})),
+    );
+    screen.update(cx, |screen, cx| approvals::pick_for_tests(screen, 1, cx));
+    wait_for(cx, &screen, "the answer", |_| {
+        !desk.requests("POST", "/v1/approvals/a1/respond").is_empty()
+    });
+    desk.push(
+        LOGS,
+        json!({"id": "r1"}),
+        json!({"JsonPatch": [{"op": "replace", "path": "/entries/1", "value":
+            question_entry(json!({"status": "success"}), Some(json!({"Which target?": "release"}))),
+        }, {"op": "replace", "path": "/approvals/a1", "value": {
+            "id": "a1", "task_run_id": "r1", "status": {"status": "approved"},
+            "tool_name": "AskUserQuestion", "created_at": "2026-12-04T10:01:00Z"
+        }}]}),
+    );
+    wait_for(cx, &screen, "the decision", |s| {
+        s.rows.iter().any(|row| matches!(row, Row::Decision(_)))
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    screen.read_with(cx, |screen, _| {
+        let decision = screen
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Decision(decision) => Some(decision),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(decision.outcome, layout::Outcome::Answered);
+        assert_eq!(decision.subject, "Target: release");
+        assert!(screen.question.is_none());
+    });
+    assert!(
+        cx.debug_bounds("prompt-composer").is_some(),
+        "the composer is back once answered"
+    );
+    assert!(
+        cx.debug_bounds("decision-details").is_none(),
+        "it starts folded"
+    );
+    let header = cx.debug_bounds("decision-header").unwrap();
+    cx.simulate_click(header.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("decision-details").is_some(),
+        "a tap opens it"
+    );
+    let header = cx.debug_bounds("decision-header").unwrap();
+    cx.simulate_click(header.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("decision-details").is_none(),
+        "and folds it again"
+    );
+    desk.client.link().stop();
+}
+
 #[gpui::test]
 fn ask_user_question_other_field_focuses_for_uikit_keyboard_and_submits_on_ios_return(
     cx: &mut TestAppContext,

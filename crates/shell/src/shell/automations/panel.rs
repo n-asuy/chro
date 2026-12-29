@@ -482,7 +482,10 @@ impl ChroShell {
         let enabled = automation.enabled;
         let held = self.pending_automation_access(id).is_some();
         let webhook = self.automations.store.settings(id).is_some_and(|settings| {
-            TriggerKind::of(&settings.trigger) == Some(TriggerKind::Webhook)
+            matches!(
+                TriggerKind::of(&settings.trigger),
+                Some(TriggerKind::Webhook | TriggerKind::Plugin)
+            )
         });
         let viewport = window.viewport_size();
         let placement = place_pointer_overlay(
@@ -632,7 +635,17 @@ impl ChroShell {
         id: AutomationId,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(webhook_path(Some(id))));
+        let plugin = self
+            .automations
+            .store
+            .settings(id)
+            .is_some_and(|s| s.trigger.as_plugin().is_some());
+        let path = if plugin {
+            crate::automations::intake::plugin_webhook_path(Some(id))
+        } else {
+            webhook_path(Some(id))
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
         let copied = localized(
             self.locale(),
             "Webhook パスをコピーしました",

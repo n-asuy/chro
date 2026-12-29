@@ -74,6 +74,15 @@ impl Approvals {
             .map(|(request, waiter)| (request, waiter.expect("a waiter was asked for")))
     }
 
+    pub async fn create_guarded(
+        &self,
+        payload: CreateApprovalRequest,
+        matches: Vec<crate::RuleMatch>,
+    ) -> Result<(ApprovalRequest, ApprovalWaiter), ApprovalError> {
+        let mut request = ApprovalRequest::new(payload);
+        request.rule_matches = matches;
+        self.forward_with_waiter(request).await
+    }
     /// Mirror an authenticated remote request without changing its identity or
     /// deadline. Executor log entries refer to this ID, so generating a new ID
     /// would disconnect the desktop approval card from its response controls.
@@ -105,6 +114,7 @@ impl Approvals {
             task_run_id: request.task_run_id,
             tool_name: request.tool_name.clone(),
             tool_input: serde_json::to_string(&request.tool_input)?,
+            rule_matches: serde_json::to_string(&request.rule_matches)?,
             status: "pending".to_string(),
             denial_reason: None,
             answers: None,
@@ -316,6 +326,7 @@ fn record_of(row: ApprovalRow) -> Result<ApprovalRecord, ApprovalError> {
             task_run_id: row.task_run_id,
             tool_name: row.tool_name,
             tool_input: serde_json::from_str(&row.tool_input)?,
+            rule_matches: serde_json::from_str(&row.rule_matches)?,
             created_at: row.created_at,
             timeout_at: row.timeout_at,
         },

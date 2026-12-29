@@ -113,7 +113,7 @@ const UNLOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/screen-frame", "one live JPEG or no content"),
     (
         "/rpc/localhost-preview",
-        "optional desktop port or raw preview resource",
+        "host listeners, live device session, JPEG or legacy resource",
     ),
     ("/rpc/projects/:project_id/binary-file", "raw bytes"),
     (
@@ -231,6 +231,12 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
     use Expect::*;
     let paths = || json!({"paths": ["a.txt"]});
     vec![
+        (
+            Method::POST,
+            "/rpc/localhost-preview",
+            Some(json!({"action":"close"})),
+            Applied,
+        ),
         (
             Method::POST,
             "/rpc/projects/:project_id/git/commit-message",

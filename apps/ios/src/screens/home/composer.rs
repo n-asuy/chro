@@ -118,6 +118,9 @@ pub struct ComposerModel {
     /// A session's composer starts from that session's runtime, not the default,
     /// and has no execution tray.
     pub follows_session: bool,
+    user_chose_runtime: bool,
+    default_load: Option<Task<()>>,
+    default_known: bool,
     /// "From": the branch a worktree starts from; None leaves it to the desktop.
     pub base_branch: Option<String>,
     pub branches: Vec<BranchOption>,
@@ -161,6 +164,8 @@ impl ComposerModel {
             });
         });
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        let profile = services.sessions.profile_runtime();
+        let models = services.composer.cached_models();
         Self {
             project_id,
             is_scratch,
@@ -171,14 +176,17 @@ impl ComposerModel {
             photos: Vec::new(),
             photo_intake: PhotoIntake::Pill,
             next_photo: 0,
-            runtime: RuntimeChoice::new(AgentKind::claude_code()),
+            user_chose_runtime: false,
+            default_load: None,
+            default_known: profile.is_some(),
+            runtime: profile.unwrap_or_else(|| RuntimeChoice::new(AgentKind::claude_code())),
             locks: ExecutorLocks::default(),
             follows_session: false,
             base_branch: None,
             branches: Vec::new(),
             use_worktree: true,
             is_repository: true,
-            models: Vec::new(),
+            models,
             is_sending: false,
             target: composer_target(cx.entity_id()),
             loading: None,
@@ -251,30 +259,26 @@ impl ComposerModel {
     /// draft and the branches.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        let wants_models = self.models.is_empty();
-        let wants_runtime =
-            !self.follows_session && self.is_empty(cx) && self.runtime.model.is_none();
+        if !self.follows_session && !self.user_chose_runtime {
+            let composer = services.composer.clone();
+            self.default_load = Some(cx.spawn(async move |this, cx| {
+                if let Ok(runtime) = composer.default_runtime().await {
+                    this.update(cx, |this, cx| this.apply_default(runtime, cx))
+                        .ok();
+                }
+            }));
+        }
         let project = (!self.is_scratch && !self.follows_session).then(|| self.project_id.clone());
         self.loading = Some(cx.spawn(async move |this, cx| {
-            if wants_models {
-                let models = services.composer.models().await;
-                this.update(cx, |this, cx| {
-                    this.models = models;
-                    cx.notify();
-                })
-                .ok();
-            }
-            if wants_runtime {
-                if let Ok(runtime) = services.composer.default_runtime().await {
-                    this.update(cx, |this, cx| {
-                        if this.is_empty(cx) && this.runtime.model.is_none() {
-                            this.runtime = runtime;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
+            let models = services.composer.models().await;
+            this.update(cx, |this, cx| {
+                if !this.user_chose_runtime {
+                    this.runtime.resolve_label(&models);
                 }
-            }
+                this.models = models;
+                cx.notify();
+            })
+            .ok();
             if let Some(project) = project {
                 if let Ok(loaded) = services.composer.branches(&project).await {
                     this.update(cx, |this, cx| this.apply_branches(loaded, cx))
@@ -284,6 +288,15 @@ impl ComposerModel {
         }));
     }
 
+    pub fn apply_default(&mut self, runtime: RuntimeChoice, cx: &mut Context<Self>) {
+        if !self.follows_session && !self.user_chose_runtime {
+            self.default_load = None;
+            self.default_known = true;
+            self.runtime = runtime;
+            cx.notify();
+        }
+    }
+
     /// A session's composer starts from its project and the runtime of its
     /// newest run (the default runtime before the first run).
     pub fn seed(&mut self, seed: SessionComposer, is_running: bool, cx: &mut Context<Self>) {
@@ -291,7 +304,7 @@ impl ComposerModel {
         if let Some(runtime) = seed.runtime {
             self.runtime = runtime;
         }
-        self.locks = ExecutorLocks::new(seed.has_run, is_running);
+        self.locks = ExecutorLocks::new(self.locks.runtime_locked || seed.has_run, is_running);
         cx.notify();
     }
 
@@ -338,7 +351,22 @@ impl ComposerModel {
         .detach();
     }
 
+    pub fn pick_runtime(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        if !self.locks.runtime_locked {
+            self.user_chose_runtime = true;
+            self.runtime.switch_runtime(agent);
+            cx.notify();
+        }
+    }
+
+    pub fn pick_default(&mut self, cx: &mut Context<Self>) {
+        self.user_chose_runtime = true;
+        self.runtime = RuntimeChoice::new(self.runtime.agent.clone());
+        cx.notify();
+    }
+
     pub fn pick_model(&mut self, option: &ModelOption, cx: &mut Context<Self>) {
+        self.user_chose_runtime = true;
         self.runtime.pick(option);
         cx.notify();
     }
@@ -519,7 +547,10 @@ impl ComposerModel {
 
     /// Starts the session; on success the draft is cleared. Photos are
     /// uploaded first.
-    pub fn send(&mut self, cx: &mut Context<Self>) -> Task<Result<SessionSummary, ApiError>> {
+    pub fn send(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(SessionSummary, RuntimeChoice), ApiError>> {
         let prompt = self.text(cx).trim().to_owned();
         let photos = self.photos.clone();
         let mut request = NewSessionRequest {
@@ -537,11 +568,15 @@ impl ComposerModel {
             references: self.references.clone(),
             images: Vec::new(),
         };
+        let needs_profile = !self.default_known && !self.user_chose_runtime;
         self.is_sending = true;
         cx.notify();
         let services = self.services.clone();
         cx.spawn(async move |this, cx| {
             let result = async {
+                if needs_profile {
+                    request.runtime = services.composer.default_runtime().await?;
+                }
                 for photo in &photos {
                     let image = services
                         .composer
@@ -553,7 +588,9 @@ impl ComposerModel {
                         .await?;
                     request.images.push(image);
                 }
-                services.sessions.start_session(request).await
+                let runtime = request.runtime.clone();
+                let session = services.sessions.start_session(request).await?;
+                Ok((session, runtime))
             }
             .await;
             this.update(cx, |this, cx| {
@@ -1351,6 +1388,129 @@ mod tests {
     use crate::services::Client;
     use gpui::TestAppContext;
     use mobile_link::client::testing::FakeDesk;
+
+    #[gpui::test]
+    fn sends_the_late_profile_while_the_catalogue_is_still_pending(cx: &mut TestAppContext) {
+        use crate::services::ui_state::tests::{reply, router};
+        use mobile_link::client::testing::default_answer;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+        cx.update(crate::theme::Theme::install_for_tests);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let desk = FakeDesk::new();
+        desk.answer(|r| match router(r) {
+            Some(("GET", "/rpc/executor/profile")) => reply(r, 200, json!({
+                "profile": {"executor": "ANTIGRAVITY", "model": "gemini-4-neon-high"}
+            })),
+            Some(("GET", "/rpc/executor/antigravity/models")) => Vec::new(),
+            Some(("POST", "/v1/sessions")) => reply(r, 200, json!({
+                "ok": true, "result": {"session": {
+                    "id": "11111111-1111-1111-1111-111111111111", "title": "Hello",
+                    "project": {"id": "22222222-2222-2222-2222-222222222222", "name": "Acme", "path": "/web-app"},
+                    "state": "idle", "status": "pending", "queue": [], "children": [],
+                    "created_at": "2026-12-04T00:00:00Z", "updated_at": "2026-12-04T00:00:00Z"
+                }}, "meta": {"runtime_id": null, "contract_rev": "x"}
+            })),
+            Some(("POST", path)) if path.ends_with("/messages") => reply(r, 200, json!({})),
+            _ => default_answer(r),
+        });
+        let link = desk.link(&desk.offer().device_token);
+        link.start();
+        let services = WorkspaceServices::new(Client::new(link, rt.handle().clone()));
+        services
+            .sessions
+            .set_profile_agent(AgentKind::claude_code());
+        let model = cx.new(|cx| ComposerModel::new("p1".into(), true, services.clone(), cx));
+        model.update(cx, |m, cx| {
+            m.load(cx);
+            m.input.update(cx, |i, cx| i.set_content("Hello", cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while model.read_with(cx, |m, _| m.runtime.agent.raw() != "ANTIGRAVITY") {
+            assert!(Instant::now() < deadline, "profile waited for models");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        model.update(cx, |m, cx| m.send(cx)).detach();
+        while model.read_with(cx, |m, _| m.is_sending) {
+            assert!(Instant::now() < deadline, "send waited for models");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let requests = desk.received("request");
+        assert!(requests
+            .iter()
+            .any(|r| r.params["path"] == "/rpc/executor/antigravity/models"));
+        let sent = requests
+            .iter()
+            .find(|r| r.params["path"].as_str().unwrap().ends_with("/messages"))
+            .unwrap();
+        assert_eq!(
+            sent.params["body"]["executor_profile_id"],
+            json!({
+                "executor": "ANTIGRAVITY", "model": "gemini-4-neon-high"
+            })
+        );
+        assert_eq!(
+            services.sessions.snapshot().sessions[0].agent.raw(),
+            "ANTIGRAVITY"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_before_models_arrive_and_reloading_a_manual_default(cx: &mut TestAppContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let desk = FakeDesk::new();
+        let services = WorkspaceServices::new(Client::new(
+            desk.link(&desk.offer().device_token),
+            rt.handle().clone(),
+        ));
+        let agy = AgentKind("ANTIGRAVITY".into());
+        services.sessions.set_profile_agent(agy.clone());
+        let model = cx.new(|cx| ComposerModel::new("p1".into(), true, services.clone(), cx));
+        model.update(cx, |m, cx| {
+            assert_eq!(m.runtime.agent, agy);
+            m.load(cx);
+            m.input.update(cx, |i, cx| i.set_content("Hello", cx));
+            assert!(!m.user_chose_runtime);
+            let message = m.message(false, None, cx);
+            let sent =
+                futures::executor::block_on(services.composer.payload("p1", &message)).unwrap();
+            assert_eq!(
+                sent.body.executor_profile_id.unwrap()["executor"],
+                "ANTIGRAVITY"
+            );
+            m.apply_default(RuntimeChoice::new(AgentKind::claude_code()), cx);
+            assert_eq!(m.runtime.agent, AgentKind::claude_code());
+            m.apply_default(RuntimeChoice::new(agy.clone()), cx);
+            assert_eq!(m.runtime.agent, agy);
+        });
+        services
+            .sessions
+            .set_profile_agent(AgentKind::claude_code());
+        let manual = cx.new(|cx| ComposerModel::new("p2".into(), true, services, cx));
+        manual.update(cx, |m, cx| {
+            m.load(cx);
+            m.pick_runtime(agy.clone(), cx);
+            m.pick_default(cx);
+            m.load(cx);
+            m.apply_default(RuntimeChoice::new(AgentKind::claude_code()), cx);
+            assert_eq!(m.runtime, RuntimeChoice::new(agy));
+        });
+    }
 
     #[gpui::test]
     fn dictated_words_go_in_at_the_caret_and_a_refused_draft_comes_back_first(

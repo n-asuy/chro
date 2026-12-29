@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use db::plugins::RuleMatch;
 use log_types::LogEntry;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,6 +15,8 @@ pub struct CreateApprovalRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_matches: Vec<RuleMatch>,
     pub id: String,
     pub task_run_id: Uuid,
     pub tool_name: String,
@@ -26,6 +29,7 @@ impl ApprovalRequest {
     pub fn new(payload: CreateApprovalRequest) -> Self {
         let now = Utc::now();
         Self {
+            rule_matches: Vec::new(),
             id: Uuid::new_v4().to_string(),
             task_run_id: payload.task_run_id,
             tool_name: payload.tool_name,
@@ -131,6 +135,7 @@ impl ApprovalRecord {
             "id": request.id,
             "task_run_id": request.task_run_id,
             "tool_name": request.tool_name,
+        "rule_matches":request.rule_matches,
             "tool_input": request.tool_input,
             "created_at": request.created_at,
             "timeout_at": request.timeout_at,

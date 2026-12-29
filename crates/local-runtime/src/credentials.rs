@@ -17,6 +17,9 @@ pub struct CredentialIdentity {
 }
 
 impl CredentialIdentity {
+    pub fn plugin(project: uuid::Uuid, plugin: &str, key: &str) -> Result<Self> {
+        Self::current(&format!("chro-plugin-{project}"), format!("{plugin}.{key}"))
+    }
     /// The identity of `account` under the service named `base`: `base` for a
     /// release build on the normal profile, `base-development` for any other
     /// build, and `-profile-<sha256 of the profile path>` appended for an

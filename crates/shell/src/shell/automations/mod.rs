@@ -18,7 +18,7 @@ mod trigger_icon;
 
 pub(super) use conversation::{AutomationTimelineRow, AutomationTimelineRows};
 pub(super) use dialog::AutomationDialog;
-pub(in crate::shell) use trigger_icon::trigger_icon;
+pub(in crate::shell) use trigger_icon::{lock_icon, trigger_icon};
 
 use std::collections::{HashMap, HashSet};
 

@@ -289,11 +289,13 @@ pub(crate) fn device_router(state: AppState) -> Router {
     routes::api_router(state.clone())
         .route(
             mobile_link::routes::SCREEN_FRAME.template,
-            axum::routing::get(super::screen::frame).with_state(state),
+            axum::routing::get(super::screen::frame).with_state(state.clone()),
         )
         .route(
             mobile_link::routes::LOCALHOST_PREVIEW.template,
-            axum::routing::get(super::localhost::preview),
+            axum::routing::get(super::localhost::preview)
+                .post(super::localhost::control)
+                .with_state(state),
         )
         .route_layer(middleware::from_fn(device_gate))
         .layer(middleware::from_fn(routes::rpc::dev_events_recorder))

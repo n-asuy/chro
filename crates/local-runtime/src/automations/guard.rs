@@ -93,6 +93,95 @@ async fn watch_limits(
 }
 
 impl AutomationService<'_> {
+    /// A scheduled precheck runs before the agent turn exists. Give a
+    /// human review its own run so it can use the normal approval feed.
+    pub(super) async fn review_precheck(
+        &self,
+        a: &Automation,
+        command: &str,
+    ) -> Result<(), RuntimeError> {
+        use server_contract::plugins::Decision;
+        let actions = crate::plugins::actions::tool_actions(
+            "bash",
+            &json!({"command":command}),
+            "automation",
+            "",
+        );
+        let verdict = crate::plugins::decide(self.pool(), a.project_id, &actions).await?;
+        if let Some(reason) = verdict.denial() {
+            return Err(invalid(reason));
+        }
+        if verdict.decision != Some(Decision::RequireApproval) {
+            return Ok(());
+        }
+        let task = self
+            .tasks()
+            .create_task(
+                a.project_id,
+                Some(format!("{} (precheck)", a.name)),
+                None,
+                None,
+                vec![],
+            )
+            .await?;
+        let run = TaskRun::new_local(task.id, Some("automation precheck".into()));
+        run.insert(self.pool()).await?;
+        let approvals = self.runtime.approvals();
+        let result = async {
+            let (request, waiter) = approvals
+                .create_guarded(
+                    CreateApprovalRequest {
+                        task_run_id: run.id,
+                        tool_name: "Bash".into(),
+                        tool_input: json!({"command":command}),
+                    },
+                    verdict.rule_matches,
+                )
+                .await
+                .map_err(|e| RuntimeError::Other(e.into()))?;
+            waiter
+                .await
+                .map_err(|_| invalid("precheck review cancelled"))?;
+            let record = approvals
+                .find(&request.id)
+                .await
+                .map_err(|e| RuntimeError::Other(e.into()))?;
+            if !record.is_some_and(|r| {
+                r.status == ApprovalStatus::Approved && r.responded_by == Some(ApprovalActor::User)
+            }) {
+                return Err(invalid("precheck not approved"));
+            }
+            let current = self.get(a.id).await?;
+            if !current.enabled
+                || current.precheck_command.as_deref() != Some(command)
+                || current.updated_at != a.updated_at
+            {
+                return Err(invalid("automation changed during review"));
+            }
+            Ok(())
+        }
+        .await;
+        let status = if result.is_ok() {
+            RunStatus::Completed
+        } else {
+            RunStatus::Cancelled
+        };
+        let changed = sqlx::query(
+            "UPDATE task_runs SET status=?, completed_at=?, updated_at=?
+             WHERE id=? AND status='pending' AND stop_requested_at IS NULL",
+        )
+        .bind(status)
+        .bind(Utc::now())
+        .bind(Utc::now())
+        .bind(run.id)
+        .execute(self.pool())
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(invalid("precheck review stopped"));
+        }
+        result
+    }
+
     /// External write adapters must call this for each concrete proposal.
     /// Only an explicit owner response, while the run is live, releases it.
     pub async fn approve_external_write(
@@ -120,15 +209,30 @@ impl AutomationService<'_> {
         {
             return Ok(false);
         }
+        let project = self.get(run.automation_id).await?.project_id;
+        let source = crate::plugins::actions::origin(&origin.trigger);
+        let actions = crate::plugins::actions::external(
+            &proposal.action,
+            &proposal.destination,
+            &proposal.contents,
+            &source,
+        );
+        let verdict = crate::plugins::decide(self.pool(), project, &actions).await?;
+        if let Some(reason) = verdict.denial() {
+            return Err(invalid(reason));
+        }
         let approvals = self.runtime.approvals();
         let tool_input =
             json!({"automation_id":run.automation_id,"origin":origin,"proposal":proposal});
         let (request, waiter) = approvals
-            .create_with_waiter(CreateApprovalRequest {
-                task_run_id: turn,
-                tool_name: "ExternalWrite".into(),
-                tool_input,
-            })
+            .create_guarded(
+                CreateApprovalRequest {
+                    task_run_id: turn,
+                    tool_name: "ExternalWrite".into(),
+                    tool_input,
+                },
+                verdict.rule_matches,
+            )
             .await
             .map_err(|e| RuntimeError::Other(e.into()))?;
         if waiter.await.is_err() {

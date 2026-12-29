@@ -105,7 +105,7 @@ fn diagram(body: &str) -> Option<MermaidDiagram> {
     })
 }
 
-fn data_url(diagram: &MermaidDiagram) -> String {
+pub(super) fn data_url(diagram: &MermaidDiagram) -> String {
     format!(
         "data:image/svg+xml;base64,{}",
         STANDARD.encode(&diagram.svg)
@@ -116,7 +116,7 @@ pub(super) fn image(diagram: &MermaidDiagram) -> crate::user_images::UserImage {
     crate::user_images::user_img(data_url(diagram))
 }
 
-fn local_svg(path: &str) -> bool {
+pub(super) fn local_svg(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg"))
         && !path.starts_with("//")
@@ -225,13 +225,6 @@ impl ChroShell {
     }
 }
 
-// Keep the overlay with its owning card. A recycled virtual row drops both
-// the modal and its image lease.
-#[derive(IntoElement)]
-pub(super) struct Expand {
-    pub(super) diagram: MermaidDiagram,
-}
-
 const GUTTER: f32 = 16.;
 
 fn fitted_size(aspect: f32, width: f32, height: f32, scale: f32) -> (f32, f32) {
@@ -248,59 +241,95 @@ fn anchored_offset(viewport: f32, offset: f32, anchor: f32, from: f32, to: f32) 
     (anchor - inset(to) - fraction * to).clamp((viewport - to - GUTTER * 2.).min(0.), 0.)
 }
 
-// Native menu shortcuts reach ChroShell before GPUI dispatches key events.
-// The row still owns the modal; never retain it after the row is recycled.
-#[derive(Default)]
-struct OpenSvgs(HashMap<gpui::WindowId, WeakEntity<Option<Modal>>>);
-impl gpui::Global for OpenSvgs {}
+#[derive(IntoElement)]
+pub(super) struct Inline {
+    pub(super) url: String,
+    pub(super) aspect: f32,
+    pub(super) actions: gpui::Div,
+}
 
-struct Modal {
+impl RenderOnce for Inline {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let aspect = self.aspect;
+        let state = window.use_state(cx, |_, _| Zoom::new(aspect));
+        div()
+            .w_full()
+            .child(
+                ChroShell::diagram_header(true).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(controls(&state, cx))
+                        .child(self.actions),
+                ),
+            )
+            // Only the fit rectangle contributes to the virtual row's height.
+            .child(
+                viewport(state, self.url, "inline-svg")
+                    .w_full()
+                    .aspect_ratio(aspect)
+                    .min_h(px(72.))
+                    .max_h(px(440.)),
+            )
+    }
+}
+
+pub(in crate::shell) struct Modal {
+    pub(super) tab_id: TabId,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
+    url: String,
+    zoom: Entity<Zoom>,
+}
+
+struct Zoom {
     scroll: ScrollHandle,
     aspect: f32,
     scale: f32,
 }
 
-impl ChroShell {
-    pub(in crate::shell) fn zoom_open_svg(&self, factor: Option<f32>, cx: &mut App) -> bool {
-        let state = cx
-            .try_global::<OpenSvgs>()
-            .and_then(|open| open.0.get(&self.window_handle.window_id()))
-            .and_then(WeakEntity::upgrade);
-        let Some(state) = state.filter(|state| state.read(cx).is_some()) else {
-            return false;
-        };
-        Modal::zoom(&state, factor, None, cx);
-        true
+fn next_scale(scale: f32, factor: Option<f32>) -> f32 {
+    let next = factor.map_or(1., |factor| (scale * factor).clamp(0.25, 5.));
+    // Reciprocal pinch steps can leave the fit at 1.0000001 and trap scrolling.
+    if (next - 1.).abs() < 0.00001 {
+        1.
+    } else {
+        next
     }
 }
 
-fn next_scale(scale: f32, factor: Option<f32>) -> f32 {
-    factor.map_or(1., |factor| (scale * factor).clamp(0.25, 5.))
-}
+impl Zoom {
+    fn new(aspect: f32) -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            scale: 1.,
+            aspect,
+        }
+    }
 
-impl Modal {
-    fn zoom(
-        state: &Entity<Option<Self>>,
+    fn apply(
+        state: &Entity<Self>,
         factor: Option<f32>,
         pointer: Option<Point<Pixels>>,
         cx: &mut App,
     ) {
-        state.update(cx, |modal, cx| {
-            let Some(modal) = modal else { return };
-            let scale = next_scale(modal.scale, factor);
-            let bounds = modal.scroll.bounds();
+        state.update(cx, |zoom, cx| {
+            let scale = next_scale(zoom.scale, factor);
+            if zoom.scale == scale {
+                return;
+            }
+            let bounds = zoom.scroll.bounds();
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
-            let from = fitted_size(modal.aspect, w, h, modal.scale);
-            let to = fitted_size(modal.aspect, w, h, scale);
+            let from = fitted_size(zoom.aspect, w, h, zoom.scale);
+            let to = fitted_size(zoom.aspect, w, h, scale);
             if scale <= 1. {
-                modal.scroll.set_offset(point(px(0.), px(0.)));
+                zoom.scroll.set_offset(Point::default());
             } else if from.0 > 0. && from.1 > 0. {
                 let anchor = pointer.unwrap_or_else(|| bounds.center()) - bounds.origin;
-                let offset = modal.scroll.offset();
-                modal.scroll.set_offset(point(
+                let offset = zoom.scroll.offset();
+                zoom.scroll.set_offset(point(
                     px(anchored_offset(
                         w,
                         offset.x.into(),
@@ -317,191 +346,252 @@ impl Modal {
                     )),
                 ));
             }
-            modal.scale = scale;
-            cx.notify();
-        });
-    }
-
-    fn close(state: &Entity<Option<Self>>, window: &mut Window, cx: &mut App) {
-        cx.default_global::<OpenSvgs>()
-            .0
-            .remove(&window.window_handle().window_id());
-        state.update(cx, |state, cx| {
-            if let Some(previous) = state.take().and_then(|modal| modal.previous) {
-                previous.focus(window, cx);
-            }
+            zoom.scale = scale;
             cx.notify();
         });
     }
 }
 
-impl RenderOnce for Expand {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_state(cx, |_, _| None::<Modal>);
-        let open = state.clone();
-        let aspect = self.diagram.width / self.diagram.height;
-        let button = div()
-            .id("expand-svg")
-            .size(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(3.))
-            .border_1()
-            .border_color(p::card_border())
-            .bg(p::card_bg())
+fn controls(state: &Entity<Zoom>, cx: &App) -> impl IntoElement {
+    let button = |text: &'static str, factor| {
+        let state = state.clone();
+        div()
+            .id(text)
+            .debug_selector(move || format!("svg-{text}"))
             .cursor_pointer()
-            .child(icon("maximize-2", 13., p::muted()))
-            .on_click(move |_, window, cx| {
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(3.))
+            .hover(|style| style.bg(p::pressed()))
+            .child(text)
+            .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                let views = &mut cx.default_global::<OpenSvgs>().0;
-                views.retain(|_, state| state.upgrade().is_some());
-                views.insert(window.window_handle().window_id(), open.downgrade());
-                open.update(cx, |modal, cx| {
-                    let focus = cx.focus_handle();
-                    let previous = window.focused(cx);
-                    focus.focus(window, cx);
-                    *modal = Some(Modal {
-                        focus,
-                        previous,
-                        scale: 1.,
-                        aspect,
-                        scroll: ScrollHandle::new(),
-                    });
-                    cx.notify();
-                });
-            });
-        let Some(modal) = state.read(cx) else {
-            return button;
-        };
-        let scale = modal.scale;
-        let backdrop = state.clone();
-        let escape = state.clone();
-        let controls =
-            [("−", Some(0.8)), ("+", Some(1.25)), ("Fit", None)].map(|(text, factor)| {
-                let state = state.clone();
-                div()
-                    .id(text)
-                    .cursor_pointer()
-                    .px(px(8.))
-                    .child(text)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        Modal::zoom(&state, factor, None, cx);
-                    })
-            });
-        let size = window.viewport_size();
-        let width = (f32::from(size.width) - 56.).clamp(0., 1120.);
-        let height = (f32::from(size.height) - 56.).clamp(0., 820.);
-        // Border on each side and a 42px toolbar above the scroll area.
-        let (vw, vh) = (width - 2., height - 44.);
-        let (w, h) = fitted_size(aspect, vw, vh, scale);
-        let gestures = state.clone();
-        let overlay = div()
-            .id("svg-backdrop")
-            .w(size.width)
-            .h(size.height)
-            .occlude()
-            .track_focus(&modal.focus)
-            .on_key_down(move |event, window, cx| {
-                if event.keystroke.key == "escape" {
-                    Modal::close(&escape, window, cx);
-                }
-                cx.stop_propagation();
+                Zoom::apply(&state, factor, None, cx);
             })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                Modal::close(&backdrop, window, cx);
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(28.))
-            .bg(p::backdrop())
-            .child(
-                div()
-                    .id("expanded-svg")
-                    .w(px(width))
-                    .h(px(height))
-                    .max_w_full()
-                    .max_h_full()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(p::card_border())
-                    .bg(p::card_bg())
-                    .text_color(p::text())
-                    .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.))
-                            .h(px(42.))
-                            .border_b_1()
-                            .border_color(p::card_border())
-                            .text_size(px(12.))
-                            .child("SVG")
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(format!("{:.0}%", scale * 100.))
-                                    .children(controls)
-                                    .child(
-                                        div()
-                                            .id("close-svg")
-                                            .cursor_pointer()
-                                            .p(px(6.))
-                                            .child(icon("x", 14., p::muted()))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                Modal::close(&state, window, cx);
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("svg-viewport")
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .horizontal_scroll()
-                            .overflow_y_scroll()
-                            .track_scroll(&modal.scroll)
-                            .child(crate::shell::zoom::zoom_gesture(
-                                modal.scroll.clone(),
-                                move |factor, position, cx| {
-                                    Modal::zoom(&gestures, Some(factor), Some(position), cx);
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(vw.max(w + GUTTER * 2.)))
-                                    .h(px(vh.max(h + GUTTER * 2.)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        image(&self.diagram)
-                                            .flex_none()
-                                            .w(px(w))
-                                            .h(px(h))
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                            ),
-                    ),
+    };
+    div()
+        .flex()
+        .items_center()
+        .text_size(px(12.))
+        .text_color(p::text())
+        .child(button("−", Some(0.8)))
+        .child(
+            div()
+                .w(px(36.))
+                .text_center()
+                .child(crate::pane_zoom::percent_label(state.read(cx).scale)),
+        )
+        .child(button("+", Some(1.25)))
+        .child(button("Fit", None))
+}
+
+// Lay out the artwork against the actual column or dialog bounds in this
+// frame. Resizing or decoding the image never feeds back into the row size.
+fn viewport(state: Entity<Zoom>, url: String, id: &'static str) -> impl IntoElement + Styled {
+    canvas(
+        move |bounds, window, cx| {
+            let zoom = state.read(cx);
+            let scroll = zoom.scroll.clone();
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let (w, h) = fitted_size(zoom.aspect, width, height, zoom.scale);
+            let mut view = div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .size_full()
+                .track_scroll(&scroll)
+                .overflow_hidden()
+                .when(zoom.scale > 1., |mut view| {
+                    view.style().allow_concurrent_scroll = Some(true);
+                    // At an edge, keep the gesture within the enlarged image.
+                    view.occlude()
+                        .overflow_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                })
+                .child(crate::shell::zoom::zoom_gesture(
+                    scroll,
+                    move |factor, position, cx| {
+                        Zoom::apply(&state, Some(factor), Some(position), cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(width.max(w + GUTTER * 2.)))
+                        .h(px(height.max(h + GUTTER * 2.)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            conversation_image(url)
+                                .debug_selector(move || format!("{id}-image"))
+                                .flex_none()
+                                .w(px(w))
+                                .h(px(h))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .into_any_element();
+            view.prepaint_as_root(
+                bounds.origin,
+                bounds.size.map(gpui::AvailableSpace::Definite),
+                window,
+                cx,
             );
-        button.child(
-            gpui::deferred(anchored().position(point(px(0.), px(0.))).child(overlay))
-                .with_priority(50),
+            view
+        },
+        |_, mut view, window, cx| view.paint(window, cx),
+    )
+}
+
+pub(super) fn expand_button(
+    tab_id: TabId,
+    url: String,
+    aspect: Rc<Cell<f32>>,
+    cx: &mut Context<ChroShell>,
+) -> AnyElement {
+    div()
+        .id("expand-svg")
+        .debug_selector(|| "expand-svg".into())
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(p::card_border())
+        .bg(p::card_bg())
+        .cursor_pointer()
+        .child(icon("maximize-2", 13., p::muted()))
+        .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            let focus = cx.focus_handle();
+            let previous = window.focused(cx);
+            focus.focus(window, cx);
+            let zoom = cx.new(|_| Zoom::new(aspect.get()));
+            cx.observe(&zoom, |_, _, cx| cx.notify()).detach();
+            shell.conversation_views.expanded_svg = Some(Modal {
+                tab_id,
+                focus,
+                previous,
+                url: url.clone(),
+                zoom,
+            });
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+impl ChroShell {
+    pub(in crate::shell) fn zoom_open_svg(&self, factor: Option<f32>, cx: &mut App) -> bool {
+        let Some(modal) = &self.conversation_views.expanded_svg else {
+            return false;
+        };
+        let pointer = modal
+            .zoom
+            .read(cx)
+            .scroll
+            .bounds()
+            .contains(&self.pointer_position)
+            .then_some(self.pointer_position);
+        Zoom::apply(&modal.zoom, factor, pointer, cx);
+        true
+    }
+
+    fn close_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self
+            .conversation_views
+            .expanded_svg
+            .take()
+            .and_then(|modal| modal.previous)
+        {
+            previous.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn svg_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.conversation_views.expanded_svg.as_ref()?;
+        let close = || {
+            cx.listener(|shell, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                shell.close_svg(window, cx);
+            })
+        };
+        Some(
+            div()
+                .id("svg-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_pinch(|_, _, cx| cx.stop_propagation())
+                .track_focus(&modal.focus)
+                .on_key_down(
+                    cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.close_svg(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(close())
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.))
+                .bg(p::backdrop())
+                .child(
+                    div()
+                        .id("expanded-svg")
+                        .size_full()
+                        .max_w(px(1120.))
+                        .max_h(px(820.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(p::card_border())
+                        .bg(p::card_bg())
+                        .text_color(p::text())
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(12.))
+                                .h(px(42.))
+                                .border_b_1()
+                                .border_color(p::card_border())
+                                .text_size(px(12.))
+                                .child("SVG")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(controls(&modal.zoom, cx))
+                                        .child(
+                                            div()
+                                                .id("close-svg")
+                                                .cursor_pointer()
+                                                .p(px(6.))
+                                                .child(icon("x", 14., p::muted()))
+                                                .on_click(close()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            viewport(modal.zoom.clone(), modal.url.clone(), "svg-viewport")
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0(),
+                        ),
+                )
+                .into_any_element(),
         )
     }
 }
@@ -540,6 +630,220 @@ mod tests {
         }
         fn submit_feedback(&self, _: serde_json::Value) -> HostFuture<Response> {
             unreachable!()
+        }
+    }
+
+    fn scroll(cx: &mut gpui::VisualTestContext, position: Point<Pixels>, x: f32, y: f32) {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+    }
+
+    fn pinch(cx: &mut gpui::VisualTestContext, position: Point<Pixels>, delta: f32) {
+        cx.simulate_event(gpui::PinchEvent {
+            position,
+            delta,
+            modifiers: Default::default(),
+            phase: gpui::TouchPhase::Moved,
+        });
+    }
+
+    #[gpui::test]
+    fn inline_zoom_pans_only_above_fit(cx: &mut gpui::TestAppContext) {
+        exercise_viewer(cx, false);
+    }
+
+    #[gpui::test]
+    fn modal_zoom_owns_gestures_even_after_row_recycling(cx: &mut gpui::TestAppContext) {
+        exercise_viewer(cx, true);
+    }
+
+    fn exercise_viewer(cx: &mut gpui::TestAppContext, modal: bool) {
+        use crate::shell::test_host::{open_fixture_project, open_window};
+        use backend_protocol::{
+            DisplayEntry, DisplayEntryKind, NormalizedEntry, NormalizedEntryType,
+        };
+        use gpui::Modifiers;
+
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window_cx) = open_window(clock.clone(), Default::default(), cx);
+        let cx = &mut window_cx;
+        cx.simulate_resize(size(px(1200.), px(1000.)));
+        let project = open_fixture_project(&shell, cx);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..6 {
+                let tick = Duration::from_millis(50);
+                clock.advance(tick);
+                cx.executor().advance_clock(tick);
+                cx.update(|_, cx| {
+                    shell.update(cx, |shell, cx| {
+                        if let Some(feed) = shell.feed.take() {
+                            shell.apply_ui_feed(feed, cx);
+                        }
+                    })
+                });
+                cx.run_until_parked();
+            }
+        };
+        let (task, tab) = cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let task = crate::shell::session::optimistic_new_task_row(
+                    TabId::new(),
+                    project,
+                    "Charts".into(),
+                    shell.utc_now(),
+                );
+                shell.api.publish_tasks(vec![task.clone()]);
+                let feed = shell.feed.take().unwrap();
+                shell.apply_ui_feed(feed, cx);
+                shell.open_session(task.id, task.title.clone(), cx);
+                (task.id, shell.active_surface_tab().unwrap().id)
+            })
+        });
+        draw(cx);
+        let mut run = crate::shell::tests::run_fixture(
+            51,
+            backend_protocol::RunStatus::Completed,
+            1_700_000_000,
+        );
+        run.task_id = task;
+        let run_id = run.id;
+        let entries = (0..80)
+            .map(|i| DisplayEntry {
+                key: format!("row-{i}"),
+                run_id,
+                source_index: i,
+                kind: DisplayEntryKind::Normalized(Box::new(NormalizedEntry {
+                    timestamp: None,
+                    entry_type: if i % 2 == 0 {
+                        NormalizedEntryType::UserMessage
+                    } else {
+                        NormalizedEntryType::AssistantMessage
+                    },
+                    content: if i == 79 {
+                        "```svg\n<svg width='1500' height='1000'><circle r='80'/></svg>\n```".into()
+                    } else {
+                        format!("Row {i}")
+                    },
+                    metadata: None,
+                }))
+                .into(),
+                wire: serde_json::Value::Null.into(),
+            })
+            .collect();
+        cx.update(|_, cx| {
+            let api = shell.read(cx).api.clone();
+            api.publish_task_runs(task, vec![run]);
+            api.publish_run_conversation(task, run_id, chrono::Utc::now(), entries);
+        });
+        draw(cx);
+        let list =
+            cx.update(|_, cx| shell.read(cx).conversation_views.list_states.borrow()[&tab].clone());
+        let redraw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            draw(cx);
+        };
+        // Settle the asynchronous diagram and the list's height estimates
+        // before measuring a gesture on the last row.
+        list.scroll_to_end();
+        redraw(cx);
+        let top = || list.scroll_px_offset_for_scrollbar().y;
+        let before = top();
+        let inline = cx.debug_bounds("inline-svg").expect("SVG card");
+        if modal {
+            let expand = cx.debug_bounds("expand-svg").unwrap();
+            cx.simulate_mouse_move(expand.center(), None, Modifiers::none());
+            cx.simulate_click(expand.center(), Modifiers::none());
+            draw(cx);
+        }
+        let (id, image) = if modal {
+            ("svg-viewport", "svg-viewport-image")
+        } else {
+            ("inline-svg", "inline-svg-image")
+        };
+        let frame = cx.debug_bounds(id).expect("visible SVG viewport");
+        let fit = cx.debug_bounds(image).expect("fit");
+        assert!(
+            fit.size.width > px(300.) && fit.size.height > px(200.),
+            "{fit:?}"
+        );
+        assert!((fit.size.width / fit.size.height - 1.5).abs() < 0.01);
+        assert!(frame.contains(&fit.origin) && frame.contains(&fit.bottom_right()));
+        let center = frame.center();
+        let anchor = center + point(px(34.), px(-27.));
+        pinch(cx, anchor, 1.);
+        draw(cx);
+        let enlarged = cx.debug_bounds(image).unwrap();
+        assert!(
+            (enlarged.size.width - fit.size.width * 2.).abs() <= px(2.),
+            "{fit:?} {enlarged:?}"
+        );
+        assert!((anchor.x - enlarged.left() - (anchor.x - fit.left()) * 2.).abs() <= px(2.));
+        assert!((anchor.y - enlarged.top() - (anchor.y - fit.top()) * 2.).abs() <= px(2.));
+        scroll(cx, center, -28., -14.);
+        draw(cx);
+        let panned = cx.debug_bounds(image).unwrap();
+        assert_eq!(panned.origin - enlarged.origin, point(px(-28.), px(-14.)));
+        assert_eq!(cx.debug_bounds(id), Some(frame));
+        assert_eq!(top(), before);
+        pinch(cx, center, -0.7);
+        draw(cx);
+        let small = cx.debug_bounds(image).unwrap();
+        assert!((small.size.width - fit.size.width * 0.6).abs() <= px(2.));
+        let reset = cx.debug_bounds("svg-Fit").unwrap();
+        cx.simulate_mouse_move(reset.center(), None, Modifiers::none());
+        cx.simulate_click(reset.center(), Modifiers::none());
+        draw(cx);
+        assert_eq!(cx.debug_bounds(image), Some(fit));
+        for (platform, delta) in [(true, 32.), (false, -32.)] {
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                modifiers: Modifiers {
+                    platform,
+                    control: !platform,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            draw(cx);
+            assert_eq!(top(), before);
+            if platform {
+                assert!(cx.debug_bounds(image).unwrap().size.width > fit.size.width);
+            }
+        }
+        assert_eq!(cx.debug_bounds(image), Some(fit));
+        scroll(cx, center, 0., 42.);
+        draw(cx);
+        if modal {
+            scroll(cx, point(px(10.), inline.center().y), 0., 48.);
+            draw(cx);
+            assert_eq!(top(), before);
+            assert_eq!(cx.debug_bounds("inline-svg"), Some(inline));
+            cx.dispatch_action(crate::workspace_actions::ZoomIn);
+            draw(cx);
+            let zoomed = cx.debug_bounds(image).unwrap();
+            assert!(zoomed.size.width > fit.size.width);
+            list.scroll_to(ListOffset::default());
+            redraw(cx);
+            assert!(cx.debug_bounds("inline-svg").is_none());
+            assert_eq!(cx.debug_bounds(image), Some(zoomed));
+            cx.dispatch_action(crate::workspace_actions::ResetZoom);
+            draw(cx);
+            assert_eq!(cx.debug_bounds(image), Some(fit));
+        } else {
+            assert!(
+                (top() - before - px(42.)).abs() <= px(1.),
+                "{before:?} {:?}",
+                top()
+            );
+            assert_eq!(cx.debug_bounds(image).unwrap().top(), fit.top() + px(42.));
         }
     }
 

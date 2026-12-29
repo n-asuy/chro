@@ -374,6 +374,7 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     // System.
     allow(GET, "/rpc/screen-frame", System),
     allow(GET, "/rpc/localhost-preview", Editor),
+    allow(POST, "/rpc/localhost-preview", Editor),
     allow(GET, "/rpc/cli-status", System),
     allow(GET, "/rpc/executor/install-status", System),
     allow(GET, "/rpc/flags/registry", System),

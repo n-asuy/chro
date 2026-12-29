@@ -28,6 +28,8 @@ pub enum EntryKind {
     /// The trailing "agent is working" sentinel; the text is an optional progress message.
     Loading(String),
     Tool(Box<ToolUse>),
+    /// A tool call's approval as the user settled it.
+    Approval(Box<SettledApproval>),
     System(String),
     Error {
         text: String,
@@ -264,10 +266,30 @@ impl McpParam {
     }
 }
 
+/// Only the attribution belongs on the one-line approval card.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ApprovalPolicy {
+    pub title: String,
+    pub plugin_id: String,
+}
+
+impl ApprovalPolicy {
+    pub fn label(&self, japanese: bool) -> String {
+        let prefix = if japanese {
+            "採否ルール"
+        } else {
+            "Policy"
+        };
+        let title = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{prefix}: {title} ({})", self.plugin_id)
+    }
+}
+
 /// The prompt of a pending tool-call approval: an MCP call, or a command or
 /// file approval asked on the same card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpPrompt {
+    pub policy: Option<Box<ApprovalPolicy>>,
     pub server: String,
     pub title: Option<String>,
     pub message: String,
@@ -310,6 +332,7 @@ impl McpPrompt {
             })
             .unwrap_or_default();
         Some(Self {
+            policy: None,
             server,
             title: input
                 .get("title")
@@ -345,6 +368,7 @@ impl McpPrompt {
             .unwrap_or_default();
         params.sort_by(|a, b| a.label.cmp(&b.label));
         Self {
+            policy: None,
             server: name.to_owned(),
             title: None,
             message: format!("Allow {name}?"),
@@ -424,11 +448,31 @@ impl PendingApproval {
     }
 }
 
-/// A pending approval and when the desktop gives up waiting for its answer.
+/// A pending approval, when it was asked and when the desktop gives up
+/// waiting for its answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitingApproval {
     pub approval: PendingApproval,
+    pub requested_at: Option<DateTime<Utc>>,
     pub timeout_at: Option<DateTime<Utc>>,
+}
+
+/// How a tool call's approval was settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    Declined,
+    TimedOut,
+}
+
+/// A tool call's approval once it is settled: what it asked and the verdict.
+/// A question's answer stays on its own tool call instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledApproval {
+    pub prompt: McpPrompt,
+    pub verdict: Verdict,
+    /// What the user gave as the reason for a denial.
+    pub reason: Option<String>,
 }
 
 /// The time left before `timeout_at`, in whole minutes.
@@ -787,6 +831,8 @@ pub struct SessionConversation {
     /// logs have not been replayed yet, oldest first.
     pub earlier_prompts: Vec<EarlierPrompt>,
     pub pending_approval: Option<PendingApproval>,
+    /// When the pending approval was asked.
+    pub approval_requested_at: Option<DateTime<Utc>>,
     /// When the pending approval times out.
     pub approval_timeout_at: Option<DateTime<Utc>>,
     pub queue: Vec<QueuedPrompt>,
@@ -815,6 +861,7 @@ impl SessionConversation {
             has_earlier_history: false,
             earlier_prompts: Vec::new(),
             pending_approval: None,
+            approval_requested_at: None,
             approval_timeout_at: None,
             queue: Vec::new(),
             references: Vec::new(),

@@ -172,6 +172,7 @@ pub fn delegated_position(turn: &layout::Turn, delegated: &[Relative]) -> usize 
     let written = |segment: &Segment| match segment {
         Segment::Entry(entry) => entry.timestamp,
         Segment::Steps(steps) => steps.entries.first().and_then(|e| e.timestamp),
+        Segment::Decision(decision) => decision.timestamp,
     };
     turn.segments
         .iter()

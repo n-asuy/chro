@@ -375,7 +375,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "0.1.83"
+version = "0.1.84"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2755,6 +2755,7 @@ dependencies = [
 name = "browser"
 version = "0.1.0"
 dependencies = [
+ "command-group",
  "futures-util",
  "process",
  "serde_json",
@@ -3122,13 +3123,14 @@ dependencies = [
 
 [[package]]
 name = "chro-server"
-version = "0.1.83"
+version = "0.1.84"
 dependencies = [
  "analytics",
  "anyhow",
  "approvals",
  "axum",
  "base64 0.22.1",
+ "browser",
  "cbase",
  "chro-image",
  "chrono",
@@ -3148,6 +3150,7 @@ dependencies = [
  "futures",
  "git",
  "if-addrs",
+ "image",
  "instance-ops",
  "keyring",
  "libc",
@@ -3302,7 +3305,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cli"
-version = "0.1.83"
+version = "0.1.84"
 dependencies = [
  "anyhow",
  "axum",
@@ -4613,11 +4616,15 @@ name = "domain-rules"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "regex",
+ "semver",
  "serde",
  "serde_json",
  "server-contract",
+ "sha2 0.10.9",
  "strum 0.28.0",
  "strum_macros 0.28.0",
+ "toml 0.8.23",
 ]
 
 [[package]]

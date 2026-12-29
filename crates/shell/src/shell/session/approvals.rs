@@ -1,5 +1,6 @@
 //! Focus-scoped approval interaction orchestration.
 use super::super::*;
+use crate::approval_ui::{CardAction, CardText};
 
 fn question_continue_shortcut(
     key: &str,
@@ -15,7 +16,57 @@ fn question_continue_shortcut(
         && matches!(key, "enter" | "return")
 }
 
+fn pending_rule_matches(
+    id: &str,
+    detail: server_contract::ApprovalDetailResponse,
+) -> Vec<server_contract::RuleMatch> {
+    detail
+        .request
+        .filter(|request| {
+            request.id == id && detail.status == backend_protocol::ApprovalStatus::Pending
+        })
+        .map(|request| request.rule_matches)
+        .unwrap_or_default()
+}
+
 impl ChroShell {
+    /// The stream owns pending status. Fetch only the extra evidence and
+    /// cache even empty results for the lifetime of this visible approval.
+    pub(in crate::shell) fn approval_rule_matches(
+        approval_id: String,
+        backend: crate::services::backend::Backend,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Vec<server_contract::RuleMatch>> {
+        let key = SharedString::from(format!("approval-policy-{approval_id}"));
+        window.use_keyed_state(key, cx, |_, cx| {
+            cx.spawn(async move |state, cx| {
+                let detail = match backend.get_approval(&approval_id).await {
+                    Ok(detail) => detail,
+                    Err(_) => {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        if state.upgrade().is_none() {
+                            return;
+                        }
+                        let Ok(detail) = backend.get_approval(&approval_id).await else {
+                            return;
+                        };
+                        detail
+                    }
+                };
+                let matches = pending_rule_matches(&approval_id, detail);
+                if !matches.is_empty() {
+                    let _ = state.update(cx, |rules, cx| {
+                        *rules = matches;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            Vec::new()
+        })
+    }
+
     pub(in crate::shell) fn approval_prompt_by_id(
         &self,
         approval_id: &str,
@@ -289,16 +340,7 @@ impl ChroShell {
             flow.submitting = true;
             flow.error = None;
         }
-        let Some(tab_id) = self.surface_tabs().into_iter().find_map(|tab| {
-            matches!(
-                tab.kind,
-                TabKind::Session {
-                    task_id: Some(candidate),
-                    ..
-                } if candidate == task_id
-            )
-            .then_some(tab.id)
-        }) else {
+        let Some(tab_id) = self.session_tab_for_task(task_id) else {
             self.session_ui.approval_submitting.remove(&approval_id);
             return;
         };
@@ -1134,104 +1176,94 @@ impl ChroShell {
         };
         let approval_id = prompt.approval_id().to_string();
         let focused = self.approval_focused_control(&approval_id, window);
-        let external_write = matches!(
-            &prompt,
-            ApprovalPrompt::Guarded {
-                request: GuardedRequest::ExternalWrite(_),
-                ..
-            }
-        );
-        if external_write
-            && !self.session_ui.approval_submitting.contains(&approval_id)
-            && crate::approval_ui::external_write_approve_shortcut(
-                &event.keystroke.key.to_lowercase(),
-                modifiers.platform,
-                modifiers.shift || modifiers.alt || modifiers.control,
-                self.native_text_input_focused(window, cx)
-                    || self.fluid_text_input_focused(window, cx),
-            )
-        {
-            self.decide_guarded_approval(&approval_id, true, cx);
-            return true;
-        }
-        if !crate::approval_ui::approval_shortcuts_enabled(
-            self.native_text_input_focused(window, cx)
-                || self.fluid_text_input_focused(window, cx)
-                || (focused.is_none()
-                    && !(self.focus.is_focused(window)
-                        || self.inbox_question_keys_enabled(window, cx))),
-            modifiers.modified(),
-        ) || self.session_ui.approval_submitting.contains(&approval_id)
+        if matches!(prompt, ApprovalPrompt::Questions { .. })
+            || self.session_ui.approval_submitting.contains(&approval_id)
         {
             return false;
         }
         let key = event.keystroke.key.to_lowercase();
-        match prompt {
-            ApprovalPrompt::Questions { .. } => false,
-            ApprovalPrompt::Mcp { prompt, .. } => {
-                let row = focused
-                    .as_deref()
-                    .and_then(|control| control.strip_prefix("row:"))
-                    .and_then(|row| row.parse::<usize>().ok());
-                let next = match key.as_str() {
-                    "up" | "arrowup" if focused.is_some() => {
-                        crate::approval_ui::move_approval_row(row, prompt.options.len(), -1)
-                    }
-                    "down" | "arrowdown" if focused.is_some() => {
-                        crate::approval_ui::move_approval_row(row, prompt.options.len(), 1)
-                    }
-                    "home" if focused.is_some() => Some(0),
-                    "end" if focused.is_some() => prompt.options.len().checked_sub(1),
-                    _ => None,
-                };
-                if let Some(next) = next {
-                    self.focus_approval_row(&approval_id, next, window, cx);
-                    cx.notify();
-                    return true;
+        let text_input_focused =
+            self.native_text_input_focused(window, cx) || self.fluid_text_input_focused(window, cx);
+        let actions = prompt.card_actions();
+        let revising = self
+            .session_ui
+            .approval_other_inputs
+            .contains_key(&approval_id);
+        // ⌘⏎ takes the primary action wherever no text field has the
+        // keyboard; while changes are being written it is theirs.
+        if !revising
+            && actions.contains(&CardAction::Allow)
+            && crate::approval_ui::primary_approval_shortcut(
+                &key,
+                modifiers.platform,
+                modifiers.shift || modifiers.alt || modifiers.control,
+                text_input_focused,
+            )
+        {
+            self.run_card_action(&approval_id, CardAction::Allow, window, cx);
+            return true;
+        }
+        // Esc only answers a card that has the keyboard, so it never takes
+        // the key from a menu or the composer.
+        if focused.is_some()
+            && crate::approval_ui::deny_approval_shortcut(
+                &key,
+                modifiers.modified(),
+                text_input_focused,
+            )
+        {
+            if revising {
+                self.close_external_write_revision(&approval_id, window, cx);
+            } else {
+                self.run_card_action(&approval_id, CardAction::Deny, window, cx);
+            }
+            return true;
+        }
+        if !crate::approval_ui::approval_shortcuts_enabled(
+            text_input_focused
+                || (focused.is_none()
+                    && !(self.focus.is_focused(window)
+                        || self.inbox_question_keys_enabled(window, cx))),
+            modifiers.modified(),
+        ) {
+            return false;
+        }
+        match key.as_str() {
+            "enter" | "return" | "space" => match focused.as_deref() {
+                Some("revise-cancel") => {
+                    self.close_external_write_revision(&approval_id, window, cx);
+                    true
                 }
-                let index = if matches!(key.as_str(), "enter" | "return" | "space") {
-                    row
-                } else {
-                    key.strip_prefix("digit")
-                        .unwrap_or(&key)
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (1..=9).contains(n))
-                        .map(|n| n - 1)
-                };
-                let Some(decision) = index.and_then(|index| prompt.options.get(index)).copied()
-                else {
-                    return false;
-                };
-                self.decide_mcp_approval(&approval_id, decision, cx);
+                Some("revise-send") => {
+                    let text = self
+                        .session_ui
+                        .approval_other_inputs
+                        .get(&approval_id)
+                        .map(|input| input.read(cx).content().to_owned())
+                        .unwrap_or_default();
+                    self.submit_external_write_revision(&approval_id, text, window, cx);
+                    true
+                }
+                control => match control
+                    .and_then(CardAction::from_control)
+                    .filter(|action| actions.contains(action))
+                {
+                    Some(action) => {
+                        self.run_card_action(&approval_id, action, window, cx);
+                        true
+                    }
+                    None => false,
+                },
+            },
+            "y" if actions.contains(&CardAction::Allow) && !revising => {
+                self.run_card_action(&approval_id, CardAction::Allow, window, cx);
                 true
             }
-            ApprovalPrompt::Guarded { .. } => match key.as_str() {
-                "enter" | "return" | "space" if focused.as_deref() == Some("revise") => {
-                    self.revise_external_write(&approval_id, window, cx);
-                    true
-                }
-                "enter" | "return" | "space"
-                    if focused.as_deref() == Some("allow")
-                        || focused.as_deref() == Some("deny") =>
-                {
-                    self.decide_guarded_approval(
-                        &approval_id,
-                        focused.as_deref() == Some("allow"),
-                        cx,
-                    );
-                    true
-                }
-                "y" => {
-                    self.decide_guarded_approval(&approval_id, true, cx);
-                    true
-                }
-                "n" => {
-                    self.decide_guarded_approval(&approval_id, false, cx);
-                    true
-                }
-                _ => false,
-            },
+            "n" if actions.contains(&CardAction::Deny) => {
+                self.run_card_action(&approval_id, CardAction::Deny, window, cx);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1356,8 +1388,16 @@ impl ChroShell {
                     self.back_question_approval(&approval_id, cx);
                     return true;
                 }
-                Some("forward" | "action") => {
+                Some("forward") => {
                     self.run_question_action(&approval_id, cx);
+                    return true;
+                }
+                Some("skip") => {
+                    self.skip_question_approval(&approval_id, cx);
+                    return true;
+                }
+                Some("action") => {
+                    self.continue_question_approval(&approval_id, cx);
                     return true;
                 }
                 _ => {}
@@ -1479,8 +1519,16 @@ impl ChroShell {
                         self.back_question_approval(&approval_id, cx);
                         return true;
                     }
-                    Some("forward" | "action") => {
+                    Some("forward") => {
                         self.run_question_action(&approval_id, cx);
+                        return true;
+                    }
+                    Some("skip") => {
+                        self.skip_question_approval(&approval_id, cx);
+                        return true;
+                    }
+                    Some("action") => {
+                        self.continue_question_approval(&approval_id, cx);
                         return true;
                     }
                     _ => {}
@@ -1529,15 +1577,109 @@ impl ChroShell {
         self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
     }
 
-    /// Declines a held external write so the owner can say what to change:
-    /// the agent is told instructions follow, and the composer takes the
-    /// keyboard for them.
-    pub(in crate::shell) fn revise_external_write(
+    /// Runs one of a decision card's footer buttons.
+    pub(in crate::shell) fn run_card_action(
+        &mut self,
+        approval_id: &str,
+        action: CardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, prompt)) = self.approval_prompt_by_id(approval_id, cx) else {
+            return;
+        };
+        if self.session_ui.approval_submitting.contains(approval_id)
+            || !prompt.card_actions().contains(&action)
+        {
+            return;
+        }
+        match (&prompt, action) {
+            (ApprovalPrompt::Mcp { .. }, action) => {
+                if let Some(decision) = action.mcp_decision() {
+                    self.decide_mcp_approval(approval_id, decision, cx);
+                }
+            }
+            (ApprovalPrompt::Guarded { .. }, CardAction::RequestChanges) => {
+                if self
+                    .session_ui
+                    .approval_other_inputs
+                    .contains_key(approval_id)
+                {
+                    self.close_external_write_revision(approval_id, window, cx);
+                } else {
+                    self.open_external_write_revision(approval_id, window, cx);
+                }
+            }
+            (ApprovalPrompt::Guarded { .. }, action) => {
+                self.decide_guarded_approval(approval_id, action == CardAction::Allow, cx);
+            }
+            (ApprovalPrompt::Questions { .. }, _) => {}
+        }
+    }
+
+    /// Opens the field where the owner says what to change in a held
+    /// external write, inside its card, with the keyboard in it.
+    fn open_external_write_revision(
         &mut self,
         approval_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let input = PromptInput::build(cx, CardText::RevisePlaceholder.text(self.locale()));
+        let submit_shell = cx.weak_entity();
+        let change_shell = cx.weak_entity();
+        let submit_id = approval_id.to_owned();
+        input.update(cx, |input, cx| {
+            input.set_min_height(56.0, cx);
+            input.set_on_change(move |_value, _window, cx| {
+                // The send button follows whether anything is written.
+                let _ = change_shell.update(cx, |_, cx| cx.notify());
+            });
+            input.set_on_submit(move |value, window, cx| {
+                let value = value.to_owned();
+                let _ = submit_shell.update(cx, |shell, cx| {
+                    shell.submit_external_write_revision(&submit_id, value, window, cx);
+                });
+            });
+        });
+        window.focus(&input.read(cx).focus_handle(), cx);
+        self.session_ui
+            .approval_other_inputs
+            .insert(approval_id.to_owned(), input);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn close_external_write_revision(
+        &mut self,
+        approval_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .session_ui
+            .approval_other_inputs
+            .remove(approval_id)
+            .is_some()
+        {
+            self.header_focus_handle(format!("approval:{approval_id}:revise"), cx)
+                .focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Declines a held external write and sends what to change as the
+    /// session's next message: the agent rewrites it and asks again.
+    pub(in crate::shell) fn submit_external_write_revision(
+        &mut self,
+        approval_id: &str,
+        instructions: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let instructions = instructions.trim().to_owned();
+        if instructions.is_empty() {
+            return;
+        }
         let Some((
             task_id,
             ApprovalPrompt::Guarded {
@@ -1551,7 +1693,25 @@ impl ChroShell {
         let response =
             crate::approval_ui::denied_response(crate::approval_ui::EXTERNAL_WRITE_REVISE_MESSAGE);
         self.submit_approval_response(approval_id.to_string(), task_id, response, cx);
-        let tab = self.surface_tabs().into_iter().find_map(|tab| {
+        if !self.session_ui.approval_submitting.contains(approval_id) {
+            return;
+        }
+        let Some(tab) = self.session_tab_for_task(task_id) else {
+            return;
+        };
+        let draft = StoredPromptDraft::plain_text(instructions.clone(), self.now_millis());
+        if !self.submit_prompt_draft(tab, draft, &[], cx) {
+            // The session cannot take the message now: the composer holds it
+            // for the owner to send.
+            if let Some(composer) = self.composers.get(&tab).cloned() {
+                composer.update(cx, |composer, cx| composer.set_content(instructions, cx));
+                window.focus(&composer.read(cx).focus_handle(), cx);
+            }
+        }
+    }
+
+    fn session_tab_for_task(&self, task_id: TaskId) -> Option<TabId> {
+        self.surface_tabs().into_iter().find_map(|tab| {
             matches!(
                 tab.kind,
                 TabKind::Session {
@@ -1560,16 +1720,46 @@ impl ChroShell {
                 } if candidate == task_id
             )
             .then_some(tab.id)
-        });
-        if let Some(composer) = tab.and_then(|tab| self.composers.get(&tab).cloned()) {
-            window.focus(&composer.read(cx).focus_handle(), cx);
-        }
+        })
     }
 }
 
 #[cfg(test)]
-mod shortcut_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_pending_detail_can_supply_rules() {
+        let mut detail: server_contract::ApprovalDetailResponse =
+            serde_json::from_value(serde_json::json!({
+                "status": {"status": "pending"},
+                "request": {
+                    "id": "first", "task_run_id": "00000000-0000-0000-0000-000000000001",
+                    "tool_name": "Write", "tool_input": {},
+                    "created_at": "2026-12-29T00:00:00Z", "timeout_at": "2026-12-29T01:00:00Z"
+                }
+            }))
+            .unwrap();
+        assert!(pending_rule_matches("first", detail.clone()).is_empty());
+        let request = detail.request.as_mut().unwrap();
+        for id in ["one", "two"] {
+            request.rule_matches.push(server_contract::RuleMatch {
+                plugin_id: "migration-guard".into(),
+                version: "1.2.0".into(),
+                sha256: "a".repeat(64),
+                rule_id: id.into(),
+                title: id.into(),
+                reason: "Contains DROP".into(),
+                target: "migrations/a.sql".into(),
+                decision: server_contract::plugins::Decision::RequireApproval,
+            });
+        }
+        let expected = request.rule_matches.clone();
+        assert_eq!(pending_rule_matches("first", detail.clone()), expected);
+        assert!(pending_rule_matches("second", detail.clone()).is_empty());
+        detail.status = backend_protocol::ApprovalStatus::Approved;
+        assert!(pending_rule_matches("first", detail).is_empty());
+    }
 
     #[test]
     fn question_continue_waits_for_ime_confirmation() {

@@ -26,6 +26,41 @@ use Destination::*;
 /// (source file under `crates/server/src/`, route as written there, where it lives)
 pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     (
+        "routes/rpc/plugins.rs",
+        "/plugins/:project_id",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/plugins.rs",
+        "/plugins/trust",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/plugins.rs",
+        "/plugins/enabled",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/plugins.rs",
+        "/plugins/settings",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/plugins.rs",
+        "/plugins/secret",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/plugins.rs",
+        "/plugins/try",
+        Excluded("plugin trust and configuration belong to the owner"),
+    ),
+    (
+        "routes/rpc/automations.rs",
+        "/automations/:id/plugin-webhook",
+        Excluded("only signed plugin deliveries"),
+    ),
+    (
         "routes/rpc/quiesce.rs",
         "/quiesce",
         Excluded("instance lifecycle belongs to the instance operator"),

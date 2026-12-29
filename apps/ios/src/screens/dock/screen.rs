@@ -88,17 +88,7 @@ enum Source {
 impl Source {
     fn visible(&self, id: gpui::EntityId, cx: &App) -> bool {
         match self {
-            Self::Mac(panels) => panels
-                .navigator
-                .borrow()
-                .as_ref()
-                .and_then(gpui::WeakEntity::upgrade)
-                .is_some_and(|nav| {
-                    nav.read(cx)
-                        .top_view()
-                        .is_some_and(|view| view.entity_id() == id)
-                        && !panels.shell.sheets.read(cx).is_presented()
-                }),
+            Self::Mac(panels) => panels.shows(id, cx),
             #[cfg(all(target_os = "ios", target_abi = "sim"))]
             Self::Fixture(_) => true,
         }
@@ -162,17 +152,7 @@ impl Viewer {
     pub(super) fn new(panels: Rc<Panels>, cx: &mut Context<Self>) -> Self {
         // Drop the pending request and the last frame as soon as another
         // page or sheet covers us, even while waiting for the desktop.
-        cx.observe(&panels.shell.sheets, |this, _, cx| this.pause_if_hidden(cx))
-            .detach();
-        if let Some(nav) = panels
-            .navigator
-            .borrow()
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
-            cx.observe(&nav, |this, _, cx| this.pause_if_hidden(cx))
-                .detach();
-        }
+        panels.observe_cover(cx, Self::pause_if_hidden);
         Self::with_source(Source::Mac(panels), cx)
     }
 

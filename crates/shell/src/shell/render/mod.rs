@@ -7256,6 +7256,9 @@ impl ChroShell {
                             cx,
                         )
                     })),
+                    on_plugins: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
+                        shell.set_settings_section(crate::settings_view::SettingsSection::Plugins,cx)
+                    })),
                     on_connections: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
                         shell.set_settings_section(
                             crate::settings_view::SettingsSection::Connections,
@@ -7370,6 +7373,8 @@ impl ChroShell {
                         agents: self.agents_settings_content(cx),
                         background: self.background_settings_content(cx),
                         connections: self.connections_page(cx),
+                        plugins: self.plugins_page(cx),
+                        plugin_dialog: self.plugin_dialog(cx),
                         local_runtime: self.local_runtime_content(cx),
                         appearance_error: self.appearance_error_content(cx),
                         diagnostics: self.runtime_diagnostics_content(cx),

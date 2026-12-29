@@ -254,13 +254,20 @@ pub(super) fn zoom_gesture(
 ) -> impl IntoElement {
     let zoom = Rc::new(zoom);
     canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
+        // Capture precedes bubbling, including handlers on an overlay. Hit-test
+        // the clipped region so a covered viewer cannot steal its gestures.
+        {
+            let scroll = scroll.clone();
+            move |_, window, _| window.insert_hitbox(scroll.bounds(), gpui::HitboxBehavior::Normal)
+        },
+        move |_, hitbox, window, _| {
+            let wheel_hitbox = hitbox.clone();
             let (wheel_scroll, wheel_zoom) = (scroll.clone(), zoom.clone());
-            window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != gpui::DispatchPhase::Capture
                     || !(event.modifiers.control || event.modifiers.platform)
                     || !wheel_scroll.bounds().contains(&event.position)
+                    || !wheel_hitbox.is_hovered_at(event.position, window)
                 {
                     return;
                 }
@@ -269,9 +276,10 @@ pub(super) fn zoom_gesture(
                 wheel_zoom(editor_view::pinch_zoom_factor(delta_y), event.position, cx);
             });
             let (pinch_scroll, pinch_zoom) = (scroll.clone(), zoom.clone());
-            window.on_mouse_event(move |event: &gpui::PinchEvent, phase, _window, cx| {
+            window.on_mouse_event(move |event: &gpui::PinchEvent, phase, window, cx| {
                 if phase != gpui::DispatchPhase::Capture
                     || !pinch_scroll.bounds().contains(&event.position)
+                    || !hitbox.is_hovered_at(event.position, window)
                 {
                     return;
                 }

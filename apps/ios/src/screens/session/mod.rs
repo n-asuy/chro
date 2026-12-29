@@ -25,7 +25,7 @@ use crate::screens::dock::Panels;
 use crate::screens::home::composer::{ComposerModel, ComposerView, Draft};
 use crate::screens::sessions::store::{self as workspaces, Workspace};
 use crate::screens::system::SystemContext;
-use crate::services::composer::{ComposedMessage, Delivery};
+use crate::services::composer::{ComposedMessage, Delivery, RuntimeChoice, SessionComposer};
 use crate::services::conversation::cloud_result::CloudResult;
 use crate::services::conversation::links::LinkScope;
 use crate::services::conversation::{
@@ -46,7 +46,7 @@ use gpui::{
     ListAlignment, ListOffset, ListState, Pixels, SharedString, Subscription, Task, WeakEntity,
     Window,
 };
-use layout::{Segment, Steps};
+use layout::{Decision, Segment, Steps};
 use media::{SessionMedia, Viewer};
 use question_flow::QuestionFlow;
 use relations::Relative;
@@ -83,6 +83,8 @@ pub enum Row {
         /// The approval the card under the conversation answers.
         dialog: Option<String>,
     },
+    /// An approval or a question the user settled, on one line that opens.
+    Decision(Decision),
     /// Where a continued session branched off; its own turns follow.
     ForkPoint { point: BranchPoint, title: String },
     /// The sessions a turn delegated.
@@ -122,6 +124,7 @@ impl Row {
                 &entry.id
             }
             Self::Steps { steps, .. } => &steps.id,
+            Self::Decision(decision) => &decision.id,
             Self::ForkPoint { .. } => "fork-point",
             Self::Delegated { key, .. } | Self::Related { key, .. } => key,
             Self::Foot => "foot",
@@ -286,6 +289,7 @@ fn push_turn(
                     dialog: dialog.clone(),
                 }
             }
+            Segment::Decision(decision) => Row::Decision(decision),
             Segment::Entry(entry) => {
                 let actions = (shows_actions
                     && turn.last_assistant.as_deref() == Some(entry.id.as_str()))
@@ -325,6 +329,7 @@ struct ReadingPosition {
 /// a draft per session: the composer, what was opened, where the reader was.
 #[derive(Default)]
 struct SessionMemory {
+    started: Option<RuntimeChoice>,
     composer: Option<Entity<ComposerModel>>,
     steps_open: HashMap<String, bool>,
     tools_open: HashSet<String>,
@@ -344,6 +349,14 @@ struct SessionMemory {
 struct SessionMemories(HashMap<String, SessionMemory>);
 
 impl Global for SessionMemories {}
+
+pub(crate) fn remember_start(id: &str, runtime: RuntimeChoice, cx: &mut App) {
+    cx.default_global::<SessionMemories>()
+        .0
+        .entry(id.to_owned())
+        .or_default()
+        .started = Some(runtime);
+}
 
 /// What the session screen needs of the workspace around it.
 pub struct SessionContext {
@@ -473,7 +486,20 @@ impl SessionScreen {
             Some(composer) => composer,
             None => Self::make_composer(&session_id, &workspace, cx),
         };
-        composer.update(cx, |model, cx| model.load(cx));
+        composer.update(cx, |model, cx| {
+            if let Some(runtime) = memory.started.take() {
+                model.seed(
+                    SessionComposer {
+                        project_id: model.project_id.clone(),
+                        runtime: Some(runtime),
+                        has_run: true,
+                    },
+                    true,
+                    cx,
+                );
+            }
+            model.load(cx);
+        });
         cx.observe(&composer, |_, _, cx| cx.notify()).detach();
         let composer_view = {
             let this = cx.entity().downgrade();
@@ -1854,6 +1880,7 @@ impl SessionScreen {
             .left_0()
             .right_0()
             .h(shown)
+            .bg(cx.palette().bg)
             .overflow_hidden()
             .child(div().mt(shown - height).child(prompt))
             .into_any_element();
@@ -2054,26 +2081,24 @@ impl SessionScreen {
             }) => Some(approvals::mcp_card(self, approval_id, prompt, cx)),
             None => None,
         };
+        // While a turn waits for an answer, its card stands in for the composer.
+        let answering = approval.is_some();
         let cards: Vec<gpui::AnyElement> =
             cloud.into_iter().chain(banner).chain(approval).collect();
         let insets = window.insets().effective();
         let available = (window.viewport_size().height - insets.top - insets.bottom).max(px(200.));
         let other_focused = self.other_input.read(cx).focus_handle().is_focused(window);
-        let hide_composer = other_focused && window.insets().ime.bottom > px(0.);
+        let typing = other_focused && window.insets().ime.bottom > px(0.);
+        let hide_composer = answering || typing;
         let progress = activity::progress(self, cx);
         let available = if progress.is_some() {
             available - px(activity::PROGRESS_HEIGHT)
         } else {
             available
         };
-        let max_card = if hide_composer {
-            (available - px(64.)).clamp(px(140.), px(400.))
-        } else {
-            (available * 0.55).clamp(px(140.), px(400.))
-        };
+        let max_card = approvals::card_room(available, typing);
         // Cards are read, not looked through.
         let veil = if cards.is_empty() { 0.92 } else { 0.96 };
-        let cards_empty = cards.is_empty();
         let this = cx.entity().downgrade();
         let measured = self.covered_bottom;
         let measure = gpui::canvas(
@@ -2116,11 +2141,17 @@ impl SessionScreen {
                         .gap(px(8.))
                         .children(cards),
                 )
+                .when(!hide_composer, |area| area.child(div().h(px(8.))))
             })
-            .when(!cards_empty, |area| area.child(div().h(px(8.))))
-            .children(chips)
+            .children(
+                chips.map(|chips| div().debug_selector(|| "context-chips".into()).child(chips)),
+            )
             .when(!hide_composer, |area| {
-                area.child(self.composer_view.clone())
+                area.child(
+                    div()
+                        .debug_selector(|| "prompt-composer".into())
+                        .child(self.composer_view.clone()),
+                )
             });
         div()
             .absolute()
@@ -2162,7 +2193,11 @@ impl SessionScreen {
         // The turns a continued session was copied with are dimmed above the branch point.
         let inherited = matches!(
             row,
-            Row::Prompt { .. } | Row::Report { .. } | Row::Entry { .. } | Row::Steps { .. }
+            Row::Prompt { .. }
+                | Row::Report { .. }
+                | Row::Entry { .. }
+                | Row::Steps { .. }
+                | Row::Decision(_)
         ) && self
             .rows
             .iter()
@@ -2176,6 +2211,7 @@ impl SessionScreen {
                 rows::entry_row(self, index, &entry, actions, window, cx)
             }
             Row::Steps { steps, dialog } => rows::steps(self, index, &steps, dialog.as_deref(), cx),
+            Row::Decision(decision) => rows::decision_row(self, index, &decision, cx),
             Row::ForkPoint { point, title } => relations::fork_point(&point, &title, cx),
             Row::Delegated { key, sessions } => {
                 relations::delegated_row(self, index, &key, &sessions, cx)
@@ -2265,3 +2301,71 @@ fn is_loading(entry: &Entry) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::screens::sessions::store::ActiveWorkspace;
+    use crate::services::composer::AgentKind;
+    use crate::services::Client;
+    use crate::shell::{Sheets, Toasts};
+    use gpui::TestAppContext;
+    use mobile_link::client::testing::FakeDesk;
+
+    #[gpui::test]
+    fn launch_runtime_is_visible_before_the_first_frame_and_survives_empty_runs(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let desk = FakeDesk::new();
+        let client = Client::new(desk.link(&desk.offer().device_token), rt.handle().clone());
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, true, cx);
+        });
+        cx.add_window_view(move |window, cx| {
+            let shell = Shell {
+                sheets: cx.new(|_| Sheets::new(None)),
+                toasts: cx.new(|_| Toasts::default()),
+            };
+            let workspace = cx.new(|cx| Workspace::new(client.clone(), shell.clone(), cx));
+            cx.set_global(ActiveWorkspace(workspace.downgrade()));
+            let mut runtime = RuntimeChoice::new(AgentKind("ANTIGRAVITY".into()));
+            runtime.model = Some("Gemini 4 Neon".into());
+            remember_start("s1", runtime.clone(), cx);
+            let screen = SessionScreen::new(
+                "s1".into(),
+                SessionContext {
+                    service: ConversationService::new(client),
+                    shell,
+                    on_back: std::rc::Rc::new(|_, _| {}),
+                    panels: None,
+                    system: None,
+                },
+                window,
+                cx,
+            );
+            screen.composer.update(cx, |model, cx| {
+                assert_eq!(model.runtime, runtime);
+                model.seed(
+                    SessionComposer {
+                        project_id: "p1".into(),
+                        runtime: None,
+                        has_run: false,
+                    },
+                    false,
+                    cx,
+                );
+                assert_eq!(model.runtime, runtime);
+                assert!(model.locks.runtime_locked);
+            });
+            screen
+        });
+    }
+}

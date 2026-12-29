@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+command-group = { version = "5", features = ["with-tokio"] }
 process = { path = "../process" }
 futures-util = "0.3"
 serde_json = "1.0"

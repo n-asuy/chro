@@ -164,7 +164,7 @@ impl Phone {
                 cx.listener(move |this, _, _, cx| this.focus(Field::Other(focus_id.clone()), cx)),
             )
         };
-        let back = flow.shows_back().then(|| {
+        let back = (flow.index() > 0).then(|| {
             let id = id.to_owned();
             m3::button("question-back", ButtonKind::Text, &s)
                 .child(m3::icon("arrow-left", 16., s.primary))
@@ -173,7 +173,7 @@ impl Phone {
                     this.step(
                         &id,
                         |flow| {
-                            flow.back();
+                            flow.open(flow.index().saturating_sub(1));
                             None
                         },
                         cx,

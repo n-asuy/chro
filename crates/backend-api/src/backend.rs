@@ -7,6 +7,7 @@
 //! Base URL, authentication and sockets belong to the transport adapter.
 //! Feeds (`subscribe_*`) live in `feeds.rs` and share the same transport.
 
+use server_contract::plugins;
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1958,6 +1959,83 @@ impl<A: HttpAdapter> Backend<A> {
         Ok(envelope.into())
     }
 
+    pub async fn plugins(&self, project: ProjectId) -> Result<plugins::PluginList> {
+        self.json_response(get(format!("/rpc/plugins/{project}")), "list plugins")
+            .await
+    }
+    pub async fn trust_plugin(
+        &self,
+        request: &plugins::PluginRevision,
+    ) -> Result<plugins::PluginView> {
+        self.json_response(post("/rpc/plugins/trust").json(request), "trust_plugin")
+            .await
+    }
+    pub async fn set_plugin_enabled(
+        &self,
+        request: &plugins::SetPluginEnabled,
+    ) -> Result<plugins::PluginView> {
+        self.json_response(
+            post("/rpc/plugins/enabled").json(request),
+            "set_plugin_enabled",
+        )
+        .await
+    }
+    pub async fn save_plugin_settings(
+        &self,
+        request: &plugins::SavePluginSettings,
+    ) -> Result<plugins::PluginView> {
+        self.json_response(
+            post("/rpc/plugins/settings").json(request),
+            "save_plugin_settings",
+        )
+        .await
+    }
+    pub async fn save_plugin_secret(
+        &self,
+        request: &plugins::SavePluginSecret,
+    ) -> Result<plugins::PluginView> {
+        self.json_response(
+            post("/rpc/plugins/secret").json(request),
+            "save_plugin_secret",
+        )
+        .await
+    }
+    pub async fn try_plugin_rules(
+        &self,
+        request: &plugins::TryPluginRules,
+    ) -> Result<plugins::PolicyVerdict> {
+        self.json_response(post("/rpc/plugins/try").json(request), "try_plugin_rules")
+            .await
+    }
+
+    /// Preserve intake settings and the full external trigger on all edits.
+    pub async fn configured_automations(
+        &self,
+    ) -> Result<server_contract::ConfiguredAutomationList> {
+        self.json_response(get(paths::AUTOMATIONS), "configured automations")
+            .await
+    }
+    pub async fn create_configured_automation(
+        &self,
+        body: &server_contract::ConfiguredAutomation<server_contract::CreateAutomationRequest>,
+    ) -> Result<server_contract::ConfiguredAutomationView> {
+        self.json_response(
+            post(paths::AUTOMATIONS).json(body),
+            "create configured automation",
+        )
+        .await
+    }
+    pub async fn update_configured_automation(
+        &self,
+        id: server_contract::AutomationId,
+        body: &server_contract::AutomationPatch,
+    ) -> Result<server_contract::ConfiguredAutomationView> {
+        self.json_response(
+            patch(paths::automation(id)).json(body),
+            "update configured automation",
+        )
+        .await
+    }
     pub async fn automations(&self) -> Result<server_contract::AutomationList> {
         self.json_response(get(paths::AUTOMATIONS), "automations")
             .await

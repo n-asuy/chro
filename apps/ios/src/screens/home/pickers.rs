@@ -218,6 +218,7 @@ impl Render for CheckoutSheet {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelLevel {
     Root,
+    Runtime,
     Model,
     Effort,
     Speed,
@@ -285,6 +286,18 @@ impl Render for ModelSheet {
                     .disclosure()
                     .on_click(cx.listener(|this, _, _, cx| this.open(ModelLevel::Model, cx)))
                     .into_any_element()];
+                if !runtime_locked {
+                    rows.insert(
+                        0,
+                        MenuChoice::new("model-runtime", "Runtime")
+                            .value(runtime.agent.display_name())
+                            .disclosure()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.open(ModelLevel::Runtime, cx)),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 if !efforts.is_empty() {
                     rows.push(
                         MenuChoice::new("model-effort", "Effort")
@@ -320,18 +333,53 @@ impl Render for ModelSheet {
                     .child(sheet_header(runtime.pill_label(), close, cx))
                     .child(menu::menu(rows))
             }
+            ModelLevel::Runtime => {
+                let rows = AgentKind::all()
+                    .into_iter()
+                    .map(|agent| {
+                        MenuChoice::new(
+                            ElementId::Name(format!("model-runtime-{}", agent.raw()).into()),
+                            agent.display_name(),
+                        )
+                        .checked(agent == runtime.agent)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model
+                                .update(cx, |m, cx| m.pick_runtime(agent.clone(), cx));
+                            this.open(ModelLevel::Root, cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(self.back("Runtime", cx))
+                    .child(menu::menu(rows))
+            }
             ModelLevel::Model => {
                 let query = self.input.read(cx).content().to_owned();
-                let list: Vec<ModelOption> = ModelOption::search(&models, &query)
+                let mut list: Vec<ModelOption> = ModelOption::search(&models, &query)
                     .into_iter()
                     .cloned()
                     .collect();
                 let mut rows: Vec<AnyElement> = Vec::new();
+                list.sort_by_key(|option| option.agent != runtime.agent);
+                rows.push(
+                    MenuChoice::new("model-default", "Default")
+                        .value(runtime.agent.display_name())
+                        .checked(runtime.model.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.pick_default(cx));
+                            dismiss(&this.workspace, cx);
+                        }))
+                        .into_any_element(),
+                );
                 if list.is_empty() {
                     rows.push(menu::hint("No models found", cx).into_any_element());
                 }
                 for (index, option) in list.into_iter().enumerate() {
-                    let current = runtime.model.as_deref() == Some(option.label.as_str());
+                    let current = runtime.agent == option.agent
+                        && runtime.model.as_deref() == Some(option.label.as_str());
                     let label = option.label.clone();
                     let agent = option.agent.clone();
                     // A session that has run keeps its runtime.
@@ -834,8 +882,7 @@ impl ContextPicker {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let agent = agent.clone();
                             this.model.update(cx, |m, cx| {
-                                m.runtime.switch_runtime(agent);
-                                cx.notify();
+                                m.pick_runtime(agent, cx);
                             });
                             dismiss(&this.workspace, cx);
                         }))

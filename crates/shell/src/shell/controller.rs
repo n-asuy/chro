@@ -710,6 +710,7 @@ impl ChroShell {
             backend_drivers: None,
             pending_deep_links: VecDeque::new(),
             settings_state: settings::SettingsState {
+                plugins: Default::default(),
                 agent_launch: Default::default(),
                 app_settings,
                 project_picker: Default::default(),
@@ -5854,6 +5855,7 @@ impl ChroShell {
         self.settings_state.settings_menu_open = None;
         self.settings_state.settings_menu_escape_guard = None;
         self.settings_state.settings_modal_open = false;
+        self.settings_state.plugins.dismiss();
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -5905,6 +5907,7 @@ impl ChroShell {
                     self.api.request_agent_models_refresh();
                 }
             }
+            SettingsSection::Plugins => self.load_plugins(refresh_agents, cx),
             SettingsSection::Connections => {
                 // Entering the section probes every host again.
                 if refresh_agents {
@@ -5941,6 +5944,7 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         self.settings_state.settings_menu_open = None;
+        self.settings_state.plugins.dismiss();
         self.settings_state.settings_section = section;
         self.ensure_active_settings_section_loaded(true, cx);
         cx.notify();
@@ -7178,7 +7182,10 @@ impl ChroShell {
     }
 
     pub(super) fn handle_settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_state.mobile_address_dialog
+        if self.settings_state.plugins.dismiss() {
+            self.settings_state.settings_menu_escape_guard = Some(ShellHost::now(cx));
+            cx.notify();
+        } else if self.settings_state.mobile_address_dialog
             || self.settings_state.mobile_panel.pending_revoke.is_some()
             || self.settings_state.mobile_address_menu
         {

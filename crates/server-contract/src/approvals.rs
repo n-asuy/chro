@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{RunId, TaskId};
+use crate::{RuleMatch, RunId, TaskId};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CreateApprovalRequest {
@@ -15,6 +15,8 @@ pub struct CreateApprovalRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_matches: Vec<RuleMatch>,
     pub id: String,
     pub task_run_id: RunId,
     pub tool_name: String,
@@ -186,4 +188,10 @@ mod tests {
             })
         );
     }
+}
+
+#[test]
+fn legacy_approval_has_no_matches() {
+    let row:ApprovalRequest=serde_json::from_value(serde_json::json!({"id":"old","task_run_id":uuid::Uuid::nil(),"tool_name":"Edit","tool_input":{},"created_at":"2026-01-01T00:00:00Z","timeout_at":"2026-01-01T01:00:00Z"})).unwrap();
+    assert!(row.rule_matches.is_empty());
 }

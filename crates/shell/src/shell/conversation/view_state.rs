@@ -221,6 +221,7 @@ pub(in crate::shell) struct ConversationViewState {
         RefCell<HashMap<(String, DiagramKind), Result<MermaidDiagram, String>>>,
     pub(super) diagram_render_pending: RefCell<HashSet<(String, DiagramKind)>>,
     pub(super) diagram_active_renders: Cell<usize>,
+    pub(in crate::shell) expanded_svg: Option<super::svg_preview::Modal>,
     pub(in crate::shell) expanded_mermaid: Option<ExpandedMermaidState>,
     /// The transcript's type scale, which View > Zoom steps.
     pub(in crate::shell) scale: crate::pane_zoom::ConversationScale,
@@ -232,6 +233,16 @@ pub(in crate::shell) struct ConversationViewState {
     pub(in crate::shell) message_action_transitions: HashMap<String, MessageActionTransition>,
     pub(in crate::shell) message_action_transition_generation: u64,
     pub(in crate::shell) image_preview: ImagePreviewHover,
+    /// Tables, and their action pills, under the pointer.
+    pub(in crate::shell) hovered_tables: HashSet<String>,
+    /// The expanded table, if one is open, and the tab it belongs to.
+    pub(in crate::shell) table_modal: Option<(TabId, Entity<super::TableModal>)>,
+    /// Tool results the reader switched to their raw JSON.
+    pub(in crate::shell) raw_tool_results: HashSet<String>,
+    /// Tool result tables the reader unfolded past their first rows.
+    pub(in crate::shell) expanded_tool_results: HashSet<String>,
+    /// Which resolved approval held which tool call, per task.
+    pub(in crate::shell) decision_pairs: RefCell<HashMap<TaskId, super::DecisionPairs>>,
 }
 
 impl ConversationViewState {
@@ -316,6 +327,20 @@ impl ConversationViewState {
         self.history_anchors
             .retain(|tab_id, _| live_tabs.contains(tab_id));
         self.find.retain(|tab_id, _| live_tabs.contains(tab_id));
+        if self
+            .expanded_svg
+            .as_ref()
+            .is_some_and(|modal| !live_tabs.contains(&modal.tab_id))
+        {
+            self.expanded_svg = None;
+        }
+        if self
+            .table_modal
+            .as_ref()
+            .is_some_and(|(tab_id, _)| !live_tabs.contains(tab_id))
+        {
+            self.table_modal = None;
+        }
     }
 
     /// Whether the tab's find bar is open.

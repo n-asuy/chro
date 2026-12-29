@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.84
+
+- Manage policy rules and signed webhook connectors defined in `chro-plugin.toml` in **Settings › Plugins**. Review each plugin directory's SHA-256 fingerprint before trusting it. Editing its files revokes trust until you review the new fingerprint. Store secrets in the system Keychain, test rules against sample commands or external writes with a live trace, and use variable chips in automations triggered by plugin webhooks
+- Review commands, MCP calls, and external writes in matching approval cards on desktop. Scroll long arguments within the card, jump to flagged lines, and edit formatted previews before sending changes. Desktop and iPhone show why a policy rule applied. Question cards keep submitting answers separate from stopping the session. Expand the compact pills on completed turns to revisit approvals, rejections, and answers
+- Hover over a desktop Markdown table to copy it as Markdown or TSV, or expand it to keep the header and first column in view. You can still select cell text. Switch between tables or key-value cards and raw JSON for MCP results. On iPhone, the project chip and **+ New chat** stay in reach as you scroll the session list, and pending questions open in one sheet
+- Inline `svg` diagrams and local `.svg` previews now fit their desktop conversation cards at 100%. Zoom from 25% to 500% with a trackpad pinch, `⌘` or `Ctrl` plus the scroll wheel, or the toolbar. Pan in both directions when zoomed in. At 100%, vertical scrolling moves the conversation. Expand a diagram to explore it without scrolling the conversation behind it
+- Open **Localhost preview** in the iPhone dock to browse desktop development servers without setting environment variables. Chro detects listening ports in active project checkouts and worktrees and streams an isolated headless browser over the encrypted mobile link. Tap, scroll, type, send keystrokes, submit forms with cookies, and switch between **Mobile** and **Desktop** (1280px) views
+- Fixed an issue where new iPhone sessions could fall back to **Claude Code** while models loaded, even if you chose **Antigravity** or set it as the default. The composer's model sheet now includes a **Runtime** switcher and a **Default** model option. Chro caches model catalogs across launches and updates untouched drafts as soon as you change the default agent in **Settings › Agents**
+
 ## 0.1.83
 
 - Add and manage SSH hosts in **Settings › Connections**. Pick a suggested host from `~/.ssh/config` and check the connection as you edit. Choose a host from the composer's location menu to run a session remotely

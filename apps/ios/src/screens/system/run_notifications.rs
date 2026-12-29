@@ -718,6 +718,7 @@ mod tests {
                 approval_id: "ap-1".into(),
                 questions: (1..=questions).map(question).collect(),
             },
+            requested_at: None,
             timeout_at: Some(Utc.with_ymd_and_hms(2026, 12, 23, 19, 49, 0).unwrap()),
         }
     }

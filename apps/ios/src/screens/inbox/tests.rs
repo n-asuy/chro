@@ -53,6 +53,11 @@ impl Desk {
                 return default_answer(r);
             }
             let path = r.params["path"].as_str().unwrap_or_default();
+            if path == "/rpc/approvals/a2" {
+                return vec![ok(&r.id, json!({"status":200, "body":{"request":{
+                    "id":"a2", "rule_matches":[{"title":"Check commands", "plugin_id":"acme.shell"}]
+                }}}))];
+            }
             let result = if path == "/v1/approvals" {
                 json!({"approvals": *held.lock().unwrap()})
             } else if let Some(id) = path
@@ -147,8 +152,39 @@ fn wait_for(cx: &mut VisualTestContext, what: &str, done: impl Fn(&App) -> bool)
 }
 
 fn follow(waiting: &Entity<WaitingApprovals>, sessions: &[&str], cx: &mut VisualTestContext) {
-    let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
+    let sessions = sessions
+        .iter()
+        .map(|id| ((*id).to_owned(), InboxState::Waiting))
+        .collect();
     waiting.update(cx, |waiting, cx| waiting.follow(sessions, cx));
+}
+
+#[gpui::test]
+fn running_sessions_only_appear_in_inbox_when_an_approval_is_pending(cx: &mut TestAppContext) {
+    let desk = Desk::new(vec![approval(
+        "a2",
+        APPROVING,
+        "Bash",
+        json!({"command":"ls"}),
+    )]);
+    let (host, cx) = open(cx, &desk);
+    let waiting = host.read_with(cx, |host, _| host.waiting.clone());
+    let items = [ASKING, APPROVING].map(|id| InboxItem {
+        id: id.to_owned(),
+        state: InboxState::Running,
+        updated_at: chrono::Utc::now(),
+    });
+    waiting.update(cx, |w, cx| {
+        w.follow(items.iter().map(|i| (i.id.clone(), i.state)).collect(), cx)
+    });
+    wait_for(cx, "the tool approval", |cx| {
+        waiting.read(cx).approval(APPROVING).is_some()
+    });
+    let sections = waiting.read_with(cx, |w, _| w.sections(items.to_vec()));
+    assert_eq!(sections.waiting.len(), 1);
+    assert_eq!(sections.waiting[0].id, APPROVING);
+    assert_eq!(sections.waiting[0].state, InboxState::Waiting);
+    assert!(sections.unread.is_empty());
 }
 
 #[gpui::test]
@@ -172,6 +208,14 @@ fn a_choice_is_sent_only_when_asked_to_and_leaves_the_list(cx: &mut TestAppConte
         waiting.flow("a1").is_some() && waiting.approval(APPROVING).is_some()
     });
     waiting.read_with(cx, |waiting, _| {
+        let PendingApproval::Mcp { prompt, .. } = &waiting.approval(APPROVING).unwrap().approval
+        else {
+            panic!()
+        };
+        assert_eq!(
+            prompt.policy.as_ref().unwrap().label(false),
+            "Policy: Check commands (acme.shell)"
+        );
         let timeout_at = waiting.approval(ASKING).unwrap().timeout_at.unwrap();
         assert_eq!(timeout_at.to_rfc3339(), "2026-12-23T11:00:00+00:00");
     });

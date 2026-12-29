@@ -429,12 +429,14 @@ impl AppRoot {
                 cx,
             )
         });
+        let navigator_slot = self.navigator_slot.clone();
         self.system = self.links.active().map(|active| {
-            SystemContext::new(
+            let (context, keep_fresh) = SystemContext::new(
                 active.client.clone(),
                 self.shell.clone(),
                 self.links.defaults(),
-            )
+            );
+            (context.with_navigator(navigator_slot), keep_fresh)
         });
         let factory = self.screen_factory(self.panels.clone());
         let scale = self.options.motion_scale;

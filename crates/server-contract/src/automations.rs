@@ -146,7 +146,29 @@ impl From<&str> for AutomationTrigger {
     }
 }
 
+/// Encoded as the extension object so exhaustive clients can round-trip it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTrigger {
+    pub plugin: String,
+    pub event: Option<String>,
+}
 impl AutomationTrigger {
+    pub fn plugin(plugin: String, event: Option<String>) -> Self {
+        Self::Unknown(serde_json::json!({"kind":"plugin","plugin":plugin,"event":event}))
+    }
+    pub fn as_plugin(&self) -> Option<PluginTrigger> {
+        let Self::Unknown(value) = self else {
+            return None;
+        };
+        if value["kind"] != "plugin" {
+            return None;
+        }
+        let mut data = value.clone();
+        data.as_object_mut()?.remove("kind");
+        serde_json::from_value(data).ok()
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Schedule => "schedule",

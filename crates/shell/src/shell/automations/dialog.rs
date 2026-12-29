@@ -9,6 +9,9 @@
 //! the draft as they change, so switching repeat or trigger kinds keeps what
 //! was typed.
 
+use super::super::settings::plugins::{plugin_tile, trusted};
+use crate::automations::intake::plugin_webhook_path;
+use server_contract::plugins::{PluginKind, PluginView};
 use std::collections::HashMap;
 
 use backend_protocol::{
@@ -56,10 +59,15 @@ enum DialogMenu {
     Effort,
     GithubEvent,
     SlackWorkspace,
+    Connectors,
+    PluginEvent,
 }
 
 pub(in crate::shell) struct AutomationDialog {
     generation: u64,
+    plugin_generation: u64,
+    plugins: Vec<PluginView>,
+    plugins_failed: bool,
     /// The automation being edited and its settings; `None` creates one.
     editing: Option<(Automation, AutomationSettings)>,
     draft: AutomationDraft,
@@ -72,7 +80,22 @@ pub(in crate::shell) struct AutomationDialog {
     inputs: HashMap<DraftField, Entity<TextInput>>,
 }
 
+fn available_connector(view: &PluginView) -> bool {
+    trusted(view)
+        && view.enabled
+        && view.missing.is_empty()
+        && view
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.kind == PluginKind::Connector && m.connector.is_some())
+}
+
 impl AutomationDialog {
+    fn connector(&self) -> Option<&PluginView> {
+        let selected = self.draft.trigger.plugin.as_ref()?;
+        self.plugins.iter().find(|p| p.plugin == selected.plugin)
+    }
+
     fn input(&self, field: DraftField) -> &Entity<TextInput> {
         &self.inputs[&field]
     }
@@ -318,6 +341,9 @@ impl ChroShell {
         self.automations.dialog_generation = self.automations.dialog_generation.wrapping_add(1);
         self.automations.dialog = Some(AutomationDialog {
             generation: self.automations.dialog_generation,
+            plugin_generation: 0,
+            plugins: vec![],
+            plugins_failed: false,
             editing,
             draft,
             details_open,
@@ -333,8 +359,50 @@ impl ChroShell {
         }
         // The connected workspaces the Slack trigger offers, and the saved
         // keys a webhook's secret is masked from.
+        self.refresh_automation_plugins(cx);
         self.refresh_automation_connectors(cx);
         cx.notify();
+    }
+
+    fn refresh_automation_plugins(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.automations.dialog.as_mut() else {
+            return;
+        };
+        dialog.plugin_generation = dialog.plugin_generation.wrapping_add(1);
+        let plugin_generation = dialog.plugin_generation;
+        dialog.plugins.clear();
+        dialog.plugins_failed = false;
+        let Some(project) = dialog.draft.project_id else {
+            return;
+        };
+        let generation = dialog.generation;
+        let Some(backend) = self.backend() else {
+            return;
+        };
+        cx.spawn(async move |shell, cx| {
+            let result = backend.plugins(project).await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(dialog) = shell.automations.dialog.as_mut().filter(|d| {
+                    d.generation == generation
+                        && d.plugin_generation == plugin_generation
+                        && d.draft.project_id == Some(project)
+                }) else {
+                    return;
+                };
+                match result {
+                    Ok(list) => {
+                        dialog.plugins = list
+                            .plugins
+                            .into_iter()
+                            .filter(available_connector)
+                            .collect()
+                    }
+                    Err(_) => dialog.plugins_failed = true,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close_automation_dialog(&mut self, cx: &mut Context<Self>) {
@@ -664,7 +732,7 @@ impl ChroShell {
                     .text_color(p::muted())
                     .child(localized(self.locale(), "トリガー", "Trigger")),
             )
-            .child(self.trigger_segments(draft, cx))
+            .child(self.trigger_segments(dialog, cx))
             .child(
                 input_chrome(&dialog.prompt, cx)
                     .mt(px(10.0))
@@ -679,7 +747,36 @@ impl ChroShell {
                     .child(dialog.prompt.clone()),
             );
         if let Some(kind) = draft.trigger.kind.filter(|kind| kind.is_external()) {
-            body = body.child(self.variable_chips(kind, cx));
+            let variables = if kind == TriggerKind::Plugin {
+                dialog
+                    .connector()
+                    .and_then(|p| p.manifest.as_ref()?.connector.as_ref())
+                    .map(|c| {
+                        c.webhook
+                            .vars
+                            .keys()
+                            .map(|name| format!("{{{{{name}}}}}"))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                kind.variables()
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+            };
+            if !variables.is_empty() {
+                body = body.child(self.variable_chips(variables, cx));
+            }
+        }
+        if dialog.plugins_failed {
+            body = body.child(div().text_color(p::error_text()).text_size(px(12.)).child(
+                localized(
+                    self.locale(),
+                    "プラグインを取得できませんでした",
+                    "Could not load plugins",
+                ),
+            ));
         }
         if !trigger_group.is_empty() {
             body = body.child(dialog_group(trigger_group).mb(px(8.0)));
@@ -991,8 +1088,15 @@ impl ChroShell {
                         move |shell, index, _window, cx| {
                             let project = ids[index];
                             shell.update_automation_draft(cx, |draft| {
+                                if draft.project_id != Some(project) {
+                                    draft.trigger.plugin = None;
+                                    if draft.trigger.kind == Some(TriggerKind::Plugin) {
+                                        draft.trigger.kind = Some(TriggerKind::Schedule);
+                                    }
+                                }
                                 draft.project_id = Some(project)
                             });
+                            shell.refresh_automation_plugins(cx);
                         },
                         cx,
                     ),
@@ -1281,30 +1385,50 @@ impl ChroShell {
         self.text_with(key, &[("count", &MIN_INTERVAL_MINUTES.to_string())])
     }
 
-    /// The five triggers as one segmented control.
-    fn trigger_segments(&self, draft: &AutomationDraft, cx: &mut Context<Self>) -> Div {
+    fn select_plugin(&mut self, plugin: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_automation_draft(cx, |draft| {
+            draft.trigger.kind = Some(TriggerKind::Plugin);
+            if draft
+                .trigger
+                .plugin
+                .as_ref()
+                .is_none_or(|old| old.plugin != plugin)
+            {
+                draft.trigger.plugin = Some(server_contract::PluginTrigger {
+                    plugin,
+                    event: None,
+                });
+            }
+        });
+        if let Some(dialog) = &self.automations.dialog {
+            window.focus(&dialog.prompt.read(cx).focus_handle(), cx);
+        }
+    }
+
+    fn trigger_segments(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Div {
+        let draft = &dialog.draft;
         let locale = self.locale();
-        div()
+        let selected = draft.trigger.kind == Some(TriggerKind::Plugin);
+        let mut bar = div()
             .debug_selector(|| "automation-trigger".into())
             .flex()
-            .gap(px(2.0))
             .p(px(2.0))
-            .rounded(px(9.0))
-            .bg(p::hover())
+            .rounded(px(8.0))
+            .bg(p::pressed())
             .children(TriggerKind::CHOICES.into_iter().map(|kind| {
                 let selected = draft.trigger.kind == Some(kind);
                 div()
                     .id(SharedString::from(format!("automation-trigger-{kind:?}")))
                     .debug_selector(move || format!("automation-trigger-{kind:?}"))
-                    .flex_1()
-                    .min_w_0()
+                    .flex_grow(1.0)
+                    .px(px(6.))
                     .h(px(28.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
-                    .rounded(px(7.0))
-                    .text_size(px(12.5))
+                    .gap(px(4.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
                     .text_color(if selected { p::text() } else { p::icon_fg() })
                     .when(selected, |segment| segment.bg(p::card_bg()).shadow_sm())
                     .when(!selected, |segment| {
@@ -1323,12 +1447,83 @@ impl ChroShell {
                             }))
                     })
                     .child(trigger_icon(kind, 13.0))
-                    .child(div().min_w_0().ellipsize().child(kind.label(locale)))
-            }))
+                    .child(div().whitespace_nowrap().child(kind.label(locale)))
+            }));
+        if let [plugin] = dialog.plugins.as_slice() {
+            let id = plugin.plugin.clone();
+            let name = &plugin.manifest.as_ref().expect("available connector").name;
+            bar = bar.child(
+                div()
+                    .id("automation-plugin")
+                    .debug_selector(|| "automation-plugin".into())
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(p::card_bg()).shadow_sm())
+                    .on_click(cx.surface_listener(move |shell, _, window, cx| {
+                        shell.select_plugin(id.clone(), window, cx)
+                    }))
+                    .child(plugin_tile(name, 13.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .ellipsize()
+                            .child(name.split_whitespace().next().unwrap_or(name).to_owned()),
+                    ),
+            );
+        } else if !dialog.plugins.is_empty() {
+            let ids = dialog
+                .plugins
+                .iter()
+                .map(|p| p.plugin.clone())
+                .collect::<Vec<_>>();
+            let options = dialog
+                .plugins
+                .iter()
+                .map(|p| {
+                    (
+                        format!(
+                            "{} · {}",
+                            p.manifest.as_ref().expect("available connector").name,
+                            p.plugin
+                        ),
+                        selected && dialog.connector().is_some_and(|v| v.plugin == p.plugin),
+                    )
+                })
+                .collect();
+            bar = bar.child(
+                div()
+                    .flex_grow(1.0)
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .when(selected, |el| el.bg(p::card_bg()).shadow_sm())
+                    .child(self.choice_menu(
+                        DialogMenu::Connectors,
+                        localized(locale, "その他", "More").into(),
+                        options,
+                        None,
+                        false,
+                        move |shell, i, window, cx| shell.select_plugin(ids[i].clone(), window, cx),
+                        cx,
+                    )),
+            );
+        }
+        bar
     }
 
     /// The event fields a prompt may name; a click puts one at the caret.
-    fn variable_chips(&self, kind: TriggerKind, cx: &mut Context<Self>) -> Div {
+    fn variable_chips(&self, variables: Vec<String>, cx: &mut Context<Self>) -> Div {
         div()
             .mb(px(10.0))
             .px(px(2.0))
@@ -1342,7 +1537,8 @@ impl ChroShell {
                     .text_color(p::muted())
                     .child(localized(self.locale(), "変数", "Variables")),
             )
-            .children(kind.variables().iter().copied().map(|variable| {
+            .children(variables.into_iter().map(|variable| {
+                let label = variable.clone();
                 div()
                     .id(SharedString::from(format!(
                         "automation-variable-{variable}"
@@ -1357,9 +1553,9 @@ impl ChroShell {
                     .cursor_pointer()
                     .hover(|style| style.bg(p::primary_alpha(0.18)))
                     .on_click(cx.surface_listener(move |shell, _event, window, cx| {
-                        shell.insert_automation_variable(variable, window, cx)
+                        shell.insert_automation_variable(&variable, window, cx)
                     }))
-                    .child(variable)
+                    .child(label)
             }))
     }
 
@@ -1632,6 +1828,124 @@ impl ChroShell {
             .into_any_element()
     }
 
+    fn plugin_fields(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = |ja, en| localized(self.locale(), ja, en);
+        let Some(selected) = dialog.draft.trigger.plugin.as_ref() else {
+            return vec![];
+        };
+        let Some(view) = dialog.connector() else {
+            return vec![dialog_line(
+                t("コネクタ", "Connector"),
+                Some(t(
+                    "利用できません。プラグイン設定を確認してください",
+                    "Unavailable. Check plugin settings.",
+                )),
+            )
+            .child(div().ml_auto().child(selected.plugin.clone()))
+            .into_any_element()];
+        };
+        let manifest = view.manifest.as_ref().expect("available connector");
+        let hook = &manifest.connector.as_ref().expect("webhook").webhook;
+        let mask = view
+            .secret_masks
+            .get(&hook.signature.secret)
+            .cloned()
+            .unwrap_or_default();
+        let id = dialog.editing.as_ref().map(|(a, _)| a.id);
+        let path = plugin_webhook_path(id);
+        let all = t("すべてのイベント", "All events");
+        let choices = std::iter::once(None)
+            .chain(hook.accept.iter().cloned().map(Some))
+            .collect::<Vec<_>>();
+        let options = choices
+            .iter()
+            .map(|e| (e.as_deref().unwrap_or(all).to_owned(), *e == selected.event))
+            .collect();
+        vec![
+            dialog_line(t("コネクタ", "Connector"), None)
+                .child(
+                    div()
+                        .ml_auto()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(plugin_tile(&manifest.name, 13.))
+                        .child(div().min_w_0().ellipsize().child(format!(
+                            "{} · {} {}",
+                            manifest.name, view.plugin, manifest.version
+                        ))),
+                )
+                .into_any_element(),
+            dialog_line(
+                t("受信 URL", "Endpoint"),
+                id.is_none()
+                    .then(|| t("作成時に ID が確定します", "ID assigned on create")),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .max_w(px(364.))
+                    .min_w_0()
+                    .font_family(p::MONO_FONT)
+                    .text_size(px(11.))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .bg(p::input())
+                    .child(path.clone()),
+            )
+            .when(id.is_some(), |line| {
+                line.child(
+                    div()
+                        .id("plugin-path-copy")
+                        .cursor_pointer()
+                        .on_click(cx.surface_listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                        }))
+                        .child(icon("copy", 13., p::icon_fg())),
+                )
+            })
+            .into_any_element(),
+            dialog_line(
+                t("署名の検証", "Signature"),
+                Some(t(
+                    "鍵は 設定 › プラグイン で管理",
+                    "Keys live in Settings › Plugins",
+                )),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(lock_icon(13., p::muted()))
+                    .child(format!("{} · {mask}", hook.signature.scheme.to_uppercase())),
+            )
+            .into_any_element(),
+            dialog_line(t("イベント", "Event"), None)
+                .child(self.choice_menu(
+                    DialogMenu::PluginEvent,
+                    selected.event.as_deref().unwrap_or(all).to_owned(),
+                    options,
+                    None,
+                    false,
+                    move |shell, i, _, cx| {
+                        shell.update_automation_draft(cx, |d| {
+                            if let Some(p) = &mut d.trigger.plugin {
+                                p.event = choices[i].clone()
+                            }
+                        })
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+        ]
+    }
+
     /// The conditions of the chosen external trigger.
     fn event_fields(&self, dialog: &AutomationDialog, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let locale = self.locale();
@@ -1762,6 +2076,7 @@ impl ChroShell {
                 }
                 lines
             }
+            Some(TriggerKind::Plugin) => self.plugin_fields(dialog, cx),
             Some(TriggerKind::Webhook) => {
                 let id = dialog.editing.as_ref().map(|(automation, _)| automation.id);
                 let path = webhook_path(id);
@@ -1870,10 +2185,17 @@ impl ChroShell {
                     "外部への書き込み時に承認を必須にする",
                     "Require approval for external writes",
                 ),
-                Some(t(
-                    "push・PR 作成・Slack 返信",
-                    "push, opening PRs, Slack replies",
-                )),
+                Some(if dialog.draft.trigger.kind == Some(TriggerKind::Plugin) {
+                    t(
+                        "push・PR 作成・外部サービスへの書き込み",
+                        "push, opening PRs, writes to external services",
+                    )
+                } else {
+                    t(
+                        "push・PR 作成・Slack 返信",
+                        "push, opening PRs, Slack replies",
+                    )
+                }),
             )
             .child(
                 div()
@@ -2205,6 +2527,62 @@ mod tests {
             cx.run_until_parked();
             assert!(cx.debug_bounds("automation-trigger").is_some(), "{kind:?}");
         }
+    }
+
+    #[gpui::test]
+    fn enabled_connectors_share_the_last_segment_and_offer_manifest_events(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut window) = open_window(clock, Default::default(), cx);
+        let project = open_fixture_project(&shell, &mut window);
+        let mut view:super::PluginView=serde_json::from_value(serde_json::json!({
+            "plugin":"repo.alerts","sha256":"a".repeat(64),"approved_sha256":"a".repeat(64),
+            "trusted":true,"enabled":false,"settings":{},"secret_masks":{"key":"****"},"missing":[],
+            "manifest":{"schema":1,"id":"alerts","name":"Alerts","kind":"connector","version":"1.0.0","chro":">=0.1.0",
+            "connector":{"webhook":{"event":"/type","accept":["open"],"vars":{"ticket.title":"/title"},
+            "signature":{"scheme":"hmac-sha256","header":"X-Signature","prefix":"","secret":"key"}}}}
+        })).unwrap();
+        assert!(!super::available_connector(&view));
+        view.enabled = true;
+        assert!(super::available_connector(&view));
+        window.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_automation_create(
+                    Some(super::AutomationSeed {
+                        project_id: Some(project),
+                        ..Default::default()
+                    }),
+                    window,
+                    cx,
+                );
+                shell.automations.dialog.as_mut().unwrap().plugins = vec![view.clone()];
+                shell.select_plugin(view.plugin.clone(), window, cx);
+            })
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("automation-plugin").is_some());
+        assert!(window
+            .debug_bounds("automation-choice-PluginEvent")
+            .is_some());
+        window.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                view.plugin = "repo.other".into();
+                shell
+                    .automations
+                    .dialog
+                    .as_mut()
+                    .unwrap()
+                    .plugins
+                    .push(view);
+                cx.notify();
+            })
+        });
+        window.run_until_parked();
+        assert!(window
+            .debug_bounds("automation-choice-Connectors")
+            .is_some());
+        assert!(window.debug_bounds("automation-plugin").is_none());
     }
 
     fn connection(

@@ -862,6 +862,11 @@ fn task_run_diff(
 ///   lagged and notifications were lost; consumers refresh unconditionally.
 fn repo_events(state: AppState, worktree: PathBuf) -> MessageStream {
     stream::once(async move {
+        let project =
+            ProjectRecord::find_id_by_git_repo_path(state.pool(), &worktree.to_string_lossy())
+                .await
+                .ok()
+                .flatten();
         let files = state.runtime().subscribe_worktree_changes(worktree.clone());
         // Git dir resolution reads the filesystem; keep it off the async
         // workers. Non-git worktrees (scratch chats) have no git channel.
@@ -876,6 +881,24 @@ fn repo_events(state: AppState, worktree: PathBuf) -> MessageStream {
             }
         }
         repo_event_messages(files, git)
+            .then(move |message| {
+                let state = state.clone();
+                async move {
+                    if let Some(id) = project {
+                        if (message.contains("headMoved")
+                            || message.contains("resync")
+                            || message.contains(".chro/plugins"))
+                            && local_runtime::plugins::list(state.pool(), id)
+                                .await
+                                .is_err()
+                        {
+                            tracing::warn!("plugin refresh failed");
+                        }
+                    }
+                    message
+                }
+            })
+            .boxed()
     })
     .flatten()
     .boxed()

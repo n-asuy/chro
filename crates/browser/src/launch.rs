@@ -7,15 +7,24 @@
 //! the user's logged-in sessions (that is the "attach to existing Chrome" path,
 //! deferred for the MVP).
 //!
-//! `--remote-allow-origins=*` is mandatory: since Chrome 111 the CDP WebSocket
-//! upgrade is rejected (403) unless the request Origin is allow-listed, and a
-//! non-browser client sends none.
-
-use std::{net::TcpListener, path::PathBuf, process::Stdio};
-
-use tokio::process::Child;
+//! Keep the parity harness's historical flags separate from previews.
+//! Preview CDP clients send no Origin and need no wildcard origin grant.
 
 use crate::error::{BrowserError, Result};
+use command_group::AsyncGroupChild;
+use std::{net::TcpListener, path::PathBuf, process::Stdio, sync::Mutex};
+
+static DEBUG_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// Includes processes still starting up, before their CDP endpoint responds.
+pub fn debug_ports() -> Vec<u16> {
+    DEBUG_PORTS.lock().unwrap().clone()
+}
+
+/// Probe installed browser binaries without starting a browser.
+pub fn chrome_available() -> bool {
+    find_chrome().is_ok()
+}
 
 /// How to launch the automation browser.
 #[derive(Debug, Clone)]
@@ -35,7 +44,7 @@ pub struct LaunchConfig {
 
 /// A launched Chrome process plus the coordinates needed to connect.
 pub struct ChromeProcess {
-    child: Child,
+    child: AsyncGroupChild,
     pub port: u16,
     pub user_data_dir: PathBuf,
 }
@@ -44,6 +53,11 @@ impl ChromeProcess {
     /// Best-effort kill. Called on drop and on explicit shutdown.
     pub fn kill(&mut self) {
         let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+        DEBUG_PORTS
+            .lock()
+            .unwrap()
+            .retain(|port| *port != self.port);
     }
 }
 
@@ -54,14 +68,24 @@ impl Drop for ChromeProcess {
 }
 
 /// Spawn Chrome with remote debugging enabled and return its handle.
-pub async fn launch(config: LaunchConfig) -> Result<ChromeProcess> {
+pub fn launch(config: LaunchConfig, preview: bool) -> Result<ChromeProcess> {
     let executable = find_chrome()?;
     std::fs::create_dir_all(&config.user_data_dir)
         .map_err(|e| BrowserError::Launch(format!("create user-data-dir failed: {e}")))?;
     let port = free_port()?;
 
     let mut cmd = process::tokio_command(&executable);
-    cmd.args(chrome_args(&config, port));
+    let mut args = chrome_args(&config, port);
+    if preview {
+        // CDP clients without an Origin are accepted. Never trust a web page's Origin.
+        args.retain(|arg| {
+            !matches!(
+                arg.as_str(),
+                "--remote-allow-origins=*" | "--disable-popup-blocking"
+            )
+        });
+    }
+    cmd.args(args);
 
     cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -69,10 +93,14 @@ pub async fn launch(config: LaunchConfig) -> Result<ChromeProcess> {
     // Chrome's own children outlive the parent on POSIX anyway; detach stdio so
     // a full pipe never blocks the browser.
 
-    let child = cmd
+    let mut ports = DEBUG_PORTS.lock().unwrap();
+    let child = process::group(&mut cmd)
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| BrowserError::Launch(format!("spawn {} failed: {e}", executable.display())))?;
 
+    ports.push(port);
+    drop(ports);
     Ok(ChromeProcess {
         child,
         port,
@@ -120,12 +148,26 @@ fn free_port() -> Result<u16> {
     Ok(port)
 }
 
+fn executable(path: &std::path::Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
 /// Locate a Chrome/Chromium binary. `CHRO_CHROME_PATH` wins; otherwise probe
 /// the per-platform install locations.
 fn find_chrome() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("CHRO_CHROME_PATH") {
         let path = PathBuf::from(path);
-        if path.exists() {
+        if executable(&path) {
             return Ok(path);
         }
         return Err(BrowserError::ChromeNotFound(format!(
@@ -135,7 +177,7 @@ fn find_chrome() -> Result<PathBuf> {
     }
 
     for candidate in chrome_candidates() {
-        if candidate.exists() {
+        if executable(&candidate) {
             return Ok(candidate);
         }
     }
@@ -204,7 +246,7 @@ fn which_chrome() -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_var) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.exists() {
+            if executable(&candidate) {
                 return Some(candidate);
             }
         }

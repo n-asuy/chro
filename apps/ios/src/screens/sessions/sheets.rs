@@ -1,6 +1,6 @@
-//! The session list's sheets: the sort, "Open another project", a project's
-//! archive, a project's menu and colour, and a session row's menu (the
-//! desktop's context menus).
+//! The session list's sheets: the sort, the project New chat starts in,
+//! "Open another project", a project's archive, a project's menu and colour,
+//! and a session row's menu (the desktop's context menus).
 use super::layout::{relative_time, session_icon, SESSION_ICONS};
 use super::list::tool_button;
 use super::removal::text as removal_text;
@@ -77,6 +77,75 @@ impl Render for SortSheet {
             .flex()
             .flex_col()
             .child(sheet_header("Sort", close, cx))
+            .child(menu::menu(rows))
+    }
+}
+
+/// Where New chat starts: the open projects, the chosen one checked, then a
+/// chat outside any project.
+pub struct NewChatProjectSheet {
+    workspace: WeakEntity<Workspace>,
+}
+
+impl NewChatProjectSheet {
+    pub fn view(workspace: WeakEntity<Workspace>, cx: &mut App) -> AnyView {
+        cx.new(|cx| {
+            if let Some(entity) = workspace.upgrade() {
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+            }
+            Self { workspace }
+        })
+        .into()
+    }
+
+    fn choose(&self, project_id: Option<String>, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |w, cx| w.set_new_chat_project(project_id, cx))
+            .ok();
+        dismiss(&self.workspace, cx);
+    }
+}
+
+impl Render for NewChatProjectSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div();
+        };
+        let (projects, chosen): (Vec<ProjectSummary>, Option<String>) = {
+            let workspace = workspace.read(cx);
+            (
+                workspace.new_chat_projects().cloned().collect(),
+                workspace
+                    .new_chat_project()
+                    .map(|project| project.id.clone()),
+            )
+        };
+        let rows: Vec<AnyElement> = projects
+            .into_iter()
+            .map(|project| {
+                let checked = chosen.as_deref() == Some(project.id.as_str());
+                let id = project.id.clone();
+                MenuChoice::new(
+                    ElementId::Name(format!("new-chat-project-{}", project.id).into()),
+                    project.name,
+                )
+                .icon("folder")
+                .checked(checked)
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
+                .into_any_element()
+            })
+            .chain([MenuChoice::new("new-chat-project-none", "No project")
+                .icon("message-square")
+                .checked(chosen.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.choose(None, cx)))
+                .into_any_element()])
+            .collect();
+        let close = cx.listener(|this, _, _, cx| dismiss(&this.workspace, cx));
+        div()
+            .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+            .flex()
+            .flex_col()
+            .child(sheet_header("New chat in", close, cx))
             .child(menu::menu(rows))
     }
 }

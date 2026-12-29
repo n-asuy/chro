@@ -14,6 +14,7 @@ pub struct ApprovalRow {
     pub task_run_id: Uuid,
     pub tool_name: String,
     pub tool_input: String,
+    pub rule_matches: String,
     /// `pending`, `approved`, `denied` or `timed_out`.
     pub status: String,
     pub denial_reason: Option<String>,
@@ -41,13 +42,13 @@ impl ApprovalRow {
     pub async fn insert(&self, pool: &Pool<Sqlite>) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             "INSERT OR IGNORE INTO approvals
-                (id, task_run_id, tool_name, tool_input, status, created_at, timeout_at)
-             VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                (id, task_run_id, tool_name, tool_input, rule_matches, status, created_at, timeout_at)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
         )
         .bind(&self.id)
         .bind(self.task_run_id)
         .bind(&self.tool_name)
-        .bind(&self.tool_input)
+        .bind(&self.tool_input).bind(&self.rule_matches)
         .bind(self.created_at)
         .bind(self.timeout_at)
         .execute(pool)

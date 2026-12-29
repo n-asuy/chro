@@ -4,7 +4,7 @@ mod answer_sheet;
 mod waiting;
 
 use crate::screens::session::question_flow::view::{
-    choice, pill_button, sandbox_badge, tool_params, Choice, Countdown,
+    choice, pill_button, policy_line, sandbox_badge, tool_params, Choice, Countdown,
 };
 use crate::screens::session::question_flow::QuestionFlow;
 use crate::screens::sessions::attention::{InboxItem, InboxSections, InboxState};
@@ -29,7 +29,7 @@ use gpui::{
     div, prelude::*, px, rgb, AnyElement, App, Context, Entity, IntoElement, SharedString,
     WeakEntity, Window,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use waiting::WaitingApprovals;
 
 /// A result's time: the clock today, the day before that.
@@ -64,16 +64,17 @@ impl InboxScreen {
 
     /// Approvals are read only while this tab is shown.
     fn follow_waiting(&mut self, cx: &mut Context<Self>) {
-        let sessions: HashSet<String> = {
+        let sessions: HashMap<String, InboxState> = {
             let workspace = self.workspace.read(cx);
             match workspace.tab() {
                 Tab::Inbox => workspace
                     .inbox_items()
                     .into_iter()
-                    .filter(|item| item.state == InboxState::Waiting)
-                    .map(|item| item.id)
+                    // Tool approvals need not set the session's awaiting_input flag.
+                    .filter(|item| matches!(item.state, InboxState::Waiting | InboxState::Running))
+                    .map(|item| (item.id, item.state))
                     .collect(),
-                _ => HashSet::new(),
+                _ => HashMap::new(),
             }
         };
         self.waiting
@@ -82,16 +83,9 @@ impl InboxScreen {
 
     /// Both groups; the question that times out first leads.
     fn sections(&self, cx: &App) -> InboxSections {
-        let mut sections = InboxSections::of(self.workspace.read(cx).inbox_items());
-        let waiting = self.waiting.read(cx);
-        sections
-            .waiting
-            .retain(|item| !waiting.is_answered(&item.id));
-        sections.waiting.sort_by_key(|item| {
-            let timeout_at = waiting.approval(&item.id).and_then(|w| w.timeout_at);
-            (timeout_at.is_none(), timeout_at)
-        });
-        sections
+        self.waiting
+            .read(cx)
+            .sections(self.workspace.read(cx).inbox_items())
     }
 
     /// Opens the conversation; a result opened from here reads as viewed.
@@ -356,7 +350,14 @@ impl InboxScreen {
         let has_typed = !typed.is_empty();
         let other = Choice {
             placeholder: !has_typed,
-            ..Choice::button(if has_typed { &typed } else { "Other…" }, has_typed)
+            ..Choice::button(
+                if has_typed {
+                    &typed
+                } else {
+                    "Type your own answer"
+                },
+                has_typed,
+            )
         };
         let send_id = session.id.clone();
         div()
@@ -466,6 +467,7 @@ impl InboxScreen {
                     )
                     .children(sandbox_badge(prompt, cx)),
             )
+            .children(policy_line(prompt, cx))
             .children(tool_params(prompt, cx))
             .child(div().flex().flex_col().gap(px(6.)).children(
                 prompt.options.iter().enumerate().map(|(n, option)| {
@@ -751,7 +753,8 @@ impl Render for InboxScreen {
                         .min_h_0()
                         .overflow_y_scroll()
                         // The last rows scroll clear of the tab bar.
-                        .pb(bottom + px(24.))
+                        .mb(bottom)
+                        .pb(px(24.))
                         .child(title)
                         .when(!waiting.is_empty(), |table| {
                             table.child(group(

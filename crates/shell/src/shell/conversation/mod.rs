@@ -14,6 +14,7 @@ use gpui::{point, uniform_list, FontWeight, ListSizingBehavior, ScrollStrategy};
 mod annotations;
 mod attachments;
 mod conflicts;
+mod decision_record;
 mod find;
 mod gfm;
 mod image_source;
@@ -27,12 +28,16 @@ mod selection;
 mod session_mention;
 mod sticky;
 mod svg_preview;
+mod table_modal;
 mod tool_cards;
 use tool_cards::{edit_count_labels, file_edit_card_segments};
 mod types;
 mod view_state;
+pub(in crate::shell) use decision_record::DecisionPairs;
 use request_fold::RequestSurface;
 use svg_preview::DiagramKind;
+pub(in crate::shell) use table_modal::TableModal;
+use table_modal::TableText;
 use view_state::{save_session_scroll, saved_session_scroll, SavedSessionScroll};
 
 pub(in crate::shell) use attachments::annotation_number;
@@ -758,6 +763,7 @@ impl Render for ConversationListView {
                 self.state.clone(),
             ))
             .children(scroll_to_bottom)
+            .children(shell.read(cx).table_modal_overlay(tab_id))
             .into_any_element()
     }
 }
@@ -1055,8 +1061,13 @@ fn tool_detail_card_segments(
             segments.extend(structured_value_segments(arguments));
         }
         if let Some(result) = result {
-            segments.extend(new_line(locale.original_text(T::ResultLabel)));
-            segments.extend(structured_value_segments(&result.value));
+            match tool_cards::result_layout(&result.value) {
+                Some(layout) => segments.extend(tool_cards::tool_result_segments(&layout)),
+                None => {
+                    segments.extend(new_line(locale.original_text(T::ResultLabel)));
+                    segments.extend(structured_value_segments(&result.value));
+                }
+            }
         }
         return segments;
     }
@@ -4644,7 +4655,24 @@ impl ChroShell {
         let task_run_id = self.selected_run_id_for_tab(tab_id, cx);
         let outlined = self.edge_panel_file_is_open(&open_path, task_run_id, cx);
         let shell = cx.weak_entity();
+        let expand = svg_preview::local_svg(&open_path).then(|| {
+            let aspect = Rc::new(Cell::new(1.));
+            let button = svg_preview::expand_button(tab_id, url.clone(), aspect.clone(), cx);
+            (aspect, button)
+        });
         div()
+            .when_some(expand.as_ref(), |view, (aspect, _)| {
+                let aspect = aspect.clone();
+                // The image loader already measured the local file at its natural ratio.
+                view.on_children_prepainted(move |children, _, _| {
+                    if let Some(image) = children
+                        .first()
+                        .filter(|b| b.size.height > px(0.) && b.size.width > px(0.))
+                    {
+                        aspect.set(image.size.width / image.size.height);
+                    }
+                })
+            })
             .when(outlined, |view| view.border_1().border_color(p::blue()))
             .id(SharedString::from(format!(
                 "conversation-image-{tab_id}-{url}"
@@ -4662,6 +4690,9 @@ impl ChroShell {
                 });
             })
             .child(image)
+            .when_some(expand, |view, (_, button)| {
+                view.child(div().absolute().top(px(8.)).right(px(6.)).child(button))
+            })
             .into_any_element()
     }
 
@@ -5584,10 +5615,26 @@ impl ChroShell {
         let render_shell = cx.weak_entity();
         let raw_key = identity.to_string();
         let raw_shell = cx.weak_entity();
-        let expand = rendered.as_ref().ok().cloned().map(|diagram| {
-            if kind == DiagramKind::Svg {
-                return svg_preview::Expand { diagram }.into_any_element();
+        let svg = rendered
+            .as_ref()
+            .ok()
+            .filter(|_| kind == DiagramKind::Svg && !show_raw)
+            .map(|diagram| {
+                (
+                    svg_preview::data_url(diagram),
+                    diagram.width / diagram.height,
+                )
+            });
+        let expand = rendered.as_ref().ok().filter(|_| !show_raw).map(|diagram| {
+            if let Some((url, aspect)) = &svg {
+                return svg_preview::expand_button(
+                    tab_id,
+                    url.clone(),
+                    Rc::new(Cell::new(*aspect)),
+                    cx,
+                );
             }
+            let diagram = diagram.clone();
             let expand_key = identity.to_string();
             let expand_shell = cx.weak_entity();
             div()
@@ -5620,6 +5667,88 @@ impl ChroShell {
                 .child(icon("maximize-2", 13.0, p::muted()))
                 .into_any_element()
         });
+        let card = div()
+            .id(SharedString::from(format!(
+                "conversation-mermaid-{identity}"
+            )))
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(p::card_border())
+            .bg(p::primary_alpha(0.015))
+            .overflow_hidden();
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(expand)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .bg(p::card_bg())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mermaid-rendered-{identity}")))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(if raw_selected { p::muted() } else { p::text() })
+                            .when(!raw_selected, |button| button.bg(p::pressed()))
+                            .cursor_pointer()
+                            .on_click(move |event: &ClickEvent, _window, cx| {
+                                if !event.standard_click() {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let _ = render_shell.update(cx, |shell, cx| {
+                                    shell
+                                        .conversation_views
+                                        .diagram_raw_blocks
+                                        .remove(&render_key);
+                                    cx.notify();
+                                });
+                            })
+                            .child(self.text(if kind == DiagramKind::Svg {
+                                T::FilePreviewTitle
+                            } else {
+                                T::MermaidRenderedLabel
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mermaid-raw-{identity}")))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(if raw_selected { p::text() } else { p::muted() })
+                            .when(raw_selected, |button| button.bg(p::pressed()))
+                            .cursor_pointer()
+                            .on_click(move |event: &ClickEvent, _window, cx| {
+                                if !event.standard_click() {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let _ = raw_shell.update(cx, |shell, cx| {
+                                    shell
+                                        .conversation_views
+                                        .diagram_raw_blocks
+                                        .insert(raw_key.clone());
+                                    cx.notify();
+                                });
+                            })
+                            .child(self.text(T::RawLabel)),
+                    ),
+            );
         let body_element = if loading && !raw_selected {
             div()
                 .h(px(132.0))
@@ -5633,6 +5762,15 @@ impl ChroShell {
             self.conversation_markdown_raw_code(tab_id, &format!("{identity}-raw"), body)
         } else {
             let diagram = rendered.as_ref().expect("successful diagram render");
+            if let Some((url, aspect)) = svg {
+                return card
+                    .child(svg_preview::Inline {
+                        url,
+                        aspect,
+                        actions,
+                    })
+                    .into_any_element();
+            }
             let image = svg_preview::image(diagram);
             div()
                 .id(SharedString::from(format!("mermaid-preview-{identity}")))
@@ -5650,127 +5788,7 @@ impl ChroShell {
                 .into_any_element()
         };
         let error = if loading { None } else { rendered.err() };
-        div()
-            .id(SharedString::from(format!(
-                "conversation-mermaid-{identity}"
-            )))
-            .w_full()
-            .min_w_0()
-            .max_w_full()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(p::card_border())
-            .bg(p::primary_alpha(0.015))
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(34.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(8.0))
-                    .border_b_1()
-                    .border_color(p::card_border())
-                    .bg(p::hover())
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p::muted())
-                            .child(if kind == DiagramKind::Svg {
-                                "SVG"
-                            } else {
-                                "MERMAID"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(!show_raw, |controls| {
-                                controls
-                                    .when_some(expand, |controls, expand| controls.child(expand))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(p::card_border())
-                                    .bg(p::card_bg())
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "mermaid-rendered-{identity}"
-                                            )))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(3.0))
-                                            .text_size(px(11.0))
-                                            .text_color(if raw_selected {
-                                                p::muted()
-                                            } else {
-                                                p::text()
-                                            })
-                                            .when(!raw_selected, |button| button.bg(p::pressed()))
-                                            .cursor_pointer()
-                                            .on_click(move |event: &ClickEvent, _window, cx| {
-                                                if !event.standard_click() {
-                                                    return;
-                                                }
-                                                cx.stop_propagation();
-                                                let _ = render_shell.update(cx, |shell, cx| {
-                                                    shell
-                                                        .conversation_views
-                                                        .diagram_raw_blocks
-                                                        .remove(&render_key);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(self.text(if kind == DiagramKind::Svg {
-                                                T::FilePreviewTitle
-                                            } else {
-                                                T::MermaidRenderedLabel
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "mermaid-raw-{identity}"
-                                            )))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(3.0))
-                                            .text_size(px(11.0))
-                                            .text_color(if raw_selected {
-                                                p::text()
-                                            } else {
-                                                p::muted()
-                                            })
-                                            .when(raw_selected, |button| button.bg(p::pressed()))
-                                            .cursor_pointer()
-                                            .on_click(move |event: &ClickEvent, _window, cx| {
-                                                if !event.standard_click() {
-                                                    return;
-                                                }
-                                                cx.stop_propagation();
-                                                let _ = raw_shell.update(cx, |shell, cx| {
-                                                    shell
-                                                        .conversation_views
-                                                        .diagram_raw_blocks
-                                                        .insert(raw_key.clone());
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(self.text(T::RawLabel)),
-                                    ),
-                            ),
-                    ),
-            )
+        card.child(Self::diagram_header(kind == DiagramKind::Svg).child(actions))
             .child(body_element)
             .when_some(error, |card, error| {
                 card.child(
@@ -5785,6 +5803,25 @@ impl ChroShell {
                 )
             })
             .into_any_element()
+    }
+
+    fn diagram_header(svg: bool) -> gpui::Div {
+        div()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(p::card_border())
+            .bg(p::hover())
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p::muted())
+                    .child(if svg { "SVG" } else { "MERMAID" }),
+            )
     }
 
     pub(super) fn conversation_markdown_code(
@@ -6138,24 +6175,45 @@ impl ChroShell {
         // stretched to the viewport instead, and the columns past its right
         // edge would be unreachable.
         let grid_width = widths.iter().sum::<f32>();
+        let table = Rc::new(TableText::new(
+            content,
+            &document.lines,
+            line_indices,
+            rows,
+            aligns,
+        ));
+        let (actions, hover) = self.table_actions(tab_id, identity, table, cx);
         Some(
             div()
                 .id(SharedString::from(format!(
-                    "conversation-markdown-table-{identity}"
+                    "conversation-markdown-table-frame-{identity}"
                 )))
+                .relative()
                 .w_full()
                 .min_w_0()
                 .max_w_full()
-                .flex()
-                .horizontal_scroll()
+                .on_hover(hover)
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(grid_width))
+                        .id(SharedString::from(format!(
+                            "conversation-markdown-table-{identity}"
+                        )))
+                        .debug_selector(|| format!("conversation-markdown-table-{identity}"))
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
                         .flex()
-                        .flex_col()
-                        .children(children),
+                        .horizontal_scroll()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(grid_width))
+                                .flex()
+                                .flex_col()
+                                .children(children),
+                        ),
                 )
+                .children(actions)
                 .into_any_element(),
         )
     }
@@ -6306,6 +6364,7 @@ impl ChroShell {
                 "markdown-file-scrollbar",
                 scroll,
             ))
+            .children(self.table_modal_overlay(tab_id))
             .into_any_element()
     }
 
@@ -7070,7 +7129,9 @@ impl ChroShell {
             )
             .when_some(detail_region, |card, detail| card.child(detail))
             .when(!render_detail, |section| {
-                section.children(self.capture_card(tab_id, entries, live, cx))
+                section
+                    .children(self.capture_card(tab_id, entries, live, cx))
+                    .children(self.folded_decision_rows(tab_id, entries, cx))
             })
             .when_some(
                 latest_plan.filter(|_| !live && !render_detail),
@@ -7168,12 +7229,18 @@ impl ChroShell {
             {
                 return self.rich_question_tool_entry(
                     tab_id,
+                    &display.key,
                     arguments.as_ref(),
                     result.as_ref(),
                     status,
                     cx,
                 );
             }
+        }
+        let decisions = self.entry_decisions(tab_id, display, cx);
+        if !decisions.is_empty() {
+            return self
+                .decided_tool_entry(tab_id, display, tool_name, action, status, decisions, cx);
         }
         let (summary, mut detail) = tool_action_summary(action, tool_name, self.locale());
         // The step names its file the short way; the link and tooltip keep the full path.
@@ -7344,170 +7411,6 @@ impl ChroShell {
             ),
             cx,
         )
-    }
-
-    pub(super) fn rich_question_tool_entry(
-        &self,
-        tab_id: TabId,
-        arguments: Option<&serde_json::Value>,
-        result: Option<&backend_protocol::ToolResult>,
-        status: &backend_protocol::NormalizedToolStatus,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // Claude keeps the AskUserQuestion transcript row at `Created` until
-        // the user answers while the live question arrives on the approvals
-        // feed; pair it back so a waiting question does not read Interrupted.
-        let live_approval_id = match status {
-            backend_protocol::NormalizedToolStatus::PendingApproval { approval_id, .. } => {
-                Some(approval_id.clone())
-            }
-            backend_protocol::NormalizedToolStatus::Created
-            | backend_protocol::NormalizedToolStatus::Unknown
-                if result.is_none() =>
-            {
-                let prompts = self.approvals_for_tab(tab_id, cx);
-                crate::approval_ui::matching_question_approval_id(arguments, &prompts)
-            }
-            _ => None,
-        };
-        let effective_status;
-        let (effective_status, panel_visible, submitting) = match &live_approval_id {
-            Some(approval_id) => {
-                let status = match status {
-                    backend_protocol::NormalizedToolStatus::PendingApproval { .. } => status,
-                    _ => {
-                        effective_status =
-                            backend_protocol::NormalizedToolStatus::PendingApproval {
-                                approval_id: approval_id.clone(),
-                                requested_at: String::new(),
-                                timeout_at: String::new(),
-                            };
-                        &effective_status
-                    }
-                };
-                (
-                    status,
-                    self.session_ui.approval_flows.contains_key(approval_id)
-                        && self.composer_question_id(tab_id, cx).as_ref() != Some(approval_id),
-                    self.session_ui.approval_submitting.contains(approval_id)
-                        || self.session_ui.approval_completed.contains(approval_id),
-                )
-            }
-            None => (status, false, false),
-        };
-        match question_tool_presentation(
-            self.locale(),
-            arguments,
-            result,
-            effective_status,
-            panel_visible,
-            submitting,
-        ) {
-            QuestionToolPresentation::Asking => div()
-                .min_w_0()
-                .h(px(self.conversation_size(ACTIVITY_ROW_HEIGHT)))
-                .flex()
-                .items_center()
-                .gap(px(ACTIVITY_VERB_GAP))
-                .text_size(px(self.conversation_size(CONVERSATION_BODY_FONT_SIZE)))
-                .line_height(px(self.conversation_size(ACTIVITY_ROW_LINE_HEIGHT)))
-                .child(div().flex_none().child(self.shimmer_label(
-                    "asking-question",
-                    if self.locale() == Locale::Ja {
-                        "質問しています"
-                    } else {
-                        "Asking"
-                    },
-                    Duration::from_millis(1_500),
-                )))
-                .when_some(
-                    plan::question_summary(arguments, self.locale()),
-                    |row, label| {
-                        row.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p::quiet_text())
-                                .child(label),
-                        )
-                    },
-                )
-                .into_any_element(),
-            QuestionToolPresentation::Status { label, status } => div()
-                .min_h(px(24.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .text_size(px(12.0))
-                .text_color(p::muted())
-                .child(div().flex_none().child(label))
-                .when_some(status, |row, status| {
-                    let mut separator = p::muted();
-                    separator.a *= 0.5;
-                    row.child(div().flex_none().text_color(separator).child("•"))
-                        .child(
-                            div()
-                                .id("question-tool-status")
-                                .min_w_0()
-                                .truncate()
-                                .tooltip_text(
-                                    cx,
-                                    status.clone(),
-                                    ui_core::MOTION.tooltip_dense_delay,
-                                )
-                                .child(status),
-                        )
-                })
-                .into_any_element(),
-            QuestionToolPresentation::Answers(answers) => {
-                let plural = answers.len() != 1;
-                let rows = answers.into_iter().map(|(question, answer)| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .text_size(px(12.0))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(p::text())
-                                .child(question),
-                        )
-                        .child(div().text_color(p::muted()).child(answer))
-                });
-                div()
-                    .mx(px(8.0))
-                    .overflow_hidden()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p::card_border())
-                    .bg(p::hover())
-                    .child(
-                        div()
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(10.0))
-                            .border_b_1()
-                            .border_color(p::card_border())
-                            .text_size(px(12.0))
-                            .text_color(p::muted())
-                            .child(icon("circle-help", 14.0, p::muted()))
-                            .child(if plural { "Answers" } else { "Answer" }),
-                    )
-                    .child(
-                        div()
-                            .p(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .children(rows),
-                    )
-                    .into_any_element()
-            }
-        }
     }
 
     /// The conversation surface with nothing to show yet: hydration status and,

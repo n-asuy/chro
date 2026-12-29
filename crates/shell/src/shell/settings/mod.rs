@@ -4,6 +4,7 @@ mod agent_store;
 mod agents;
 mod background;
 mod local_runtime;
+pub(in crate::shell) mod plugins;
 mod resident;
 mod run_location;
 pub(in crate::shell) use resident::{

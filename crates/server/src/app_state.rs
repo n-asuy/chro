@@ -51,6 +51,7 @@ pub(crate) struct AppState {
     /// Request ids of recent mutating operator calls.
     pub(crate) idempotency: Arc<IdempotencyLedger>,
     /// Paired phones: whether their listener is starting, running or absent.
+    pub(crate) previews: Arc<crate::mobile::Previews>,
     pub(crate) mobile: Arc<tokio::sync::watch::Sender<MobileStatus>>,
 }
 
@@ -94,6 +95,7 @@ impl AppState {
             prewarm: Arc::new(PrewarmRegistry::default()),
             identity: Arc::new(identity),
             idempotency: Arc::new(IdempotencyLedger::default()),
+            previews: Arc::default(),
             mobile: Arc::new(tokio::sync::watch::Sender::new(MobileStatus::Unavailable)),
         }
     }

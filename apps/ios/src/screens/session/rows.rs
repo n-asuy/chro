@@ -4,13 +4,14 @@
 use super::activity;
 use super::colors::{alpha, ConversationColors};
 use super::layout::{
-    self, CollapsibleNotice, Detail, PatchHunk, PlanTone, QuestionTranscript, RunWithLine,
-    SectionBody, StatusNote, Steps, StructuredValue, ToolRow,
+    self, CollapsibleNotice, Decision, Detail, Outcome, PatchHunk, PlanTone, QuestionTranscript,
+    RunWithLine, SectionBody, StatusNote, Steps, StructuredValue, ToolRow,
 };
 use super::markdown::{rich_markdown, Extras, MarkdownStyle, ReplyHost};
 use super::media::PromptLink;
 use super::motion::{braille_spinner, TextShimmer};
 use super::prompt_content::{self, Attachment, DisplayText, PromptContent, Shown};
+use super::question_flow::view::emerald;
 use super::{is_loading, MessageActions, SessionScreen};
 use crate::services::conversation::{Entry, EntryKind, ToolUse};
 use crate::theme::{TextStyle, TextStyled, ThemeExt, FAMILY};
@@ -781,7 +782,8 @@ fn entry_body(
         EntryKind::DelegationReport(_)
         | EntryKind::Thinking(_)
         | EntryKind::Loading(_)
-        | EntryKind::Tool(_) => div().into_any_element(),
+        | EntryKind::Tool(_)
+        | EntryKind::Approval(_) => div().into_any_element(),
     }
 }
 
@@ -1181,17 +1183,30 @@ pub fn steps(
 }
 
 /// The running turn: the agent's mark, "Working" and how long it has been,
-/// over the step it is at. Waiting for the user is not working.
-fn working(screen: &SessionScreen, steps: &Steps, open: bool, cx: &App) -> AnyElement {
+/// over the step it is at. Waiting for the user is not working: see [`waiting`].
+fn working(
+    screen: &SessionScreen,
+    steps: &Steps,
+    open: bool,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
     let p = cx.palette().clone();
     let style = TextStyle::new(14.).weight(550.);
-    let time = steps
+    let run_time = steps
         .entries
         .last()
-        .and_then(|entry| screen.streamed.run_times.get(&entry.run_id))
+        .and_then(|entry| screen.streamed.run_times.get(&entry.run_id));
+    if steps.awaiting_approval || screen.streamed.pending_approval.is_some() {
+        let since = screen.streamed.approval_requested_at.or_else(|| {
+            run_time
+                .filter(|run| run.completed.is_none())
+                .map(|run| run.started)
+        });
+        return waiting(screen, since, cx);
+    }
+    let time = run_time
         .and_then(|run| run.working(Utc::now()))
         .map(layout::working_time);
-    let waits = steps.awaiting_approval || screen.streamed.pending_approval.is_some();
     let agent = &screen.composer.read(cx).runtime.agent;
     div()
         .flex_1()
@@ -1206,20 +1221,13 @@ fn working(screen: &SessionScreen, steps: &Steps, open: bool, cx: &App) -> AnyEl
                 .items_center()
                 .gap(px(8.))
                 .child(crate::ui::glyphs::agent_logo(agent, 16., p.t300))
-                .child(if waits {
-                    div()
-                        .text_style(style)
-                        .text_color(p.t300)
-                        .child("Needs your input")
-                        .into_any_element()
-                } else {
+                .child(
                     TextShimmer::new(
                         SharedString::from(format!("shimmer-{}", steps.id)),
                         "Working",
                     )
-                    .style(style)
-                    .into_any_element()
-                })
+                    .style(style),
+                )
                 .children(time.map(|time| {
                     div()
                         .text_style(TextStyle::new(14.))
@@ -1237,6 +1245,237 @@ fn working(screen: &SessionScreen, steps: &Steps, open: bool, cx: &App) -> AnyEl
                 .text_color(p.t400)
                 .child(step)
         }))
+        .into_any_element()
+}
+
+/// The turn waiting on the card below: `Waiting for your answer · 1:24`, how
+/// long it has waited, and Stop at the end, quieter than the card's choices.
+fn waiting(
+    screen: &SessionScreen,
+    since: Option<DateTime<Utc>>,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
+    let p = cx.palette().clone();
+    let stopping = screen.is_stopping;
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .w(px(16.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(div().size(px(8.)).rounded_full().bg(p.primary)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_style(TextStyle::new(14.).weight(550.))
+                .text_color(p.t200)
+                .debug_selector(|| "waiting-label".into())
+                .child("Waiting for your answer"),
+        )
+        .children(since.map(|since| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .text_style(TextStyle::new(14.))
+                .text_color(p.t400)
+                .child("·")
+                .child(Elapsed { since })
+        }))
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("waiting-stop")
+                .debug_selector(|| "waiting-stop".into())
+                .flex_none()
+                .h(px(28.))
+                .px(px(10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(p.border)
+                .text_style(TextStyle::new(12.5).weight(500.))
+                .text_color(p.t300)
+                .when(stopping, |button| button.opacity(0.5))
+                .active(|s| s.bg(p.pressed))
+                .child(div().size(px(8.)).rounded(px(1.5)).bg(p.t300))
+                .child("Stop")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop(cx);
+                })),
+        )
+        .into_any_element()
+}
+
+/// How long ago `since` was, as a clock, kept current by itself.
+#[derive(IntoElement)]
+struct Elapsed {
+    since: DateTime<Utc>,
+}
+
+/// Redraws the view around an [`Elapsed`] each second.
+struct SecondTicker {
+    _task: gpui::Task<()>,
+}
+
+impl SecondTicker {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            _task: cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }),
+        }
+    }
+}
+
+impl RenderOnce for Elapsed {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = format!("elapsed-{}", self.since.timestamp_millis());
+        window.use_keyed_state(ElementId::Name(key.into()), cx, |_, cx| {
+            SecondTicker::new(cx)
+        });
+        div().child(layout::working_time(Utc::now() - self.since))
+    }
+}
+
+/// A settled approval or question on one line, as dense as `Worked for 18s ›`:
+/// `✓ Approved · Bash: git push`. A tap opens what was asked and answered.
+pub fn decision_row(
+    screen: &SessionScreen,
+    row: usize,
+    decision: &Decision,
+    cx: &mut Context<SessionScreen>,
+) -> AnyElement {
+    let p = cx.palette().clone();
+    let open = screen.memory.tools_open.contains(&decision.id);
+    let (glyph, tint) = match decision.outcome {
+        Outcome::Approved | Outcome::Answered => ("check", emerald(cx)),
+        Outcome::Declined => ("x", p.destructive),
+        Outcome::Skipped => ("x", p.t300),
+        Outcome::TimedOut => ("clock", p.t300),
+    };
+    let can_open = !decision.details.is_empty();
+    let key = decision.id.clone();
+    let header = div()
+        .id(SharedString::from(format!("decision-{}", decision.id)))
+        .debug_selector(|| "decision-header".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .min_h(px(44.))
+        .child(div().flex_none().child(icon(glyph, 15., tint)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .text_style(TextStyle::new(14.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight(550.))
+                        .text_color(p.t200)
+                        .child(decision.outcome.label()),
+                )
+                .child(div().flex_none().text_color(p.t400).child("·"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(p.t300)
+                        .debug_selector(|| "decision-subject".into())
+                        .child(decision.subject.clone()),
+                ),
+        )
+        .when(can_open, |header| {
+            header
+                .active(|s| s.opacity(0.6))
+                .child(rotated_icon(
+                    "chevron-right",
+                    15.,
+                    p.t300,
+                    if open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    },
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let key = key.clone();
+                    this.toggle(
+                        row,
+                        move |memory| toggle_set(&mut memory.tools_open, key),
+                        cx,
+                    );
+                }))
+        });
+    div()
+        .w_full()
+        .px(px(GUTTER))
+        .pb(px(4.))
+        .flex()
+        .flex_col()
+        .child(header)
+        .when(open && can_open, |column| {
+            column.child(
+                div()
+                    .ml(px(7.))
+                    .mb(px(8.))
+                    .pl(px(14.))
+                    .border_l_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .debug_selector(|| "decision-details".into())
+                    .children(decision.details.iter().map(|detail| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .text_style(TextStyle::new(13.5).line_height(1.45))
+                            .child(
+                                div()
+                                    .w(px(84.))
+                                    .flex_none()
+                                    .text_color(p.t400)
+                                    .child(detail.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(p.t200)
+                                    .child(detail.value.clone()),
+                            )
+                    })),
+            )
+        })
         .into_any_element()
 }
 
@@ -1962,7 +2201,8 @@ fn question_row(tool: &ToolUse, dialog_shown: bool, cx: &mut Context<SessionScre
                     .child(status.clone()),
             )
             .into_any_element(),
-        QuestionTranscript::AnsweredWithoutEntries => div()
+        // A settled question is a decision row of its own (`layout::Decision`).
+        QuestionTranscript::Answered(_) | QuestionTranscript::AnsweredWithoutEntries => div()
             .min_h(px(28.))
             .px(px(8.))
             .flex()
@@ -1970,50 +2210,6 @@ fn question_row(tool: &ToolUse, dialog_shown: bool, cx: &mut Context<SessionScre
             .text_style(TextStyle::new(13.))
             .text_color(p.t300)
             .child("Question answered")
-            .into_any_element(),
-        QuestionTranscript::Answered(pairs) => div()
-            .mx(px(8.))
-            .flex()
-            .flex_col()
-            .rounded(px(8.))
-            .bg(alpha(p.muted, 0.3))
-            .border_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .h(px(32.))
-                    .px(px(10.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_style(TextStyle::new(13.))
-                    .text_color(p.t300)
-                    .child(icon("circle-help", 15., p.t300))
-                    .child(state.card_title()),
-            )
-            .child(div().h(px(1.)).bg(p.border))
-            .child(
-                div()
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .text_style(TextStyle::new(13.))
-                    .children(pairs.iter().map(|pair| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(p.fg)
-                                    .child(pair.question.clone()),
-                            )
-                            .child(div().text_color(p.t300).child(pair.answer.clone()))
-                    })),
-            )
             .into_any_element(),
     }
 }

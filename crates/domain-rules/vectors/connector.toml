@@ -1,0 +1,41 @@
+schema = 1
+id = "pagerduty-incidents"
+kind = "connector"
+name = "PagerDuty Incidents"
+version = "0.3.0"
+chro = ">=0.1.84"
+on_error = "deny"
+
+[needs]
+net.https = ["api.pagerduty.com"]
+secret = ["api_token", "webhook_secret"]
+
+[[settings]]
+key = "service"
+title = "対象サービス"
+type = "string"
+placeholder = "checkout-api"
+required = true
+
+[[settings]]
+key = "api_token"
+title = "API トークン"
+type = "secret"
+required = true
+
+[[settings]]
+key = "webhook_secret"
+title = "Webhook の署名鍵"
+type = "secret"
+required = true
+
+[connector.webhook]
+signature = { scheme = "hmac-sha256", header = "X-PagerDuty-Signature", prefix = "v1=", secret = "webhook_secret" }
+event = "/event/event_type"
+accept = ["incident.triggered", "incident.escalated"]
+
+[connector.webhook.vars]
+"incident.title" = "/event/data/title"
+"incident.urgency" = "/event/data/urgency"
+"incident.url" = "/event/data/html_url"
+"incident.service" = "/event/data/service/summary"
