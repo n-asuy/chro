@@ -76,12 +76,10 @@ for (const manifestPath of manifestPaths) {
   );
 
   writeFileSync(path.join(manifestReportDir, "list.json"), listResult.stdout);
-  if (listResult.stderr) {
-    writeFileSync(
-      path.join(manifestReportDir, "list.stderr.log"),
-      listResult.stderr,
-    );
-  }
+  writeFileSync(
+    path.join(manifestReportDir, "list.stderr.log"),
+    listResult.stderr,
+  );
 
   const checkResult = runCargoDeny(
     [
@@ -136,6 +134,8 @@ for (const manifestPath of manifestPaths) {
   });
 
   if (!manifestOk) {
+    if (listResult.status !== 0) console.error(listResult.stderr);
+    if (checkResult.status !== 0) console.error(combinedCheckLog);
     failedChecks += 1;
   }
 }
@@ -157,11 +157,12 @@ if (failures.length === 0) {
 
 console.error("Rust license review required for:");
 for (const failure of failures) {
-  const detail =
-    failure.blockedLicenses.length > 0
-      ? failure.blockedLicenses.join(", ")
-      : "see check.log";
-  console.error(`- ${failure.manifest}: ${detail} (${failure.reportDir})`);
+  const logs = [];
+  if (!failure.listOk) logs.push("list.stderr.log");
+  if (!failure.cargoDenyCheckOk) logs.push("check.log");
+  console.error(
+    `- ${failure.manifest}: see ${logs.join(", ")} (${failure.reportDir})`,
+  );
 }
 
 process.exit(1);

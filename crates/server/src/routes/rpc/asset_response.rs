@@ -96,7 +96,13 @@ document.addEventListener('DOMContentLoaded', () => {
     window.scrollTo(width > innerWidth && old.width ? (x - old.left) * width / old.width - x : 0,
                     height > innerHeight && old.height ? (y - old.top) * height / old.height - y : 0);
   }
+  // A newly attached frame can still have a zero-sized viewport here.
+  // Its first rendering opportunity can precede the resize notification.
+  const initialWidth = innerWidth, initialHeight = innerHeight;
   zoom(1);
+  requestAnimationFrame(() => {
+    if (innerWidth !== initialWidth || innerHeight !== initialHeight) zoom(scale);
+  });
   window.addEventListener('resize', () => zoom(scale));
   window.chroSvgZoom = factor => zoom(factor ? scale * factor : 1);
   window.addEventListener('keydown', event => {

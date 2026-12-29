@@ -870,7 +870,9 @@ async fn svg_fit_and_pinch_preserve_links_and_annotation_coordinates() {
     let svg = r#"<svg ATTRS xmlns="http://www.w3.org/2000/svg">
 <a href="note.md"><rect id="box" x="500" y="350" width="100" height="80"/></a>
 <script><![CDATA[
-document.addEventListener('DOMContentLoaded', () => {
+// Even at load, a sandboxed frame can report empty client rects. Measure
+// on its first rendering opportunity after the preview registers its fit.
+document.addEventListener('DOMContentLoaded', () => requestAnimationFrame(() => {
   const svg = document.querySelector('body > svg');
   const box = document.getElementById('box');
   const fail = reason => parent.postMessage('failed ' + reason, '*');
@@ -888,6 +890,9 @@ document.addEventListener('DOMContentLoaded', () => {
       throw Error('fit at ' + scale);
   };
   try {
+    if (innerWidth !== 640 || innerHeight !== 360) throw Error('viewport');
+    if (!(svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.height > 0))
+      throw Error('viewBox');
     check(1);
     dispatch('gesturestart', {});
     dispatch('gesturechange', {scale:2});
@@ -928,7 +933,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     click();
   } catch (e) { fail(e); }
-});
+}));
 ]]></script></svg>"#;
     for (i, attrs) in [
         r#"width="1960" height="1910" viewBox="0 0 1960 1910""#,

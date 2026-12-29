@@ -1224,17 +1224,27 @@ mod tests {
         assert_eq!(quit_scope(&prefs, 2), Some(QuitScope::UiAndBackend));
     }
 
-    fn sleeper() -> std::io::Result<std::process::Child> {
-        process::std_command("/bin/sleep").arg("30").spawn()
-    }
-
     #[test]
     fn the_sleep_hold_follows_running_turns_and_ends_at_once() {
+        // Run only this test in the child so the hold needs no platform utilities.
+        const SLEEPER: &str = "SLEEP_GUARD_TEST_CHILD";
+        if std::env::var_os(SLEEPER).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+
         let mut guard = SleepGuard::Released;
         let spawned = std::cell::Cell::new(0);
         let spawn = || {
             spawned.set(spawned.get() + 1);
-            sleeper()
+            process::std_command(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "windowing::tests::the_sleep_hold_follows_running_turns_and_ends_at_once",
+                ])
+                .env(SLEEPER, "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
         };
         guard.hold(true, spawn);
         assert!(guard.held());
@@ -1244,15 +1254,37 @@ mod tests {
         let SleepGuard::Held(child) = &guard else {
             unreachable!()
         };
-        let pid = child.id();
+        #[cfg(unix)]
+        let pid = child.id() as libc::pid_t;
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::io::AsHandle;
+            child.as_handle().try_clone_to_owned().unwrap()
+        };
         guard.hold(false, spawn);
         assert!(!guard.held());
-        // The child is gone (reaped), not left running.
-        let alive = process::std_command("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|status| status.success());
-        assert!(!alive);
+        #[cfg(unix)]
+        {
+            // Only a reaped child yields ECHILD. A zombie would return its PID.
+            // SAFETY: waitpid accepts a null status pointer.
+            let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(result, -1);
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, RawHandle};
+            use windows::Win32::Foundation::WAIT_OBJECT_0;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+            }
+            // SAFETY: the duplicate stays valid after the guard drops the child.
+            let state = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+            assert_eq!(state, WAIT_OBJECT_0.0);
+        }
 
         // A hold that cannot start is not retried on every poll.
         let failures = std::cell::Cell::new(0);

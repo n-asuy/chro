@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.85
+
+- Synced the web client workspace lockfile with plugin rule dependencies, bounded dependency fetches before offline license audits, stabilized first-paint SVG viewport fitting in sandboxed preview frames, and made desktop sleep-hold process tests portable on Windows
+
 ## 0.1.84
 
 - Manage policy rules and signed webhook connectors defined in `chro-plugin.toml` in **Settings › Plugins**. Review each plugin directory's SHA-256 fingerprint before trusting it. Editing its files revokes trust until you review the new fingerprint. Store secrets in the system Keychain, test rules against sample commands or external writes with a live trace, and use variable chips in automations triggered by plugin webhooks

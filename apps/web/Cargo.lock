@@ -2711,10 +2711,14 @@ dependencies = [
 name = "domain-rules"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "semver",
  "serde",
  "server-contract",
+ "sha2 0.10.9",
  "strum",
  "strum_macros 0.28.0",
+ "toml 0.8.23",
 ]
 
 [[package]]
